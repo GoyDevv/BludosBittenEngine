@@ -977,6 +977,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         val overlay = LayoutInflater.from(this).inflate(R.layout.startup_overlay, rootContainer, false)
         startupOverlay = overlay
+        overlay.findViewById<View>(R.id.startup_card)?.let { card ->
+            card.alpha = 0f
+            card.scaleX = 0.96f
+            card.scaleY = 0.96f
+            card.animate()
+                .alpha(1f)
+                .scaleX(1f)
+                .scaleY(1f)
+                .setDuration(220L)
+                .start()
+        }
         rootContainer.addView(overlay)
         setContentView(rootContainer)
         enableImmersiveMode()
@@ -1633,7 +1644,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         overlay.animate()
             .alpha(0f)
-            .setDuration(180L)
+            .scaleX(1.02f)
+            .scaleY(1.02f)
+            .setDuration(200L)
             .withEndAction {
                 overlay.visibility = View.GONE
                 (overlay.parent as? ViewGroup)?.removeView(overlay)

@@ -244,7 +244,7 @@ fn ring_basis_oriented(axis: GizmoAxis, basis_rot: Quat) -> (Vec3, Vec3) {
 pub fn compute_gizmo_scale(dist: f32, fov_deg: f32) -> f32 {
     let fov_factor =
         (fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan() / (30.0_f32.to_radians()).tan();
-    (dist * fov_factor * 0.145).clamp(0.18, 6.0)
+    (dist * fov_factor * 0.175).clamp(0.22, 7.5)
 }
 
 pub fn pick_gizmo_axis(
@@ -284,15 +284,15 @@ pub fn pick_gizmo_axis_oriented(
 
     match mode {
         GizmoMode::Translate => {
-            let hit_radius = 0.25 * gizmo_scale;
+            let hit_radius = 0.30 * gizmo_scale;
             let mut best_axis = GizmoAxis::None;
             let mut best_dist = f32::INFINITY;
             let mut best_t = f32::INFINITY;
 
             for (axis, dir) in axes {
                 for sign in [1.0_f32, -1.0_f32] {
-                    let seg_start = orig + dir * (sign * 0.10 * gizmo_scale);
-                    let seg_end = orig + dir * (sign * 1.06 * gizmo_scale);
+                    let seg_start = orig + dir * (sign * 0.14 * gizmo_scale);
+                    let seg_end = orig + dir * (sign * 1.12 * gizmo_scale);
                     let (dist, t) = ray_segment_closest_distance(ray_o, ray_d, seg_start, seg_end);
                     if dist <= hit_radius
                         && (dist < best_dist - 1e-5
@@ -305,8 +305,8 @@ pub fn pick_gizmo_axis_oriented(
                 }
             }
 
-            let plane_min = 0.20 * gizmo_scale;
-            let plane_max = 0.48 * gizmo_scale;
+            let plane_min = 0.26 * gizmo_scale;
+            let plane_max = 0.54 * gizmo_scale;
             let planes = [
                 (GizmoAxis::XY, ax, ay, az),
                 (GizmoAxis::XZ, ax, az, ay),
@@ -344,15 +344,15 @@ pub fn pick_gizmo_axis_oriented(
             let center_half = Vec3::splat(0.24 * gizmo_scale);
             let center_t = ray_aabb_intersect(local_o, local_d, Vec3::ZERO, center_half);
 
-            let hit_radius = 0.25 * gizmo_scale;
+            let hit_radius = 0.30 * gizmo_scale;
             let mut best_axis = GizmoAxis::None;
             let mut best_dist = f32::INFINITY;
             let mut best_t = f32::INFINITY;
 
             for (axis, dir) in axes {
                 for sign in [1.0_f32, -1.0_f32] {
-                    let seg_start = orig + dir * (sign * 0.12 * gizmo_scale);
-                    let seg_end = orig + dir * (sign * 1.02 * gizmo_scale);
+                    let seg_start = orig + dir * (sign * 0.16 * gizmo_scale);
+                    let seg_end = orig + dir * (sign * 1.08 * gizmo_scale);
                     let (dist, t) = ray_segment_closest_distance(ray_o, ray_d, seg_start, seg_end);
                     if dist <= hit_radius
                         && (dist < best_dist - 1e-5
@@ -375,7 +375,7 @@ pub fn pick_gizmo_axis_oriented(
         GizmoMode::Rotate => {
             const RING_SEGMENTS: u32 = 32;
             let ring_radius = 0.90 * gizmo_scale;
-            let hit_radius = 0.24 * gizmo_scale;
+            let hit_radius = 0.28 * gizmo_scale;
             let view_dir = (orig - ray_o).normalize_or_zero();
             let mut best_axis = GizmoAxis::None;
             let mut best_score = f32::INFINITY;
@@ -416,7 +416,7 @@ pub fn pick_gizmo_axis_oriented(
                 }
             }
             if best_axis == GizmoAxis::None {
-                let dot_hit_radius = 0.11 * gizmo_scale;
+                let dot_hit_radius = 0.15 * gizmo_scale;
                 for (axis, normal) in axes {
                     let align = view_dir.dot(normal).abs();
                     if align < 0.14 || align > 0.92 {
@@ -1288,9 +1288,9 @@ mod tests {
         let near_s = compute_gizmo_scale(0.1, 60.0);
         let mid_s = compute_gizmo_scale(10.0, 60.0);
         let far_s = compute_gizmo_scale(1000.0, 60.0);
-        assert!((near_s - 0.18).abs() < 1e-5);
-        assert!((mid_s - 1.45).abs() < 1e-4);
-        assert!((far_s - 6.0).abs() < 1e-5);
+        assert!((near_s - 0.22).abs() < 1e-5);
+        assert!((mid_s - 1.75).abs() < 1e-4);
+        assert!((far_s - 7.5).abs() < 1e-5);
 
         let hit_wide = pick_gizmo_axis(
             ray_toward(Vec3::new(0.6, 0.19, 5.0), Vec3::new(0.6, 0.19, 0.0)),
@@ -1371,11 +1371,11 @@ mod tests {
     }
 
     #[test]
-    fn godot_gizmo_scale_and_forgiving_mobile_pick_radius() {
-        assert!((compute_gizmo_scale(0.5, 60.0) - 0.18).abs() < 1e-5);
-        assert!((compute_gizmo_scale(5.0, 60.0) - 0.725).abs() < 1e-4);
-        assert!((compute_gizmo_scale(20.0, 60.0) - 2.9).abs() < 1e-4);
-        assert!((compute_gizmo_scale(80.0, 60.0) - 6.0).abs() < 1e-5);
+    fn studio_gizmo_scale_and_forgiving_mobile_pick_radius() {
+        assert!((compute_gizmo_scale(0.5, 60.0) - 0.22).abs() < 1e-5);
+        assert!((compute_gizmo_scale(5.0, 60.0) - 0.875).abs() < 1e-4);
+        assert!((compute_gizmo_scale(20.0, 60.0) - 3.5).abs() < 1e-4);
+        assert!((compute_gizmo_scale(80.0, 60.0) - 7.5).abs() < 1e-5);
 
         let scale = compute_gizmo_scale(5.0, 60.0);
         let hit_axis = pick_gizmo_axis(

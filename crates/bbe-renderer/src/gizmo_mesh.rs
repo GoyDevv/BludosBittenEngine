@@ -450,9 +450,9 @@ pub fn build_translate_gizmo_oriented(
                 dir,
                 bt0,
                 bt1,
-                0.062 * s,
-                0.82 * s,
-                0.028 * s,
+                0.072 * s,
+                0.86 * s,
+                0.032 * s,
                 10,
                 color,
                 shader_axis,
@@ -464,9 +464,9 @@ pub fn build_translate_gizmo_oriented(
                 dir,
                 bt0,
                 bt1,
-                0.82 * s,
-                1.06 * s,
-                0.078 * s,
+                0.86 * s,
+                1.12 * s,
+                0.084 * s,
                 12,
                 color,
                 shader_axis,
@@ -477,8 +477,8 @@ pub fn build_translate_gizmo_oriented(
     let ax = rot * Vec3::X;
     let ay = rot * Vec3::Y;
     let az = rot * Vec3::Z;
-    let plane_inner = 0.20 * s;
-    let plane_outer = 0.48 * s;
+    let plane_inner = 0.26 * s;
+    let plane_outer = 0.54 * s;
     let planes = [
         (GIZMO_AXIS_XY, ax, ay),
         (GIZMO_AXIS_XZ, ax, az),
@@ -533,7 +533,7 @@ pub fn build_rotate_gizmo_oriented(
             t0,
             t1,
             0.90 * s,
-            0.026 * s,
+            0.030 * s,
             48,
             8,
             color,
@@ -604,9 +604,9 @@ pub fn build_scale_gizmo_oriented(
                 dir,
                 bt0,
                 bt1,
-                0.068 * s,
-                0.84 * s,
-                0.028 * s,
+                0.078 * s,
+                0.88 * s,
+                0.032 * s,
                 10,
                 color,
                 shader_axis,
@@ -614,9 +614,9 @@ pub fn build_scale_gizmo_oriented(
             push_oriented_cube(
                 &mut verts,
                 &mut indices,
-                orig + dir * (0.93 * s),
+                orig + dir * (0.98 * s),
                 rot,
-                0.066 * s,
+                0.072 * s,
                 color,
                 shader_axis,
             );
@@ -711,19 +711,19 @@ mod tests {
         assert_eq!(xz_verts.len(), 4);
         assert_eq!(yz_verts.len(), 4);
         for v in &xy_verts {
-            assert!(v.position[0] >= 0.199 && v.position[0] <= 0.481);
-            assert!(v.position[1] >= 0.199 && v.position[1] <= 0.481);
+            assert!(v.position[0] >= 0.259 && v.position[0] <= 0.541);
+            assert!(v.position[1] >= 0.259 && v.position[1] <= 0.541);
             assert!(v.position[2].abs() < 1e-5);
         }
         for v in &xz_verts {
-            assert!(v.position[0] >= 0.199 && v.position[0] <= 0.481);
+            assert!(v.position[0] >= 0.259 && v.position[0] <= 0.541);
             assert!(v.position[1].abs() < 1e-5);
-            assert!(v.position[2] >= 0.199 && v.position[2] <= 0.481);
+            assert!(v.position[2] >= 0.259 && v.position[2] <= 0.541);
         }
         for v in &yz_verts {
             assert!(v.position[0].abs() < 1e-5);
-            assert!(v.position[1] >= 0.199 && v.position[1] <= 0.481);
-            assert!(v.position[2] >= 0.199 && v.position[2] <= 0.481);
+            assert!(v.position[1] >= 0.259 && v.position[1] <= 0.541);
+            assert!(v.position[2] >= 0.259 && v.position[2] <= 0.541);
         }
 
         for active_plane in [GIZMO_AXIS_XY, GIZMO_AXIS_XZ, GIZMO_AXIS_YZ] {

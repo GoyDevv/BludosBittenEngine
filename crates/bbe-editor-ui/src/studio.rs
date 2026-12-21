@@ -1493,8 +1493,10 @@ impl BbeStudioUi {
                 .show(ctx, |ui| {
                     let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                     ui.painter()
-                        .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(6, 7, 10, 185));
+                        .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(5, 6, 10, 220));
                 });
+            let clamped_progress = progress.clamp(0.0, 1.0);
+            let pct_int = (clamped_progress * 100.0).round() as u32;
             egui::Window::new("Opening Project")
                 .id(egui::Id::new("bbe_project_loading_modal"))
                 .collapsible(false)
@@ -1502,38 +1504,95 @@ impl BbeStudioUi {
                 .title_bar(false)
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(360.0, 144.0))
+                .fixed_size(egui::vec2(380.0, 176.0))
                 .frame(
                     egui::Frame::window(&ctx.style())
-                        .fill(Palette::BG_ELEVATED)
-                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::same(20)),
+                        .fill(Color32::from_rgb(0x0D, 0x10, 0x17))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x26, 0x32, 0x4A)))
+                        .corner_radius(CornerRadius::same(18))
+                        .inner_margin(Margin::symmetric(24, 22)),
                 )
                 .show(ctx, |ui| {
-                    ui.label(
-                        RichText::new(format!("Opening {proj_name}"))
-                            .size(16.0)
-                            .strong()
-                            .color(Palette::TEXT_PRIMARY),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(stage.label())
-                            .size(12.5)
-                            .color(Palette::ACCENT),
-                    );
+                    ui.horizontal(|ui| {
+                        let (ring_rect, _) =
+                            ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            ring_rect.center(),
+                            19.0,
+                            Color32::from_rgb(0x12, 0x18, 0x26),
+                        );
+                        ui.painter().circle_stroke(
+                            ring_rect.center(),
+                            19.0,
+                            Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(96, 165, 250, 110)),
+                        );
+                        paint_bbe_logo(ui.painter(), ring_rect.shrink(6.0));
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.label(
+                                RichText::new("BLUDOSBITTEN ENGINE")
+                                    .size(9.5)
+                                    .strong()
+                                    .color(Color32::from_rgb(0x60, 0xA5, 0xFA)),
+                            );
+                            ui.label(
+                                RichText::new(proj_name)
+                                    .size(16.5)
+                                    .strong()
+                                    .color(Palette::TEXT_PRIMARY),
+                            );
+                        });
+                    });
+                    ui.add_space(16.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(stage.label())
+                                .size(12.0)
+                                .strong()
+                                .color(Palette::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{pct_int}%"))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Palette::ACCENT),
+                            );
+                        });
+                    });
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(detail)
-                            .size(11.0)
+                            .size(10.5)
                             .color(Palette::TEXT_MUTED),
                     );
                     ui.add_space(12.0);
-                    let bar = egui::ProgressBar::new(progress.clamp(0.0, 1.0))
-                        .desired_height(8.0)
-                        .animate(true);
-                    ui.add(bar);
+                    let (track_rect, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        track_rect,
+                        CornerRadius::same(3),
+                        Color32::from_rgb(0x18, 0x20, 0x30),
+                    );
+                    let fill_w = (track_rect.width() * clamped_progress).max(6.0);
+                    let fill_rect =
+                        Rect::from_min_size(track_rect.min, vec2(fill_w, track_rect.height()));
+                    ui.painter()
+                        .rect_filled(fill_rect, CornerRadius::same(3), Palette::ACCENT);
+                    let shimmer_t = (ctx.input(|i| i.time) as f32 * 0.9).fract();
+                    let glow_x = fill_rect.left() + fill_rect.width() * shimmer_t;
+                    let glow_rect = Rect::from_center_size(
+                        pos2(glow_x, fill_rect.center().y),
+                        vec2(28.0_f32.min(fill_rect.width()), fill_rect.height()),
+                    )
+                    .intersect(fill_rect);
+                    ui.painter().rect_filled(
+                        glow_rect,
+                        CornerRadius::same(3),
+                        Color32::from_rgba_unmultiplied(191, 219, 254, 120),
+                    );
+                    ctx.request_repaint();
                 });
         }
 

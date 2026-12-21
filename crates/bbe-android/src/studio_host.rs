@@ -878,6 +878,7 @@ struct StudioHost {
     particle_sim: EditorParticleSim,
     cloud_drift_phase: [f32; 3],
     wind_gust_phase: f32,
+    wind_zone_flow_phase: f32,
     smoke_swirl_phase: HashMap<u32, f32>,
     smoke_form_age: HashMap<u32, f32>,
     last_vol_phase_time: Instant,
@@ -958,6 +959,7 @@ impl StudioHost {
             particle_sim: EditorParticleSim::new(),
             cloud_drift_phase: [0.0; 3],
             wind_gust_phase: 0.0,
+            wind_zone_flow_phase: 0.0,
             smoke_swirl_phase: HashMap::new(),
             smoke_form_age: HashMap::new(),
             last_vol_phase_time: now,
@@ -3649,15 +3651,12 @@ impl StudioHost {
             self.smoke_form_age.insert(replay_id, 0.0);
         }
 
-        let mut cloud_wind_dir = [0.96_f32, 0.28_f32];
-        let mut cloud_wind_boost = 0.0_f32;
-        let mut cloud_wind_vertical_speed = [0.0_f32, 0.0_f32];
+        let cloud_wind_dir = [0.96_f32, 0.28_f32];
         let mut wind_jet_pos_force = [0.0_f32; 4];
         let mut wind_jet_dir_carve = [1.0_f32, 0.0, 0.0, 1.0];
         let mut wind_jet_box_extents = [4.0_f32, 4.0, 4.0, 1.0];
         let mut wind_jet_inv_rot = [0.0_f32, 0.0, 0.0, 1.0];
         let mut wind_jet_gust_mod = 1.0_f32;
-        let mut drift_dir_3d = [0.96_f32, 0.0_f32, 0.28_f32];
 
         let ref_pos = params
             .volumetric_cloud_volumes
@@ -3694,14 +3693,6 @@ impl StudioHost {
                 let nx = wd[0] / len3 * sign;
                 let ny = wd[1] / len3 * sign;
                 let nz = wd[2] / len3 * sign;
-                drift_dir_3d = [nx, ny, nz];
-                let hlen = (nx * nx + nz * nz).sqrt();
-                cloud_wind_dir = if hlen > 1e-4 {
-                    [nx / hlen, nz / hlen]
-                } else {
-                    [0.0, 0.0]
-                };
-                cloud_wind_vertical_speed = [ny, (force * 0.35).min(20.0)];
                 wind_jet_pos_force = [wt.position[0], wt.position[1], wt.position[2], force];
                 wind_jet_dir_carve = [nx, ny, nz, wz.wind_zone.carve_strength.clamp(0.0, 2.5)];
                 if wz.wind_zone.box_range {
@@ -3720,21 +3711,23 @@ impl StudioHost {
                     + dt_vol * wz.wind_zone.gust_frequency.clamp(0.0, 10.0) * std::f32::consts::TAU)
                     .rem_euclid(std::f32::consts::TAU * 64.0);
                 wind_jet_gust_mod = 1.0 + 0.25 * self.wind_gust_phase.sin();
+                self.wind_zone_flow_phase =
+                    (self.wind_zone_flow_phase + force * dt_vol).rem_euclid(4096.0);
             }
-            cloud_wind_boost = (force * 0.25).min(12.0);
         }
 
-        let base_cloud_spd = self.ui.scene.environment.volumetric_clouds.wind_speed;
-        let total_cloud_spd = (base_cloud_spd + cloud_wind_boost).clamp(0.0, 20.0);
-        self.cloud_drift_phase[0] = (self.cloud_drift_phase[0] + drift_dir_3d[0] * total_cloud_spd * dt_vol)
-            .rem_euclid(2048.0);
-        self.cloud_drift_phase[1] = (self.cloud_drift_phase[1] + drift_dir_3d[1] * total_cloud_spd * dt_vol)
-            .rem_euclid(2048.0);
-        self.cloud_drift_phase[2] = (self.cloud_drift_phase[2] + drift_dir_3d[2] * total_cloud_spd * dt_vol)
-            .rem_euclid(2048.0);
+        let base_cloud_spd = self.ui.scene.environment.volumetric_clouds.wind_speed.clamp(0.0, 20.0);
+        self.cloud_drift_phase[0] =
+            (self.cloud_drift_phase[0] + cloud_wind_dir[0] * base_cloud_spd * dt_vol)
+                .rem_euclid(65536.0);
+        self.cloud_drift_phase[1] =
+            (self.cloud_drift_phase[1] + base_cloud_spd * 0.03 * dt_vol).rem_euclid(4096.0);
+        self.cloud_drift_phase[2] =
+            (self.cloud_drift_phase[2] + cloud_wind_dir[1] * base_cloud_spd * dt_vol)
+                .rem_euclid(65536.0);
 
         params.cloud_wind_dir = cloud_wind_dir;
-        params.cloud_wind_vertical_speed = cloud_wind_vertical_speed;
+        params.cloud_wind_vertical_speed = [0.0, self.wind_zone_flow_phase];
         params.cloud_drift_phase = [
             self.cloud_drift_phase[0],
             self.cloud_drift_phase[1],

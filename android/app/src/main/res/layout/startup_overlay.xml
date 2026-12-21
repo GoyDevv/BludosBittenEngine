@@ -3,51 +3,94 @@
     android:id="@+id/startup_overlay_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/bbe_obsidian_bg"
+    android:background="@drawable/bg_startup_backdrop"
     android:clickable="true"
     android:focusable="true">
 
     <LinearLayout
-        android:layout_width="wrap_content"
+        android:id="@+id/startup_card"
+        android:layout_width="320dp"
         android:layout_height="wrap_content"
         android:layout_gravity="center"
+        android:background="@drawable/bg_startup_card"
         android:gravity="center"
         android:orientation="vertical"
-        android:padding="24dp">
+        android:paddingStart="28dp"
+        android:paddingTop="26dp"
+        android:paddingEnd="28dp"
+        android:paddingBottom="24dp">
 
-        <ImageView
-            android:layout_width="88dp"
-            android:layout_height="88dp"
-            android:contentDescription="BludosBitten Engine"
-            android:src="@drawable/ic_launcher_foreground" />
+        <FrameLayout
+            android:layout_width="76dp"
+            android:layout_height="76dp"
+            android:background="@drawable/bg_startup_icon_ring"
+            android:padding="8dp">
+
+            <ImageView
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:contentDescription="BludosBitten Engine"
+                android:src="@drawable/ic_launcher_foreground" />
+        </FrameLayout>
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:fontFamily="sans-serif-medium"
+            android:letterSpacing="0.14"
+            android:text="BLUDOSBITTEN"
+            android:textColor="@color/bbe_text_primary"
+            android:textSize="19sp" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:fontFamily="sans-serif-medium"
+            android:letterSpacing="0.34"
+            android:text="ENGINE"
+            android:textColor="@color/bbe_accent_glow"
+            android:textSize="10sp" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:layout_marginTop="18dp"
+            android:background="#1E2738" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"
-            android:fontFamily="sans-serif-medium"
-            android:letterSpacing="0.06"
-            android:text="BludosBitten Engine"
-            android:textColor="@color/bbe_text_primary"
-            android:textSize="22sp" />
+            android:fontFamily="sans-serif"
+            android:letterSpacing="0.03"
+            android:text="Initializing Vulkan studio..."
+            android:textColor="@color/bbe_text_muted"
+            android:textSize="11.5sp" />
+
+        <ProgressBar
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="3dp"
+            android:layout_marginTop="12dp"
+            android:indeterminate="true"
+            android:indeterminateTint="@color/bbe_accent_blue"
+            android:progressBackgroundTint="#1A2233" />
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="6dp"
-            android:fontFamily="sans-serif"
-            android:letterSpacing="0.04"
-            android:text="Preparing Vulkan studio..."
+            android:layout_marginTop="16dp"
+            android:background="@drawable/bg_startup_pill"
+            android:fontFamily="sans-serif-medium"
+            android:letterSpacing="0.10"
+            android:paddingStart="10dp"
+            android:paddingTop="3dp"
+            android:paddingEnd="10dp"
+            android:paddingBottom="3dp"
+            android:text="VULKAN 1.1+"
             android:textColor="@color/bbe_text_muted"
-            android:textSize="12sp" />
-
-        <ProgressBar
-            style="?android:attr/progressBarStyleHorizontal"
-            android:layout_width="180dp"
-            android:layout_height="4dp"
-            android:layout_marginTop="18dp"
-            android:indeterminate="true"
-            android:indeterminateTint="@color/bbe_accent_blue"
-            android:progressBackgroundTint="@color/bbe_surface_bg" />
+            android:textSize="9.5sp" />
     </LinearLayout>
 </FrameLayout>

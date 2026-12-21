@@ -1086,14 +1086,15 @@ fn sample_cloud_density(p: vec3<f32>, with_detail: bool) -> f32 {
     }
 
     let scale = max(vol.cloud_params_b.y, 0.005);
-    let time_s = vol.cloud_params_b.w;
-    let drift = vec3<f32>(vol.cloud_drift_phase.x, time_s * 0.04, vol.cloud_drift_phase.z);
+    let detail_p = vol.cloud_drift_phase.y;
+    let drift = vec3<f32>(vol.cloud_drift_phase.x, detail_p * 0.5, vol.cloud_drift_phase.z);
     let q = (p - drift) * scale;
     let n0 = cloud_noise3(q);
     let billow = mix(n0, 1.0 - abs(n0 * 2.0 - 1.0), 0.32);
     let cov = clamp(vol.cloud_params_a.y, 0.05, 0.98);
     let thresh = (1.0 - cov) * 0.72;
-    let coarse = (billow * height_grad - thresh) / max(1.0 - thresh, 0.12);
+    let inv_t = 1.0 / max(1.0 - thresh, 0.12);
+    let coarse = (billow * height_grad - thresh) * inv_t;
     if (!with_detail) {
         return clamp(coarse, 0.0, 1.0) * max(vol.cloud_params_a.z, 0.0);
     }
@@ -1101,11 +1102,12 @@ fn sample_cloud_density(p: vec3<f32>, with_detail: bool) -> f32 {
         return 0.0;
     }
 
-    let n1 = cloud_noise3(q * 2.35 + vec3<f32>(11.3, time_s * 0.10, 7.1));
+    let n1 = cloud_noise3(q * 2.35 + vec3<f32>(11.3, detail_p * 1.6, 7.1));
     let combined = billow * 0.68 + n1 * 0.32;
-    var d = clamp((combined * height_grad - thresh) / max(1.0 - thresh, 0.12), 0.0, 1.0);
-    let interact = max(vol.cloud_params_c.x, 0.0);
-    d = apply_cloud_reactors(p, d, n1, interact, height_grad, 22.0);
+    var d = clamp((combined * height_grad - thresh) * inv_t, 0.0, 1.0);
+    if (vol.cloud_color_count.w > 0.5 && vol.cloud_params_c.x > 0.001) {
+        d = apply_cloud_reactors(p, d, n1, vol.cloud_params_c.x, height_grad, 22.0);
+    }
     return d * max(vol.cloud_params_a.z, 0.0);
 }
 
@@ -1196,7 +1198,7 @@ fn sample_placed_volume_density(
 
     let lean_h = clamp(local.y * 0.5 + 0.5, 0.0, 1.0);
     let p_warped = p - wind_push * (0.55 + 0.45 * lean_h);
-    let drift = vol.cloud_drift_phase.xyz * (0.28 + 0.72 * in_wind) + vec3<f32>(
+    let drift = w_dir * (vanim.z * 0.45 * in_wind) + vec3<f32>(
         sin(swirl_p * 0.45) * 0.35,
         swirl_p * 0.34,
         cos(swirl_p * 0.45) * 0.35
@@ -1330,7 +1332,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
             var h_exp = exp(-clamp((y0 - base_height) * height_falloff, -40.0, 40.0));
             let neg_step_log2 = -step_len * 1.44269504;
 
-            let sun_col = vol.sun_color_g.rgb * sun_vis_fade;
+            let sun_col = vol.sun_color_g.rgb * (sun_vis_fade * vol.cloud_volume_count.z);
             let amb_col = vol.fog_color_maxdist.rgb * 0.14;
             let cloud_god_ray_str = vol.cloud_volume_count.y;
             let use_cloud_god_rays = cloud_god_ray_str > 0.001 && clouds_on && sun_dir.y > 0.04;
@@ -1425,21 +1427,26 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                 if (rho > 0.004) {
                     empty_streak = 0;
                     let h = clamp(((p.y - center.y) / half_ext.y) * 0.5 + 0.5, 0.0, 1.0);
-                    let ls = sample_placed_volume_density(
-                        p + sun_dir * light_stride,
-                        center,
-                        half_ext,
-                        shape_mode,
-                        v_dens,
-                        v_scale,
-                        vparams,
-                        vanim,
-                        false
-                    );
+                    var ls = rho * 0.85;
+                    if (v_trans > 0.20) {
+                        ls = sample_placed_volume_density(
+                            p + sun_dir * light_stride,
+                            center,
+                            half_ext,
+                            shape_mode,
+                            v_dens,
+                            v_scale,
+                            vparams,
+                            vanim,
+                            false
+                        );
+                    }
                     let shadow_od = (ls * 0.72 + rho * 0.28) * light_stride * 0.95;
-                    let beer = exp(-shadow_od * 1.10);
-                    let multi = max(beer, exp(-shadow_od * 0.28) * 0.52);
-                    let powder = 1.0 - exp(-shadow_od * 2.0);
+                    let e_base = exp2(-shadow_od * 0.4039546);
+                    let e2 = e_base * e_base;
+                    let beer = e2 * e2;
+                    let multi = max(beer, e_base * 0.52);
+                    let powder = 1.0 - beer * beer;
                     let lclip_v = vol.light_view_proj * vec4<f32>(p, 1.0);
                     let scene_vis = sample_volumetric_shadow_clip(lclip_v);
                     let direct_e = multi * mix(0.72, 1.0, powder) * mix(0.45, 1.0, scene_vis);
@@ -1448,7 +1455,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                     let amb_e = amb_grad * (0.40 + 0.60 * sun_vis_fade);
                     let sigma = rho * 1.45;
                     let sample_col = v_tint * (sun_col_v * (direct_e * vol_phase) + amb_e);
-                    let step_ext = exp(-sigma * v_step);
+                    let step_ext = exp2(-sigma * v_step * 1.44269504);
                     let integ = (1.0 - step_ext) / max(sigma, 1e-5);
                     v_scat = v_scat + v_trans * sample_col * sigma * integ;
                     v_trans = v_trans * step_ext;
@@ -1464,37 +1471,37 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let standalone_ray_str = vol.cloud_volume_count.y;
-    if (clouds_on && standalone_ray_str > 0.001 && sun_dir.y > 0.02 && sun_vis_fade > 0.01 && cos_theta > -0.15) {
+    if (clouds_on && standalone_ray_str > 0.001 && sun_dir.y > 0.02 && sun_vis_fade > 0.01 && cos_theta > 0.0) {
         let base_alt_r = vol.cloud_params_a.w;
         let thick_r = max(vol.cloud_params_b.x, 1.0);
+        let top_alt_r = base_alt_r + thick_r;
         let cloud_mid_y_r = base_alt_r + thick_r * 0.45;
         let inv_sy_r = 1.0 / max(sun_dir.y, 0.05);
         let ray_end = min(scene_limit, 130.0);
-        if (ray_end > 4.0) {
+        let depth_fade = smoothstep(3.0, 18.0, ray_end);
+        if (depth_fade > 0.001) {
             let r_steps = 8;
             let r_step = (ray_end - 3.0) / f32(r_steps);
             var t_r = 3.0 + r_step * jitter;
             var shaft_sum = 0.0;
             for (var ri = 0; ri < 8; ri = ri + 1) {
                 let p_r = cam_pos + rd * t_r;
-                var p_c: vec3<f32>;
-                if (p_r.y < cloud_mid_y_r) {
-                    let tc = min((cloud_mid_y_r - p_r.y) * inv_sy_r, 220.0);
-                    p_c = p_r + sun_dir * tc;
-                } else {
-                    p_c = vec3<f32>(p_r.x + sun_dir.x * 16.0, cloud_mid_y_r, p_r.z + sun_dir.z * 16.0);
+                let below_cloud = 1.0 - smoothstep(base_alt_r, top_alt_r, p_r.y);
+                if (below_cloud > 0.005) {
+                    let tc = min(max(cloud_mid_y_r - p_r.y, 0.0) * inv_sy_r, 220.0);
+                    let p_c = p_r + sun_dir * tc;
+                    let cd = sample_cloud_density(p_c, false);
+                    let gap = exp2(-cd * 6.5);
+                    let dist_w = 1.0 - smoothstep(0.0, ray_end, t_r) * 0.45;
+                    shaft_sum = shaft_sum + gap * dist_w * below_cloud;
                 }
-                let cd = sample_cloud_density(p_c, false);
-                let gap = exp(-cd * 2.6);
-                let dist_w = 1.0 - smoothstep(0.0, ray_end, t_r) * 0.45;
-                shaft_sum = shaft_sum + gap * dist_w;
                 t_r = t_r + r_step;
             }
             let avg_gap = shaft_sum / f32(r_steps);
-            let sun_cone = smoothstep(-0.15, 0.94, cos_theta);
-            let hg_ray = hg_phase(cos_theta, 0.78) * (4.0 * 3.14159265) * 0.22;
-            let ray_phase = (0.35 + hg_ray) * (0.25 + 0.75 * sun_cone * sun_cone);
-            let ray_intensity = avg_gap * ray_phase * standalone_ray_str * sun_vis_fade * 0.42;
+            let sun_cone = smoothstep(0.0, 0.90, cos_theta);
+            let hg_ray = hg_phase(cos_theta, 0.78) * (4.0 * 3.14159265) * 0.24;
+            let ray_phase = (0.24 + hg_ray) * (sun_cone * sun_cone);
+            let ray_intensity = avg_gap * ray_phase * depth_fade * standalone_ray_str * sun_vis_fade * 0.58;
             let ray_col = vol.sun_color_g.rgb * ray_intensity;
             scattered = scattered + transmittance * ray_col;
         }
@@ -1546,11 +1553,16 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                 if (rho > 0.003) {
                     c_empty = 0;
                     let h = clamp((p.y - base_alt) / thickness, 0.0, 1.0);
-                    let ls = sample_cloud_density(p + sun_dir * light_probe_dist, false);
+                    var ls = rho * 0.85;
+                    if (c_trans > 0.22) {
+                        ls = sample_cloud_density(p + sun_dir * light_probe_dist, false);
+                    }
                     let shadow_od = (ls * 0.75 + rho * 0.25) * thickness * 0.36;
-                    let beer = exp(-shadow_od * 1.15);
-                    let multi = max(beer, exp(-shadow_od * 0.28) * 0.50);
-                    let powder = 1.0 - exp(-shadow_od * 2.0);
+                    let e_base = exp2(-shadow_od * 0.4039546);
+                    let e2 = e_base * e_base;
+                    let beer = e2 * e2;
+                    let multi = max(beer, e_base * 0.50);
+                    let powder = 1.0 - beer * beer;
                     var scene_vis = 1.0;
                     if (p.y < 24.0) {
                         let lclip_c = vol.light_view_proj * vec4<f32>(p, 1.0);
@@ -1564,7 +1576,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                     let sigma = rho * 0.26 * dist_fade;
                     if (sigma > 1e-5) {
                         let sample_col = cloud_tint * (sun_col_c * (direct_e * cloud_phase) + amb_e);
-                        let step_ext = exp(-sigma * c_step);
+                        let step_ext = exp2(-sigma * c_step * 1.44269504);
                         let integ = (1.0 - step_ext) / max(sigma, 1e-5);
                         c_scat = c_scat + c_trans * sample_col * sigma * integ;
                         c_trans = c_trans * step_ext;
@@ -1646,18 +1658,23 @@ fn vs_vol(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn load_linear_depth(local_uv: vec2<f32>) -> f32 {
+fn load_linear_depth_hoisted(
+    local_uv: vec2<f32>,
+    dims: vec2<f32>,
+    max_c: vec2<i32>,
+    near_p: f32,
+    far_p: f32,
+    near_far: f32,
+    far_minus_near: f32,
+    is_ortho: bool,
+) -> f32 {
     let uv = clamp(local_uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let dims = vec2<f32>(textureDimensions(t_depth));
-    let max_c = max(vec2<i32>(dims) - vec2<i32>(1, 1), vec2<i32>(0, 0));
     let coord = clamp(vec2<i32>(uv * dims), vec2<i32>(0, 0), max_c);
     let d = clamp(textureLoad(t_depth, coord, 0).r, 0.0, 1.0);
-    let near_p = vol.near_far_ortho.x;
-    let far_p = vol.near_far_ortho.y;
-    if (vol.near_far_ortho.z > 0.5) {
+    if (is_ortho) {
         return mix(near_p, far_p, d);
     }
-    return (near_p * far_p) / max(far_p - d * (far_p - near_p), 1e-4);
+    return near_far / max(far_p - d * far_minus_near, 1e-4);
 }
 
 @fragment
@@ -1666,8 +1683,15 @@ fn fs_vol_blur(in: VsOut) -> @location(0) vec4<f32> {
     let max_vc = max(vol_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
     let base_c = clamp(vec2<i32>(in.local_uv * vec2<f32>(vol_dims)), vec2<i32>(0, 0), max_vc);
     let center_vol = textureLoad(t_vol_raw, base_c, 0);
+    let depth_dims = vec2<f32>(textureDimensions(t_depth));
+    let max_dc = max(vec2<i32>(depth_dims) - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let near_p = vol.near_far_ortho.x;
+    let far_p = vol.near_far_ortho.y;
+    let near_far = near_p * far_p;
+    let far_minus_near = far_p - near_p;
+    let is_ortho = vol.near_far_ortho.z > 0.5;
     let center_uv = (vec2<f32>(base_c) + vec2<f32>(0.5, 0.5)) * vol.vol_texel_size.xy;
-    let center_z = load_linear_depth(center_uv);
+    let center_z = load_linear_depth_hoisted(center_uv, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
     let inv_sigma = 1.0 / max(center_z * 0.12, 0.12);
 
     var offsets = array<vec2<i32>, 4>(
@@ -1684,7 +1708,7 @@ fn fs_vol_blur(in: VsOut) -> @location(0) vec4<f32> {
         let sc = clamp(base_c + offsets[i], vec2<i32>(0, 0), max_vc);
         let s_vol = textureLoad(t_vol_raw, sc, 0);
         let s_uv = (vec2<f32>(sc) + vec2<f32>(0.5, 0.5)) * vol.vol_texel_size.xy;
-        let s_z = load_linear_depth(s_uv);
+        let s_z = load_linear_depth_hoisted(s_uv, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
         let dz = (s_z - center_z) * inv_sigma;
         let w = 0.16 / (1.0 + dz * dz * 3.0);
         acc = acc + s_vol * w;
@@ -1779,10 +1803,9 @@ fn linearize_depth_fast(raw_d: f32, near_p: f32, far_p: f32, is_ortho: f32) -> f
 }
 
 fn upsample_volumetric_fast(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> vec4<f32> {
-    let near_p = postfx.near_plane;
-    let far_p = postfx.far_plane;
-    let is_ortho = postfx.camera_velocity.w;
-    let center_z = linearize_depth_fast(sample_depth_raw_fast(tex_uv), near_p, far_p, is_ortho);
+    let d_dims = vec2<f32>(textureDimensions(t_depth));
+    let d_max = max(vec2<i32>(d_dims) - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let raw_c = clamp(textureLoad(t_depth, clamp(vec2<i32>(tex_uv * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
     let vol_dims = max(vol.vol_texel_size.zw, vec2<f32>(1.0, 1.0));
     let vol_tx = vol.vol_texel_size.xy;
     let f_coord = local_uv * vol_dims - vec2<f32>(0.5, 0.5);
@@ -1793,11 +1816,23 @@ fn upsample_volumetric_fast(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> vec4<f32>
     let uv01 = clamp(base_uv + vec2<f32>(0.0, vol_tx.y), vec2<f32>(0.0), vec2<f32>(1.0));
     let uv11 = clamp(base_uv + vol_tx, vec2<f32>(0.0), vec2<f32>(1.0));
     let vp_min = postfx.viewport_uv_min_max.xy;
-    let vp_max = postfx.viewport_uv_min_max.zw;
-    let z00 = linearize_depth_fast(sample_depth_raw_fast(mix(vp_min, vp_max, uv00)), near_p, far_p, is_ortho);
-    let z10 = linearize_depth_fast(sample_depth_raw_fast(mix(vp_min, vp_max, uv10)), near_p, far_p, is_ortho);
-    let z01 = linearize_depth_fast(sample_depth_raw_fast(mix(vp_min, vp_max, uv01)), near_p, far_p, is_ortho);
-    let z11 = linearize_depth_fast(sample_depth_raw_fast(mix(vp_min, vp_max, uv11)), near_p, far_p, is_ortho);
+    let vp_span = postfx.viewport_uv_min_max.zw - vp_min;
+    let rd00 = clamp(textureLoad(t_depth, clamp(vec2<i32>((vp_min + vp_span * uv00) * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
+    let rd10 = clamp(textureLoad(t_depth, clamp(vec2<i32>((vp_min + vp_span * uv10) * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
+    let rd01 = clamp(textureLoad(t_depth, clamp(vec2<i32>((vp_min + vp_span * uv01) * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
+    let rd11 = clamp(textureLoad(t_depth, clamp(vec2<i32>((vp_min + vp_span * uv11) * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
+    let raw_diff = max(max(abs(rd00 - raw_c), abs(rd10 - raw_c)), max(abs(rd01 - raw_c), abs(rd11 - raw_c)));
+    if (raw_diff < 0.0004) {
+        return textureSampleLevel(t_vol, s_linear, local_uv, 0.0);
+    }
+    let near_p = postfx.near_plane;
+    let far_p = postfx.far_plane;
+    let is_ortho = postfx.camera_velocity.w;
+    let center_z = linearize_depth_fast(raw_c, near_p, far_p, is_ortho);
+    let z00 = linearize_depth_fast(rd00, near_p, far_p, is_ortho);
+    let z10 = linearize_depth_fast(rd10, near_p, far_p, is_ortho);
+    let z01 = linearize_depth_fast(rd01, near_p, far_p, is_ortho);
+    let z11 = linearize_depth_fast(rd11, near_p, far_p, is_ortho);
     let max_dz = max(max(abs(z00 - center_z), abs(z10 - center_z)), max(abs(z01 - center_z), abs(z11 - center_z)));
     let edge_thresh = max(center_z * 0.08, 0.15);
     if (max_dz <= edge_thresh) {
@@ -2315,12 +2350,9 @@ fn hash12(p: vec2<f32>) -> f32 {
 }
 
 fn upsample_volumetric_fog(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> vec4<f32> {
-    let center_z = linearize_depth(
-        sample_depth_raw(tex_uv),
-        postfx.near_plane,
-        postfx.far_plane,
-        postfx.camera_velocity.w
-    );
+    let d_dims = vec2<f32>(textureDimensions(t_depth));
+    let d_max = max(vec2<i32>(d_dims) - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let raw_c = clamp(textureLoad(t_depth, clamp(vec2<i32>(tex_uv * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
     let vol_dims = max(vol.vol_texel_size.zw, vec2<f32>(1.0, 1.0));
     let vol_tx = vol.vol_texel_size.xy;
     let f_coord = local_uv * vol_dims - vec2<f32>(0.5, 0.5);
@@ -2333,11 +2365,20 @@ fn upsample_volumetric_fog(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> vec4<f32> 
     let uv11 = clamp(base_uv + vol_tx, vec2<f32>(0.0), vec2<f32>(1.0));
 
     let vp_min = postfx.viewport_uv_min_max.xy;
-    let vp_max = postfx.viewport_uv_min_max.zw;
-    let z00 = linearize_depth(sample_depth_raw(mix(vp_min, vp_max, uv00)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
-    let z10 = linearize_depth(sample_depth_raw(mix(vp_min, vp_max, uv10)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
-    let z01 = linearize_depth(sample_depth_raw(mix(vp_min, vp_max, uv01)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
-    let z11 = linearize_depth(sample_depth_raw(mix(vp_min, vp_max, uv11)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
+    let vp_span = postfx.viewport_uv_min_max.zw - vp_min;
+    let rd00 = clamp(textureLoad(t_depth, clamp(vec2<i32>((vp_min + vp_span * uv00) * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
+    let rd10 = clamp(textureLoad(t_depth, clamp(vec2<i32>((vp_min + vp_span * uv10) * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
+    let rd01 = clamp(textureLoad(t_depth, clamp(vec2<i32>((vp_min + vp_span * uv01) * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
+    let rd11 = clamp(textureLoad(t_depth, clamp(vec2<i32>((vp_min + vp_span * uv11) * d_dims), vec2<i32>(0, 0), d_max), 0).r, 0.0, 1.0);
+    let raw_diff = max(max(abs(rd00 - raw_c), abs(rd10 - raw_c)), max(abs(rd01 - raw_c), abs(rd11 - raw_c)));
+    if (raw_diff < 0.0004) {
+        return textureSampleLevel(t_vol, s_linear, local_uv, 0.0);
+    }
+    let center_z = linearize_depth(raw_c, postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
+    let z00 = linearize_depth(rd00, postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
+    let z10 = linearize_depth(rd10, postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
+    let z01 = linearize_depth(rd01, postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
+    let z11 = linearize_depth(rd11, postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
 
     let max_dz = max(
         max(abs(z00 - center_z), abs(z10 - center_z)),

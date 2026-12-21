@@ -6873,9 +6873,10 @@ impl VulkanLiveRenderer {
                 } else {
                     (cam_pos - Vec3::from_array(origin)).length()
                 };
-                let half_tan =
-                    (self.params.camera_fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
-                let gizmo_scale = (dist * half_tan * 0.145).clamp(0.18, 6.0);
+                let fov_factor =
+                    (self.params.camera_fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan()
+                        / (30.0_f32.to_radians()).tan();
+                let gizmo_scale = (dist * fov_factor * 0.175).clamp(0.22, 7.5);
                 let grot = self.params.gizmo_rotation_deg;
                 let gizmo_key = GizmoCacheKey {
                     mode: self.params.gizmo_mode,
@@ -12526,7 +12527,7 @@ fn build_volumetric_uniform(
             cloud_vol_anim[vol_count] = [
                 v.swirl_phase,
                 v.form_progress.clamp(0.0, 1.0),
-                0.0,
+                params.cloud_wind_vertical_speed[1],
                 params.wind_jet_gust_mod.clamp(0.2, 2.5),
             ];
             vol_count += 1;
@@ -12615,9 +12616,9 @@ fn build_volumetric_uniform(
             if fog_on { vf.density.clamp(0.0, 0.5) } else { 0.0 },
         ],
         sun_color_g: [
-            scene_u.sun_color[0] * shaft,
-            scene_u.sun_color[1] * shaft,
-            scene_u.sun_color[2] * shaft,
+            scene_u.sun_color[0],
+            scene_u.sun_color[1],
+            scene_u.sun_color[2],
             vf.anisotropy.clamp(-0.85, 0.92),
         ],
         fog_color_maxdist: {
@@ -12680,8 +12681,8 @@ fn build_volumetric_uniform(
             } else {
                 0.0
             },
-            params.cloud_wind_vertical_speed[0].clamp(-1.0, 1.0),
-            params.cloud_wind_vertical_speed[1].clamp(0.0, 20.0),
+            shaft,
+            0.0,
         ],
         cloud_vol_pos_shape,
         cloud_vol_ext_dens,
@@ -18244,8 +18245,8 @@ mod tests {
         );
         assert!((u.cloud_volume_count[0] - 1.0).abs() < 1e-4);
         assert!((u.cloud_volume_count[1] - 1.4).abs() < 1e-4);
-        assert!((u.cloud_volume_count[2] - 0.5).abs() < 1e-4);
-        assert!((u.cloud_volume_count[3] - 6.0).abs() < 1e-4);
+        assert!((u.cloud_volume_count[2] - params.volumetric_fog.shaft_intensity).abs() < 1e-4);
+        assert!((u.cloud_vol_anim[0][2] - 6.0).abs() < 1e-4);
 
         params.volumetric_fog.cloud_god_rays = false;
         let u_off = super::build_volumetric_uniform(

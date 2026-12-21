@@ -6038,8 +6038,7 @@ fn render_environment_properties(
             |ui| {
                 let mut t = EditTrack::default();
                 let vol_section_hit = matches_filter(filter, "Volumetric Fog")
-                    || matches_filter(filter, "God Rays")
-                    || matches_filter(filter, "Sun Rays");
+                    || matches_filter(filter, "God Rays");
 
                 if vol_section_hit || matches_filter(filter, "Enable Volumetric") {
                     if kv_checkbox_row(
@@ -6049,35 +6048,6 @@ fn render_environment_properties(
                         &mut env.volumetric_fog.enabled,
                     ) {
                         t.mark_discrete();
-                    }
-                }
-
-                if vol_section_hit
-                    || matches_filter(filter, "Sun Rays")
-                    || matches_filter(filter, "Cloud God Rays")
-                {
-                    if kv_checkbox_row(
-                        ui,
-                        split_x,
-                        "Sun Rays Through Clouds",
-                        &mut env.volumetric_fog.cloud_god_rays,
-                    ) {
-                        if env.volumetric_fog.cloud_god_rays {
-                            env.volumetric_clouds.enabled = true;
-                        }
-                        t.mark_discrete();
-                    }
-                    if env.volumetric_fog.cloud_god_rays {
-                        t.merge(kv_drag_row(
-                            ui,
-                            split_x,
-                            "Sun Ray Strength",
-                            &mut env.volumetric_fog.cloud_god_ray_strength,
-                            0.0..=2.5,
-                            0.05,
-                            2,
-                            "",
-                        ));
                     }
                 }
 
@@ -6246,7 +6216,9 @@ fn render_environment_properties(
         || matches_filter(filter, "Wind Speed")
         || matches_filter(filter, "Object Reaction")
         || matches_filter(filter, "Silver Lining")
-        || matches_filter(filter, "Cloud Color");
+        || matches_filter(filter, "Cloud Color")
+        || matches_filter(filter, "Sun Rays")
+        || matches_filter(filter, "God Rays");
 
     if cloud_matches {
         track.merge(section_bar(
@@ -6308,7 +6280,7 @@ fn render_environment_properties(
                             split_x,
                             "Coverage",
                             &mut env.volumetric_clouds.coverage,
-                            0.05..=0.95,
+                            0.05..=0.98,
                             0.01,
                             2,
                             "",
