@@ -3197,13 +3197,11 @@ impl BbeStudioUi {
             } else {
                 String::new()
             };
-            let mut p16 = [0.0f32; 16];
-            p16[..8].copy_from_slice(&pass.params);
             synced_custom.push(CustomPostFxPassSpec {
                 name: pass.name.clone(),
                 wgsl,
                 enabled: pass.enabled,
-                params: p16,
+                params: pass.params,
             });
         }
         params.custom_postfx = synced_custom;
@@ -3755,18 +3753,15 @@ impl BbeStudioUi {
                 let cam_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
                 let aspect = 16.0_f32 / 9.0_f32;
-                let zn = -node.camera.near_clip.clamp(0.15, 0.6);
-                let zf = -if cam_selected {
-                    node.camera.far_clip.clamp(2.5, 6.0)
-                } else {
-                    2.6_f32
-                };
+                let zn = -(0.07 + node.camera.near_clip.clamp(0.01, 2.0) * 0.08);
+                let far_log = (node.camera.far_clip.clamp(5.0, 1000.0).log10() - 0.7).clamp(0.0, 2.3) / 2.3;
+                let zf = -(0.48 + far_log * 0.58) * if cam_selected { 1.08 } else { 0.92 };
                 let (nhw, nhh, fhw, fhh) = if node.camera.orthographic {
-                    let h = node.camera.ortho_size.clamp(0.25, 4.0) * 0.35;
+                    let h = (node.camera.ortho_size.clamp(0.5, 50.0) * 0.055).clamp(0.10, 1.10);
                     let w = h * aspect;
                     (w, h, w, h)
                 } else {
-                    let half_tan = (node.camera.fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
+                    let half_tan = (node.camera.fov_deg.clamp(15.0, 140.0).to_radians() * 0.5).tan();
                     let nhh = (-zn) * half_tan;
                     let nhw = nhh * aspect;
                     let fhh = (-zf) * half_tan;
@@ -3781,11 +3776,14 @@ impl BbeStudioUi {
                 let f1 = [fhw, -fhh, zf];
                 let f2 = [fhw, fhh, zf];
                 let f3 = [-fhw, fhh, zf];
-                let up_l = [-fhw * 0.35, fhh + 0.08, zf];
-                let up_r = [fhw * 0.35, fhh + 0.08, zf];
-                let up_t = [0.0, fhh + 0.45, zf];
-                let arrow_z = zf - 0.85;
-                let arrow_base = zf - 0.35;
+                let up_gap = (fhh * 0.08).clamp(0.02, 0.06);
+                let up_h = (fhh * 0.28).clamp(0.05, 0.18);
+                let up_l = [-fhw * 0.32, fhh + up_gap, zf];
+                let up_r = [fhw * 0.32, fhh + up_gap, zf];
+                let up_t = [0.0, fhh + up_gap + up_h, zf];
+                let arrow_z = zf - 0.28;
+                let arrow_base = zf - 0.12;
+                let arrow_w = 0.055;
                 let edges = std::sync::Arc::new(vec![
                     ([0.0, 0.0, 0.0], n0),
                     ([0.0, 0.0, 0.0], n1),
@@ -3807,10 +3805,10 @@ impl BbeStudioUi {
                     (up_r, up_t),
                     (up_t, up_l),
                     ([0.0, 0.0, 0.0], [0.0, 0.0, arrow_z]),
-                    ([0.0, 0.0, arrow_z], [0.18, 0.0, arrow_base]),
-                    ([0.0, 0.0, arrow_z], [-0.18, 0.0, arrow_base]),
-                    ([0.0, 0.0, arrow_z], [0.0, 0.18, arrow_base]),
-                    ([0.0, 0.0, arrow_z], [0.0, -0.18, arrow_base]),
+                    ([0.0, 0.0, arrow_z], [arrow_w, 0.0, arrow_base]),
+                    ([0.0, 0.0, arrow_z], [-arrow_w, 0.0, arrow_base]),
+                    ([0.0, 0.0, arrow_z], [0.0, arrow_w, arrow_base]),
+                    ([0.0, 0.0, arrow_z], [0.0, -arrow_w, arrow_base]),
                 ]);
                 let col = if cam_selected {
                     [0.35, 0.92, 1.0, 0.98]

@@ -6999,30 +6999,90 @@ fn render_fx_cards(
             ui.add_space(4.0);
             let mut remove_idx: Option<usize> = None;
             for (idx, pass) in pp.custom_passes.iter_mut().enumerate() {
-                ui.add_space(3.0);
+                ui.add_space(4.0);
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(18, 20, 26))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 56)))
                     .corner_radius(5.0)
-                    .inner_margin(egui::Margin::same(5))
+                    .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui.checkbox(&mut pass.enabled, "").changed() {
                                 track.changed = true;
                                 track.record_undo = true;
                             }
-                            let mode_badge = if pass.use_graph { "Graph" } else { "WGSL" };
+                            let icon = if pass.use_graph {
+                                icons::GIT_BRANCH
+                            } else {
+                                icons::FILE_CODE_2
+                            };
+                            let fname = crate::shader_studio::shader_file_display_name(pass);
                             ui.label(
-                                RichText::new(format!("{}  [{}]", pass.name, mode_badge))
+                                RichText::new(format!("{icon}  {fname}"))
                                     .size(10.5)
+                                    .strong()
                                     .color(Palette::TEXT_PRIMARY),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("X").clicked() {
+                                if ui.small_button(icons::TRASH_2).clicked() {
                                     remove_idx = Some(idx);
                                 }
-                                if ui.small_button("Edit").clicked() {
+                                if ui.small_button(format!("{} Edit", icons::CODE_2)).clicked() {
                                     *open_shader_studio = Some(idx);
+                                }
+                            });
+                        });
+                        let decls = crate::shader_studio::parse_wgsl_param_decls(&pass.wgsl_code);
+                        if !decls.is_empty() {
+                            ui.add_space(3.0);
+                            for decl in &decls {
+                                ui.horizontal(|ui| {
+                                    let lbl = decl.label.as_str();
+                                    track.merge(fx_slider(
+                                        ui,
+                                        split_x,
+                                        lbl,
+                                        &mut pass.params[decl.slot],
+                                        decl.min_val..=decl.max_val,
+                                    ));
+                                });
+                            }
+                        }
+                        ui.push_id(idx, |ui| {
+                            egui::CollapsingHeader::new(
+                                RichText::new(format!("{} Shader Params (0..15)", icons::SLIDERS_HORIZONTAL))
+                                    .size(10.0)
+                                    .color(Palette::TEXT_MUTED),
+                            )
+                            .default_open(decls.is_empty())
+                            .show(ui, |ui| {
+                                let count = if decls.is_empty() { 8 } else { 16 };
+                                for pi in 0..count {
+                                    let lbl = decls
+                                        .iter()
+                                        .find(|d| d.slot == pi)
+                                        .map(|d| d.label.clone())
+                                        .unwrap_or_else(|| format!("Param {pi}"));
+                                    let range = decls
+                                        .iter()
+                                        .find(|d| d.slot == pi)
+                                        .map(|d| d.min_val..=d.max_val)
+                                        .unwrap_or(-10.0..=10.0);
+                                    track.merge(fx_slider(
+                                        ui,
+                                        split_x,
+                                        &lbl,
+                                        &mut pass.params[pi],
+                                        range,
+                                    ));
+                                }
+                                if ui.small_button(format!("{} Reset Params", icons::REFRESH_CW)).clicked() {
+                                    pass.params = [0.0; 16];
+                                    for d in &decls {
+                                        pass.params[d.slot] = d.default_val;
+                                    }
+                                    track.changed = true;
+                                    track.record_undo = true;
                                 }
                             });
                         });

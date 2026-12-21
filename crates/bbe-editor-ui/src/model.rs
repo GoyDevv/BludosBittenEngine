@@ -3562,6 +3562,18 @@ impl Default for EnvironmentSettings {
     }
 }
 
+fn deserialize_params16<'de, D>(deserializer: D) -> Result<[f32; 16], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = Vec::<f32>::deserialize(deserializer)?;
+    let mut out = [0.0f32; 16];
+    for (i, val) in v.into_iter().take(16).enumerate() {
+        out[i] = val;
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CustomPostFxRef {
@@ -3570,7 +3582,8 @@ pub struct CustomPostFxRef {
     #[serde(default)]
     pub wgsl_code: String,
     pub enabled: bool,
-    pub params: [f32; 8],
+    #[serde(deserialize_with = "deserialize_params16")]
+    pub params: [f32; 16],
     #[serde(default)]
     pub use_graph: bool,
     #[serde(default)]
@@ -3584,7 +3597,7 @@ impl Default for CustomPostFxRef {
             shader_path: String::new(),
             wgsl_code: bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string(),
             enabled: true,
-            params: [0.0; 8],
+            params: [0.0; 16],
             use_graph: false,
             shader_graph_json: None,
         }

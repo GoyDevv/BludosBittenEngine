@@ -4876,13 +4876,11 @@ impl StudioHost {
             } else {
                 String::new()
             };
-            let mut p16 = [0.0f32; 16];
-            p16[..8].copy_from_slice(&pass.params);
             synced_custom.push(bbe_renderer::CustomPostFxPassSpec {
                 name: pass.name.clone(),
                 wgsl,
                 enabled: pass.enabled,
-                params: p16,
+                params: pass.params,
             });
         }
         params.custom_postfx = synced_custom;

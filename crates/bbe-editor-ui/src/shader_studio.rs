@@ -6,9 +6,162 @@ use egui::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::icons;
 use crate::model::CustomPostFxRef;
 use crate::studio::BbeStudioUi;
 use crate::theme::Palette;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShaderParamDecl {
+    pub slot: usize,
+    pub label: String,
+    pub default_val: f32,
+    pub min_val: f32,
+    pub max_val: f32,
+}
+
+pub fn shader_file_display_name(pass: &CustomPostFxRef) -> String {
+    let base = pass.name.trim();
+    let base = if base.is_empty() { "Untitled" } else { base };
+    let stem = base
+        .strip_suffix(".wgsl")
+        .or_else(|| base.strip_suffix(".sgraph"))
+        .unwrap_or(base);
+    if pass.use_graph {
+        format!("{stem}.sgraph")
+    } else {
+        format!("{stem}.wgsl")
+    }
+}
+
+pub fn parse_wgsl_param_decls(wgsl: &str) -> Vec<ShaderParamDecl> {
+    let mut decls = Vec::new();
+    let mut seen = [false; 16];
+    for line in wgsl.lines() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with('/') {
+            continue;
+        }
+        let body = trimmed.trim_start_matches('/').trim_start();
+        let Some(rest) = body.strip_prefix("@param") else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let Ok(slot) = parts[0].parse::<usize>() else {
+            continue;
+        };
+        if slot >= 16 || seen[slot] {
+            continue;
+        }
+        let label = parts[1].replace('_', " ");
+        let default_val = parts.get(2).and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        let min_val = parts.get(3).and_then(|v| v.parse::<f32>().ok()).unwrap_or(-10.0);
+        let max_val = parts.get(4).and_then(|v| v.parse::<f32>().ok()).unwrap_or(10.0);
+        let (lo, hi) = if min_val < max_val {
+            (min_val, max_val)
+        } else {
+            (max_val, min_val + 0.01)
+        };
+        seen[slot] = true;
+        decls.push(ShaderParamDecl {
+            slot,
+            label,
+            default_val: default_val.clamp(lo, hi),
+            min_val: lo,
+            max_val: hi,
+        });
+    }
+    decls.sort_by_key(|d| d.slot);
+    decls
+}
+
+fn highlight_wgsl_layout_job(text: &str, wrap_width: f32) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    let font = FontId::monospace(11.5);
+    let col_plain = Color32::from_rgb(226, 232, 240);
+    let col_kw = Color32::from_rgb(199, 146, 234);
+    let col_ty = Color32::from_rgb(100, 210, 255);
+    let col_builtin = Color32::from_rgb(255, 213, 128);
+    let col_uniform = Color32::from_rgb(130, 170, 255);
+    let col_num = Color32::from_rgb(163, 230, 161);
+    let col_comment = Color32::from_rgb(106, 118, 138);
+
+    let fmt = |color: Color32| TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+
+    for (line_idx, line) in text.split('\n').enumerate() {
+        if line_idx > 0 {
+            job.append("\n", 0.0, fmt(col_plain));
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                job.append(&line[i..], 0.0, fmt(col_comment));
+                break;
+            }
+            let b = bytes[i];
+            if b == b'@' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                job.append(&line[start..i], 0.0, fmt(col_uniform));
+                continue;
+            }
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &line[start..i];
+                let c = match tok {
+                    "fn" | "let" | "var" | "const" | "return" | "if" | "else" | "for" | "while"
+                    | "loop" | "break" | "continue" | "struct" | "switch" | "case" | "default" => {
+                        col_kw
+                    }
+                    "f32" | "i32" | "u32" | "bool" | "vec2" | "vec3" | "vec4" | "mat2x2"
+                    | "mat3x3" | "mat4x4" | "array" | "texture_2d" | "sampler" => col_ty,
+                    "u_fx" | "t_scene" | "t_depth" | "s_linear" => col_uniform,
+                    "postfx_main" | "sample_scene" | "sample_depth" | "linearize_depth"
+                    | "sample_normal" | "screen_luma" | "hash12" | "clamp" | "mix"
+                    | "smoothstep" | "step" | "dot" | "length" | "normalize" | "fract"
+                    | "floor" | "ceil" | "sin" | "cos" | "tan" | "atan" | "atan2" | "sqrt"
+                    | "pow" | "abs" | "min" | "max" | "select" | "exp" | "log" | "sign" => {
+                        col_builtin
+                    }
+                    _ => col_plain,
+                };
+                job.append(tok, 0.0, fmt(c));
+                continue;
+            }
+            if b.is_ascii_digit() {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.' || bytes[i] == b'_')
+                {
+                    i += 1;
+                }
+                job.append(&line[start..i], 0.0, fmt(col_num));
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap_or(' ');
+            let len = ch.len_utf8();
+            job.append(&line[i..i + len], 0.0, fmt(col_plain));
+            i += len;
+        }
+    }
+    job
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ShaderNodeKind {
@@ -99,6 +252,12 @@ impl Default for ShaderGraphDoc {
 pub struct ShaderStudioState {
     pub selected_pass: usize,
     pub show_api_docs: bool,
+    pub show_paste_modal: bool,
+    pub paste_buffer: String,
+    pub status_toast: String,
+    pub status_toast_ttl: f32,
+    pub code_undo_stack: Vec<String>,
+    pub code_redo_stack: Vec<String>,
     pub graph_pan: [f32; 2],
     pub pending_wire_from: Option<(u32, u8)>,
     pub cached_graph_pass: Option<usize>,
@@ -580,6 +739,16 @@ fn hash_str(s: &str) -> u64 {
 }
 
 pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
+    let dt = ui.ctx().input(|i| i.stable_dt).clamp(0.0, 0.1);
+    if studio.shader_studio.status_toast_ttl > 0.0 {
+        studio.shader_studio.status_toast_ttl = (studio.shader_studio.status_toast_ttl - dt).max(0.0);
+        if studio.shader_studio.status_toast_ttl == 0.0 {
+            studio.shader_studio.status_toast.clear();
+        } else {
+            ui.ctx().request_repaint();
+        }
+    }
+
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -599,7 +768,7 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                 shader_path: String::new(),
                 wgsl_code: bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string(),
                 enabled: false,
-                params: [0.0; 8],
+                params: [0.0; 16],
                 use_graph: false,
                 shader_graph_json: None,
             });
@@ -610,7 +779,7 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
         studio.shader_studio.selected_pass = pass_count.saturating_sub(1);
     }
 
-    let sidebar_w = (rect.width() * 0.23).clamp(170.0, 230.0);
+    let sidebar_w = (rect.width() * 0.24).clamp(176.0, 236.0);
     let sidebar_rect = Rect::from_min_size(rect.min, vec2(sidebar_w, rect.height()));
     let main_rect = Rect::from_min_max(pos2(sidebar_rect.right() + 1.0, rect.top()), rect.max);
 
@@ -638,7 +807,7 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
     );
     side_ui.horizontal(|ui| {
         ui.label(
-            RichText::new("SHADERS")
+            RichText::new(format!("{}  SHADERS", icons::SPARKLES))
                 .size(10.5)
                 .strong()
                 .color(Palette::TEXT_SECONDARY),
@@ -646,19 +815,25 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add(
-                    egui::Button::new(RichText::new("+ New").size(10.0).color(Color32::WHITE))
-                        .fill(Palette::BG_ACTIVE)
-                        .corner_radius(CornerRadius::same(4)),
+                    egui::Button::new(
+                        RichText::new(format!("{} New", icons::PLUS))
+                            .size(10.0)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Palette::BG_ACTIVE)
+                    .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                    .corner_radius(CornerRadius::same(4)),
                 )
+                .on_hover_text("Create new shader pass")
                 .clicked()
             {
                 add_new_pass = true;
             }
         });
     });
-    side_ui.add_space(4.0);
+    side_ui.add_space(6.0);
 
-    let list_h = (sidebar_rect.height() * 0.42).max(90.0);
+    let list_h = (sidebar_rect.height() - 78.0).max(90.0);
     ScrollArea::vertical()
         .id_salt("shader_studio_pass_list")
         .max_height(list_h)
@@ -682,58 +857,150 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                         },
                     ))
                     .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(5, 4))
+                    .inner_margin(Margin::symmetric(6, 5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let enabled = studio.scene.post_process.custom_passes[i].enabled;
+                            let eye_icon = if enabled { icons::EYE } else { icons::EYE_OFF };
+                            let eye_col = if enabled {
+                                Color32::from_rgb(110, 220, 145)
+                            } else {
+                                Palette::TEXT_MUTED
+                            };
                             if ui
-                                .checkbox(
-                                    &mut studio.scene.post_process.custom_passes[i].enabled,
-                                    "",
+                                .add(
+                                    egui::Button::new(RichText::new(eye_icon).size(11.0).color(eye_col))
+                                        .frame(false),
                                 )
-                                .changed()
+                                .on_hover_text("Toggle pass enabled")
+                                .clicked()
                             {
+                                studio.scene.post_process.custom_passes[i].enabled = !enabled;
                                 changed = true;
                             }
-                            let label_txt =
-                                studio.scene.post_process.custom_passes[i].name.clone();
-                            let mode_tag = if studio.scene.post_process.custom_passes[i].use_graph {
-                                "[G]"
+                            let is_graph = studio.scene.post_process.custom_passes[i].use_graph;
+                            let file_icon = if is_graph {
+                                icons::GIT_BRANCH
                             } else {
-                                "[C]"
+                                icons::FILE_CODE_2
                             };
+                            let icon_col = if is_graph {
+                                Color32::from_rgb(199, 146, 234)
+                            } else {
+                                Color32::from_rgb(100, 210, 255)
+                            };
+                            ui.label(RichText::new(file_icon).size(11.5).color(icon_col));
+                            let fname = shader_file_display_name(
+                                &studio.scene.post_process.custom_passes[i],
+                            );
                             if ui
                                 .selectable_label(
                                     is_sel,
-                                    RichText::new(format!("{mode_tag} {label_txt}"))
+                                    RichText::new(fname)
                                         .size(11.0)
-                                        .color(Color32::WHITE),
+                                        .color(if enabled {
+                                            Color32::WHITE
+                                        } else {
+                                            Palette::TEXT_MUTED
+                                        }),
                                 )
                                 .clicked()
                             {
                                 studio.shader_studio.selected_pass = i;
                                 studio.shader_studio.pending_wire_from = None;
+                                studio.shader_studio.code_undo_stack.clear();
+                                studio.shader_studio.code_redo_stack.clear();
                             }
                         });
                         if is_sel {
+                            ui.add_space(3.0);
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                if i > 0 && ui.small_button("Up").clicked() {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if i > 0
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(icons::CHEVRON_UP)
+                                                    .size(11.0)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            )
+                                            .fill(Palette::BG_DEEP)
+                                            .corner_radius(CornerRadius::same(3)),
+                                        )
+                                        .on_hover_text("Move pass up")
+                                        .clicked()
+                                {
                                     move_up_idx = Some(i);
                                 }
-                                if i + 1 < total && ui.small_button("Dn").clicked() {
+                                if i + 1 < total
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(icons::CHEVRON_DOWN)
+                                                    .size(11.0)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            )
+                                            .fill(Palette::BG_DEEP)
+                                            .corner_radius(CornerRadius::same(3)),
+                                        )
+                                        .on_hover_text("Move pass down")
+                                        .clicked()
+                                {
                                     move_down_idx = Some(i);
                                 }
-                                if ui.small_button("Dup").clicked() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(icons::COPY)
+                                                .size(11.0)
+                                                .color(Palette::TEXT_PRIMARY),
+                                        )
+                                        .fill(Palette::BG_DEEP)
+                                        .corner_radius(CornerRadius::same(3)),
+                                    )
+                                    .on_hover_text("Duplicate pass")
+                                    .clicked()
+                                {
                                     duplicate_idx = Some(i);
                                 }
-                                if total > 1 && ui.small_button("Del").clicked() {
+                                if total > 1
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(icons::TRASH_2)
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(245, 115, 115)),
+                                            )
+                                            .fill(Palette::BG_DEEP)
+                                            .corner_radius(CornerRadius::same(3)),
+                                        )
+                                        .on_hover_text("Delete pass")
+                                        .clicked()
+                                {
                                     delete_idx = Some(i);
                                 }
                             });
                         }
                     });
-                ui.add_space(3.0);
+                ui.add_space(4.0);
             }
+        });
+
+    side_ui.add_space(6.0);
+    Frame::new()
+        .fill(Palette::BG_DEEP)
+        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(6, 5))
+        .show(&mut side_ui, |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} Custom variables & sliders live in Properties -> Post-Process.",
+                    icons::SLIDERS_HORIZONTAL
+                ))
+                .size(9.5)
+                .color(Palette::TEXT_MUTED),
+            );
         });
 
     if add_new_pass {
@@ -747,12 +1014,14 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                 shader_path: String::new(),
                 wgsl_code: bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string(),
                 enabled: true,
-                params: [0.0; 8],
+                params: [0.0; 16],
                 use_graph: false,
                 shader_graph_json: None,
             });
         studio.shader_studio.selected_pass = studio.scene.post_process.custom_passes.len() - 1;
         studio.shader_studio.cached_graph_pass = None;
+        studio.shader_studio.code_undo_stack.clear();
+        studio.shader_studio.code_redo_stack.clear();
         changed = true;
     } else if let Some(i) = duplicate_idx {
         if let Some(mut cloned) = studio.scene.post_process.custom_passes.get(i).cloned() {
@@ -788,44 +1057,7 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
         }
     }
 
-    side_ui.add_space(6.0);
-    side_ui.label(
-        RichText::new("PARAMETERS (u_fx.params0 / 1)")
-            .size(10.0)
-            .strong()
-            .color(Palette::TEXT_SECONDARY),
-    );
-    side_ui.add_space(3.0);
     let sel_idx = studio.shader_studio.selected_pass;
-    ScrollArea::vertical()
-        .id_salt("shader_studio_params")
-        .show(&mut side_ui, |ui| {
-            let pass = &mut studio.scene.post_process.custom_passes[sel_idx];
-            for pi in 0..8 {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("P{pi}"))
-                            .size(10.5)
-                            .color(Palette::TEXT_MUTED),
-                    );
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut pass.params[pi], -10.0..=10.0)
-                                .step_by(0.05)
-                                .show_value(true),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                });
-            }
-            if ui.small_button("Reset Params").clicked() {
-                pass.params = [0.0; 8];
-                changed = true;
-            }
-        });
-
     let mut main_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(main_rect.shrink(6.0))
@@ -857,17 +1089,45 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
     }
 
     main_ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
         let pass = &mut studio.scene.post_process.custom_passes[sel_idx];
+        let ext = if pass.use_graph { ".sgraph" } else { ".wgsl" };
         ui.add_sized(
-            vec2(130.0, 22.0),
+            vec2(118.0, 22.0),
             TextEdit::singleline(&mut pass.name).font(FontId::proportional(11.5)),
+        );
+        ui.label(
+            RichText::new(ext)
+                .size(10.5)
+                .monospace()
+                .color(if pass.use_graph {
+                    Color32::from_rgb(199, 146, 234)
+                } else {
+                    Color32::from_rgb(100, 210, 255)
+                }),
         );
         if pass.name != pass_name_before {
             changed = true;
         }
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         if ui
-            .selectable_label(!pass.use_graph, RichText::new("Code (WGSL)").size(11.0))
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("{} Code", icons::CODE_2))
+                        .size(10.5)
+                        .color(if !pass.use_graph {
+                            Color32::WHITE
+                        } else {
+                            Palette::TEXT_MUTED
+                        }),
+                )
+                .fill(if !pass.use_graph {
+                    Palette::BG_ACTIVE
+                } else {
+                    Palette::BG_SURFACE
+                })
+                .corner_radius(CornerRadius::same(4)),
+            )
             .clicked()
             && pass.use_graph
         {
@@ -875,7 +1135,23 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
             changed = true;
         }
         if ui
-            .selectable_label(pass.use_graph, RichText::new("Node Graph").size(11.0))
+            .add(
+                egui::Button::new(
+                    RichText::new(format!("{} Graph", icons::GIT_BRANCH))
+                        .size(10.5)
+                        .color(if pass.use_graph {
+                            Color32::WHITE
+                        } else {
+                            Palette::TEXT_MUTED
+                        }),
+                )
+                .fill(if pass.use_graph {
+                    Palette::BG_ACTIVE
+                } else {
+                    Palette::BG_SURFACE
+                })
+                .corner_radius(CornerRadius::same(4)),
+            )
             .clicked()
             && !pass.use_graph
         {
@@ -883,31 +1159,65 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
             studio.shader_studio.cached_graph_pass = None;
             changed = true;
         }
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         if studio.shader_studio.cached_compile_ok {
             ui.label(
-                RichText::new("WGSL OK")
+                RichText::new(format!("{} OK", icons::CHECK))
                     .size(10.5)
                     .strong()
                     .color(Color32::from_rgb(80, 215, 125)),
             );
         } else {
             ui.label(
-                RichText::new("WGSL ERR")
+                RichText::new(format!("{} ERR", icons::X))
                     .size(10.5)
                     .strong()
                     .color(Color32::from_rgb(245, 95, 95)),
             );
         }
+        if !studio.shader_studio.status_toast.is_empty() {
+            ui.label(
+                RichText::new(&studio.shader_studio.status_toast)
+                    .size(10.0)
+                    .color(Color32::from_rgb(130, 210, 255)),
+            );
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.small_button("Close").clicked() {
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(icons::X)
+                            .size(11.5)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Close Shader Studio")
+                .clicked()
+            {
                 close_shader_mode = true;
             }
             if ui
-                .selectable_label(
-                    studio.shader_studio.show_api_docs,
-                    RichText::new("API Ref").size(10.5),
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{} Docs", icons::BOOKMARK))
+                            .size(10.5)
+                            .color(if studio.shader_studio.show_api_docs {
+                                Color32::WHITE
+                            } else {
+                                Palette::TEXT_PRIMARY
+                            }),
+                    )
+                    .fill(if studio.shader_studio.show_api_docs {
+                        Palette::BG_ACTIVE
+                    } else {
+                        Palette::BG_SURFACE
+                    })
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    .corner_radius(CornerRadius::same(4)),
                 )
+                .on_hover_text("Open copyable Shader API Docs for AI & learning")
                 .clicked()
             {
                 studio.shader_studio.show_api_docs = !studio.shader_studio.show_api_docs;
@@ -936,20 +1246,50 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
 
     if studio.shader_studio.show_api_docs {
         Frame::new()
-            .fill(Palette::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-            .corner_radius(CornerRadius::same(5))
+            .fill(Color32::from_rgb(14, 16, 22))
+            .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+            .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(8, 6))
             .show(&mut main_ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} Shader API Reference (AI & Learning)", icons::BOOKMARK))
+                            .size(11.0)
+                            .strong()
+                            .color(Color32::WHITE),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{} Copy Docs for AI", icons::CLIPBOARD_COPY))
+                                        .size(10.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Palette::BG_ACTIVE)
+                                .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(bbe_renderer::CUSTOM_POSTFX_API_DOCS.to_string());
+                            studio.shader_studio.status_toast = "Copied full docs!".to_string();
+                            studio.shader_studio.status_toast_ttl = 2.5;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
                 ScrollArea::vertical()
                     .id_salt("shader_studio_api_docs")
-                    .max_height(130.0)
+                    .max_height(165.0)
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(bbe_renderer::CUSTOM_POSTFX_API_DOCS)
-                                .size(10.0)
-                                .monospace()
-                                .color(Palette::TEXT_SECONDARY),
+                        let mut docs_ro = bbe_renderer::CUSTOM_POSTFX_API_DOCS;
+                        ui.add(
+                            TextEdit::multiline(&mut docs_ro)
+                                .font(FontId::monospace(10.0))
+                                .desired_width(f32::INFINITY)
+                                .frame(false),
                         );
                     });
             });
@@ -961,17 +1301,119 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
         main_ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let pass = &mut studio.scene.post_process.custom_passes[sel_idx];
+
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{} Copy", icons::CLIPBOARD_COPY))
+                            .size(10.0)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Copy entire WGSL shader to clipboard")
+                .clicked()
+            {
+                ui.ctx().copy_text(pass.wgsl_code.clone());
+                studio.shader_studio.status_toast = "Copied WGSL!".to_string();
+                studio.shader_studio.status_toast_ttl = 2.0;
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{} Paste", icons::CLIPBOARD_PASTE))
+                            .size(10.0)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Open touch-friendly Paste / Replace popup")
+                .clicked()
+            {
+                studio.shader_studio.show_paste_modal = !studio.shader_studio.show_paste_modal;
+                studio.shader_studio.paste_buffer.clear();
+            }
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{} Cut", icons::SCISSORS))
+                            .size(10.0)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Copy code and reset to passthrough")
+                .clicked()
+            {
+                studio.shader_studio.code_undo_stack.push(pass.wgsl_code.clone());
+                studio.shader_studio.code_redo_stack.clear();
+                ui.ctx().copy_text(pass.wgsl_code.clone());
+                pass.wgsl_code = bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string();
+                studio.shader_studio.status_toast = "Cut to clipboard".to_string();
+                studio.shader_studio.status_toast_ttl = 2.0;
+                changed = true;
+            }
+            let can_undo = !studio.shader_studio.code_undo_stack.is_empty();
+            if ui
+                .add_enabled(
+                    can_undo,
+                    egui::Button::new(RichText::new(icons::UNDO_2).size(11.0))
+                        .fill(Palette::BG_SURFACE)
+                        .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Undo shader edit")
+                .clicked()
+            {
+                if let Some(prev) = studio.shader_studio.code_undo_stack.pop() {
+                    studio.shader_studio.code_redo_stack.push(pass.wgsl_code.clone());
+                    pass.wgsl_code = prev;
+                    changed = true;
+                }
+            }
+            let can_redo = !studio.shader_studio.code_redo_stack.is_empty();
+            if ui
+                .add_enabled(
+                    can_redo,
+                    egui::Button::new(RichText::new(icons::REDO_2).size(11.0))
+                        .fill(Palette::BG_SURFACE)
+                        .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Redo shader edit")
+                .clicked()
+            {
+                if let Some(next) = studio.shader_studio.code_redo_stack.pop() {
+                    studio.shader_studio.code_undo_stack.push(pass.wgsl_code.clone());
+                    pass.wgsl_code = next;
+                    changed = true;
+                }
+            }
+            ui.separator();
+            let param_snippet = concat!("/", "/ @param 0 Strength 0.5 0.0 2.0\n");
             for (lbl, snippet) in [
+                ("+ @param", param_snippet),
                 ("sample_scene", "sample_scene(uv)"),
                 ("sample_depth", "linearize_depth(sample_depth(uv))"),
+                ("sample_normal", "sample_normal(uv)"),
                 ("time", "u_fx.time_info.x"),
-                ("resolution", "u_fx.resolution.xy"),
                 ("params0", "u_fx.params0"),
-                ("Reset Stub", bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB),
             ] {
-                if ui.small_button(lbl).clicked() {
-                    if lbl == "Reset Stub" {
-                        pass.wgsl_code = snippet.to_string();
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(lbl).size(9.5).monospace().color(Color32::from_rgb(175, 205, 240)),
+                        )
+                        .fill(Color32::from_rgb(22, 26, 36))
+                        .corner_radius(CornerRadius::same(3)),
+                    )
+                    .clicked()
+                {
+                    studio.shader_studio.code_undo_stack.push(pass.wgsl_code.clone());
+                    studio.shader_studio.code_redo_stack.clear();
+                    if lbl == "+ @param" {
+                        pass.wgsl_code = format!("{snippet}{}", pass.wgsl_code);
                     } else {
                         pass.wgsl_code.push_str(snippet);
                     }
@@ -979,24 +1421,175 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                 }
             }
         });
+
+        if studio.shader_studio.show_paste_modal {
+            main_ui.add_space(4.0);
+            Frame::new()
+                .fill(Color32::from_rgb(18, 22, 30))
+                .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(6))
+                .show(&mut main_ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} Paste WGSL Code", icons::CLIPBOARD_PASTE))
+                                .size(10.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button(icons::X).clicked() {
+                                studio.shader_studio.show_paste_modal = false;
+                            }
+                        });
+                    });
+                    ui.add(
+                        TextEdit::multiline(&mut studio.shader_studio.paste_buffer)
+                            .hint_text("Long-press here and tap Paste (or Ctrl+V)...")
+                            .font(FontId::monospace(10.5))
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.horizontal(|ui| {
+                        let pass = &mut studio.scene.post_process.custom_passes[sel_idx];
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{} Replace All", icons::CHECK))
+                                        .size(10.5)
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Palette::BG_ACTIVE)
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                            && !studio.shader_studio.paste_buffer.trim().is_empty()
+                        {
+                            studio.shader_studio.code_undo_stack.push(pass.wgsl_code.clone());
+                            studio.shader_studio.code_redo_stack.clear();
+                            pass.wgsl_code = studio.shader_studio.paste_buffer.clone();
+                            studio.shader_studio.paste_buffer.clear();
+                            studio.shader_studio.show_paste_modal = false;
+                            studio.shader_studio.status_toast = "Replaced shader code!".to_string();
+                            studio.shader_studio.status_toast_ttl = 2.0;
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(format!("{} Append", icons::PLUS))
+                                        .size(10.5)
+                                        .color(Palette::TEXT_PRIMARY),
+                                )
+                                .fill(Palette::BG_SURFACE)
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                            && !studio.shader_studio.paste_buffer.trim().is_empty()
+                        {
+                            studio.shader_studio.code_undo_stack.push(pass.wgsl_code.clone());
+                            studio.shader_studio.code_redo_stack.clear();
+                            pass.wgsl_code.push('\n');
+                            pass.wgsl_code.push_str(&studio.shader_studio.paste_buffer);
+                            studio.shader_studio.paste_buffer.clear();
+                            studio.shader_studio.show_paste_modal = false;
+                            changed = true;
+                        }
+                    });
+                });
+        }
+
         main_ui.add_space(4.0);
         let avail = main_ui.available_size();
-        ScrollArea::vertical()
-            .id_salt("shader_studio_code_scroll")
+        Frame::new()
+            .fill(Color32::from_rgb(10, 12, 16))
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(4, 4))
             .show(&mut main_ui, |ui| {
-                let pass = &mut studio.scene.post_process.custom_passes[sel_idx];
-                if ui
-                    .add_sized(
-                        vec2(avail.x.max(200.0), avail.y.max(200.0)),
-                        TextEdit::multiline(&mut pass.wgsl_code)
-                            .code_editor()
-                            .font(FontId::monospace(11.5))
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
-                {
-                    changed = true;
-                }
+                ScrollArea::vertical()
+                    .id_salt("shader_studio_code_scroll")
+                    .show(ui, |ui| {
+                        let pass = &mut studio.scene.post_process.custom_passes[sel_idx];
+                        let line_count = pass.wgsl_code.lines().count().max(1);
+                        let mut gutter = String::with_capacity(line_count * 5);
+                        for ln in 1..=line_count {
+                            gutter.push_str(&format!("{ln:>3}\n"));
+                        }
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(gutter)
+                                        .font(FontId::monospace(11.5))
+                                        .color(Color32::from_rgb(84, 94, 112)),
+                                )
+                                .selectable(false),
+                            );
+                            let mut layouter =
+                                |ui: &egui::Ui, buf: &str, wrap_width: f32| {
+                                    let job = highlight_wgsl_layout_job(buf, wrap_width);
+                                    ui.fonts(|f| f.layout_job(job))
+                                };
+                            let code_before = pass.wgsl_code.clone();
+                            let te_resp = ui.add_sized(
+                                vec2((avail.x - 46.0).max(160.0), (avail.y - 16.0).max(180.0)),
+                                TextEdit::multiline(&mut pass.wgsl_code)
+                                    .code_editor()
+                                    .frame(false)
+                                    .layouter(&mut layouter)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if te_resp.changed() {
+                                if studio.shader_studio.code_undo_stack.len() > 40 {
+                                    studio.shader_studio.code_undo_stack.remove(0);
+                                }
+                                studio.shader_studio.code_undo_stack.push(code_before);
+                                studio.shader_studio.code_redo_stack.clear();
+                                changed = true;
+                            }
+                            te_resp.context_menu(|ui| {
+                                if ui
+                                    .button(format!("{} Copy All", icons::CLIPBOARD_COPY))
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(pass.wgsl_code.clone());
+                                    studio.shader_studio.status_toast = "Copied WGSL!".to_string();
+                                    studio.shader_studio.status_toast_ttl = 2.0;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(format!("{} Paste / Replace...", icons::CLIPBOARD_PASTE))
+                                    .clicked()
+                                {
+                                    studio.shader_studio.show_paste_modal = true;
+                                    studio.shader_studio.paste_buffer.clear();
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(format!("{} Cut All", icons::SCISSORS))
+                                    .clicked()
+                                {
+                                    studio.shader_studio.code_undo_stack.push(pass.wgsl_code.clone());
+                                    ui.ctx().copy_text(pass.wgsl_code.clone());
+                                    pass.wgsl_code =
+                                        bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string();
+                                    changed = true;
+                                    ui.close_menu();
+                                }
+                                if ui
+                                    .button(format!("{} Reset to Passthrough", icons::REFRESH_CW))
+                                    .clicked()
+                                {
+                                    studio.shader_studio.code_undo_stack.push(pass.wgsl_code.clone());
+                                    pass.wgsl_code =
+                                        bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string();
+                                    changed = true;
+                                    ui.close_menu();
+                                }
+                            });
+                        });
+                    });
             });
     } else {
         let json_opt = studio.scene.post_process.custom_passes[sel_idx]
@@ -1627,5 +2220,50 @@ mod tests {
             params: [0.0; 16],
         };
         assert!(bbe_renderer::validate_custom_postfx_wgsl(&spec2).is_ok());
+    }
+
+    #[test]
+    fn wgsl_param_decl_parser_and_new_builtins_validate() {
+        let header = concat!(
+            "/", "/ @param 0 Distortion 0.35 0.0 1.2
+",
+            "/", "/ @param 5 Outline_Width 0.4 0.0 1.0
+",
+            "fn postfx_main(uv: vec2<f32>) -> vec4<f32> {
+",
+            "    let c = sample_scene(uv).rgb;
+",
+            "    let n = sample_normal(uv);
+",
+            "    let l = screen_luma(c);
+",
+            "    let h = hash12(uv * u_fx.resolution.xy);
+",
+            "    return vec4<f32>(mix(c, n * 0.5 + vec3<f32>(0.5), 0.1) + vec3<f32>(l * h * 0.01), 1.0);
+",
+            "}
+"
+        );
+        let decls = super::parse_wgsl_param_decls(header);
+        assert_eq!(decls.len(), 2);
+        assert_eq!(decls[0].slot, 0);
+        assert_eq!(decls[0].label, "Distortion");
+        assert!((decls[0].default_val - 0.35).abs() < 1e-4);
+        assert_eq!(decls[1].slot, 5);
+        assert_eq!(decls[1].label, "Outline Width");
+
+        let spec = bbe_renderer::CustomPostFxPassSpec {
+            name: "BuiltinCheck".to_string(),
+            wgsl: header.to_string(),
+            enabled: true,
+            params: [0.0; 16],
+        };
+        bbe_renderer::validate_custom_postfx_wgsl(&spec).expect("new WGSL builtins must compile");
+
+        let mut pass = super::CustomPostFxRef::default();
+        pass.name = "Bodycam".to_string();
+        assert_eq!(super::shader_file_display_name(&pass), "Bodycam.wgsl");
+        pass.use_graph = true;
+        assert_eq!(super::shader_file_display_name(&pass), "Bodycam.sgraph");
     }
 }

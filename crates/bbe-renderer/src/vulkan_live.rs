@@ -464,27 +464,117 @@ pub const CUSTOM_POSTFX_PASSTHROUGH_STUB: &str = "fn postfx_main(uv: vec2<f32>) 
 }
 ";
 
-pub const CUSTOM_POSTFX_API_DOCS: &str = "Entry point:
-  fn postfx_main(uv: vec2<f32>) -> vec4<f32>
-
-Built-in helpers:
-  sample_scene(uv: vec2<f32>) -> vec4<f32>
-  sample_depth(uv: vec2<f32>) -> f32
-  linearize_depth(raw_depth: f32) -> f32
-
-Uniform struct u_fx:
-  u_fx.time_info   = vec4(time_s, dt_s, near_plane, far_plane)
-  u_fx.resolution  = vec4(width, height, 1.0/width, 1.0/height)
-  u_fx.params0     = vec4(param[0], param[1], param[2], param[3])
-  u_fx.params1     = vec4(param[4], param[5], param[6], param[7])
-  u_fx.params2     = vec4(param[8], param[9], param[10], param[11])
-  u_fx.params3     = vec4(param[12], param[13], param[14], param[15])
-
-Raw textures & sampler:
-  t_scene: texture_2d<f32>, s_linear: sampler, t_depth: texture_2d<f32>
-
-Advanced:
-  You may also write full @vertex vs_custom_postfx and @fragment fs_custom_postfx entry points directly.";
+pub const CUSTOM_POSTFX_API_DOCS: &str = concat!(
+"=== BLUDOSBITTEN ENGINE: CUSTOM POST-PROCESSING SHADER API (WGSL) ===
+",
+"
+",
+"1. ENTRY POINT (STANDARD MODE)
+",
+"   Implement this function to transform every screen pixel:
+",
+"     fn postfx_main(uv: vec2<f32>) -> vec4<f32>
+",
+"   - uv is in [0.0, 1.0] (top-left = (0,0), bottom-right = (1,1)).
+",
+"   - Return vec4<f32>(r, g, b, 1.0) in display color space.
+",
+"
+",
+"2. BUILT-IN HELPER FUNCTIONS
+",
+"   sample_scene(uv: vec2<f32>) -> vec4<f32>
+",
+"     Bilinearly samples the current rendered frame (auto-clamped to [0,1]).
+",
+"   sample_depth(uv: vec2<f32>) -> f32
+",
+"     Reads raw hardware depth buffer value at uv in [0.0, 1.0].
+",
+"   linearize_depth(raw_depth: f32) -> f32
+",
+"     Converts raw depth to linear view-space distance in world units.
+",
+"   sample_normal(uv: vec2<f32>) -> vec3<f32>
+",
+"     Reconstructs approximate view-space surface normal from depth.
+",
+"   screen_luma(rgb: vec3<f32>) -> f32
+",
+"     Returns Rec.709 perceptual luminance.
+",
+"   hash12(p: vec2<f32>) -> f32
+",
+"     Fast deterministic [0,1] hash for grain, dithering, and noise.
+",
+"
+",
+"3. UNIFORM STRUCT: u_fx
+",
+"   u_fx.time_info  = vec4<f32>(time_sec, dt_sec, near_clip, far_clip)
+",
+"   u_fx.resolution = vec4<f32>(width_px, height_px, 1.0/width, 1.0/height)
+",
+"   u_fx.params0    = vec4<f32>(param[0],  param[1],  param[2],  param[3])
+",
+"   u_fx.params1    = vec4<f32>(param[4],  param[5],  param[6],  param[7])
+",
+"   u_fx.params2    = vec4<f32>(param[8],  param[9],  param[10], param[11])
+",
+"   u_fx.params3    = vec4<f32>(param[12], param[13], param[14], param[15])
+",
+"
+",
+"4. DECLARING CUSTOM NAMED SLIDERS IN PROPERTIES
+",
+"   Add header lines at the top of your WGSL to expose custom labeled
+",
+"   sliders directly in the Environment -> Post-Process Properties panel:
+",
+"     ", "/", "/ @param <slot 0..15> <Label> <default> <min> <max>
+",
+"   Example:
+",
+"     ", "/", "/ @param 0 Distortion 0.35 0.0 1.2
+",
+"     ", "/", "/ @param 1 Vignette 0.50 0.0 1.0
+",
+"   Read slot 0 via u_fx.params0.x, slot 1 via u_fx.params0.y, etc.
+",
+"
+",
+"5. RAW BINDINGS (GROUP 0)
+",
+"   @group(0) @binding(0) var t_scene: texture_2d<f32>;
+",
+"   @group(0) @binding(1) var s_linear: sampler;
+",
+"   @group(0) @binding(2) var t_depth: texture_2d<f32>;
+",
+"   @group(0) @binding(3) var<uniform> u_fx: CustomPostFxUniform;
+",
+"
+",
+"6. ADVANCED FULL-SHADER MODE (100% FREEDOM)
+",
+"   If your code defines BOTH @vertex fn vs_custom_postfx(...) and
+",
+"   @fragment fn fs_custom_postfx(...), the engine compiles your file
+",
+"   verbatim with zero wrapper injection.
+",
+"
+",
+"7. WGSL / NAGA RULES (IMPORTANT FOR AI & MANUAL CODING)
+",
+"   - Always write float literals with decimals (1.0, not 1).
+",
+"   - Always specify vector types explicitly: vec2<f32>, vec3<f32>, vec4<f32>.
+",
+"   - Guard pow(max(x, 0.0001), y), sqrt(max(x, 0.0)), and divisions.
+",
+"   - Multiple custom passes chain automatically in list order."
+);
 
 const CUSTOM_POSTFX_COPY_WGSL: &str = r#"
 struct CustomPostFxUniform {
@@ -605,6 +695,25 @@ fn linearize_depth(raw_depth: f32) -> f32 {{
     let n = max(u_fx.time_info.z, 0.01);
     let f = max(u_fx.time_info.w, n + 1.0);
     return (n * f) / max(f - raw_depth * (f - n), 1e-4);
+}}
+
+fn screen_luma(rgb: vec3<f32>) -> f32 {{
+    return dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+}}
+
+fn hash12(p: vec2<f32>) -> f32 {{
+    var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
+    p3 = p3 + vec3<f32>(dot(p3, vec3<f32>(p3.y, p3.z, p3.x) + vec3<f32>(33.33)));
+    return fract((p3.x + p3.y) * p3.z);
+}}
+
+fn sample_normal(uv: vec2<f32>) -> vec3<f32> {{
+    let px = max(u_fx.resolution.zw, vec2<f32>(1e-4, 1e-4));
+    let dc = linearize_depth(sample_depth(uv));
+    let dx = linearize_depth(sample_depth(uv + vec2<f32>(px.x, 0.0))) - dc;
+    let dy = linearize_depth(sample_depth(uv + vec2<f32>(0.0, px.y))) - dc;
+    let scale = max(dc * 0.004, 0.001);
+    return normalize(vec3<f32>(-dx, -dy, scale));
 }}
 
 {user_code}
