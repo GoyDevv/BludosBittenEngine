@@ -17,12 +17,14 @@ use egui::{
 struct EditTrack {
     changed: bool,
     record_undo: bool,
+    active: bool,
 }
 
 impl EditTrack {
     fn merge(&mut self, other: Self) {
         self.changed |= other.changed;
         self.record_undo |= other.record_undo;
+        self.active |= other.active;
     }
 
     fn discrete(&mut self, resp: egui::Response) -> bool {
@@ -36,6 +38,9 @@ impl EditTrack {
     }
 
     fn drag(&mut self, resp: egui::Response) -> bool {
+        if resp.dragged() || resp.has_focus() || resp.changed() {
+            self.active = true;
+        }
         if resp.drag_started() {
             self.record_undo = true;
         }
@@ -657,6 +662,8 @@ pub fn render_properties_card_with_all_assets(
                 let mut add_anim_clip = false;
                 let mut delete_anim_clip_id: Option<String> = None;
                 let mut open_animator_mode: Option<bool> = None;
+                let mut wind_scale_editing_now = false;
+                let mut replay_smoke_form: Option<u32> = None;
                 let identity_open = !filter.is_empty()
                     || ui.ctx().data(|d| {
                         d.get_temp::<bool>(Id::new(("bbe_prop_sec", "prop_sec_identity")))
@@ -1992,6 +1999,9 @@ pub fn render_properties_card_with_all_assets(
                                                     for c in &mut node.transform.scale {
                                                         sanitize_scale_component(c);
                                                     }
+                                                }
+                                                if kind == NodeKind::WindZone3D && sc.active {
+                                                    wind_scale_editing_now = true;
                                                 }
                                                 t.merge(sc);
                                             }
@@ -4210,6 +4220,7 @@ pub fn render_properties_card_with_all_assets(
                                         node,
                                         &filter,
                                         &mut pending_color_picker,
+                                        &mut replay_smoke_form,
                                     ));
 
                                     if node.is_character_body() {
@@ -4515,6 +4526,10 @@ pub fn render_properties_card_with_all_assets(
                         ));
                     }
                 }
+                studio.wind_scale_editing = wind_scale_editing_now;
+                if let Some(sid) = replay_smoke_form {
+                    studio.smoke_replay_form_id = Some(sid);
+                }
                 if let Some(split_mode) = open_animator_mode {
                     if split_mode {
                         studio.animator_split_mode = true;
@@ -4651,6 +4666,7 @@ fn render_extended_3d_node_sections(
     node: &mut crate::model::SceneNode,
     filter: &str,
     pending_color_picker: &mut Option<(String, ColorTarget, [f32; 3])>,
+    replay_smoke_form: &mut Option<u32>,
 ) -> EditTrack {
     let mut track = EditTrack::default();
     match node.kind {
@@ -5136,6 +5152,18 @@ fn render_extended_3d_node_sections(
                         node.volumetric_cloud.preset = 5;
                     }
                 }
+                if sec_hit || matches_filter(filter, "Form") {
+                    t.merge(kv_drag_row(ui, split_x, "Form Time", &mut node.volumetric_cloud.form_duration, 0.0..=6.0, 0.1, 2, "s"));
+                    kv_row(ui, split_x, "Forming", |ui| {
+                        let btn = egui::Button::new(
+                            egui::RichText::new("Replay Form").size(10.0),
+                        )
+                        .min_size(egui::vec2(0.0, 19.0));
+                        if ui.add(btn).clicked() {
+                            *replay_smoke_form = Some(sel_id);
+                        }
+                    });
+                }
                 if sec_hit || matches_filter(filter, "Color") {
                     if kv_color_row(ui, split_x, "Color", node.volumetric_cloud.color) {
                         *pending_color_picker = Some((
@@ -5184,13 +5212,28 @@ fn render_extended_3d_node_sections(
         NodeKind::WindZone3D => {
             track.merge(section_bar(ui, "prop_sec_wind_zone", "Wind Zone 3D", true, |ui| {
                 let mut t = EditTrack::default();
-                if matches_filter(filter, "Directional") {
-                    if kv_checkbox_row(ui, split_x, "Directional", &mut node.wind_zone.directional) {
+                let wz_hit = matches_filter(filter, "Wind") || matches_filter(filter, "Fan");
+                if wz_hit || matches_filter(filter, "Fan Box") || matches_filter(filter, "Range") {
+                    if kv_checkbox_row(ui, split_x, "Fan Box (Scale)", &mut node.wind_zone.box_range) {
                         t.mark_discrete();
                     }
+                    if node.wind_zone.box_range {
+                        kv_row(ui, split_x, "Box Size", |ui| {
+                            ui.label(
+                                RichText::new("Edit with Scale tool or Transform Scale")
+                                    .size(9.5)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        });
+                    } else {
+                        if kv_checkbox_row(ui, split_x, "Directional", &mut node.wind_zone.directional) {
+                            t.mark_discrete();
+                        }
+                        t.merge(kv_drag_row(ui, split_x, "Range", &mut node.wind_zone.radius, 0.5..=200.0, 0.5, 1, "m"));
+                    }
                 }
-                if matches_filter(filter, "Direction")
-                    || matches_filter(filter, "Preset")
+                if wz_hit
+                    || matches_filter(filter, "Direction")
                     || matches_filter(filter, "Front")
                     || matches_filter(filter, "Back")
                     || matches_filter(filter, "Left")
@@ -5198,7 +5241,7 @@ fn render_extended_3d_node_sections(
                     || matches_filter(filter, "Top")
                     || matches_filter(filter, "Bottom")
                 {
-                    kv_row(ui, split_x, "Wind From", |ui| {
+                    kv_row(ui, split_x, "Blow Toward", |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             ui.spacing_mut().item_spacing.y = 3.0;
@@ -5231,17 +5274,33 @@ fn render_extended_3d_node_sections(
                     });
                     t.merge(kv_vec3_row(ui, split_x, "Direction", &mut node.wind_zone.direction, 0.05));
                 }
-                if matches_filter(filter, "Strength") {
-                    t.merge(kv_drag_row(ui, split_x, "Strength", &mut node.wind_zone.strength, 0.0..=50.0, 0.2, 1, "m/s"));
+                if wz_hit || matches_filter(filter, "Force") || matches_filter(filter, "Strength") {
+                    t.merge(kv_drag_row(ui, split_x, "Force", &mut node.wind_zone.strength, 0.0..=80.0, 0.25, 1, "m/s"));
                 }
-                if matches_filter(filter, "Turbulence") {
+                if wz_hit || matches_filter(filter, "Turbulence") {
                     t.merge(kv_drag_row(ui, split_x, "Turbulence", &mut node.wind_zone.turbulence, 0.0..=5.0, 0.05, 2, ""));
                 }
-                if matches_filter(filter, "Radius") {
-                    t.merge(kv_drag_row(ui, split_x, "Radius", &mut node.wind_zone.radius, 0.5..=200.0, 0.5, 1, "m"));
-                }
-                if matches_filter(filter, "Gust Frequency") {
+                if wz_hit || matches_filter(filter, "Gust Frequency") {
                     t.merge(kv_drag_row(ui, split_x, "Gust Frequency", &mut node.wind_zone.gust_frequency, 0.0..=10.0, 0.05, 2, "Hz"));
+                }
+                if wz_hit || matches_filter(filter, "Smoke Carve") || matches_filter(filter, "Hole") {
+                    t.merge(kv_drag_row(ui, split_x, "Smoke Carve", &mut node.wind_zone.carve_strength, 0.0..=2.5, 0.05, 2, ""));
+                }
+                if wz_hit || matches_filter(filter, "Affects") {
+                    kv_row(ui, split_x, "Affects", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui.checkbox(&mut node.wind_zone.affects_smoke, "Smoke").changed() {
+                                t.mark_discrete();
+                            }
+                            if ui.checkbox(&mut node.wind_zone.affects_particles, "Particles").changed() {
+                                t.mark_discrete();
+                            }
+                            if ui.checkbox(&mut node.wind_zone.affects_physics, "Physics").changed() {
+                                t.mark_discrete();
+                            }
+                        });
+                    });
                 }
                 t
             }));
@@ -5979,7 +6038,8 @@ fn render_environment_properties(
             |ui| {
                 let mut t = EditTrack::default();
                 let vol_section_hit = matches_filter(filter, "Volumetric Fog")
-                    || matches_filter(filter, "God Rays");
+                    || matches_filter(filter, "God Rays")
+                    || matches_filter(filter, "Sun Rays");
 
                 if vol_section_hit || matches_filter(filter, "Enable Volumetric") {
                     if kv_checkbox_row(
@@ -5989,6 +6049,36 @@ fn render_environment_properties(
                         &mut env.volumetric_fog.enabled,
                     ) {
                         t.mark_discrete();
+                    }
+                }
+
+                if vol_section_hit
+                    || matches_filter(filter, "Sun Rays")
+                    || matches_filter(filter, "Cloud God Rays")
+                {
+                    if kv_checkbox_row(
+                        ui,
+                        split_x,
+                        "Sun Rays (Clouds)",
+                        &mut env.volumetric_fog.cloud_god_rays,
+                    ) {
+                        if env.volumetric_fog.cloud_god_rays {
+                            env.volumetric_fog.enabled = true;
+                            env.volumetric_clouds.enabled = true;
+                        }
+                        t.mark_discrete();
+                    }
+                    if env.volumetric_fog.cloud_god_rays {
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Sun Ray Strength",
+                            &mut env.volumetric_fog.cloud_god_ray_strength,
+                            0.0..=2.5,
+                            0.05,
+                            2,
+                            "",
+                        ));
                     }
                 }
 
@@ -6078,31 +6168,7 @@ fn render_environment_properties(
                         }
                     }
 
-                    if vol_section_hit
-                        || matches_filter(filter, "Cloud God Rays")
-                        || matches_filter(filter, "Sun Rays")
-                    {
-                        if kv_checkbox_row(
-                            ui,
-                            split_x,
-                            "Cloud God Rays",
-                            &mut env.volumetric_fog.cloud_god_rays,
-                        ) {
-                            t.mark_discrete();
-                        }
-                        if env.volumetric_fog.cloud_god_rays {
-                            t.merge(kv_drag_row(
-                                ui,
-                                split_x,
-                                "God Ray Strength",
-                                &mut env.volumetric_fog.cloud_god_ray_strength,
-                                0.0..=2.5,
-                                0.05,
-                                2,
-                                "",
-                            ));
-                        }
-                    }
+
 
                     if vol_section_hit || matches_filter(filter, "Anisotropy") {
                         let before = env.volumetric_fog.anisotropy;
@@ -6378,6 +6444,35 @@ fn render_environment_properties(
                                 "Volumetric Cloud Color".to_string(),
                                 ColorTarget::EnvVolumetricCloudColor,
                                 env.volumetric_clouds.color,
+                            ));
+                        }
+                    }
+
+                    if cloud_section_hit
+                        || matches_filter(filter, "Sun Rays")
+                        || matches_filter(filter, "God Rays")
+                    {
+                        if kv_checkbox_row(
+                            ui,
+                            split_x,
+                            "Sun Rays Through Clouds",
+                            &mut env.volumetric_fog.cloud_god_rays,
+                        ) {
+                            if env.volumetric_fog.cloud_god_rays {
+                                env.volumetric_fog.enabled = true;
+                            }
+                            t.mark_discrete();
+                        }
+                        if env.volumetric_fog.cloud_god_rays {
+                            t.merge(kv_drag_row(
+                                ui,
+                                split_x,
+                                "Sun Ray Strength",
+                                &mut env.volumetric_fog.cloud_god_ray_strength,
+                                0.0..=2.5,
+                                0.05,
+                                2,
+                                "",
                             ));
                         }
                     }

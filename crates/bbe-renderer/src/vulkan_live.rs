@@ -655,6 +655,12 @@ pub struct LiveSceneParams {
     pub volumetric_cloud_volumes: Vec<LiveVolumetricCloudVolume>,
     pub cloud_wind_dir: [f32; 2],
     pub cloud_wind_vertical_speed: [f32; 2],
+    pub cloud_drift_phase: [f32; 4],
+    pub wind_jet_pos_force: [f32; 4],
+    pub wind_jet_dir_carve: [f32; 4],
+    pub wind_jet_box_extents: [f32; 4],
+    pub wind_jet_inv_rot: [f32; 4],
+    pub wind_jet_gust_mod: f32,
     pub skin_palettes: HashMap<u32, Vec<[f32; 4]>>,
     pub skin_palettes_version: u64,
 }
@@ -762,6 +768,12 @@ impl PartialEq for LiveSceneParams {
             && self.volumetric_cloud_volumes == other.volumetric_cloud_volumes
             && self.cloud_wind_dir == other.cloud_wind_dir
             && self.cloud_wind_vertical_speed == other.cloud_wind_vertical_speed
+            && self.cloud_drift_phase == other.cloud_drift_phase
+            && self.wind_jet_pos_force == other.wind_jet_pos_force
+            && self.wind_jet_dir_carve == other.wind_jet_dir_carve
+            && self.wind_jet_box_extents == other.wind_jet_box_extents
+            && self.wind_jet_inv_rot == other.wind_jet_inv_rot
+            && self.wind_jet_gust_mod == other.wind_jet_gust_mod
             && self.skin_palettes_version == other.skin_palettes_version
             && self.skin_palettes == other.skin_palettes
     }
@@ -868,6 +880,12 @@ impl Default for LiveSceneParams {
             volumetric_cloud_volumes: Vec::new(),
             cloud_wind_dir: [0.96, 0.28],
             cloud_wind_vertical_speed: [0.0, 0.0],
+            cloud_drift_phase: [0.0; 4],
+            wind_jet_pos_force: [0.0; 4],
+            wind_jet_dir_carve: [1.0, 0.0, 0.0, 1.0],
+            wind_jet_box_extents: [4.0, 4.0, 4.0, 1.0],
+            wind_jet_inv_rot: [0.0, 0.0, 0.0, 1.0],
+            wind_jet_gust_mod: 1.0,
             skin_palettes: HashMap::new(),
             skin_palettes_version: 0,
         }
@@ -5235,6 +5253,12 @@ impl VulkanLiveRenderer {
             }
             self.params.cloud_wind_dir = params.cloud_wind_dir;
             self.params.cloud_wind_vertical_speed = params.cloud_wind_vertical_speed;
+            self.params.cloud_drift_phase = params.cloud_drift_phase;
+            self.params.wind_jet_pos_force = params.wind_jet_pos_force;
+            self.params.wind_jet_dir_carve = params.wind_jet_dir_carve;
+            self.params.wind_jet_box_extents = params.wind_jet_box_extents;
+            self.params.wind_jet_inv_rot = params.wind_jet_inv_rot;
+            self.params.wind_jet_gust_mod = params.wind_jet_gust_mod;
             if self.params.skin_palettes_version != params.skin_palettes_version {
                 self.params.skin_palettes.clone_from(&params.skin_palettes);
                 self.params.skin_palettes_version = params.skin_palettes_version;
@@ -12460,6 +12484,7 @@ fn build_volumetric_uniform(
     let mut cloud_vol_ext_dens = [[0.0f32; 4]; 8];
     let mut cloud_vol_color_scale = [[0.0f32; 4]; 8];
     let mut cloud_vol_params = [[0.0f32; 4]; 8];
+    let mut cloud_vol_anim = [[0.0f32, 1.0, 0.0, 1.0]; 8];
     let mut vol_count = 0usize;
 
     if placed_on {
@@ -12497,6 +12522,12 @@ fn build_volumetric_uniform(
                 v.edge_softness.clamp(0.05, 0.95),
                 v.swirl_speed.clamp(0.0, 10.0),
                 v.object_interaction.clamp(0.0, 2.0),
+            ];
+            cloud_vol_anim[vol_count] = [
+                v.swirl_phase,
+                v.form_progress.clamp(0.0, 1.0),
+                0.0,
+                params.wind_jet_gust_mod.clamp(0.2, 2.5),
             ];
             vol_count += 1;
         }
@@ -12656,6 +12687,12 @@ fn build_volumetric_uniform(
         cloud_vol_ext_dens,
         cloud_vol_color_scale,
         cloud_vol_params,
+        cloud_drift_phase: params.cloud_drift_phase,
+        wind_jet_pos_force: params.wind_jet_pos_force,
+        wind_jet_dir_carve: params.wind_jet_dir_carve,
+        wind_jet_box_extents: params.wind_jet_box_extents,
+        wind_jet_inv_rot: params.wind_jet_inv_rot,
+        cloud_vol_anim,
     }
 }
 
@@ -18079,6 +18116,8 @@ mod tests {
             coverage: 0.72,
             scale: 0.42,
             edge_softness: 0.35,
+            swirl_phase: 0.0,
+            form_progress: 1.0,
             swirl_speed: 1.4,
             object_interaction: 1.45,
             color: [0.88, 0.90, 0.93],
@@ -18188,6 +18227,8 @@ mod tests {
             coverage: 0.7,
             scale: 0.45,
             edge_softness: 0.4,
+            swirl_phase: 0.0,
+            form_progress: 1.0,
             swirl_speed: 1.0,
             object_interaction: 1.0,
             color: [0.9, 0.92, 0.95],

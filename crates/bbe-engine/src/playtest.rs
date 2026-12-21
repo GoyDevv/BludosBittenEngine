@@ -227,7 +227,12 @@ pub struct WindZoneConfig {
     pub node_id: u64,
     pub position: [f32; 3],
     pub direction: [f32; 3],
+    pub inv_rotation: [f32; 4],
+    pub box_half_extents: [f32; 3],
+    pub box_range: bool,
     pub strength: f32,
+    pub turbulence: f32,
+    pub gust_frequency: f32,
     pub radius: f32,
     pub is_radial: bool,
 }
@@ -1293,18 +1298,56 @@ impl PlaytestSession {
                         }
                     }
                     for wind in &self.wind_zones {
+                        if wind.strength.abs() <= 1e-4 {
+                            continue;
+                        }
                         let wpos = Vec3::from_array(wind.position);
                         let diff = pos - wpos;
-                        let dist_sq = diff.length_squared();
-                        let max_r = wind.radius.max(0.1);
-                        if dist_sq <= max_r * max_r {
-                            let dir = if wind.is_radial {
+                        let falloff = if wind.box_range {
+                            let inv_q = bbe_core::Quat::from_xyzw(
+                                wind.inv_rotation[0],
+                                wind.inv_rotation[1],
+                                wind.inv_rotation[2],
+                                wind.inv_rotation[3],
+                            );
+                            let local = inv_q * diff;
+                            let hx = wind.box_half_extents[0].max(0.25);
+                            let hy = wind.box_half_extents[1].max(0.25);
+                            let hz = wind.box_half_extents[2].max(0.25);
+                            let nx = (local.x.abs() / hx).clamp(0.0, 2.0);
+                            let ny = (local.y.abs() / hy).clamp(0.0, 2.0);
+                            let nz = (local.z.abs() / hz).clamp(0.0, 2.0);
+                            let m = nx.max(ny).max(nz);
+                            if m > 1.0 {
+                                0.0
+                            } else {
+                                (1.0_f32 - (m - 0.75_f32).max(0.0_f32) * 3.2_f32).clamp(0.2_f32, 1.0_f32)
+                            }
+                        } else {
+                            let dist_sq = diff.length_squared();
+                            let max_r = wind.radius.max(0.1);
+                            if dist_sq <= max_r * max_r {
+                                (1.0 - (dist_sq.sqrt() / max_r)).clamp(0.1, 1.0)
+                            } else {
+                                0.0
+                            }
+                        };
+                        if falloff > 0.0 {
+                            let dir = if wind.is_radial && !wind.box_range {
                                 diff.normalize_or_zero()
                             } else {
                                 Vec3::from_array(wind.direction).normalize_or_zero()
                             };
-                            let falloff = (1.0 - (dist_sq.sqrt() / max_r)).clamp(0.1, 1.0);
-                            self.physics.apply_impulse(handle, dir * (wind.strength * falloff * clamped_dt));
+                            let gust = 1.0 + 0.30 * (self.elapsed_secs * wind.gust_frequency * std::f32::consts::TAU).sin();
+                            let mut force = dir * (wind.strength * gust * falloff);
+                            if wind.turbulence > 1e-4 {
+                                let t_s = self.elapsed_secs;
+                                let tx = (pos.z * 0.8 + t_s * 2.1).sin();
+                                let ty = (pos.x * 0.7 - t_s * 1.6).cos() * 0.45;
+                                let tz = (pos.x * 0.8 - t_s * 1.9).cos();
+                                force += Vec3::new(tx, ty, tz) * (wind.turbulence * falloff * 1.6);
+                            }
+                            self.physics.apply_impulse(handle, force * clamped_dt);
                         }
                     }
                 }

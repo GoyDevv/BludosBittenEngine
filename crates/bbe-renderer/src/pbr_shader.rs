@@ -1645,8 +1645,11 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let dielectric_f0 = vec3<f32>(0.08 * clamp(material.pbr_params.y, 0.0, 1.0));
     let f0 = mix(dielectric_f0, albedo, metal);
-    let dfg_uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0));
-    let dfg = textureSampleLevel(dfg_lut_tex, dfg_lut_sampler, dfg_uv, 0.0).rg;
+    let c0_brdf = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1_brdf = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r_brdf = rough * c0_brdf + c1_brdf;
+    let a004_brdf = min(r_brdf.x * r_brdf.x, exp2(-9.28 * n_dot_v)) * r_brdf.x + r_brdf.y;
+    let dfg = vec2<f32>(-1.04, 1.04) * a004_brdf + r_brdf.zw;
     let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
 
     let trans_w = transmission * (1.0 - metal);
@@ -3068,8 +3071,11 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let dielectric_f0 = vec3<f32>(0.08 * clamp(material.pbr_params.y, 0.0, 1.0));
     let f0 = mix(dielectric_f0, albedo, metal);
-    let dfg_uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0));
-    let dfg = textureSampleLevel(dfg_lut_tex, dfg_lut_sampler, dfg_uv, 0.0).rg;
+    let c0_brdf = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1_brdf = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r_brdf = rough * c0_brdf + c1_brdf;
+    let a004_brdf = min(r_brdf.x * r_brdf.x, exp2(-9.28 * n_dot_v)) * r_brdf.x + r_brdf.y;
+    let dfg = vec2<f32>(-1.04, 1.04) * a004_brdf + r_brdf.zw;
     let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
 
     let trans_w = transmission * (1.0 - metal);

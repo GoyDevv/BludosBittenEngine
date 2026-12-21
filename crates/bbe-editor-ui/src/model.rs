@@ -2570,6 +2570,7 @@ pub struct VolumetricCloud3DProps {
     pub swirl_speed: f32,
     pub object_interaction: f32,
     pub color: [f32; 3],
+    pub form_duration: f32,
 }
 
 impl Default for VolumetricCloud3DProps {
@@ -2585,6 +2586,7 @@ impl Default for VolumetricCloud3DProps {
             swirl_speed: 1.4,
             object_interaction: 1.45,
             color: [0.88, 0.90, 0.93],
+            form_duration: 1.6,
         }
     }
 }
@@ -2705,17 +2707,27 @@ pub struct WindZone3DProps {
     pub gust_frequency: f32,
     pub radius: f32,
     pub directional: bool,
+    pub box_range: bool,
+    pub carve_strength: f32,
+    pub affects_smoke: bool,
+    pub affects_particles: bool,
+    pub affects_physics: bool,
 }
 
 impl Default for WindZone3DProps {
     fn default() -> Self {
         Self {
             direction: [1.0, 0.0, 0.0],
-            strength: 4.0,
+            strength: 8.0,
             turbulence: 0.35,
             gust_frequency: 0.5,
             radius: 12.0,
             directional: true,
+            box_range: true,
+            carve_strength: 1.0,
+            affects_smoke: true,
+            affects_particles: true,
+            affects_physics: true,
         }
     }
 }

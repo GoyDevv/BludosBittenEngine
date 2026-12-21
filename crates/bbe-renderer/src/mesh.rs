@@ -296,6 +296,8 @@ pub struct LiveVolumetricCloudVolume {
     pub scale: f32,
     pub edge_softness: f32,
     pub swirl_speed: f32,
+    pub swirl_phase: f32,
+    pub form_progress: f32,
     pub object_interaction: f32,
     pub color: [f32; 3],
 }
@@ -312,6 +314,8 @@ impl Default for LiveVolumetricCloudVolume {
             scale: 0.42,
             edge_softness: 0.35,
             swirl_speed: 1.4,
+            swirl_phase: 0.0,
+            form_progress: 1.0,
             object_interaction: 1.45,
             color: [0.88, 0.90, 0.93],
         }

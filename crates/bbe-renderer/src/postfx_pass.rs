@@ -104,6 +104,12 @@ pub struct VolumetricUniform {
     pub cloud_vol_ext_dens: [[f32; 4]; 8],
     pub cloud_vol_color_scale: [[f32; 4]; 8],
     pub cloud_vol_params: [[f32; 4]; 8],
+    pub cloud_drift_phase: [f32; 4],
+    pub wind_jet_pos_force: [f32; 4],
+    pub wind_jet_dir_carve: [f32; 4],
+    pub wind_jet_box_extents: [f32; 4],
+    pub wind_jet_inv_rot: [f32; 4],
+    pub cloud_vol_anim: [[f32; 4]; 8],
 }
 
 impl Default for VolumetricUniform {
@@ -139,6 +145,12 @@ impl Default for VolumetricUniform {
             cloud_vol_ext_dens: [[0.0; 4]; 8],
             cloud_vol_color_scale: [[0.0; 4]; 8],
             cloud_vol_params: [[0.0; 4]; 8],
+            cloud_drift_phase: [0.0; 4],
+            wind_jet_pos_force: [0.0; 4],
+            wind_jet_dir_carve: [1.0, 0.0, 0.0, 1.0],
+            wind_jet_box_extents: [4.0, 4.0, 4.0, 1.0],
+            wind_jet_inv_rot: [0.0, 0.0, 0.0, 1.0],
+            cloud_vol_anim: [[0.0, 1.0, 0.0, 1.0]; 8],
         }
     }
 }
@@ -921,6 +933,12 @@ struct VolumetricUniform {
     cloud_vol_ext_dens: array<vec4<f32>, 8>,
     cloud_vol_color_scale: array<vec4<f32>, 8>,
     cloud_vol_params: array<vec4<f32>, 8>,
+    cloud_drift_phase: vec4<f32>,
+    wind_jet_pos_force: vec4<f32>,
+    wind_jet_dir_carve: vec4<f32>,
+    wind_jet_box_extents: vec4<f32>,
+    wind_jet_inv_rot: vec4<f32>,
+    cloud_vol_anim: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0)
@@ -1074,10 +1092,8 @@ fn sample_cloud_density(p: vec3<f32>, with_detail: bool) -> f32 {
     }
 
     let scale = max(vol.cloud_params_b.y, 0.005);
-    let wind_speed = vol.cloud_params_b.z;
     let time_s = vol.cloud_params_b.w;
-    let wind_dir = vol.cloud_params_c.zw;
-    let drift = vec3<f32>(wind_dir.x * wind_speed * time_s, time_s * 0.04, wind_dir.y * wind_speed * time_s);
+    let drift = vec3<f32>(vol.cloud_drift_phase.x, time_s * 0.04, vol.cloud_drift_phase.z);
     let q = (p - drift) * scale;
     let n0 = cloud_noise3(q);
     let billow = mix(n0, 1.0 - abs(n0 * 2.0 - 1.0), 0.32);
@@ -1099,6 +1115,11 @@ fn sample_cloud_density(p: vec3<f32>, with_detail: bool) -> f32 {
     return d * max(vol.cloud_params_a.z, 0.0);
 }
 
+fn q_rot_vec(q: vec4<f32>, v: vec3<f32>) -> vec3<f32> {
+    let t = 2.0 * cross(q.xyz, v);
+    return v + q.w * t + cross(q.xyz, t);
+}
+
 fn sample_placed_volume_density(
     p: vec3<f32>,
     center: vec3<f32>,
@@ -1107,9 +1128,18 @@ fn sample_placed_volume_density(
     v_dens: f32,
     v_scale: f32,
     vparams: vec4<f32>,
+    vanim: vec4<f32>,
     with_detail: bool,
 ) -> f32 {
-    let local = (p - center) / half_ext;
+    let form_p = clamp(vanim.y, 0.0, 1.0);
+    if (form_p <= 0.005) {
+        return 0.0;
+    }
+    let form_ease = smoothstep(0.0, 1.0, form_p);
+    let form_rad = mix(0.22, 1.0, form_ease);
+    let eff_ext = half_ext * form_rad;
+
+    let local = (p - center) / eff_ext;
     let abs_l = abs(local);
     if (abs_l.x >= 1.0 || abs_l.y >= 1.0 || abs_l.z >= 1.0) {
         return 0.0;
@@ -1127,40 +1157,96 @@ fn sample_placed_volume_density(
         let m = max(abs_l.x, max(abs_l.y, abs_l.z));
         edge_mask = 1.0 - smoothstep(1.0 - softness, 1.0, m);
     }
+    let form_fade = smoothstep(0.0, 0.25, form_p);
+    edge_mask = edge_mask * form_fade;
     if (edge_mask <= 0.002) {
         return 0.0;
     }
 
-    let time_s = vol.cloud_params_b.w;
-    let swirl = vparams.z;
-    let wind_dir = vol.cloud_params_c.zw;
-    let wind_y = vol.cloud_volume_count.z;
-    let wind_spd = vol.cloud_volume_count.w;
-    let wind_3d = vec3<f32>(wind_dir.x, wind_y, wind_dir.y);
-    let lean_h = clamp(local.y * 0.5 + 0.5, 0.0, 1.0);
-    let lean_offset = wind_3d * (min(wind_spd * 0.08, 1.2) * lean_h);
-    let p_warped = p - lean_offset;
-    let drift = wind_3d * (wind_spd * time_s * 0.45) + vec3<f32>(
-        wind_dir.x * swirl * time_s * 0.35,
-        swirl * time_s * 0.32,
-        wind_dir.y * swirl * time_s * 0.35
-    );
-    let q = (p_warped - drift) * max(v_scale, 0.04);
-    let n0 = cloud_noise3(q);
-    let billow = mix(n0, 1.0 - abs(n0 * 2.0 - 1.0), 0.35);
-    let cov = clamp(vparams.x, 0.05, 0.98);
-    let thresh = (1.0 - cov) * 0.55;
-    let base_val = (billow * 0.72 + 0.28 * edge_mask - thresh) / max(1.0 - thresh, 0.15);
-    if (!with_detail) {
-        return clamp(base_val, 0.0, 1.0) * edge_mask * v_dens;
+    let swirl_p = vanim.x;
+    let gust_mod = max(vanim.w, 0.2);
+    let w_pos = vol.wind_jet_pos_force.xyz;
+    let w_force = vol.wind_jet_pos_force.w;
+    let w_dir = vol.wind_jet_dir_carve.xyz;
+    let w_carve = vol.wind_jet_dir_carve.w;
+
+    var in_wind = 0.0;
+    var hole_cut = 0.0;
+    var rim_boost = 0.0;
+    var wind_push = vec3<f32>(0.0);
+
+    if (w_force > 0.01) {
+        let rel_w = p - w_pos;
+        if (vol.wind_jet_box_extents.w > 0.5) {
+            let loc_w = q_rot_vec(vol.wind_jet_inv_rot, rel_w);
+            let bext = max(vol.wind_jet_box_extents.xyz, vec3<f32>(0.25, 0.25, 0.25));
+            let bn = abs(loc_w) / bext;
+            let bm = max(bn.x, max(bn.y, bn.z));
+            if (bm < 1.0) {
+                in_wind = 1.0 - smoothstep(0.72, 1.0, bm);
+            }
+        } else {
+            let wrad = max(vol.wind_jet_box_extents.x, 0.5);
+            let wd_len = length(rel_w);
+            if (wd_len < wrad) {
+                in_wind = 1.0 - smoothstep(wrad * 0.55, wrad, wd_len);
+            }
+        }
+
+        if (in_wind > 0.005) {
+            let along = dot(rel_w, w_dir);
+            let perp_v = rel_w - w_dir * along;
+            let perp_d = length(perp_v);
+            let push_amt = min(w_force * 0.095 * gust_mod, 2.4) * in_wind;
+            wind_push = w_dir * push_amt;
+
+            if (w_carve > 0.01) {
+                let min_ext = min(half_ext.x, min(half_ext.y, half_ext.z));
+                let jet_w = min_ext * clamp(0.30 + w_force * 0.018, 0.30, 0.85) * clamp(w_carve, 0.0, 2.5);
+                let turb_n = cloud_noise3((p - vol.cloud_drift_phase.xyz * 0.9) * max(v_scale * 1.4, 0.25));
+                let eff_jet = jet_w * (0.78 + 0.44 * turb_n) * gust_mod;
+                let hole_norm = perp_d / max(eff_jet, 0.15);
+                let hole_mask = (1.0 - smoothstep(0.45, 1.08, hole_norm)) * in_wind;
+                hole_cut = clamp(hole_mask * clamp(w_force * 0.14 * w_carve, 0.0, 1.0), 0.0, 1.0);
+                let rim_band = smoothstep(0.65, 1.05, hole_norm) * (1.0 - smoothstep(1.05, 1.65, hole_norm));
+                rim_boost = rim_band * in_wind * min(w_force * 0.045 * w_carve, 0.55);
+            }
+        }
     }
-    if (base_val <= -0.15) {
+
+    if (hole_cut >= 0.97) {
         return 0.0;
     }
 
-    let n1 = cloud_noise3(q * 2.25 + vec3<f32>(5.7, -time_s * swirl * 0.30, 9.3));
-    let combined = billow * 0.65 + n1 * 0.35;
-    var d = clamp((combined * 0.74 + 0.26 * edge_mask - thresh) / max(1.0 - thresh, 0.15), 0.0, 1.0) * edge_mask;
+    let lean_h = clamp(local.y * 0.5 + 0.5, 0.0, 1.0);
+    let p_warped = p - wind_push * (0.55 + 0.45 * lean_h);
+    let drift = vol.cloud_drift_phase.xyz * (0.28 + 0.72 * in_wind) + vec3<f32>(
+        sin(swirl_p * 0.45) * 0.35,
+        swirl_p * 0.34,
+        cos(swirl_p * 0.45) * 0.35
+    );
+    let q = (p_warped - drift) * max(v_scale, 0.04);
+
+    let warp_n = cloud_noise3(q * 0.78 + vec3<f32>(3.1, -swirl_p * 0.18, 7.4));
+    let q_w = q + vec3<f32>(warp_n - 0.5, (warp_n - 0.5) * 0.75, 0.5 - warp_n) * 0.62;
+    let n0 = cloud_noise3(q_w);
+    let billow = mix(n0, 1.0 - abs(n0 * 2.0 - 1.0), 0.52);
+    let cov = clamp(vparams.x, 0.05, 0.98);
+    let thresh = (1.0 - cov) * 0.52;
+    let base_val = (billow * 0.76 + 0.24 * edge_mask - thresh) / max(1.0 - thresh, 0.15);
+    if (!with_detail) {
+        let d_c = clamp(base_val, 0.0, 1.0) * edge_mask * (1.0 - hole_cut) * (1.0 + rim_boost);
+        return d_c * v_dens;
+    }
+    if (base_val <= -0.18) {
+        return 0.0;
+    }
+
+    let n1 = cloud_noise3(q_w * 2.35 + vec3<f32>(5.7, -swirl_p * 0.35, 9.3));
+    let wispy = 1.0 - abs(n1 * 2.0 - 1.0);
+    let combined = billow * 0.62 + wispy * 0.38;
+    var d = clamp((combined * 0.78 + 0.22 * edge_mask - thresh) / max(1.0 - thresh, 0.15), 0.0, 1.0) * edge_mask;
+    d = d * (1.0 - hole_cut) * (1.0 + rim_boost);
     let max_carve = min(half_ext.x, min(half_ext.y, half_ext.z)) * 0.58;
     d = apply_cloud_reactors(p, d, n1, max(vparams.w, 0.0), edge_mask, max(max_carve, 0.55));
     return d * v_dens;
@@ -1324,7 +1410,11 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
             if (t_e <= t_s + 0.02) {
                 continue;
             }
-            let v_steps = 10;
+            let vanim = vol.cloud_vol_anim[vi];
+            if (vanim.y <= 0.005) {
+                continue;
+            }
+            let v_steps = 12;
             let v_step = (t_e - t_s) / f32(v_steps);
             let v_tint = col_scale.rgb;
             let v_scale = col_scale.w;
@@ -1333,14 +1423,16 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
             var v_trans = 1.0;
             var v_scat = vec3<f32>(0.0);
             var t_cur = t_s + v_step * jitter;
+            var empty_streak = 0;
 
-            for (var si = 0; si < 10; si = si + 1) {
-                if (v_trans < 0.02) {
+            for (var si = 0; si < 12; si = si + 1) {
+                if (v_trans < 0.025 || t_cur > t_e) {
                     break;
                 }
                 let p = cam_pos + rd * t_cur;
-                let rho = sample_placed_volume_density(p, center, half_ext, shape_mode, v_dens, v_scale, vparams, true);
+                let rho = sample_placed_volume_density(p, center, half_ext, shape_mode, v_dens, v_scale, vparams, vanim, true);
                 if (rho > 0.004) {
+                    empty_streak = 0;
                     let h = clamp(((p.y - center.y) / half_ext.y) * 0.5 + 0.5, 0.0, 1.0);
                     let ls = sample_placed_volume_density(
                         p + sun_dir * light_stride,
@@ -1350,6 +1442,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                         v_dens,
                         v_scale,
                         vparams,
+                        vanim,
                         false
                     );
                     let shadow_od = (ls * 0.72 + rho * 0.28) * light_stride * 0.95;
@@ -1368,8 +1461,11 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                     let integ = (1.0 - step_ext) / max(sigma, 1e-5);
                     v_scat = v_scat + v_trans * sample_col * sigma * integ;
                     v_trans = v_trans * step_ext;
+                    t_cur = t_cur + v_step;
+                } else {
+                    empty_streak = empty_streak + 1;
+                    t_cur = t_cur + select(v_step, v_step * 1.65, empty_streak >= 2);
                 }
-                t_cur = t_cur + v_step;
             }
             scattered = scattered + transmittance * v_scat;
             transmittance = transmittance * v_trans;
@@ -1478,6 +1574,12 @@ struct VolumetricUniform {
     cloud_vol_ext_dens: array<vec4<f32>, 8>,
     cloud_vol_color_scale: array<vec4<f32>, 8>,
     cloud_vol_params: array<vec4<f32>, 8>,
+    cloud_drift_phase: vec4<f32>,
+    wind_jet_pos_force: vec4<f32>,
+    wind_jet_dir_carve: vec4<f32>,
+    wind_jet_box_extents: vec4<f32>,
+    wind_jet_inv_rot: vec4<f32>,
+    cloud_vol_anim: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0)
@@ -1615,6 +1717,12 @@ struct VolumetricUniform {
     cloud_vol_ext_dens: array<vec4<f32>, 8>,
     cloud_vol_color_scale: array<vec4<f32>, 8>,
     cloud_vol_params: array<vec4<f32>, 8>,
+    cloud_drift_phase: vec4<f32>,
+    wind_jet_pos_force: vec4<f32>,
+    wind_jet_dir_carve: vec4<f32>,
+    wind_jet_box_extents: vec4<f32>,
+    wind_jet_inv_rot: vec4<f32>,
+    cloud_vol_anim: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(6)
@@ -1977,6 +2085,12 @@ struct VolumetricUniform {
     cloud_vol_ext_dens: array<vec4<f32>, 8>,
     cloud_vol_color_scale: array<vec4<f32>, 8>,
     cloud_vol_params: array<vec4<f32>, 8>,
+    cloud_drift_phase: vec4<f32>,
+    wind_jet_pos_force: vec4<f32>,
+    wind_jet_dir_carve: vec4<f32>,
+    wind_jet_box_extents: vec4<f32>,
+    wind_jet_inv_rot: vec4<f32>,
+    cloud_vol_anim: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(6)
@@ -2551,7 +2665,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<BloomPassUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<AoUniform>(), 80);
         assert_eq!(std::mem::size_of::<AoUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<VolumetricUniform>(), 1088);
+        assert_eq!(std::mem::size_of::<VolumetricUniform>(), 1296);
         assert_eq!(std::mem::size_of::<VolumetricUniform>() % 16, 0);
         assert!(is_srgb_format(vk::Format::R8G8B8A8_SRGB));
         assert!(is_srgb_format(vk::Format::B8G8R8A8_SRGB));
