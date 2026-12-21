@@ -1,14 +1,12 @@
 use crate::icons;
 use crate::model::NodeKind;
 use crate::studio::{StudioAction, BbeStudioUi};
-use crate::terrain::generate_terrain_heights;
 use crate::theme::Palette;
 use egui::{
     CornerRadius, Frame, Margin, Rect, RichText, ScrollArea, Stroke, UiBuilder, vec2,
 };
 
-const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 10] = [
-    (NodeKind::Terrain3D, icons::MOUNTAIN, "Terrain3D"),
+const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 9] = [
     (NodeKind::WaterVolume3D, icons::WAVES, "WaterVolume3D"),
     (NodeKind::Spline3D, icons::ACTIVITY, "Spline3D"),
     (NodeKind::AreaLight, icons::SUN, "AreaLight"),
@@ -70,11 +68,6 @@ pub fn render_world_window(
                                 if resp.on_hover_text(format!("Add {label}")).clicked() {
                                     studio.push_undo();
                                     let nid = studio.scene.add_node(kind, None);
-                                    if kind == NodeKind::Terrain3D {
-                                        if let Some(n) = studio.scene.node_by_id_mut(nid) {
-                                            generate_terrain_heights(&mut n.terrain);
-                                        }
-                                    }
                                     studio.select_single_node(nid);
                                     studio.dirty = true;
                                     studio.bump_scene_revision();
@@ -82,153 +75,6 @@ pub fn render_world_window(
                                 }
                             }
                         });
-
-                        let active_terrain_id = studio
-                            .selected_node_id
-                            .filter(|id| {
-                                studio
-                                    .scene
-                                    .node_by_id(*id)
-                                    .is_some_and(|n| n.kind == NodeKind::Terrain3D)
-                            })
-                            .or_else(|| {
-                                studio
-                                    .scene
-                                    .nodes
-                                    .iter()
-                                    .find(|n| n.kind == NodeKind::Terrain3D)
-                                    .map(|n| n.id)
-                            });
-                        if let Some(tid) = active_terrain_id {
-                            ui.add_space(6.0);
-                            ui.label(
-                                RichText::new("FOLIAGE & WIND SCATTER")
-                                    .size(9.0)
-                                    .strong()
-                                    .color(Palette::TEXT_MUTED),
-                            );
-                            let (wind_mult, wind_zones) =
-                                crate::foliage::scene_wind_multiplier(&studio.scene);
-                            let wind_info = if wind_zones > 0 {
-                                format!("WindZone active ({wind_zones}) • {wind_mult:.2}x sway")
-                            } else {
-                                "No WindZone3D (1.00x default sway)".to_string()
-                            };
-                            ui.label(
-                                RichText::new(wind_info)
-                                    .size(9.0)
-                                    .color(Palette::TEXT_MUTED),
-                            );
-                            let mut f_changed = false;
-                            if let Some(tn) = studio.scene.node_by_id_mut(tid) {
-                                f_changed |= ui
-                                    .checkbox(&mut tn.terrain.foliage.enabled, "Enable Foliage")
-                                    .changed();
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-                                    for preset in crate::foliage::FoliagePreset::ALL {
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new(preset.label())
-                                                        .size(9.5)
-                                                        .color(Palette::TEXT_PRIMARY),
-                                                )
-                                                .fill(Palette::BG_SURFACE)
-                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                                .corner_radius(CornerRadius::same(4)),
-                                            )
-                                            .clicked()
-                                        {
-                                            preset.apply(&mut tn.terrain.foliage);
-                                            f_changed = true;
-                                        }
-                                    }
-                                });
-                                if tn.terrain.foliage.enabled {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-                                        for st in crate::model::FoliageStyle::ALL {
-                                            let active = tn.terrain.foliage.style == st;
-                                            let btn = egui::Button::new(
-                                                RichText::new(st.label())
-                                                    .size(9.0)
-                                                    .color(if active {
-                                                        Palette::ACCENT
-                                                    } else {
-                                                        Palette::TEXT_PRIMARY
-                                                    }),
-                                            )
-                                            .fill(Palette::BG_SURFACE)
-                                            .stroke(Stroke::new(
-                                                1.0_f32,
-                                                if active {
-                                                    Palette::ACCENT
-                                                } else {
-                                                    Palette::BORDER
-                                                },
-                                            ))
-                                            .corner_radius(CornerRadius::same(4));
-                                            if ui.add(btn).clicked() {
-                                                tn.terrain.foliage.style = st;
-                                                f_changed = true;
-                                            }
-                                        }
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Count").size(10.0).color(Palette::TEXT_MUTED));
-                                        f_changed |= ui
-                                            .add(egui::Slider::new(&mut tn.terrain.foliage.density, 50..=2400))
-                                            .changed();
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Scale").size(10.0).color(Palette::TEXT_MUTED));
-                                        f_changed |= ui
-                                            .add(egui::Slider::new(&mut tn.terrain.foliage.scale, 0.25..=3.5))
-                                            .changed();
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Slope").size(10.0).color(Palette::TEXT_MUTED));
-                                        f_changed |= ui
-                                            .add(egui::Slider::new(&mut tn.terrain.foliage.max_slope_deg, 5.0..=75.0).suffix("°"))
-                                            .changed();
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Sway").size(10.0).color(Palette::TEXT_MUTED));
-                                        f_changed |= ui
-                                            .add(egui::Slider::new(&mut tn.terrain.foliage.wind_sway, 0.0..=2.0))
-                                            .changed();
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Jitter").size(10.0).color(Palette::TEXT_MUTED));
-                                        f_changed |= ui
-                                            .add(egui::Slider::new(&mut tn.terrain.foliage.scale_jitter, 0.0..=0.85))
-                                            .changed();
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Min H").size(10.0).color(Palette::TEXT_MUTED));
-                                        f_changed |= ui
-                                            .add(egui::Slider::new(&mut tn.terrain.foliage.min_height, 0.0..=1.0))
-                                            .changed();
-                                    });
-                                    ui.horizontal(|ui| {
-                                        ui.label(RichText::new("Tint").size(10.0).color(Palette::TEXT_MUTED));
-                                        f_changed |= ui
-                                            .color_edit_button_rgb(&mut tn.terrain.foliage.color_tint)
-                                            .changed();
-                                        if ui.small_button("Reseed").clicked() {
-                                            tn.terrain.foliage.seed =
-                                                tn.terrain.foliage.seed.wrapping_add(101);
-                                            f_changed = true;
-                                        }
-                                    });
-                                }
-                            }
-                            if f_changed {
-                                studio.dirty = true;
-                                studio.bump_scene_revision();
-                            }
-                        }
 
                         let selected_water = studio
                             .selected_node_id
@@ -327,8 +173,7 @@ pub fn render_world_window(
                             .filter(|n| {
                                 matches!(
                                     n.kind,
-                                    NodeKind::Terrain3D
-                                        | NodeKind::WaterVolume3D
+                                    NodeKind::WaterVolume3D
                                         | NodeKind::Spline3D
                                         | NodeKind::AreaLight
                                         | NodeKind::ReflectionProbe

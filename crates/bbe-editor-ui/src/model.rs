@@ -37,7 +37,6 @@ pub enum NodeKind {
     NavigationRegion3D,
     AudioListener3D,
     Billboard3D,
-    Terrain3D,
     WaterVolume3D,
     Spline3D,
     FogVolume3D,
@@ -90,7 +89,6 @@ impl NodeKind {
             Self::NavigationRegion3D => "NavigationRegion3D",
             Self::AudioListener3D => "AudioListener3D",
             Self::Billboard3D => "Billboard3D",
-            Self::Terrain3D => "Terrain3D",
             Self::WaterVolume3D => "WaterVolume3D",
             Self::Spline3D => "Spline3D",
             Self::FogVolume3D => "FogVolume3D",
@@ -143,7 +141,6 @@ impl NodeKind {
             Self::NavigationRegion3D => "NAV",
             Self::AudioListener3D => "LIS",
             Self::Billboard3D => "LBL",
-            Self::Terrain3D => "TER",
             Self::WaterVolume3D => "WTR",
             Self::Spline3D => "SPL",
             Self::FogVolume3D => "FOG",
@@ -1068,7 +1065,7 @@ impl Default for Physics3DProps {
             is_static: false,
             body_type: BodyType3D::Dynamic,
             mass: 1.0,
-            restitution: 0.35,
+            restitution: 0.05,
             gravity_scale: 1.0,
             linear_damping: 0.05,
             angular_damping: 0.05,
@@ -2271,174 +2268,6 @@ impl Default for Billboard3DProps {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TerrainPreset {
-    RollingHills,
-    Mountains,
-    Canyon,
-    Island,
-    Plateau,
-    Flat,
-}
-
-impl TerrainPreset {
-    pub fn all() -> [Self; 6] {
-        [
-            Self::RollingHills,
-            Self::Mountains,
-            Self::Canyon,
-            Self::Island,
-            Self::Plateau,
-            Self::Flat,
-        ]
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::RollingHills => "Hills",
-            Self::Mountains => "Mountains",
-            Self::Canyon => "Canyon",
-            Self::Island => "Island",
-            Self::Plateau => "Plateau",
-            Self::Flat => "Flat",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Terrain3DProps {
-    pub size_x: f32,
-    pub size_z: f32,
-    pub max_height: f32,
-    pub resolution: u32,
-    pub chunk_size: u32,
-    pub splat_layers: u32,
-    pub cast_shadows: bool,
-    pub seed: u32,
-    pub noise_scale: f32,
-    pub octaves: u32,
-    pub roughness: f32,
-    pub preset: TerrainPreset,
-    pub heights: Vec<f32>,
-    pub sand_color: [f32; 3],
-    pub grass_color: [f32; 3],
-    pub rock_color: [f32; 3],
-    pub snow_color: [f32; 3],
-    pub sand_height: f32,
-    pub snow_height: f32,
-    pub rock_slope: f32,
-    pub sculpt_revision: u64,
-    #[serde(default)]
-    pub foliage: TerrainFoliageProps,
-    #[serde(default)]
-    pub paint_weights: Vec<[f32; 4]>,
-    #[serde(default = "default_true")]
-    pub collider_enabled: bool,
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum FoliageStyle {
-    GrassTufts,
-    MeadowWildflowers,
-    FernClusters,
-    ShrubBushes,
-    ForestCanopy,
-}
-
-impl FoliageStyle {
-    pub const ALL: [Self; 5] = [
-        Self::GrassTufts,
-        Self::MeadowWildflowers,
-        Self::FernClusters,
-        Self::ShrubBushes,
-        Self::ForestCanopy,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::GrassTufts => "Grass",
-            Self::MeadowWildflowers => "Wildflowers",
-            Self::FernClusters => "Ferns",
-            Self::ShrubBushes => "Shrubs",
-            Self::ForestCanopy => "Canopy",
-        }
-    }
-}
-
-impl Default for FoliageStyle {
-    fn default() -> Self {
-        Self::GrassTufts
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TerrainFoliageProps {
-    pub enabled: bool,
-    pub style: FoliageStyle,
-    pub density: u32,
-    pub scale: f32,
-    pub scale_jitter: f32,
-    pub max_slope_deg: f32,
-    pub min_height: f32,
-    pub max_height: f32,
-    pub wind_sway: f32,
-    pub subsurface: f32,
-    pub color_tint: [f32; 3],
-    pub seed: u32,
-}
-
-impl Default for TerrainFoliageProps {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            style: FoliageStyle::GrassTufts,
-            density: 800,
-            scale: 0.9,
-            scale_jitter: 0.45,
-            max_slope_deg: 32.0,
-            min_height: 0.12,
-            max_height: 0.78,
-            wind_sway: 0.65,
-            subsurface: 0.55,
-            color_tint: [0.32, 0.62, 0.24],
-            seed: 1337,
-        }
-    }
-}
-
-impl Default for Terrain3DProps {
-    fn default() -> Self {
-        Self {
-            size_x: 64.0,
-            size_z: 64.0,
-            max_height: 16.0,
-            resolution: 65,
-            chunk_size: 32,
-            splat_layers: 4,
-            cast_shadows: true,
-            seed: 42,
-            noise_scale: 3.5,
-            octaves: 5,
-            roughness: 0.52,
-            preset: TerrainPreset::RollingHills,
-            heights: Vec::new(),
-            sand_color: [0.76, 0.70, 0.52],
-            grass_color: [0.24, 0.48, 0.22],
-            rock_color: [0.42, 0.40, 0.38],
-            snow_color: [0.92, 0.94, 0.97],
-            sand_height: 0.14,
-            snow_height: 0.78,
-            rock_slope: 0.28,
-            sculpt_revision: 1,
-            foliage: TerrainFoliageProps::default(),
-            paint_weights: Vec::new(),
-            collider_enabled: true,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WaterVolume3DProps {
@@ -3009,8 +2838,6 @@ pub struct SceneNode {
     #[serde(default, skip_serializing_if = "is_default")]
     pub billboard: Billboard3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
-    pub terrain: Terrain3DProps,
-    #[serde(default, skip_serializing_if = "is_default")]
     pub water_volume: WaterVolume3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
     pub spline: Spline3DProps,
@@ -3184,9 +3011,6 @@ impl SceneNode {
         sanitize_f32(&mut self.billboard.font_size, 14.0);
         sanitize_f32_slice(&mut self.billboard.color, 1.0);
         sanitize_f32(&mut self.billboard.max_distance, 0.0);
-        sanitize_f32(&mut self.terrain.size_x, 1.0);
-        sanitize_f32(&mut self.terrain.size_z, 1.0);
-        sanitize_f32(&mut self.terrain.max_height, 1.0);
         sanitize_f32_slice(&mut self.water_volume.size, 1.0);
         sanitize_f32_slice(&mut self.water_volume.shallow_color, 0.0);
         sanitize_f32_slice(&mut self.water_volume.deep_color, 0.0);
@@ -3292,7 +3116,6 @@ impl SceneNode {
             navigation_region: NavigationRegion3DProps::default(),
             audio_listener: AudioListener3DProps::default(),
             billboard: Billboard3DProps::default(),
-            terrain: Terrain3DProps::default(),
             water_volume: WaterVolume3DProps::default(),
             spline: Spline3DProps::default(),
             fog_volume: FogVolume3DProps::default(),
@@ -3434,11 +3257,6 @@ impl SceneNode {
             }
             NodeKind::Billboard3D => {
                 node.transform.position = [0.0, 2.0, 0.0];
-            }
-            NodeKind::Terrain3D => {
-                node.transform.position = [0.0, 0.0, 0.0];
-                node.physics.is_static = true;
-                node.physics.body_type = BodyType3D::Static;
             }
             NodeKind::WaterVolume3D => {
                 node.transform.position = [0.0, -1.0, 0.0];
@@ -3749,6 +3567,8 @@ impl Default for EnvironmentSettings {
 pub struct CustomPostFxRef {
     pub name: String,
     pub shader_path: String,
+    #[serde(default)]
+    pub wgsl_code: String,
     pub enabled: bool,
     pub params: [f32; 8],
 }
@@ -3758,6 +3578,7 @@ impl Default for CustomPostFxRef {
         Self {
             name: "Custom FX".to_string(),
             shader_path: String::new(),
+            wgsl_code: bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string(),
             enabled: true,
             params: [0.0; 8],
         }
@@ -3928,7 +3749,19 @@ pub fn default_physics_layer_names() -> Vec<String> {
         .collect()
 }
 
-pub fn default_physics_collision_matrix() -> Vec<u32> {
+pub fn default_texture_cache_budget_mb() -> u32 {
+    192
+}
+
+fn default_max_lights() -> u32 {
+    64
+}
+
+fn default_physics_max_substeps() -> u32 {
+    4
+}
+
+fn default_physics_collision_matrix() -> Vec<u32> {
     vec![0xFFFF_FFFFu32; PHYSICS_LAYER_COUNT]
 }
 
@@ -3950,6 +3783,16 @@ pub struct ProjectSettings {
     pub shadow_bias: f32,
     #[serde(default = "default_soft_shadows")]
     pub soft_shadows: bool,
+    #[serde(default = "default_texture_cache_budget_mb")]
+    pub texture_cache_budget_mb: u32,
+    #[serde(default = "default_max_lights")]
+    pub max_lights: u32,
+    #[serde(default)]
+    pub max_draw_distance: f32,
+    #[serde(default)]
+    pub global_lod_bias: f32,
+    #[serde(default = "default_physics_max_substeps")]
+    pub physics_max_substeps: u32,
     pub gravity_y: f32,
     pub solver_iterations: u32,
     pub fixed_timestep_hz: u32,
@@ -3974,6 +3817,11 @@ impl Default for ProjectSettings {
             shadow_distance: default_shadow_distance(),
             shadow_bias: default_shadow_bias(),
             soft_shadows: default_soft_shadows(),
+            texture_cache_budget_mb: default_texture_cache_budget_mb(),
+            max_lights: default_max_lights(),
+            max_draw_distance: 0.0,
+            global_lod_bias: 0.0,
+            physics_max_substeps: default_physics_max_substeps(),
             gravity_y: -9.81,
             solver_iterations: 8,
             fixed_timestep_hz: 60,
@@ -3989,6 +3837,8 @@ impl ProjectSettings {
     pub fn sanitize_non_finite_floats(&mut self) {
         sanitize_f32(&mut self.shadow_distance, default_shadow_distance());
         sanitize_f32(&mut self.shadow_bias, default_shadow_bias());
+        sanitize_f32(&mut self.max_draw_distance, 0.0);
+        sanitize_f32(&mut self.global_lod_bias, 0.0);
         sanitize_f32(&mut self.gravity_y, -9.81);
     }
 
@@ -6398,7 +6248,7 @@ impl StorageManager {
             nodes.retain(|n| {
                 !matches!(
                     n.get("kind").and_then(|k| k.as_str()),
-                    Some("ScreenGui" | "UiPanel" | "UiLabel" | "UiButton" | "UiProgressBar" | "UiJoystick")
+                    Some("ScreenGui" | "UiPanel" | "UiLabel" | "UiButton" | "UiProgressBar" | "UiJoystick" | "Terrain3D")
                 )
             });
         }

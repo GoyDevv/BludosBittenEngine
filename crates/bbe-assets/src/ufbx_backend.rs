@@ -148,7 +148,19 @@ fn convert_ufbx_scene(
                     continue;
                 }
                 let norm = cand.replace('\\', "/");
-                if let Some(fname) = Path::new(&norm).file_name() {
+                let rel_p = dir.join(&norm);
+                if let Ok(data) = std::fs::read(&rel_p) {
+                    found = data;
+                    break;
+                }
+                let raw_p = Path::new(&norm);
+                if raw_p.is_absolute() {
+                    if let Ok(data) = std::fs::read(raw_p) {
+                        found = data;
+                        break;
+                    }
+                }
+                if let Some(fname) = raw_p.file_name() {
                     let p = dir.join(fname);
                     if let Ok(data) = std::fs::read(&p) {
                         found = data;
@@ -286,15 +298,70 @@ fn convert_ufbx_scene(
             [0.0, 0.0, 0.0]
         };
 
+        let resolve_rel = |map: &ufbx::MaterialMap| -> Option<String> {
+            let t = map.texture.as_ref()?;
+            let cand = if !t.relative_filename.is_empty() {
+                &*t.relative_filename
+            } else if !t.filename.is_empty() {
+                &*t.filename
+            } else {
+                &*t.absolute_filename
+            };
+            if cand.is_empty() {
+                None
+            } else {
+                Some(cand.replace('\\', "/"))
+            }
+        };
         let albedo_tex_index = resolve_tex(&mat.pbr.base_color)
             .or_else(|| resolve_tex(&mat.fbx.diffuse_color));
+        let albedo_rel_path = if albedo_tex_index.is_none() {
+            resolve_rel(&mat.pbr.base_color).or_else(|| resolve_rel(&mat.fbx.diffuse_color))
+        } else {
+            None
+        };
         let normal_tex_index = resolve_tex(&mat.pbr.normal_map)
             .or_else(|| resolve_tex(&mat.fbx.normal_map))
             .or_else(|| resolve_tex(&mat.fbx.bump));
-        let orm_tex_index = resolve_tex(&mat.pbr.roughness)
-            .or_else(|| resolve_tex(&mat.pbr.metalness));
+        let normal_rel_path = if normal_tex_index.is_none() {
+            resolve_rel(&mat.pbr.normal_map)
+                .or_else(|| resolve_rel(&mat.fbx.normal_map))
+                .or_else(|| resolve_rel(&mat.fbx.bump))
+        } else {
+            None
+        };
+        let metallic_tex_index = resolve_tex(&mat.pbr.metalness);
+        let metallic_rel_path = if metallic_tex_index.is_none() {
+            resolve_rel(&mat.pbr.metalness)
+        } else {
+            None
+        };
+        let roughness_tex_index = resolve_tex(&mat.pbr.roughness);
+        let roughness_rel_path = if roughness_tex_index.is_none() {
+            resolve_rel(&mat.pbr.roughness)
+        } else {
+            None
+        };
+        let occlusion_tex_index = resolve_tex(&mat.pbr.ambient_occlusion)
+            .or_else(|| resolve_tex(&mat.fbx.ambient_color));
+        let occlusion_rel_path = if occlusion_tex_index.is_none() {
+            resolve_rel(&mat.pbr.ambient_occlusion)
+                .or_else(|| resolve_rel(&mat.fbx.ambient_color))
+        } else {
+            None
+        };
+        let orm_tex_index = if metallic_tex_index.is_some() && metallic_tex_index == roughness_tex_index {
+            metallic_tex_index
+        } else {
+            None
+        };
         let emissive_tex_index = resolve_tex(&mat.pbr.emission_color)
             .or_else(|| resolve_tex(&mat.fbx.emission_color));
+        let emissive_rel_path = if emissive_tex_index.is_none() {
+            resolve_rel(&mat.pbr.emission_color).or_else(|| resolve_rel(&mat.fbx.emission_color))
+        } else {
+            None
+        };
 
         let (wrap_u, wrap_v) = mat
             .pbr
@@ -316,11 +383,20 @@ fn convert_ufbx_scene(
             metallic,
             roughness,
             emissive: em_color,
-            emissive_strength: if em_factor > 0.0 { em_factor } else { 1.0 },
+            emissive_strength: em_factor.max(0.0),
             albedo_tex_index,
             normal_tex_index,
             orm_tex_index,
+            metallic_tex_index: if orm_tex_index.is_some() { None } else { metallic_tex_index },
+            roughness_tex_index: if orm_tex_index.is_some() { None } else { roughness_tex_index },
+            occlusion_tex_index,
             emissive_tex_index,
+            albedo_rel_path,
+            normal_rel_path,
+            metallic_rel_path,
+            roughness_rel_path,
+            occlusion_rel_path,
+            emissive_rel_path,
             wrap_u,
             wrap_v,
             filter: ImportedFilterMode::Linear,

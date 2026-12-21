@@ -14,7 +14,6 @@ mod properties;
 pub mod settings;
 pub mod studio;
 pub mod foliage;
-pub mod terrain;
 pub mod navmesh_ui;
 pub mod spline;
 pub mod water;
@@ -124,7 +123,6 @@ mod tests {
             NodeKind::NavigationRegion3D,
             NodeKind::AudioListener3D,
             NodeKind::Billboard3D,
-            NodeKind::Terrain3D,
             NodeKind::WaterVolume3D,
             NodeKind::Spline3D,
             NodeKind::FogVolume3D,

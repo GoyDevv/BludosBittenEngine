@@ -502,8 +502,11 @@ impl PhysicsWorld {
         let mut inner = RapierWorld::new();
         inner.gravity = to_rapier_vec(gravity);
         inner.integration_parameters.dt = fixed_dt;
-        inner.integration_parameters.num_solver_iterations = 8;
-        inner.integration_parameters.contact_clustering = false;
+        inner.integration_parameters.num_solver_iterations = 10;
+        inner.integration_parameters.contact_clustering = true;
+        inner.integration_parameters.normalized_allowed_linear_error = 0.002;
+        inner.integration_parameters.normalized_max_corrective_velocity = 10.0;
+        inner.integration_parameters.contact_softness.damping_ratio = 1.2;
         let (collision_tx, collision_rx) = mpsc::channel();
         let (contact_force_tx, _contact_force_rx) = mpsc::channel();
         let (soft_body_tear_tx, _soft_body_tear_rx) = mpsc::channel();

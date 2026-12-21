@@ -86,11 +86,6 @@ pub enum StudioAction {
         dx: f32,
         dy: f32,
     },
-    TerrainBrush3D {
-        nx: f32,
-        ny: f32,
-        stroke_start: bool,
-    },
     DismissImportProgress,
 }
 
@@ -426,7 +421,6 @@ pub struct BbeStudioUi {
     pub script_new_name: String,
     pub panel_layout: PanelLayoutState,
     pub dock: DockLayout,
-    pub terrain_tool: crate::terrain::TerrainToolState,
     pub water_time_secs: f32,
     pub file_browser: FileBrowserState,
     pub settings: StudioSettings,
@@ -614,7 +608,6 @@ impl BbeStudioUi {
             script_new_name: String::new(),
             panel_layout: PanelLayoutState::default(),
             dock: DockLayout::default(),
-            terrain_tool: crate::terrain::TerrainToolState::default(),
             water_time_secs: 0.0,
             file_browser: FileBrowserState::default(),
             settings: default_settings,
@@ -2074,30 +2067,6 @@ impl BbeStudioUi {
             .is_some_and(|g| g.active == id)
     }
 
-    pub fn active_terrain_node_id(&self) -> Option<u32> {
-        self.selected_node_id
-            .filter(|id| {
-                self.scene
-                    .node_by_id(*id)
-                    .is_some_and(|n| n.kind == NodeKind::Terrain3D)
-            })
-            .or_else(|| {
-                self.scene
-                    .nodes
-                    .iter()
-                    .find(|n| n.kind == NodeKind::Terrain3D)
-                    .map(|n| n.id)
-            })
-    }
-
-    pub fn is_terrain_brush_active(&self) -> bool {
-        !self.playtest_running
-            && self.workspace_mode == WorkspaceMode::Mode3D
-            && self.terrain_tool.viewport_brush_enabled
-            && self.is_panel_active(DockPanelId::Terrain)
-            && self.active_terrain_node_id().is_some()
-    }
-
     pub fn is_animator_active(&self) -> bool {
         self.animator_split_mode
             || self.animator_fullscreen
@@ -3143,7 +3112,30 @@ impl BbeStudioUi {
         params.soft_shadows = self.project_settings.soft_shadows;
         params.show_collider_wireframes =
             self.settings.show_collider_wireframes && !self.playtest_running;
-        params.custom_postfx = self.custom_postfx.clone();
+        let mut synced_custom = self.custom_postfx.clone();
+        for pass in &self.scene.post_process.custom_passes {
+            let wgsl = if !pass.wgsl_code.trim().is_empty() {
+                pass.wgsl_code.clone()
+            } else if !pass.shader_path.trim().is_empty() {
+                std::fs::read_to_string(&pass.shader_path).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut p16 = [0.0f32; 16];
+            p16[..8].copy_from_slice(&pass.params);
+            synced_custom.push(CustomPostFxPassSpec {
+                name: pass.name.clone(),
+                wgsl,
+                enabled: pass.enabled,
+                params: p16,
+            });
+        }
+        params.custom_postfx = synced_custom;
+        params.texture_cache_budget_mb = self.project_settings.texture_cache_budget_mb.clamp(32, 2048);
+        params.max_lights = self.project_settings.max_lights.clamp(4, 64);
+        params.max_draw_distance = self.project_settings.max_draw_distance.max(0.0);
+        params.global_lod_bias = self.project_settings.global_lod_bias.clamp(-2.0, 4.0);
+        params.vsync_mailbox = self.settings.vsync_mailbox;
 
         let selected_is_env = self
             .selected_node_id
@@ -3243,70 +3235,7 @@ impl BbeStudioUi {
             if !self.scene.is_effectively_visible(node.id) {
                 continue;
             }
-            if node.kind == NodeKind::Terrain3D {
-                let wt = self.scene.world_transform(node.id);
-                let mesh_key =
-                    crate::terrain::terrain_mesh_key(node.id, node.terrain.sculpt_revision);
-                params.objects.push(LiveSceneObject {
-                    id: node.id as u64,
-                    shape: bbe_renderer::PrimitiveShape::Cube,
-                    position: wt.position,
-                    rotation_deg: wt.rotation_deg,
-                    scale: wt.scale,
-                    world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
-                    base_color: [1.0, 1.0, 1.0],
-                    metallic: 0.0,
-                    roughness: 0.88,
-                    emissive: [0.0, 0.0, 0.0],
-                    mesh_path: Some(mesh_key),
-                    opacity: 1.0,
-                    alpha_mode: 0,
-                    alpha_cutoff: 0.5,
-                    cull_mode: bbe_renderer::MaterialCullMode::Back,
-                    double_sided: false,
-                    cast_shadows: node.terrain.cast_shadows,
-                    receive_shadows: true,
-                    transparency: 0.0,
-                    visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
-                    visibility_range_end: node.geometry.visibility_range_end.max(0.0),
-                    lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
-                    extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
-                    render_layers: node.geometry.render_layers,
-                    skeleton_id: None,
-                    ..LiveSceneObject::default()
-                });
-                if node.terrain.foliage.enabled && node.terrain.foliage.density > 0 {
-                    let f_key = crate::foliage::foliage_mesh_key(node.id, &node.terrain);
-                    params.objects.push(LiveSceneObject {
-                        id: crate::foliage::foliage_object_id(node.id),
-                        shape: bbe_renderer::PrimitiveShape::Cube,
-                        position: wt.position,
-                        rotation_deg: wt.rotation_deg,
-                        scale: wt.scale,
-                        world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
-                        base_color: [1.0, 1.0, 1.0],
-                        metallic: 0.0,
-                        roughness: 0.62,
-                        emissive: [0.0, 0.0, 0.0],
-                        mesh_path: Some(f_key),
-                        opacity: 1.0,
-                        alpha_mode: 0,
-                        alpha_cutoff: 0.5,
-                        cull_mode: bbe_renderer::MaterialCullMode::Disabled,
-                        double_sided: true,
-                        cast_shadows: node.terrain.foliage.style == crate::model::FoliageStyle::ForestCanopy,
-                        receive_shadows: true,
-                        transparency: 0.0,
-                        visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
-                        visibility_range_end: node.geometry.visibility_range_end.max(0.0),
-                        lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
-                        extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
-                        render_layers: node.geometry.render_layers,
-                        skeleton_id: None,
-                        ..LiveSceneObject::default()
-                    });
-                }
-            } else if node.kind == NodeKind::WaterVolume3D {
+            if node.kind == NodeKind::WaterVolume3D {
                 let wt = self.scene.world_transform(node.id);
                 let mesh_key = crate::water::water_mesh_key(node.id, &node.water_volume);
                 let opacity = (1.0 - node.water_volume.clarity.clamp(0.0, 1.0) * 0.65).clamp(0.22, 0.95);
@@ -4422,7 +4351,6 @@ impl BbeStudioUi {
         }
         for p in [
             DockPanelId::Properties,
-            DockPanelId::Terrain,
             DockPanelId::Spline,
             DockPanelId::World,
         ] {
@@ -4792,9 +4720,6 @@ impl BbeStudioUi {
                 self.available_textures = textures;
                 self.available_meshes = meshes;
                 self.available_audio = audio;
-            }
-            DockPanelId::Terrain => {
-                crate::terrain::render_terrain_window(self, ui, content_rect, actions);
             }
             DockPanelId::Spline => {
                 crate::world_panel::render_spline_window(self, ui, content_rect, actions);
@@ -6676,8 +6601,7 @@ impl BbeStudioUi {
                                     DockPanelId::Explorer,
                                     DockPanelId::Files,
                                     DockPanelId::Properties,
-                                    DockPanelId::Terrain,
-                                    DockPanelId::Spline,
+                                                            DockPanelId::Spline,
                                     DockPanelId::World,
                                     DockPanelId::Output,
                                 ] {

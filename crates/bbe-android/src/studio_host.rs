@@ -105,12 +105,12 @@ fn apply_imported_material_fields(
     };
     let emissive_tex = pick_tex(mat.emissive_tex_index, mat.emissive_rel_path.as_ref());
     let metallic_tex = if orm_tex.is_none() {
-        pick_tex(None, mat.metallic_rel_path.as_ref())
+        pick_tex(mat.metallic_tex_index, mat.metallic_rel_path.as_ref())
     } else {
         None
     };
     let roughness_tex = if orm_tex.is_none() {
-        pick_tex(None, mat.roughness_rel_path.as_ref())
+        pick_tex(mat.roughness_tex_index, mat.roughness_rel_path.as_ref())
     } else {
         None
     };
@@ -758,11 +758,7 @@ impl EditorParticleSim {
             pt.rotation_rad += pt.spin_rad_s * dt;
 
             if pt.collision_bounce > 1e-4 {
-                let (ground_y, normal) = bbe_editor_ui::foliage::sample_scene_ground_height_and_normal(
-                    scene,
-                    pt.pos[0],
-                    pt.pos[2],
-                );
+                let (ground_y, normal) = (0.0_f32, [0.0_f32, 1.0, 0.0]);
                 let floor_y = ground_y + pt.size * 0.25;
                 if pt.pos[1] < floor_y {
                     pt.pos[1] = floor_y;
@@ -886,6 +882,7 @@ struct StudioHost {
     last_wind_jet_inv_rot: [f32; 4],
     smoke_swirl_phase: HashMap<u32, f32>,
     smoke_form_age: HashMap<u32, f32>,
+    smoke_advect_state: HashMap<u32, ([f32; 3], [f32; 3], f32)>,
     last_vol_phase_time: Instant,
     rig_cache: RigRuntimeCache,
     playtest_anim_player_id: Option<u32>,
@@ -972,6 +969,7 @@ impl StudioHost {
             last_wind_jet_inv_rot: [0.0, 0.0, 0.0, 1.0],
             smoke_swirl_phase: HashMap::new(),
             smoke_form_age: HashMap::new(),
+            smoke_advect_state: HashMap::new(),
             last_vol_phase_time: now,
             rig_cache: RigRuntimeCache::new(),
             playtest_anim_player_id: None,
@@ -1075,6 +1073,9 @@ impl StudioHost {
             .collect();
         self.loaded_custom_meshes
             .retain(|k, _| active_mesh_paths.contains(k));
+        if aggressive {
+            self.loaded_custom_meshes.shrink_to_fit();
+        }
         #[cfg(target_os = "android")]
         if let Some(SendBackend(super::LiveBackend::Vulkan(vk_r))) = self.renderer.as_mut() {
             vk_r.trim_memory(aggressive);
@@ -3266,33 +3267,6 @@ impl StudioHost {
             if !self.ui.scene.is_effectively_visible(node.id) {
                 continue;
             }
-            if node.kind == NodeKind::Terrain3D
-                && node.terrain.foliage.enabled
-                && node.terrain.foliage.density > 0
-            {
-                let sway = bbe_editor_ui::foliage::effective_scene_wind_sway(
-                    &self.ui.scene,
-                    node.terrain.foliage.wind_sway,
-                );
-                let f_mat = SceneObjectMaterial {
-                    cull_mode: MaterialCullMode::Disabled,
-                    double_sided: true,
-                    cast_shadows: node.terrain.foliage.style
-                        == bbe_editor_ui::model::FoliageStyle::ForestCanopy,
-                    receive_shadows: true,
-                    vertex_color_use_as_albedo: true,
-                    base_color: [1.0, 1.0, 1.0],
-                    metallic: 0.0,
-                    roughness: 0.62,
-                    subsurface: node.terrain.foliage.subsurface.clamp(0.0, 1.0),
-                    foliage_wind_sway: sway,
-                    ..SceneObjectMaterial::default()
-                };
-                params
-                    .object_materials
-                    .insert(bbe_editor_ui::foliage::foliage_object_id(node.id), f_mat);
-                continue;
-            }
             if node.kind.primitive_shape().is_none() {
                 continue;
             }
@@ -3355,12 +3329,7 @@ impl StudioHost {
             if !self.ui.scene.is_effectively_visible(n.id) {
                 continue;
             }
-            if n.kind == NodeKind::Terrain3D {
-                let key = bbe_editor_ui::terrain::terrain_mesh_key(n.id, n.terrain.sculpt_revision);
-                if seen_needed.insert(key.clone()) {
-                    needed.push(key);
-                }
-            } else if n.kind == NodeKind::WaterVolume3D {
+            if n.kind == NodeKind::WaterVolume3D {
                 let key = bbe_editor_ui::water::water_mesh_key(n.id, &n.water_volume);
                 if seen_needed.insert(key.clone()) {
                     needed.push(key);
@@ -3382,27 +3351,6 @@ impl StudioHost {
         for key in &needed {
             if !self.loaded_custom_meshes.contains_key(key) && !self.failed_mesh_paths.contains(key)
             {
-                if let Some(rest) = key.strip_prefix("procedural://terrain/") {
-                    if let Some(id_str) = rest.split('#').next() {
-                        if let Ok(nid) = id_str.parse::<u32>() {
-                            let prefix = format!("procedural://terrain/{nid}#");
-                            self.loaded_custom_meshes
-                                .retain(|k, _| !k.starts_with(&prefix) || k == key);
-                            if let Some(node) = self.ui.scene.node_by_id(nid) {
-                                let (mesh, bmin, bmax) =
-                                    bbe_editor_ui::terrain::build_terrain_cpu_mesh(&node.terrain);
-                                self.insert_cached_mesh(
-                                    key.clone(),
-                                    Arc::new(mesh),
-                                    bmin,
-                                    bmax,
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                    continue;
-                }
                 if let Some(rest) = key.strip_prefix("procedural://water/") {
                     if let Some(id_str) = rest.split('#').next() {
                         if let Ok(nid) = id_str.parse::<u32>() {
@@ -3433,27 +3381,6 @@ impl StudioHost {
                             if let Some(node) = self.ui.scene.node_by_id(nid) {
                                 let (mesh, bmin, bmax) =
                                     bbe_editor_ui::spline::build_spline_cpu_mesh(&node.spline);
-                                self.insert_cached_mesh(
-                                    key.clone(),
-                                    Arc::new(mesh),
-                                    bmin,
-                                    bmax,
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                    continue;
-                }
-                if let Some(rest) = key.strip_prefix("procedural://foliage/") {
-                    if let Some(id_str) = rest.split('#').next() {
-                        if let Ok(nid) = id_str.parse::<u32>() {
-                            let prefix = format!("procedural://foliage/{nid}#");
-                            self.loaded_custom_meshes
-                                .retain(|k, _| !k.starts_with(&prefix) || k == key);
-                            if let Some(node) = self.ui.scene.node_by_id(nid) {
-                                let (mesh, bmin, bmax) =
-                                    bbe_editor_ui::foliage::build_foliage_cpu_mesh(&node.terrain);
                                 self.insert_cached_mesh(
                                     key.clone(),
                                     Arc::new(mesh),
@@ -3780,6 +3707,43 @@ impl StudioHost {
         params.wind_jet_inv_rot = wind_jet_inv_rot;
         params.wind_jet_gust_mod = wind_jet_gust_mod;
 
+        let active_wind_zones: Vec<([f32; 3], bbe_core::Quat, [f32; 3], f32, bool, [f32; 3], f32)> = self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.kind == NodeKind::WindZone3D
+                    && n.wind_zone.affects_smoke
+                    && self.ui.scene.is_effectively_visible(n.id)
+                    && n.wind_zone.strength.abs() > 1e-4
+            })
+            .filter_map(|wz| {
+                let wt = self.ui.scene.world_transform(wz.id);
+                let rot = euler_yxz_deg_to_quat(wt.rotation_deg);
+                let inv_rot = rot.inverse();
+                let wd = bbe_editor_ui::model::rotate_vec_by_euler_deg(wt.rotation_deg, wz.wind_zone.direction);
+                let len3 = (wd[0] * wd[0] + wd[1] * wd[1] + wd[2] * wd[2]).sqrt();
+                if len3 <= 1e-4 {
+                    return None;
+                }
+                let sign = if wz.wind_zone.strength < 0.0 { -1.0 } else { 1.0 };
+                let dir = [wd[0] / len3 * sign, wd[1] / len3 * sign, wd[2] / len3 * sign];
+                let force = wz.wind_zone.strength.abs().clamp(0.0, 80.0);
+                let extents = if wz.wind_zone.box_range {
+                    [
+                        (wt.scale[0].abs() * 3.0).max(0.25),
+                        (wt.scale[1].abs() * 3.0).max(0.25),
+                        (wt.scale[2].abs() * 3.0).max(0.25),
+                    ]
+                } else {
+                    let r = wz.wind_zone.radius.max(0.5);
+                    [r, r, r]
+                };
+                Some((wt.position, inv_rot, dir, force, wz.wind_zone.box_range, extents, wind_jet_gust_mod))
+            })
+            .collect();
+
         let mut active_smoke_ids: HashSet<u32> = HashSet::new();
         for vol in &mut params.volumetric_cloud_volumes {
             let nid = vol.id as u32;
@@ -3801,9 +3765,131 @@ impl StudioHost {
             } else {
                 (*age / form_dur).clamp(0.0, 1.0)
             };
+
+            let rest_pos = self
+                .ui
+                .scene
+                .node_by_id(nid)
+                .map(|n| self.ui.scene.world_transform(n.id).position)
+                .unwrap_or(vol.position);
+            let rest_ext = self
+                .ui
+                .scene
+                .node_by_id(nid)
+                .map(|n| {
+                    let wt = self.ui.scene.world_transform(n.id);
+                    [
+                        (wt.scale[0].abs() * 3.6).clamp(0.25, 100.0),
+                        (wt.scale[1].abs() * 2.6).clamp(0.25, 100.0),
+                        (wt.scale[2].abs() * 3.6).clamp(0.25, 100.0),
+                    ]
+                })
+                .unwrap_or(vol.extents);
+            let rest_dens = self
+                .ui
+                .scene
+                .node_by_id(nid)
+                .map(|n| n.volumetric_cloud.density.clamp(0.0, 6.0))
+                .unwrap_or(vol.density);
+
+            let mut net_wind = [0.0f32; 3];
+            let mut max_force = 0.0f32;
+            let vol_rad = (rest_ext[0] * rest_ext[0] + rest_ext[1] * rest_ext[1] + rest_ext[2] * rest_ext[2]).sqrt();
+            for (wpos, inv_rot, wdir, wforce, is_box, wext, gust) in &active_wind_zones {
+                let rel = bbe_core::Vec3::new(
+                    rest_pos[0] - wpos[0],
+                    rest_pos[1] - wpos[1],
+                    rest_pos[2] - wpos[2],
+                );
+                let infl = if *is_box {
+                    let loc = *inv_rot * rel;
+                    let pad = vol_rad * 0.5;
+                    let bx = (loc.x.abs() / (wext[0] + pad)).min(2.0);
+                    let by = (loc.y.abs() / (wext[1] + pad)).min(2.0);
+                    let bz = (loc.z.abs() / (wext[2] + pad)).min(2.0);
+                    let bm = bx.max(by).max(bz);
+                    if bm < 1.0 { (1.0 - bm * bm).clamp(0.0, 1.0) } else { 0.0 }
+                } else {
+                    let reach = wext[0] + vol_rad * 0.5;
+                    let dist = rel.length();
+                    if dist < reach { (1.0 - (dist / reach).powi(2)).clamp(0.0, 1.0) } else { 0.0 }
+                };
+                if infl > 0.005 {
+                    let eff = (*wforce) * infl * (*gust);
+                    net_wind[0] += wdir[0] * eff;
+                    net_wind[1] += wdir[1] * eff;
+                    net_wind[2] += wdir[2] * eff;
+                    max_force = max_force.max(eff);
+                }
+            }
+
+            let state = self
+                .smoke_advect_state
+                .entry(nid)
+                .or_insert(([0.0; 3], [0.0; 3], 0.0));
+            let max_drift = (vol_rad * 1.15).clamp(1.2, 7.5);
+            let net_mag = (net_wind[0] * net_wind[0] + net_wind[1] * net_wind[1] + net_wind[2] * net_wind[2]).sqrt();
+            if net_mag > 0.05 {
+                let target_off = [
+                    (net_wind[0] / net_mag) * (net_mag * 0.24).min(max_drift),
+                    (net_wind[1] / net_mag) * (net_mag * 0.24).min(max_drift),
+                    (net_wind[2] / net_mag) * (net_mag * 0.24).min(max_drift),
+                ];
+                let stiffness = 2.4;
+                let damping = 2.8;
+                for k in 0..3 {
+                    let acc = (target_off[k] - state.0[k]) * stiffness - state.1[k] * damping;
+                    state.1[k] += acc * dt_vol;
+                    state.0[k] += state.1[k] * dt_vol;
+                }
+                let target_disp = (max_force / 20.0).clamp(0.0, 0.85);
+                state.2 += (target_disp - state.2) * (dt_vol * 2.2).min(1.0);
+            } else {
+                let restore_k = 0.75;
+                let restore_d = 1.65;
+                for k in 0..3 {
+                    let acc = -state.0[k] * restore_k - state.1[k] * restore_d;
+                    state.1[k] += acc * dt_vol;
+                    state.0[k] += state.1[k] * dt_vol;
+                    if state.0[k].abs() < 1e-4 && state.1[k].abs() < 1e-4 {
+                        state.0[k] = 0.0;
+                        state.1[k] = 0.0;
+                    }
+                }
+                state.2 = (state.2 - dt_vol * 0.35).max(0.0);
+            }
+
+            let off_mag = (state.0[0] * state.0[0] + state.0[1] * state.0[1] + state.0[2] * state.0[2]).sqrt();
+            vol.position = [
+                rest_pos[0] + state.0[0],
+                rest_pos[1] + state.0[1],
+                rest_pos[2] + state.0[2],
+            ];
+            if off_mag > 1e-3 || state.2 > 1e-3 {
+                let dir_abs = if off_mag > 1e-3 {
+                    [
+                        (state.0[0] / off_mag).abs(),
+                        (state.0[1] / off_mag).abs(),
+                        (state.0[2] / off_mag).abs(),
+                    ]
+                } else {
+                    [0.577, 0.577, 0.577]
+                };
+                let stretch = state.2 * 0.68;
+                vol.extents = [
+                    (rest_ext[0] * (1.0 + dir_abs[0] * stretch)).clamp(0.25, 100.0),
+                    (rest_ext[1] * (1.0 + dir_abs[1] * stretch)).clamp(0.25, 100.0),
+                    (rest_ext[2] * (1.0 + dir_abs[2] * stretch)).clamp(0.25, 100.0),
+                ];
+                vol.density = (rest_dens / (1.0 + state.2 * 0.55)).clamp(0.0, 6.0);
+            } else {
+                vol.extents = rest_ext;
+                vol.density = rest_dens;
+            }
         }
         self.smoke_swirl_phase.retain(|id, _| active_smoke_ids.contains(id));
         self.smoke_form_age.retain(|id, _| active_smoke_ids.contains(id));
+        self.smoke_advect_state.retain(|id, _| active_smoke_ids.contains(id));
     }
 
     fn append_wind_scale_box_wireframe(&self, params: &mut LiveSceneParams) {
@@ -4416,7 +4502,7 @@ impl StudioHost {
         dst.selected_has_collider = src.selected_has_collider;
         dst.particles.clear();
         dst.particles.extend_from_slice(&src.particles);
-        dst.active_camera_override = None;
+        dst.active_camera_override = src.active_camera_override;
         dst.viewport_rect_px = viewport_rect_px;
         dst.ui_pixels_per_point = src.ui_pixels_per_point;
         dst.gpu_profiler_enabled = src.gpu_profiler_enabled;
@@ -5224,118 +5310,6 @@ impl StudioHost {
         Some((best_t, world_n))
     }
 
-    fn raycast_terrain_uv(
-        &self,
-        scene: &super::SharedEditorScene,
-        terrain_id: u32,
-        nx: f32,
-        ny: f32,
-    ) -> Option<(f32, f32)> {
-        let node = self.ui.scene.node_by_id(terrain_id)?;
-        if node.kind != NodeKind::Terrain3D {
-            return None;
-        }
-        let ray = scene.cast_ray(nx, ny);
-        let ro_w = Vec3::from_array(ray.origin);
-        let rd_w = Vec3::from_array(ray.dir).normalize_or_zero();
-        if rd_w.length_squared() < 1e-6 {
-            return None;
-        }
-        let world_mat = self.ui.scene.world_matrix(terrain_id);
-        let inv_mat = world_mat.inverse();
-        let ro = inv_mat.transform_point3(ro_w);
-        let rd = inv_mat.transform_vector3(rd_w).normalize_or_zero();
-        if rd.length_squared() < 1e-6 {
-            return None;
-        }
-
-        let sx = node.terrain.size_x.abs().max(2.0);
-        let sz = node.terrain.size_z.abs().max(2.0);
-        let sy = node.terrain.max_height.abs().max(0.1);
-        let half_x = sx * 0.5;
-        let half_z = sz * 0.5;
-        let bmin = Vec3::new(-half_x, -0.5, -half_z);
-        let bmax = Vec3::new(half_x, sy + 0.5, half_z);
-
-        let mut tmin = 0.0_f32;
-        let mut tmax = 1000.0_f32;
-        for axis in 0..3 {
-            let o = ro[axis];
-            let d = rd[axis];
-            if d.abs() < 1e-7 {
-                if o < bmin[axis] || o > bmax[axis] {
-                    return None;
-                }
-            } else {
-                let mut t1 = (bmin[axis] - o) / d;
-                let mut t2 = (bmax[axis] - o) / d;
-                if t1 > t2 {
-                    std::mem::swap(&mut t1, &mut t2);
-                }
-                tmin = tmin.max(t1);
-                tmax = tmax.min(t2);
-                if tmin > tmax {
-                    return None;
-                }
-            }
-        }
-
-        let res = bbe_editor_ui::terrain::terrain_grid_res(node.terrain.resolution);
-        let heights = bbe_editor_ui::terrain::ensure_terrain_heights(&node.terrain);
-        let sample_h = |lx: f32, lz: f32| -> f32 {
-            let u = ((lx + half_x) / sx).clamp(0.0, 1.0);
-            let v = ((lz + half_z) / sz).clamp(0.0, 1.0);
-            let fx = u * (res - 1) as f32;
-            let fz = v * (res - 1) as f32;
-            let x0 = (fx.floor() as usize).min(res - 1);
-            let z0 = (fz.floor() as usize).min(res - 1);
-            let x1 = (x0 + 1).min(res - 1);
-            let z1 = (z0 + 1).min(res - 1);
-            let tx = fx - x0 as f32;
-            let tz = fz - z0 as f32;
-            let h00 = heights[z0 * res + x0];
-            let h10 = heights[z0 * res + x1];
-            let h01 = heights[z1 * res + x0];
-            let h11 = heights[z1 * res + x1];
-            let hx0 = h00 + (h10 - h00) * tx;
-            let hx1 = h01 + (h11 - h01) * tx;
-            (hx0 + (hx1 - hx0) * tz).clamp(0.0, 1.0) * sy
-        };
-
-        let steps = 96usize;
-        let span = (tmax - tmin).max(1e-4);
-        let dt = span / steps as f32;
-        let mut prev_t = tmin;
-        let p0 = ro + rd * prev_t;
-        let mut prev_diff = p0.y - sample_h(p0.x, p0.z);
-
-        for i in 1..=steps {
-            let t = tmin + dt * i as f32;
-            let pt = ro + rd * t;
-            let diff = pt.y - sample_h(pt.x, pt.z);
-            if diff <= 0.0 || (prev_diff > 0.0 && diff <= 0.0) {
-                let mut lo = prev_t;
-                let mut hi = t;
-                for _ in 0..10 {
-                    let mid = 0.5 * (lo + hi);
-                    let pm = ro + rd * mid;
-                    if pm.y - sample_h(pm.x, pm.z) > 0.0 {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                let hit = ro + rd * (0.5 * (lo + hi));
-                let u = ((hit.x + half_x) / sx).clamp(0.0, 1.0);
-                let v = ((hit.z + half_z) / sz).clamp(0.0, 1.0);
-                return Some((u, v));
-            }
-            prev_t = t;
-            prev_diff = diff;
-        }
-        None
-    }
-
     fn raycast_surface_for_drag(
         &self,
         scene: &super::SharedEditorScene,
@@ -5703,6 +5677,10 @@ impl StudioHost {
         self.ui.playtest_2d_elapsed = 0.0;
         scene.parent_map.clear();
         scene.params.particles.clear();
+        scene.input_x = 0.0;
+        scene.input_y = 0.0;
+        scene.input_pressed_mask = 0;
+        scene.audio_listener_pose = None;
     }
 
     fn sync_scene_metadata_for_playtest(&mut self, scene: &mut super::SharedEditorScene) {
@@ -6092,40 +6070,6 @@ impl StudioHost {
                                 break_force: node.joint.break_force,
                             });
                         }
-                    }
-                }
-                NodeKind::Terrain3D => {
-                    if self.ui.scene.is_effectively_visible(node.id)
-                        && node.terrain.collider_enabled
-                    {
-                        let wt = self.ui.scene.world_transform(node.id);
-                        let res = bbe_editor_ui::terrain::terrain_grid_res(node.terrain.resolution);
-                        let heights = bbe_editor_ui::terrain::ensure_terrain_heights(&node.terrain);
-                        let sx = (node.terrain.size_x * wt.scale[0]).abs().max(2.0);
-                        let sy = (node.terrain.max_height * wt.scale[1]).abs().max(0.1);
-                        let sz = (node.terrain.size_z * wt.scale[2]).abs().max(2.0);
-                        scene.set_node_physics_config(
-                            nid,
-                            bbe_engine::playtest::PhysicsBodyConfig {
-                                shape_kind: 0,
-                                enabled: true,
-                                is_static: true,
-                                body_type: 1,
-                                friction: 0.75,
-                                restitution: 0.05,
-                                collider_enabled: true,
-                                collider_shape: 8,
-                                collision_layer: 1,
-                                collision_mask: u32::MAX,
-                                model_collider: Some(ModelColliderPayload::Heightfield {
-                                    nrows: res,
-                                    ncols: res,
-                                    heights: Arc::new(heights),
-                                    scale: [sx, sy, sz],
-                                }),
-                                ..Default::default()
-                            },
-                        );
                     }
                 }
                 NodeKind::Spline3D => {
@@ -6672,6 +6616,7 @@ impl StudioHost {
                         self.ui.playtest_paused = false;
                         continue;
                     }
+                    self.clear_playtest_runtime_state(scene);
                     self.snapshot_playtest_editor_state();
                     self.sync_scene_metadata_for_playtest(scene);
                     let script = self.ui.scene.main_script.clone();
@@ -6682,6 +6627,11 @@ impl StudioHost {
                         self.ui.playtest_paused = false;
                         self.clear_playtest_runtime_state(scene);
                         self.restore_playtest_editor_state();
+                    } else {
+                        self.cached_render_params_valid = false;
+                        self.last_synced_revision = self.ui.scene_revision;
+                        self.last_frame = Instant::now();
+                        self.last_frame_time_nanos = 0;
                     }
                 }
                 StudioAction::PausePlaytest => {
@@ -6691,6 +6641,8 @@ impl StudioHost {
                     let _ = scene.set_playtest_mode(false, "");
                     self.clear_playtest_runtime_state(scene);
                     self.restore_playtest_editor_state();
+                    self.cached_render_params_valid = false;
+                    self.last_synced_revision = self.ui.scene_revision;
                 }
                 StudioAction::UiJoystick { node_id, x, y } => {
                     scene.dispatch_ui_joystick(u64::from(node_id), x, y);
@@ -6700,54 +6652,6 @@ impl StudioHost {
                 }
                 StudioAction::UiTouch { node_id, phase, x, y, dx, dy } => {
                     scene.dispatch_ui_touch(u64::from(node_id), phase, x, y, dx, dy);
-                }
-                StudioAction::TerrainBrush3D { nx, ny, stroke_start } => {
-                    if let Some(tid) = self.ui.active_terrain_node_id() {
-                        if let Some((u, v)) = self.raycast_terrain_uv(scene, tid, nx, ny) {
-                            if stroke_start {
-                                self.ui.push_undo();
-                            }
-                            let tool_mode = self.ui.terrain_tool.tool_mode;
-                            let brush_mode = self.ui.terrain_tool.brush_mode;
-                            let paint_layer = self.ui.terrain_tool.paint_layer;
-                            let radius = self.ui.terrain_tool.brush_radius;
-                            let strength = self.ui.terrain_tool.brush_strength;
-                            let flatten_target = self.ui.terrain_tool.flatten_target;
-                            let terrace_steps = self.ui.terrain_tool.terrace_steps;
-                            let changed = if let Some(node) = self.ui.scene.node_by_id_mut(tid) {
-                                match tool_mode {
-                                    bbe_editor_ui::terrain::TerrainToolMode::Sculpt => {
-                                        bbe_editor_ui::terrain::apply_terrain_brush(
-                                            &mut node.terrain,
-                                            u,
-                                            v,
-                                            brush_mode,
-                                            radius,
-                                            strength,
-                                            flatten_target,
-                                            terrace_steps,
-                                        )
-                                    }
-                                    bbe_editor_ui::terrain::TerrainToolMode::Paint => {
-                                        bbe_editor_ui::terrain::apply_terrain_paint_brush(
-                                            &mut node.terrain,
-                                            u,
-                                            v,
-                                            paint_layer,
-                                            radius,
-                                            strength,
-                                        )
-                                    }
-                                }
-                            } else {
-                                false
-                            };
-                            if changed {
-                                self.ui.dirty = true;
-                                self.ui.bump_scene_revision();
-                            }
-                        }
-                    }
                 }
                 StudioAction::DismissImportProgress => {
                     self.ui.import_progress = None;
@@ -7247,7 +7151,19 @@ impl StudioHost {
         for log in scene.drain_console_logs() {
             self.ui.log_info(log);
         }
-        scene.pending_ui_updates.clear();
+        let ui_updates: Vec<_> = scene.pending_ui_updates.drain(..).collect();
+        for ev in ui_updates {
+            if let Some(node) = self.ui.scene.node_by_id_mut(ev.node_id as u32) {
+                if ev.is_progress {
+                    let pct = (ev.value.clamp(0.0, 1.0) * 100.0).round() as i32;
+                    node.ui.text = format!("{pct}%");
+                } else if (ev.value - ev.value.round()).abs() < 1e-4 {
+                    node.ui.text = format!("{}", ev.value.round() as i64);
+                } else {
+                    node.ui.text = format!("{:.2}", ev.value);
+                }
+            }
+        }
         for (nid, text) in scene.drain_ui_text_updates() {
             if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
                 node.ui.text = text;
@@ -8437,7 +8353,6 @@ impl StudioHost {
                     self.last_synced_playtest = false;
                     scene.params.ui_pixels_per_point = ppp;
                     scene.params.gpu_profiler_enabled = self.ui.show_stats;
-                scene.params.gpu_profiler_enabled = self.ui.show_stats;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
@@ -12139,53 +12054,6 @@ f 5 7 8
     }
 
     #[test]
-    fn terrain_brush_3d_sculpts_and_paints_directly_in_viewport() {
-        let mut host = StudioHost::new();
-        let mut scene = crate::SharedEditorScene::default();
-        scene.aspect = 16.0 / 9.0;
-        scene.params.camera_target = [0.0, 0.0, 0.0];
-        scene.params.camera_dist = 18.0;
-        scene.params.camera_yaw = 0.0;
-        scene.params.camera_pitch = 0.85;
-
-        let tid = host.ui.scene.add_node(NodeKind::Terrain3D, None);
-        if let Some(tn) = host.ui.scene.node_by_id_mut(tid) {
-            tn.terrain.preset = bbe_editor_ui::TerrainPreset::Flat;
-            tn.terrain.resolution = 33;
-            bbe_editor_ui::terrain::generate_terrain_heights(&mut tn.terrain);
-        }
-        host.ui.select_single_node(tid);
-        let rev0 = host.ui.scene.node_by_id(tid).unwrap().terrain.sculpt_revision;
-
-        host.ui.terrain_tool.tool_mode = bbe_editor_ui::terrain::TerrainToolMode::Sculpt;
-        host.ui.terrain_tool.brush_mode = bbe_editor_ui::terrain::TerrainBrushMode::Raise;
-        host.apply_studio_actions(
-            &mut scene,
-            vec![StudioAction::TerrainBrush3D {
-                nx: 0.5,
-                ny: 0.5,
-                stroke_start: true,
-            }],
-        );
-        let rev1 = host.ui.scene.node_by_id(tid).unwrap().terrain.sculpt_revision;
-        assert!(rev1 > rev0);
-
-        host.ui.terrain_tool.tool_mode = bbe_editor_ui::terrain::TerrainToolMode::Paint;
-        host.ui.terrain_tool.paint_layer = bbe_editor_ui::terrain::TerrainPaintLayer::Rock;
-        host.apply_studio_actions(
-            &mut scene,
-            vec![StudioAction::TerrainBrush3D {
-                nx: 0.5,
-                ny: 0.5,
-                stroke_start: true,
-            }],
-        );
-        let tn = host.ui.scene.node_by_id(tid).unwrap();
-        assert!(tn.terrain.sculpt_revision > rev1);
-        assert_eq!(tn.terrain.paint_weights.len(), 33 * 33);
-    }
-
-    #[test]
     fn dismiss_import_progress_clears_ui_and_bridge() {
         let mut host = StudioHost::new();
         let mut scene = crate::SharedEditorScene::default();
@@ -12215,7 +12083,6 @@ f 5 7 8
             f.physics.is_static = true;
             f.physics.body_type = bbe_editor_ui::BodyType3D::Static;
         }
-        let _terrain_id = host.ui.scene.add_node(NodeKind::Terrain3D, None);
         let cap_id = host.ui.scene.add_node(NodeKind::Capsule, None);
         if let Some(c) = host.ui.scene.node_by_id_mut(cap_id) {
             c.transform.position = [0.0, 5.0, 0.0];

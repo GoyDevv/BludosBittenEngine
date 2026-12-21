@@ -2452,16 +2452,16 @@ pub fn render_properties_card_with_all_assets(
                                                         });
                                                     });
                                                 }
-                                                if matches_filter(&filter, "Mass") {
+                                                if matches_filter(&filter, "Weight") || matches_filter(&filter, "Mass") {
                                                     t.merge(kv_drag_row(
                                                         ui,
                                                         split_x,
-                                                        "Mass",
+                                                        "Weight (kg)",
                                                         &mut node.physics.mass,
-                                                        0.05..=500.0,
+                                                        0.05..=2000.0,
                                                         0.1,
                                                         2,
-                                                        "",
+                                                        "kg",
                                                     ));
                                                 }
                                                 if matches_filter(&filter, "Gravity Scale") {
@@ -4914,55 +4914,6 @@ fn render_extended_3d_node_sections(
                 t
             }));
         }
-        NodeKind::Terrain3D => {
-            track.merge(section_bar(ui, "prop_sec_terrain3d", "Terrain 3D", true, |ui| {
-                let mut t = EditTrack::default();
-                if matches_filter(filter, "Size X") {
-                    t.merge(kv_drag_row(ui, split_x, "Size X", &mut node.terrain.size_x, 8.0..=2048.0, 2.0, 0, "m"));
-                }
-                if matches_filter(filter, "Size Z") {
-                    t.merge(kv_drag_row(ui, split_x, "Size Z", &mut node.terrain.size_z, 8.0..=2048.0, 2.0, 0, "m"));
-                }
-                if matches_filter(filter, "Max Height") {
-                    t.merge(kv_drag_row(ui, split_x, "Max Height", &mut node.terrain.max_height, 1.0..=512.0, 0.5, 1, "m"));
-                }
-                if matches_filter(filter, "Chunk Size") {
-                    kv_row(ui, split_x, "Chunk Size", |ui| {
-                        let resp = ui.add(egui::DragValue::new(&mut node.terrain.chunk_size).speed(1.0).range(8..=256));
-                        if resp.changed() {
-                            t.mark_discrete();
-                        }
-                    });
-                }
-                if matches_filter(filter, "Splat Layers") {
-                    kv_row(ui, split_x, "Splat Layers", |ui| {
-                        let resp = ui.add(egui::DragValue::new(&mut node.terrain.splat_layers).speed(1.0).range(1..=16));
-                        if resp.changed() {
-                            t.mark_discrete();
-                        }
-                    });
-                }
-                if matches_filter(filter, "Cast Shadows") {
-                    if kv_checkbox_row(ui, split_x, "Cast Shadows", &mut node.terrain.cast_shadows) {
-                        t.mark_discrete();
-                    }
-                }
-                if matches_filter(filter, "Terrain Collider") || matches_filter(filter, "Collider") {
-                    if kv_checkbox_row(
-                        ui,
-                        split_x,
-                        "Terrain Collider",
-                        &mut node.terrain.collider_enabled,
-                    ) {
-                        t.mark_discrete();
-                    }
-                }
-                if t.changed {
-                    node.terrain.sculpt_revision = node.terrain.sculpt_revision.wrapping_add(1);
-                }
-                t
-            }));
-        }
         NodeKind::WaterVolume3D => {
             track.merge(section_bar(ui, "prop_sec_water3d", "Water Volume 3D", true, |ui| {
                 let mut t = EditTrack::default();
@@ -6818,6 +6769,124 @@ fn render_fx_cards(
                 0.0..=1.0,
             )
         }));
+    }
+    if matches_filter(filter, "Custom Shaders") || matches_filter(filter, "WGSL") || matches_filter(filter, "Post") {
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(
+            RichText::new("Custom Shaders (WGSL)")
+                .size(12.0)
+                .strong()
+                .color(Color32::from_rgb(230, 232, 238)),
+        )
+        .default_open(!pp.custom_passes.is_empty())
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("+ Add Shader Pass").clicked() {
+                    let next_idx = pp.custom_passes.len() + 1;
+                    pp.custom_passes.push(crate::model::CustomPostFxRef {
+                        name: format!("CustomPass{next_idx}"),
+                        shader_path: String::new(),
+                        wgsl_code: bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string(),
+                        enabled: true,
+                        params: [0.0; 8],
+                    });
+                    track.changed = true;
+                    track.record_undo = true;
+                }
+            });
+            egui::CollapsingHeader::new(
+                RichText::new("Shader API Reference")
+                    .size(11.0)
+                    .color(Color32::from_rgb(160, 175, 200)),
+            )
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(bbe_renderer::CUSTOM_POSTFX_API_DOCS)
+                        .monospace()
+                        .size(10.0)
+                        .color(Color32::from_rgb(185, 195, 210)),
+                );
+            });
+            let mut remove_idx: Option<usize> = None;
+            for (idx, pass) in pp.custom_passes.iter_mut().enumerate() {
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(18, 20, 26))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 56)))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut pass.enabled, "").changed() {
+                                track.changed = true;
+                    track.record_undo = true;
+                            }
+                            let name_resp = ui.add(
+                                egui::TextEdit::singleline(&mut pass.name)
+                                    .desired_width(120.0),
+                            );
+                            if name_resp.changed() {
+                                track.changed = true;
+                    track.record_undo = true;
+                            }
+                            if ui.small_button("Remove").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        });
+                        let code_resp = ui.add(
+                            egui::TextEdit::multiline(&mut pass.wgsl_code)
+                                .code_editor()
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if code_resp.changed() {
+                            track.changed = true;
+                    track.record_undo = true;
+                        }
+                        let mut p16 = [0.0f32; 16];
+                        p16[..8].copy_from_slice(&pass.params);
+                        let check_spec = bbe_renderer::CustomPostFxPassSpec {
+                            name: pass.name.clone(),
+                            wgsl: pass.wgsl_code.clone(),
+                            enabled: pass.enabled,
+                            params: p16,
+                        };
+                        match bbe_renderer::validate_custom_postfx_wgsl(&check_spec) {
+                            Ok(_) => {
+                                ui.label(
+                                    RichText::new("WGSL OK")
+                                        .size(10.5)
+                                        .color(Color32::from_rgb(110, 215, 130)),
+                                );
+                            }
+                            Err(err) => {
+                                let short_err: String = err.chars().take(180).collect();
+                                ui.label(
+                                    RichText::new(format!("WGSL Error: {short_err}"))
+                                        .size(10.0)
+                                        .color(Color32::from_rgb(245, 115, 115)),
+                                );
+                            }
+                        }
+                        for pi in 0..4 {
+                            let lbl = format!("Param {pi}");
+                            track.merge(fx_slider(
+                                ui,
+                                split_x,
+                                &lbl,
+                                &mut pass.params[pi],
+                                -10.0..=10.0,
+                            ));
+                        }
+                    });
+            }
+            if let Some(ri) = remove_idx {
+                pp.custom_passes.remove(ri);
+                track.changed = true;
+                    track.record_undo = true;
+            }
+        });
     }
     track
 }

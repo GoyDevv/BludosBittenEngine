@@ -423,6 +423,11 @@ pub fn project_category_is_modified(ps: &ProjectSettings, category: SettingsCate
                 || f32_differs(ps.shadow_distance, d.shadow_distance)
                 || f32_differs(ps.shadow_bias, d.shadow_bias)
                 || ps.soft_shadows != d.soft_shadows
+                || ps.texture_cache_budget_mb != d.texture_cache_budget_mb
+                || ps.max_lights != d.max_lights
+                || f32_differs(ps.max_draw_distance, d.max_draw_distance)
+                || f32_differs(ps.global_lod_bias, d.global_lod_bias)
+                || ps.physics_max_substeps != d.physics_max_substeps
         }
         SettingsCategory::Physics => {
             f32_differs(ps.gravity_y, d.gravity_y)
@@ -452,6 +457,11 @@ pub fn reset_project_category(ps: &mut ProjectSettings, category: SettingsCatego
             ps.shadow_distance = d.shadow_distance;
             ps.shadow_bias = d.shadow_bias;
             ps.soft_shadows = d.soft_shadows;
+            ps.texture_cache_budget_mb = d.texture_cache_budget_mb;
+            ps.max_lights = d.max_lights;
+            ps.max_draw_distance = d.max_draw_distance;
+            ps.global_lod_bias = d.global_lod_bias;
+            ps.physics_max_substeps = d.physics_max_substeps;
         }
         SettingsCategory::Physics => {
             ps.gravity_y = d.gravity_y;
@@ -1217,6 +1227,49 @@ fn render_project_category_content(
                 "Soft Shadows",
                 &mut project_settings.soft_shadows,
                 d.soft_shadows,
+            );
+            render_section_header(ui, "Optimization & Budgets");
+            changed |= setting_u32_row(
+                ui,
+                "Texture Cache Budget",
+                &mut project_settings.texture_cache_budget_mb,
+                d.texture_cache_budget_mb,
+                32..=2048,
+                " MB",
+            );
+            changed |= setting_u32_row(
+                ui,
+                "Max Active Lights",
+                &mut project_settings.max_lights,
+                d.max_lights,
+                4..=64,
+                "",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Max Draw Distance (0=Off)",
+                &mut project_settings.max_draw_distance,
+                d.max_draw_distance,
+                0.0..=2000.0,
+                10.0,
+                " m",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Global Texture LOD Bias",
+                &mut project_settings.global_lod_bias,
+                d.global_lod_bias,
+                -2.0..=4.0,
+                0.1,
+                "",
+            );
+            changed |= setting_u32_row(
+                ui,
+                "Physics Max Substeps",
+                &mut project_settings.physics_max_substeps,
+                d.physics_max_substeps,
+                1..=8,
+                "",
             );
             ui.add_space(6.0);
             let display_path = if project_path.trim().is_empty() {

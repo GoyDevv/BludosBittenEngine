@@ -953,6 +953,12 @@ var t_shadow: texture_depth_2d;
 @group(0) @binding(3)
 var s_shadow: sampler_comparison;
 
+@group(0) @binding(4)
+var t_vol_noise: texture_3d<f32>;
+
+@group(0) @binding(5)
+var s_vol_noise: sampler;
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local_uv: vec2<f32>,
@@ -992,23 +998,8 @@ fn sample_volumetric_shadow_clip(lclip: vec4<f32>) -> f32 {
     return textureSampleCompareLevel(t_shadow, s_shadow, suv, clamp(ndc_z - 0.0025, 0.0, 1.0));
 }
 
-fn cloud_hash4(v: vec4<f32>) -> vec4<f32> {
-    let q = fract(v * 0.1031);
-    let r = q * (q + vec4<f32>(33.33, 33.33, 33.33, 33.33));
-    return fract(r * (r + q));
-}
-
-fn cloud_noise3(p: vec3<f32>) -> f32 {
-    let i = floor(p);
-    let f = fract(p);
-    let u = f * f * (vec3<f32>(3.0, 3.0, 3.0) - 2.0 * f);
-    let n = dot(i, vec3<f32>(1.0, 57.0, 113.0));
-    let z0 = cloud_hash4(vec4<f32>(n, n + 1.0, n + 57.0, n + 58.0));
-    let z1 = cloud_hash4(vec4<f32>(n + 113.0, n + 114.0, n + 170.0, n + 171.0));
-    let c = mix(z0, z1, u.z);
-    let y0 = mix(c.x, c.y, u.x);
-    let y1 = mix(c.z, c.w, u.x);
-    return mix(y0, y1, u.y);
+fn sample_vol_lut(p: vec3<f32>) -> vec4<f32> {
+    return textureSampleLevel(t_vol_noise, s_vol_noise, p * 0.16, 0.0);
 }
 
 fn apply_cloud_reactors(
@@ -1089,8 +1080,8 @@ fn sample_cloud_density(p: vec3<f32>, with_detail: bool) -> f32 {
     let detail_p = vol.cloud_drift_phase.y;
     let drift = vec3<f32>(vol.cloud_drift_phase.x, detail_p * 0.5, vol.cloud_drift_phase.z);
     let q = (p - drift) * scale;
-    let n0 = cloud_noise3(q);
-    let billow = mix(n0, 1.0 - abs(n0 * 2.0 - 1.0), 0.32);
+    let lut0 = sample_vol_lut(q);
+    let billow = mix(lut0.r, lut0.b, 0.44);
     let cov = clamp(vol.cloud_params_a.y, 0.05, 0.98);
     let thresh = (1.0 - cov) * 0.72;
     let inv_t = 1.0 / max(1.0 - thresh, 0.12);
@@ -1102,7 +1093,8 @@ fn sample_cloud_density(p: vec3<f32>, with_detail: bool) -> f32 {
         return 0.0;
     }
 
-    let n1 = cloud_noise3(q * 2.35 + vec3<f32>(11.3, detail_p * 1.6, 7.1));
+    let lut1 = sample_vol_lut(q * 2.15 + vec3<f32>(0.37, detail_p * 0.28, 0.71));
+    let n1 = lut0.g * 0.45 + lut1.a * 0.55;
     let combined = billow * 0.68 + n1 * 0.32;
     var d = clamp((combined * height_grad - thresh) * inv_t, 0.0, 1.0);
     if (vol.cloud_color_count.w > 0.5 && vol.cloud_params_c.x > 0.001) {
@@ -1201,7 +1193,8 @@ fn sample_placed_volume_density(
         cos(swirl_p * 0.45) * 0.35
     );
     let q = (p_warped - drift) * max(v_scale, 0.04);
-    let n0 = cloud_noise3(q);
+    let lut0 = sample_vol_lut(q);
+    let n0 = lut0.r;
 
     var hole_cut = 0.0;
     var rim_boost = 0.0;
@@ -1219,7 +1212,7 @@ fn sample_placed_volume_density(
         rim_boost = rim_band * in_wind * min(w_force * 0.08 * w_carve, 0.95);
     }
 
-    let billow = mix(n0, 1.0 - abs(n0 * 2.0 - 1.0), 0.52);
+    let billow = mix(lut0.r, lut0.b, 0.54);
     let base_val = (billow * 0.76 + 0.24 * edge_mask - thresh) * inv_thresh;
     if (!with_detail) {
         let d_c = clamp(base_val, 0.0, 1.0) * edge_mask * (1.0 - hole_cut) * (1.0 + rim_boost);
@@ -1229,9 +1222,10 @@ fn sample_placed_volume_density(
         return 0.0;
     }
 
-    let q_w = q + vec3<f32>(n0 - 0.5, (n0 - 0.5) * 0.75, 0.5 - n0) * 0.55;
-    let n1 = cloud_noise3(q_w * 2.35 + vec3<f32>(5.7, -swirl_p * 0.35, 9.3));
-    let wispy = 1.0 - abs(n1 * 2.0 - 1.0);
+    let q_w = q + vec3<f32>(lut0.g - 0.5, (lut0.a - 0.5) * 0.75, 0.5 - lut0.b) * 0.52;
+    let lut1 = sample_vol_lut(q_w * 2.1 + vec3<f32>(0.29, -swirl_p * 0.14, 0.63));
+    let n1 = mix(lut1.g, lut1.a, 0.48);
+    let wispy = mix(n1, lut1.b, 0.35);
     let combined = billow * 0.62 + wispy * 0.38;
     var d = clamp((combined * 0.78 + 0.22 * edge_mask - thresh) * inv_thresh, 0.0, 1.0) * edge_mask;
     d = d * (1.0 - hole_cut) * (1.0 + rim_boost);
@@ -1431,8 +1425,10 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
             let thresh = (1.0 - cov) * 0.52;
             let inv_thresh = 1.0 / max(1.0 - thresh, 0.15);
 
-            let v_steps = 12;
-            let v_step = (t_e - t_s) / f32(v_steps);
+            let ray_len = t_e - t_s;
+            let target_step = max(min(half_ext.x, min(half_ext.y, half_ext.z)) * 0.30, 0.28);
+            let v_steps = clamp(i32(ceil(ray_len / target_step)), 4, 12);
+            let v_step = ray_len / f32(v_steps);
             let v_tint = col_scale.rgb;
             let v_scale = col_scale.w;
             let light_stride = max(half_ext.y, 0.5) * 0.55;
@@ -1443,7 +1439,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
             var empty_streak = 0;
 
             for (var si = 0; si < 12; si = si + 1) {
-                if (v_trans < 0.025 || t_cur > t_e) {
+                if (si >= v_steps || v_trans < 0.025 || t_cur > t_e) {
                     break;
                 }
                 let p = cam_pos + rd * t_cur;
@@ -1452,7 +1448,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                     empty_streak = 0;
                     let h = clamp(((p.y - center.y) / half_ext.y) * 0.5 + 0.5, 0.0, 1.0);
                     var ls = rho * 0.85;
-                    if (v_trans > 0.20) {
+                    if (rho > 0.03 && v_trans > 0.25) {
                         ls = sample_placed_volume_density(
                             p + sun_dir * light_stride,
                             center,

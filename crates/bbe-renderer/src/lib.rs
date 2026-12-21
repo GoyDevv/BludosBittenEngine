@@ -57,7 +57,8 @@ pub use vulkan_live::{
     CustomPostFxPassSpec, DebugWireframeCollider, LiveParticle, LiveSceneParams,
     LiveVolumetricCloudsParams, LiveVolumetricFogParams, OutlineVertex,
     PbrMaterialUniform, PlaytestCameraOverride, SceneObjectMaterial, VulkanLiveRenderer,
-    build_selection_outline_mesh, format_material_diag_line, validate_custom_postfx_wgsl,
+    CUSTOM_POSTFX_API_DOCS, CUSTOM_POSTFX_PASSTHROUGH_STUB, build_selection_outline_mesh,
+    format_material_diag_line, validate_custom_postfx_wgsl, wrap_custom_postfx_wgsl,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

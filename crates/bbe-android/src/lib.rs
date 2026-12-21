@@ -1411,7 +1411,7 @@ impl SharedEditorScene {
                     });
                 }
             }
-            match PlaytestSession::start(script_source, snapshots) {
+            match PlaytestSession::start_deferred(script_source, snapshots) {
                 Ok(mut session) => {
                     session.set_physics_settings(
                         self.physics_gravity_y,
@@ -1442,6 +1442,10 @@ impl SharedEditorScene {
                         })
                         .collect();
                     if let Err(err) = session.attach_node_scripts(attachments) {
+                        self.playtest = None;
+                        return format!("ERR: {err}");
+                    }
+                    if let Err(err) = session.run_start_hooks() {
                         self.playtest = None;
                         return format!("ERR: {err}");
                     }
@@ -1605,6 +1609,7 @@ impl SharedEditorScene {
                     for obj in &mut self.params.objects {
                         if obj.id != 0 && (id == 0 || obj.id == id) {
                             obj.rotation_deg = rot_deg;
+                            obj.world_matrix = None;
                         }
                     }
                     for (&nid, entry) in &mut self.non_mesh_physics_transforms {

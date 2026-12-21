@@ -16,7 +16,6 @@ pub enum DockPanelId {
     Explorer,
     Files,
     Properties,
-    Terrain,
     Spline,
     World,
     Output,
@@ -28,7 +27,6 @@ impl DockPanelId {
             Self::Explorer => "Explorer",
             Self::Files => "Files",
             Self::Properties => "Properties",
-            Self::Terrain => "Terrain",
             Self::Spline => "Spline",
             Self::World => "World",
             Self::Output => "Output",
@@ -40,7 +38,6 @@ impl DockPanelId {
             Self::Explorer => icons::LIST_TREE,
             Self::Files => icons::FOLDER,
             Self::Properties => icons::SLIDERS_HORIZONTAL,
-            Self::Terrain => icons::MOUNTAIN,
             Self::Spline => icons::ACTIVITY,
             Self::World => icons::GLOBE,
             Self::Output => icons::TERMINAL,
@@ -50,7 +47,7 @@ impl DockPanelId {
     pub fn default_zone(self) -> DockZone {
         match self {
             Self::Explorer | Self::Files => DockZone::LeftTop,
-            Self::Properties | Self::Terrain | Self::Spline | Self::World => DockZone::RightTop,
+            Self::Properties | Self::Spline | Self::World => DockZone::RightTop,
             Self::Output => DockZone::Bottom,
         }
     }
@@ -190,7 +187,6 @@ impl Default for DockLayout {
             right_top: Some(DockGroup::new(
                 vec![
                     DockPanelId::Properties,
-                    DockPanelId::Terrain,
                     DockPanelId::Spline,
                     DockPanelId::World,
                 ],
@@ -1058,7 +1054,6 @@ mod tests {
             right_top.tabs,
             vec![
                 DockPanelId::Properties,
-                DockPanelId::Terrain,
                 DockPanelId::Spline,
                 DockPanelId::World,
             ]
@@ -1097,7 +1092,6 @@ mod tests {
     #[test]
     fn move_properties_to_left_bottom_empties_right_dock_cleanly() {
         let mut layout = DockLayout::default();
-        layout.remove_panel(DockPanelId::Terrain);
         layout.remove_panel(DockPanelId::Spline);
         layout.remove_panel(DockPanelId::World);
         layout.move_panel(DockPanelId::Properties, DockZone::LeftBottom);

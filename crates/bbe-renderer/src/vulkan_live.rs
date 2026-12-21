@@ -459,10 +459,169 @@ impl Default for CustomPostFxPassSpec {
     }
 }
 
+pub const CUSTOM_POSTFX_PASSTHROUGH_STUB: &str = "fn postfx_main(uv: vec2<f32>) -> vec4<f32> {
+    return sample_scene(uv);
+}
+";
+
+pub const CUSTOM_POSTFX_API_DOCS: &str = "Entry point:
+  fn postfx_main(uv: vec2<f32>) -> vec4<f32>
+
+Built-in helpers:
+  sample_scene(uv: vec2<f32>) -> vec4<f32>
+  sample_depth(uv: vec2<f32>) -> f32
+  linearize_depth(raw_depth: f32) -> f32
+
+Uniform struct u_fx:
+  u_fx.time_info   = vec4(time_s, dt_s, near_plane, far_plane)
+  u_fx.resolution  = vec4(width, height, 1.0/width, 1.0/height)
+  u_fx.params0     = vec4(param[0], param[1], param[2], param[3])
+  u_fx.params1     = vec4(param[4], param[5], param[6], param[7])
+  u_fx.params2     = vec4(param[8], param[9], param[10], param[11])
+  u_fx.params3     = vec4(param[12], param[13], param[14], param[15])
+
+Raw textures & sampler:
+  t_scene: texture_2d<f32>, s_linear: sampler, t_depth: texture_2d<f32>
+
+Advanced:
+  You may also write full @vertex vs_custom_postfx and @fragment fs_custom_postfx entry points directly.";
+
+const CUSTOM_POSTFX_COPY_WGSL: &str = r#"
+struct CustomPostFxUniform {
+    time_info: vec4<f32>,
+    resolution: vec4<f32>,
+    params0: vec4<f32>,
+    params1: vec4<f32>,
+    params2: vec4<f32>,
+    params3: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var t_scene: texture_2d<f32>;
+
+@group(0) @binding(1)
+var s_linear: sampler;
+
+@group(0) @binding(2)
+var t_depth: texture_2d<f32>;
+
+@group(0) @binding(3)
+var<uniform> u_fx: CustomPostFxUniform;
+
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_custom_postfx(@builtin(vertex_index) vid: u32) -> VsOut {
+    var verts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    let p = verts[vid];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}
+
+@fragment
+fn fs_custom_postfx(in: VsOut) -> @location(0) vec4<f32> {
+    return textureSample(t_scene, s_linear, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+}
+"#;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default)]
+struct CustomPostFxUniform {
+    time_info: [f32; 4],
+    resolution: [f32; 4],
+    params0: [f32; 4],
+    params1: [f32; 4],
+    params2: [f32; 4],
+    params3: [f32; 4],
+}
+
+pub fn wrap_custom_postfx_wgsl(user_code: &str) -> String {
+    if user_code.contains("@vertex") && user_code.contains("@fragment") {
+        return user_code.to_string();
+    }
+    format!(
+        r#"
+struct CustomPostFxUniform {{
+    time_info: vec4<f32>,
+    resolution: vec4<f32>,
+    params0: vec4<f32>,
+    params1: vec4<f32>,
+    params2: vec4<f32>,
+    params3: vec4<f32>,
+}};
+
+@group(0) @binding(0)
+var t_scene: texture_2d<f32>;
+
+@group(0) @binding(1)
+var s_linear: sampler;
+
+@group(0) @binding(2)
+var t_depth: texture_2d<f32>;
+
+@group(0) @binding(3)
+var<uniform> u_fx: CustomPostFxUniform;
+
+struct VsOut {{
+    @builtin(position) pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+}};
+
+@vertex
+fn vs_custom_postfx(@builtin(vertex_index) vid: u32) -> VsOut {{
+    var verts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    let p = verts[vid];
+    var out: VsOut;
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+    return out;
+}}
+
+fn sample_scene(uv: vec2<f32>) -> vec4<f32> {{
+    return textureSample(t_scene, s_linear, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)));
+}}
+
+fn sample_depth(uv: vec2<f32>) -> f32 {{
+    let dims = vec2<f32>(textureDimensions(t_depth));
+    let max_c = max(vec2<i32>(dims) - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let c = clamp(vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * dims), vec2<i32>(0, 0), max_c);
+    return textureLoad(t_depth, c, 0).r;
+}}
+
+fn linearize_depth(raw_depth: f32) -> f32 {{
+    let n = max(u_fx.time_info.z, 0.01);
+    let f = max(u_fx.time_info.w, n + 1.0);
+    return (n * f) / max(f - raw_depth * (f - n), 1e-4);
+}}
+
+{user_code}
+
+@fragment
+fn fs_custom_postfx(in: VsOut) -> @location(0) vec4<f32> {{
+    return postfx_main(in.uv);
+}}
+"#
+    )
+}
+
 pub fn validate_custom_postfx_wgsl(
     spec: &CustomPostFxPassSpec,
 ) -> Result<crate::CompiledShader, String> {
-    compile_wgsl(&spec.wgsl, "vs_custom_postfx", "fs_custom_postfx")
+    let wrapped = wrap_custom_postfx_wgsl(&spec.wgsl);
+    compile_wgsl(&wrapped, "vs_custom_postfx", "fs_custom_postfx")
         .map_err(|e| format!("{:?}", e))
 }
 
@@ -646,6 +805,11 @@ pub struct LiveSceneParams {
     pub collider_wireframes: Vec<DebugWireframeCollider>,
     pub show_collider_wireframes: bool,
     pub custom_postfx: Vec<CustomPostFxPassSpec>,
+    pub texture_cache_budget_mb: u32,
+    pub max_lights: u32,
+    pub max_draw_distance: f32,
+    pub global_lod_bias: f32,
+    pub vsync_mailbox: bool,
     pub ui_pixels_per_point: f32,
     pub gpu_profiler_enabled: bool,
     pub playtest_foreground: bool,
@@ -760,6 +924,11 @@ impl PartialEq for LiveSceneParams {
             && self.collider_wireframes == other.collider_wireframes
             && self.show_collider_wireframes == other.show_collider_wireframes
             && self.custom_postfx == other.custom_postfx
+            && self.texture_cache_budget_mb == other.texture_cache_budget_mb
+            && self.max_lights == other.max_lights
+            && self.max_draw_distance == other.max_draw_distance
+            && self.global_lod_bias == other.global_lod_bias
+            && self.vsync_mailbox == other.vsync_mailbox
             && self.ui_pixels_per_point == other.ui_pixels_per_point
             && self.playtest_foreground == other.playtest_foreground
             && self.scene_revision == other.scene_revision
@@ -871,6 +1040,11 @@ impl Default for LiveSceneParams {
             collider_wireframes: Vec::new(),
             show_collider_wireframes: false,
             custom_postfx: Vec::new(),
+            texture_cache_budget_mb: 192,
+            max_lights: 64,
+            max_draw_distance: 0.0,
+            global_lod_bias: 0.0,
+            vsync_mailbox: true,
             ui_pixels_per_point: 1.0,
             gpu_profiler_enabled: false,
             playtest_foreground: false,
@@ -1964,6 +2138,8 @@ pub struct VulkanLiveRenderer {
     bloom_ds_layout: vk::DescriptorSetLayout,
     bloom_up_ds_layout: vk::DescriptorSetLayout,
     gtao_ds_layout: vk::DescriptorSetLayout,
+    vol_noise_img: ImageAlloc,
+    vol_noise_sampler: vk::Sampler,
     vol_march_ds_layout: vk::DescriptorSetLayout,
     vol_blur_ds_layout: vk::DescriptorSetLayout,
     postfx_ds_layout: vk::DescriptorSetLayout,
@@ -2080,7 +2256,14 @@ pub struct VulkanLiveRenderer {
     particle_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
     particle_ibs: [BufferAlloc; FRAMES_IN_FLIGHT],
     debug_line_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
-    compiled_custom_postfx: HashMap<String, (String, bool)>,
+    custom_postfx_rp: vk::RenderPass,
+    custom_postfx_ds_layout: vk::DescriptorSetLayout,
+    custom_postfx_pipeline_layout: vk::PipelineLayout,
+    custom_postfx_copy_pipeline: vk::Pipeline,
+    custom_postfx_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
+    custom_postfx_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
+    hdr_color_custom_fb: vk::Framebuffer,
+    compiled_custom_postfx: HashMap<String, (String, Option<vk::Pipeline>)>,
     dfg_img: ImageAlloc,
     sky_env_img: ImageAlloc,
     shadow_sampler: vk::Sampler,
@@ -2095,6 +2278,7 @@ pub struct VulkanLiveRenderer {
     in_flight: [vk::Fence; FRAMES_IN_FLIGHT],
     frame_index: usize,
     frame_counter: u64,
+    init_instant: std::time::Instant,
     prev_yaw: f32,
     prev_pitch: f32,
     smooth_vel: [f32; 2],
@@ -2486,6 +2670,7 @@ impl VulkanLiveRenderer {
             vk::AttachmentStoreOp::STORE,
         )?;
         let bloom_rp = create_postfx_overwrite_render_pass(&device, bloom_format)?;
+        let custom_postfx_rp = create_postfx_overwrite_render_pass(&device, hdr_format)?;
         let ao_rp = create_ao_render_pass(&device, ao_format)?;
         let vol_rp = create_postfx_overwrite_render_pass(&device, vol_format)?;
         let swapchain_rp =
@@ -2572,6 +2757,13 @@ impl VulkanLiveRenderer {
                 depth_format,
                 hdr_extent,
             )?;
+        let hdr_color_custom_fb = create_framebuffer(
+            &device,
+            custom_postfx_rp,
+            &[hdr_color_img.view],
+            hdr_extent.width.max(1),
+            hdr_extent.height.max(1),
+        )?;
 
         let (bloom_imgs, bloom_up_imgs, bloom_extents, bloom_fbs, bloom_up_fbs) =
             create_bloom_pyramid_targets(
@@ -3524,6 +3716,16 @@ impl VulkanLiveRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let vol_march_ds_layout = unsafe {
             device
@@ -3615,8 +3817,38 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
+        let custom_postfx_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let custom_postfx_ds_layout = unsafe {
+            device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&custom_postfx_bindings),
+                    None,
+                )
+                .map_err(RenderError::Vulkan)?
+        };
 
-        let sets_per_frame = 10 + BLOOM_PASS_SLOTS;
+        let sets_per_frame = 12 + BLOOM_PASS_SLOTS;
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
@@ -3624,11 +3856,11 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 24)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 34)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + 12)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + 20)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -3679,6 +3911,9 @@ impl VulkanLiveRenderer {
         for _ in 0..FRAMES_IN_FLIGHT {
             alloc_layouts.push(particle_ds_layout);
         }
+        for _ in 0..(FRAMES_IN_FLIGHT * 2) {
+            alloc_layouts.push(custom_postfx_ds_layout);
+        }
         let sets = unsafe {
             device
                 .allocate_descriptor_sets(
@@ -3692,6 +3927,11 @@ impl VulkanLiveRenderer {
         let sky_sets = [sets[2], sets[3]];
         let gizmo_sets = [sets[4], sets[5]];
         let postfx_sets = [sets[6], sets[7]];
+        let custom_base = sets.len() - FRAMES_IN_FLIGHT * 2;
+        let custom_postfx_sets = [
+            [sets[custom_base], sets[custom_base + 1]],
+            [sets[custom_base + 2], sets[custom_base + 3]],
+        ];
         let gtao_sets = [sets[8], sets[9]];
         let ao_blur_sets = [sets[10], sets[11]];
         let vol_march_sets = [sets[12], sets[13]];
@@ -3889,6 +4129,13 @@ impl VulkanLiveRenderer {
                 device.update_descriptor_sets(&particle_writes, &[]);
             };
         }
+        let (vol_noise_img, vol_noise_sampler) = create_volumetric_noise_lut_3d(
+            &instance,
+            physical_device,
+            &device,
+            graphics_queue,
+            command_pool,
+        )?;
         let init_vol_raw_view = vol_raw_img
             .as_ref()
             .map(|i| i.view)
@@ -3921,6 +4168,8 @@ impl VulkanLiveRenderer {
             &volumetric_ubos,
             shadow_img.view,
             shadow_compare_sampler,
+            vol_noise_img.view,
+            vol_noise_sampler,
             quirks.compact_mobile_bloom(),
         );
 
@@ -4056,6 +4305,46 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
+        let custom_postfx_layouts = [custom_postfx_ds_layout];
+        let custom_postfx_pipeline_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&custom_postfx_layouts),
+                    None,
+                )
+                .map_err(RenderError::Vulkan)?
+        };
+        let custom_postfx_ubos = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &[CustomPostFxUniform::default()],
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &[CustomPostFxUniform::default()],
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+        ];
+        let custom_copy_spv = compile_wgsl(CUSTOM_POSTFX_COPY_WGSL, "vs_custom_postfx", "fs_custom_postfx")?;
+        let custom_copy_mod = create_shader_module(&device, &custom_copy_spv.spirv)?;
+        let custom_postfx_copy_pipeline = create_fullscreen_pipeline(
+            &device,
+            pipeline_cache,
+            custom_postfx_rp,
+            custom_postfx_pipeline_layout,
+            custom_copy_mod,
+            c"vs_custom_postfx",
+            c"fs_custom_postfx",
+            false,
+        )?;
+        unsafe {
+            device.destroy_shader_module(custom_copy_mod, None);
+        }
 
         let shadow_mod = create_shader_module(&device, &shadow_spv.spirv)?;
         let depth_prepass_mod = create_shader_module(&device, &depth_prepass_spv.spirv)?;
@@ -4485,7 +4774,7 @@ impl VulkanLiveRenderer {
             scene_rp_depth_discard,
             outline_pipeline_layout,
             outline_mod,
-            vk::CompareOp::LESS_OR_EQUAL,
+            vk::CompareOp::LESS,
             false,
         )?;
         let outline_visible_skinned_pipeline = create_outline_pipeline(
@@ -4494,7 +4783,7 @@ impl VulkanLiveRenderer {
             scene_rp_depth_discard,
             outline_pipeline_layout,
             outline_skinned_mod,
-            vk::CompareOp::LESS_OR_EQUAL,
+            vk::CompareOp::LESS,
             true,
         )?;
         let outline_alpha_pipeline = create_outline_alpha_pipeline(
@@ -4760,6 +5049,8 @@ impl VulkanLiveRenderer {
             bloom_ds_layout,
             bloom_up_ds_layout,
             gtao_ds_layout,
+            vol_noise_img,
+            vol_noise_sampler,
             vol_march_ds_layout,
             vol_blur_ds_layout,
             postfx_ds_layout,
@@ -4876,6 +5167,13 @@ impl VulkanLiveRenderer {
             particle_vbs,
             particle_ibs,
             debug_line_vbs,
+            custom_postfx_rp,
+            custom_postfx_ds_layout,
+            custom_postfx_pipeline_layout,
+            custom_postfx_copy_pipeline,
+            custom_postfx_sets,
+            custom_postfx_ubos,
+            hdr_color_custom_fb,
             compiled_custom_postfx: HashMap::new(),
             dfg_img,
             sky_env_img,
@@ -4891,6 +5189,7 @@ impl VulkanLiveRenderer {
             in_flight,
             frame_index: 0,
             frame_counter: 0,
+            init_instant: std::time::Instant::now(),
             prev_yaw: initial_params.camera_yaw,
             prev_pitch: initial_params.camera_pitch,
             smooth_vel: [0.0, 0.0],
@@ -5235,6 +5534,14 @@ impl VulkanLiveRenderer {
             if self.params.custom_postfx != params.custom_postfx {
                 self.params.custom_postfx.clone_from(&params.custom_postfx);
             }
+            if self.params.texture_cache_budget_mb != params.texture_cache_budget_mb {
+                self.params.texture_cache_budget_mb = params.texture_cache_budget_mb;
+                self.texture_cache.set_memory_budget_mb(params.texture_cache_budget_mb);
+            }
+            self.params.max_lights = params.max_lights;
+            self.params.max_draw_distance = params.max_draw_distance;
+            self.params.global_lod_bias = params.global_lod_bias;
+            self.params.vsync_mailbox = params.vsync_mailbox;
             self.params.ui_pixels_per_point = params.ui_pixels_per_point;
         self.params.gpu_profiler_enabled = params.gpu_profiler_enabled;
             self.params.playtest_foreground = params.playtest_foreground;
@@ -5652,6 +5959,7 @@ impl VulkanLiveRenderer {
             if let Some(img) = self.hdr_b_img.take() {
                 destroy_image(&self.device, &img);
             }
+            self.device.destroy_framebuffer(self.hdr_color_custom_fb, None);
             self.device.destroy_framebuffer(self.scene_fb_store, None);
             self.device.destroy_framebuffer(self.scene_fb_discard, None);
             destroy_image(&self.device, &self.hdr_depth_transient_img);
@@ -5659,6 +5967,13 @@ impl VulkanLiveRenderer {
             destroy_image(&self.device, &self.hdr_color_img);
         }
 
+        self.hdr_color_custom_fb = create_framebuffer(
+            &self.device,
+            self.custom_postfx_rp,
+            &[new_hdr_color.view],
+            new_hdr_extent.width.max(1),
+            new_hdr_extent.height.max(1),
+        )?;
         self.hdr_extent = new_hdr_extent;
         self.hdr_color_img = new_hdr_color;
         self.hdr_depth_img = new_hdr_depth;
@@ -5714,6 +6029,8 @@ impl VulkanLiveRenderer {
             &self.volumetric_ubos,
             self.shadow_img.view,
             self.shadow_compare_sampler,
+            self.vol_noise_img.view,
+            self.vol_noise_sampler,
             self.quirks.compact_mobile_bloom(),
         );
         Ok(())
@@ -5853,11 +6170,18 @@ impl VulkanLiveRenderer {
         if !volumetric_pass_active(&self.params) {
             self.release_volumetric_targets();
         }
-        if !self.params.custom_postfx.iter().any(|p| p.enabled) {
+        if !self.params.custom_postfx.iter().any(|p| p.enabled && !p.wgsl.trim().is_empty()) {
             self.release_custom_postfx_target();
         }
-        self.texture_cache
-            .trim_unused(&self.device, if aggressive { 1 } else { 30 });
+        if aggressive {
+            unsafe {
+                let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
+            }
+            self.texture_cache.trim_unused(&self.device, 0);
+            self.texture_cache.flush_deferred_destroy(&self.device);
+        } else {
+            self.texture_cache.trim_unused(&self.device, 30);
+        }
         self.material_slots_cached_rev = [None; FRAMES_IN_FLIGHT];
     }
 
@@ -6155,31 +6479,14 @@ impl VulkanLiveRenderer {
             .sqrt();
         let cam_vel = [self.smooth_vel[0], self.smooth_vel[1], vel_mag, 0.0];
 
-        let any_custom_postfx = self.params.custom_postfx.iter().any(|p| p.enabled);
+        let any_custom_postfx = self
+            .params
+            .custom_postfx
+            .iter()
+            .any(|p| p.enabled && !p.wgsl.trim().is_empty());
         if any_custom_postfx {
-            if self.hdr_b_img.is_none() {
-                let img_b = create_image(
-                    &self.instance,
-                    self.physical_device,
-                    &self.device,
-                    self.hdr_extent.width.max(1),
-                    self.hdr_extent.height.max(1),
-                    self.bloom_format,
-                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-                    vk::ImageAspectFlags::COLOR,
-                )?;
-                let fb_b = create_framebuffer(
-                    &self.device,
-                    self.bloom_rp,
-                    &[img_b.view],
-                    self.hdr_extent.width.max(1),
-                    self.hdr_extent.height.max(1),
-                )?;
-                self.hdr_b_img = Some(img_b);
-                self.hdr_b_fb = Some(fb_b);
-            }
             for spec in &self.params.custom_postfx {
-                if !spec.enabled || spec.wgsl.is_empty() {
+                if !spec.enabled || spec.wgsl.trim().is_empty() {
                     continue;
                 }
                 let needs_compile = match self.compiled_custom_postfx.get(&spec.name) {
@@ -6187,10 +6494,63 @@ impl VulkanLiveRenderer {
                     None => true,
                 };
                 if needs_compile {
-                    let ok = validate_custom_postfx_wgsl(spec).is_ok();
-                    self.compiled_custom_postfx
-                        .insert(spec.name.clone(), (spec.wgsl.clone(), ok));
+                    let built = validate_custom_postfx_wgsl(spec).ok().and_then(|compiled| {
+                        let module = create_shader_module(&self.device, &compiled.spirv).ok()?;
+                        let pipe = create_fullscreen_pipeline(
+                            &self.device,
+                            self.pipeline_cache,
+                            self.custom_postfx_rp,
+                            self.custom_postfx_pipeline_layout,
+                            module,
+                            c"vs_custom_postfx",
+                            c"fs_custom_postfx",
+                            false,
+                        )
+                        .ok();
+                        unsafe {
+                            self.device.destroy_shader_module(module, None);
+                        }
+                        pipe
+                    });
+                    if let Some((_, Some(old_pipe))) = self
+                        .compiled_custom_postfx
+                        .insert(spec.name.clone(), (spec.wgsl.clone(), built))
+                    {
+                        unsafe {
+                            let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
+                            self.device.destroy_pipeline(old_pipe, None);
+                        }
+                    }
                 }
+            }
+            let has_compiled_pass = self.params.custom_postfx.iter().any(|p| {
+                p.enabled
+                    && self
+                        .compiled_custom_postfx
+                        .get(&p.name)
+                        .and_then(|(_, pipe)| *pipe)
+                        .is_some()
+            });
+            if has_compiled_pass && self.hdr_b_img.is_none() {
+                let img_b = create_image(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    self.hdr_extent.width.max(1),
+                    self.hdr_extent.height.max(1),
+                    self.hdr_format,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageAspectFlags::COLOR,
+                )?;
+                let fb_b = create_framebuffer(
+                    &self.device,
+                    self.custom_postfx_rp,
+                    &[img_b.view],
+                    self.hdr_extent.width.max(1),
+                    self.hdr_extent.height.max(1),
+                )?;
+                self.hdr_b_img = Some(img_b);
+                self.hdr_b_fb = Some(fb_b);
             }
         }
 
@@ -8198,7 +8558,15 @@ impl VulkanLiveRenderer {
                                 batch.radius,
                                 batch.transparency,
                                 batch.visibility_range_begin,
-                                batch.visibility_range_end,
+                                if self.params.max_draw_distance > 1.0 {
+                                    if batch.visibility_range_end > 0.0 {
+                                        batch.visibility_range_end.min(self.params.max_draw_distance)
+                                    } else {
+                                        self.params.max_draw_distance
+                                    }
+                                } else {
+                                    batch.visibility_range_end
+                                },
                                 batch.lod_bias,
                                 batch.extra_cull_margin,
                                 batch.render_layers,
@@ -8385,7 +8753,15 @@ impl VulkanLiveRenderer {
                             radius,
                             obj.transparency,
                             obj.visibility_range_begin,
-                            obj.visibility_range_end,
+                            if self.params.max_draw_distance > 1.0 {
+                                if obj.visibility_range_end > 0.0 {
+                                    obj.visibility_range_end.min(self.params.max_draw_distance)
+                                } else {
+                                    self.params.max_draw_distance
+                                }
+                            } else {
+                                obj.visibility_range_end
+                            },
                             obj.lod_bias,
                             obj.extra_cull_margin,
                             obj.render_layers,
@@ -9555,6 +9931,166 @@ impl VulkanLiveRenderer {
                 }
             }
 
+            if let (Some(hdr_b_img), Some(hdr_b_fb)) = (self.hdr_b_img.as_ref(), self.hdr_b_fb) {
+                let active_custom: Vec<(vk::Pipeline, [f32; 16])> = self
+                    .params
+                    .custom_postfx
+                    .iter()
+                    .filter(|p| p.enabled)
+                    .filter_map(|p| {
+                        self.compiled_custom_postfx
+                            .get(&p.name)
+                            .and_then(|(_, pipe)| *pipe)
+                            .map(|pipe| (pipe, p.params))
+                    })
+                    .collect();
+                if !active_custom.is_empty() {
+                    let smp_info = [vk::DescriptorImageInfo::default().sampler(self.postfx_sampler)];
+                    let depth_info = [vk::DescriptorImageInfo::default()
+                        .image_view(self.hdr_depth_img.view)
+                        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+                    let hdr_a_info = [vk::DescriptorImageInfo::default()
+                        .image_view(self.hdr_color_img.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                    let hdr_b_info = [vk::DescriptorImageInfo::default()
+                        .image_view(hdr_b_img.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                    let ubo_info = [vk::DescriptorBufferInfo::default()
+                        .buffer(self.custom_postfx_ubos[fi].buffer)
+                        .offset(0)
+                        .range(std::mem::size_of::<CustomPostFxUniform>() as u64)];
+                    let writes = [
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.custom_postfx_sets[fi][0])
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&hdr_a_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.custom_postfx_sets[fi][0])
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::SAMPLER)
+                            .image_info(&smp_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.custom_postfx_sets[fi][0])
+                            .dst_binding(2)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&depth_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.custom_postfx_sets[fi][0])
+                            .dst_binding(3)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                            .buffer_info(&ubo_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.custom_postfx_sets[fi][1])
+                            .dst_binding(0)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&hdr_b_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.custom_postfx_sets[fi][1])
+                            .dst_binding(1)
+                            .descriptor_type(vk::DescriptorType::SAMPLER)
+                            .image_info(&smp_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.custom_postfx_sets[fi][1])
+                            .dst_binding(2)
+                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                            .image_info(&depth_info),
+                        vk::WriteDescriptorSet::default()
+                            .dst_set(self.custom_postfx_sets[fi][1])
+                            .dst_binding(3)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                            .buffer_info(&ubo_info),
+                    ];
+                    self.device.update_descriptor_sets(&writes, &[]);
+
+                    let first_params = active_custom[0].1;
+                    let w_f = self.hdr_extent.width.max(1) as f32;
+                    let h_f = self.hdr_extent.height.max(1) as f32;
+                    let custom_u = CustomPostFxUniform {
+                        time_info: [
+                            self.init_instant.elapsed().as_secs_f32(),
+                            1.0 / 60.0,
+                            self.params.camera_near.max(0.01),
+                            self.params.camera_far.max(1.0),
+                        ],
+                        resolution: [w_f, h_f, 1.0 / w_f, 1.0 / h_f],
+                        params0: [first_params[0], first_params[1], first_params[2], first_params[3]],
+                        params1: [first_params[4], first_params[5], first_params[6], first_params[7]],
+                        params2: [first_params[8], first_params[9], first_params[10], first_params[11]],
+                        params3: [first_params[12], first_params[13], first_params[14], first_params[15]],
+                    };
+                    let _ = write_buffer_data(&self.device, &self.custom_postfx_ubos[fi], &[custom_u]);
+
+                    let c_vp = [vk::Viewport {
+                        x: 0.0,
+                        y: 0.0,
+                        width: w_f,
+                        height: h_f,
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }];
+                    let c_sc = [vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: self.hdr_extent,
+                    }];
+                    let mut read_b = false;
+                    for (pipe, _) in &active_custom {
+                        let dst_fb = if read_b { self.hdr_color_custom_fb } else { hdr_b_fb };
+                        let src_ds = if read_b {
+                            self.custom_postfx_sets[fi][1]
+                        } else {
+                            self.custom_postfx_sets[fi][0]
+                        };
+                        let rp_begin = vk::RenderPassBeginInfo::default()
+                            .render_pass(self.custom_postfx_rp)
+                            .framebuffer(dst_fb)
+                            .render_area(c_sc[0]);
+                        self.device
+                            .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+                        self.device.cmd_set_viewport(cmd, 0, &c_vp);
+                        self.device.cmd_set_scissor(cmd, 0, &c_sc);
+                        self.device
+                            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, *pipe);
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.custom_postfx_pipeline_layout,
+                            0,
+                            &[src_ds],
+                            &[],
+                        );
+                        self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                        self.device.cmd_end_render_pass(cmd);
+                        read_b = !read_b;
+                    }
+                    if read_b {
+                        let rp_begin = vk::RenderPassBeginInfo::default()
+                            .render_pass(self.custom_postfx_rp)
+                            .framebuffer(self.hdr_color_custom_fb)
+                            .render_area(c_sc[0]);
+                        self.device
+                            .cmd_begin_render_pass(cmd, &rp_begin, vk::SubpassContents::INLINE);
+                        self.device.cmd_set_viewport(cmd, 0, &c_vp);
+                        self.device.cmd_set_scissor(cmd, 0, &c_sc);
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.custom_postfx_copy_pipeline,
+                        );
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.custom_postfx_pipeline_layout,
+                            0,
+                            &[self.custom_postfx_sets[fi][1]],
+                            &[],
+                        );
+                        self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                        self.device.cmd_end_render_pass(cmd);
+                    }
+                }
+            }
+
             let swap_clears = [vk::ClearValue {
                 color: vk::ClearColorValue {
                     float32: [0.02, 0.03, 0.05, 1.0],
@@ -9960,6 +10496,8 @@ impl Drop for VulkanLiveRenderer {
                 .destroy_descriptor_set_layout(self.postfx_ds_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.vol_blur_ds_layout, None);
+            self.device.destroy_sampler(self.vol_noise_sampler, None);
+            destroy_image(&self.device, &self.vol_noise_img);
             self.device
                 .destroy_descriptor_set_layout(self.vol_march_ds_layout, None);
             self.device
@@ -9983,6 +10521,19 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_render_pass(self.swapchain_rp, None);
             self.device.destroy_render_pass(self.vol_rp, None);
             self.device.destroy_render_pass(self.ao_rp, None);
+            for (_, (_, pipe)) in self.compiled_custom_postfx.drain() {
+                if let Some(p) = pipe {
+                    self.device.destroy_pipeline(p, None);
+                }
+            }
+            self.device.destroy_pipeline(self.custom_postfx_copy_pipeline, None);
+            self.device.destroy_pipeline_layout(self.custom_postfx_pipeline_layout, None);
+            self.device.destroy_descriptor_set_layout(self.custom_postfx_ds_layout, None);
+            for ubo in &self.custom_postfx_ubos {
+                destroy_buffer(&self.device, ubo);
+            }
+            self.device.destroy_framebuffer(self.hdr_color_custom_fb, None);
+            self.device.destroy_render_pass(self.custom_postfx_rp, None);
             self.device.destroy_render_pass(self.bloom_rp, None);
             self.device.destroy_render_pass(self.scene_rp_depth_store, None);
             self.device.destroy_render_pass(self.scene_rp_depth_discard, None);
@@ -11651,13 +12202,8 @@ fn build_collider_wireframe_lines(colliders: &[DebugWireframeCollider]) -> Vec<G
     out
 }
 
-fn effective_render_scale(requested_scale: f32, quirks: &DeviceQuirks) -> f32 {
-    let clamped = requested_scale.clamp(0.5, 1.0);
-    if (clamped - 1.0).abs() < 1e-4 {
-        quirks.default_render_scale_cap()
-    } else {
-        clamped
-    }
+fn effective_render_scale(requested_scale: f32, _quirks: &DeviceQuirks) -> f32 {
+    requested_scale.clamp(0.5, 1.0)
 }
 
 fn compute_hdr_extent(
@@ -11904,7 +12450,8 @@ fn build_uniforms_with_local_shadows_into(
         scored_lights.push((i, influence));
     }
     scored_lights.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored_lights.truncate(MAX_LIGHTS);
+    let effective_max_lights = (params.max_lights.clamp(4, MAX_LIGHTS as u32) as usize).min(MAX_LIGHTS);
+    scored_lights.truncate(effective_max_lights);
 
     partitioned.clear();
     for &(src_idx, _) in scored_lights.iter() {
@@ -12450,7 +12997,7 @@ fn update_smoke_wake_holes(
         if obj
             .mesh_path
             .as_deref()
-            .is_some_and(|p| p.starts_with("__terrain") || p.starts_with("__water"))
+            .is_some_and(|p| p.starts_with("__water"))
         {
             continue;
         }
@@ -12648,7 +13195,7 @@ fn build_volumetric_uniform(
             if obj
                 .mesh_path
                 .as_deref()
-                .is_some_and(|p| p.starts_with("__terrain") || p.starts_with("__water"))
+                .is_some_and(|p| p.starts_with("__water"))
             {
                 continue;
             }
@@ -13103,10 +13650,16 @@ fn update_multipass_descriptor_sets(
     volumetric_ubos: &[BufferAlloc; FRAMES_IN_FLIGHT],
     shadow_view: vk::ImageView,
     shadow_sampler: vk::Sampler,
+    vol_noise_view: vk::ImageView,
+    vol_noise_sampler: vk::Sampler,
     compact_bloom: bool,
 ) {
     let smp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
     let shadow_smp_info = [vk::DescriptorImageInfo::default().sampler(shadow_sampler)];
+    let vol_noise_smp_info = [vk::DescriptorImageInfo::default().sampler(vol_noise_sampler)];
+    let vol_noise_img_info = [vk::DescriptorImageInfo::default()
+        .image_view(vol_noise_view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
     let shadow_img_info = [vk::DescriptorImageInfo::default()
         .image_view(shadow_view)
         .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
@@ -13215,6 +13768,16 @@ fn update_multipass_descriptor_sets(
                 .dst_binding(3)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .image_info(&shadow_smp_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(vol_march_sets[i])
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&vol_noise_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(vol_march_sets[i])
+                .dst_binding(5)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&vol_noise_smp_info),
             vk::WriteDescriptorSet::default()
                 .dst_set(vol_blur_sets[i])
                 .dst_binding(0)
@@ -14083,6 +14646,275 @@ fn select_sky_env_format(instance: &ash::Instance, physical_device: vk::Physical
     } else {
         vk::Format::R16G16B16A16_SFLOAT
     }
+}
+
+
+fn vol_lut_hash3(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(374761393)
+        ^ (iy as u32).wrapping_mul(668265263)
+        ^ (iz as u32).wrapping_mul(2147483647)
+        ^ seed.wrapping_mul(1274126177);
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+    h ^= h >> 16;
+    (h & 0x00ff_ffff) as f32 / 16777215.0
+}
+
+fn vol_lut_value_periodic(x: f32, y: f32, z: f32, period: i32, seed: u32) -> f32 {
+    let fx = x * period as f32;
+    let fy = y * period as f32;
+    let fz = z * period as f32;
+    let ix = fx.floor() as i32;
+    let iy = fy.floor() as i32;
+    let iz = fz.floor() as i32;
+    let tx = fx - ix as f32;
+    let ty = fy - iy as f32;
+    let tz = fz - iz as f32;
+    let ux = tx * tx * (3.0 - 2.0 * tx);
+    let uy = ty * ty * (3.0 - 2.0 * ty);
+    let uz = tz * tz * (3.0 - 2.0 * tz);
+    let x0 = ix.rem_euclid(period);
+    let y0 = iy.rem_euclid(period);
+    let z0 = iz.rem_euclid(period);
+    let x1 = (x0 + 1) % period;
+    let y1 = (y0 + 1) % period;
+    let z1 = (z0 + 1) % period;
+    let c000 = vol_lut_hash3(x0, y0, z0, seed);
+    let c100 = vol_lut_hash3(x1, y0, z0, seed);
+    let c010 = vol_lut_hash3(x0, y1, z0, seed);
+    let c110 = vol_lut_hash3(x1, y1, z0, seed);
+    let c001 = vol_lut_hash3(x0, y0, z1, seed);
+    let c101 = vol_lut_hash3(x1, y0, z1, seed);
+    let c011 = vol_lut_hash3(x0, y1, z1, seed);
+    let c111 = vol_lut_hash3(x1, y1, z1, seed);
+    let x00 = c000 + (c100 - c000) * ux;
+    let x10 = c010 + (c110 - c010) * ux;
+    let x01 = c001 + (c101 - c001) * ux;
+    let x11 = c011 + (c111 - c011) * ux;
+    let y0v = x00 + (x10 - x00) * uy;
+    let y1v = x01 + (x11 - x01) * uy;
+    y0v + (y1v - y0v) * uz
+}
+
+fn vol_lut_worley_periodic(x: f32, y: f32, z: f32, period: i32, seed: u32) -> f32 {
+    let fx = x * period as f32;
+    let fy = y * period as f32;
+    let fz = z * period as f32;
+    let ix = fx.floor() as i32;
+    let iy = fy.floor() as i32;
+    let iz = fz.floor() as i32;
+    let mut min_d2 = 9.0f32;
+    for dz in -1..=1 {
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let cx = (ix + dx).rem_euclid(period);
+                let cy = (iy + dy).rem_euclid(period);
+                let cz = (iz + dz).rem_euclid(period);
+                let jx = (ix + dx) as f32 + vol_lut_hash3(cx, cy, cz, seed);
+                let jy = (iy + dy) as f32 + vol_lut_hash3(cx, cy, cz, seed.wrapping_add(17));
+                let jz = (iz + dz) as f32 + vol_lut_hash3(cx, cy, cz, seed.wrapping_add(31));
+                let ddx = fx - jx;
+                let ddy = fy - jy;
+                let ddz = fz - jz;
+                let d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+                if d2 < min_d2 {
+                    min_d2 = d2;
+                }
+            }
+        }
+    }
+    (1.0 - min_d2.sqrt().clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+fn generate_volumetric_noise_lut_3d_rgba8() -> Vec<u8> {
+    const DIM: usize = 64;
+    let inv = 1.0 / DIM as f32;
+    let mut data = vec![0u8; DIM * DIM * DIM * 4];
+    for z in 0..DIM {
+        let fz = (z as f32 + 0.5) * inv;
+        for y in 0..DIM {
+            let fy = (y as f32 + 0.5) * inv;
+            for x in 0..DIM {
+                let fx = (x as f32 + 0.5) * inv;
+                let r_val = vol_lut_value_periodic(fx, fy, fz, 4, 11) * 0.68
+                    + vol_lut_value_periodic(fx, fy, fz, 8, 23) * 0.32;
+                let g_val = vol_lut_value_periodic(fx, fy, fz, 8, 37) * 0.62
+                    + vol_lut_value_periodic(fx, fy, fz, 16, 53) * 0.38;
+                let b_val = vol_lut_worley_periodic(fx, fy, fz, 6, 71) * 0.65
+                    + vol_lut_worley_periodic(fx, fy, fz, 12, 89) * 0.35;
+                let a_val = vol_lut_value_periodic(fx, fy, fz, 12, 101) * 0.55
+                    + vol_lut_value_periodic(fx, fy, fz, 24, 131) * 0.45;
+                let idx = ((z * DIM + y) * DIM + x) * 4;
+                data[idx] = (r_val.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                data[idx + 1] = (g_val.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                data[idx + 2] = (b_val.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                data[idx + 3] = (a_val.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+    data
+}
+
+fn create_volumetric_noise_lut_3d(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+) -> Result<(ImageAlloc, vk::Sampler), RenderError> {
+    const DIM: u32 = 64;
+    let pixels = generate_volumetric_noise_lut_3d_rgba8();
+    let staging = create_buffer_with_data(
+        instance,
+        physical_device,
+        device,
+        &pixels,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_3D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .extent(vk::Extent3D {
+            width: DIM,
+            height: DIM,
+            depth: DIM,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.create_image(&info, None) }.map_err(RenderError::Vulkan)?;
+    let req = unsafe { device.get_image_memory_requirements(image) };
+    let mem_type = find_memory_type(
+        instance,
+        physical_device,
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(mem_type);
+    let memory = unsafe { device.allocate_memory(&alloc_info, None) }.map_err(RenderError::Vulkan)?;
+    unsafe { device.bind_image_memory(image, memory, 0) }.map_err(RenderError::Vulkan)?;
+
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_3D)
+        .format(vk::Format::R8G8B8A8_UNORM)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let view = unsafe { device.create_image_view(&view_info, None) }.map_err(RenderError::Vulkan)?;
+
+    let cmd_alloc = vk::CommandBufferAllocateInfo::default()
+        .command_pool(command_pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    let cmd = unsafe { device.allocate_command_buffers(&cmd_alloc) }.map_err(RenderError::Vulkan)?[0];
+    let begin_info =
+        vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+    unsafe {
+        device.begin_command_buffer(cmd, &begin_info).map_err(RenderError::Vulkan)?;
+        let to_dst = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[to_dst],
+        );
+        let region = vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: vk::Extent3D {
+                width: DIM,
+                height: DIM,
+                depth: DIM,
+            },
+        };
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging.buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[region],
+        );
+        let to_shader = vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ);
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[to_shader],
+        );
+        device.end_command_buffer(cmd).map_err(RenderError::Vulkan)?;
+        let cmds = [cmd];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        device.queue_submit(queue, &submit, vk::Fence::null()).map_err(RenderError::Vulkan)?;
+        device.queue_wait_idle(queue).map_err(RenderError::Vulkan)?;
+        device.free_command_buffers(command_pool, &[cmd]);
+        destroy_buffer(device, &staging);
+    }
+
+    let sampler_info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .address_mode_u(vk::SamplerAddressMode::REPEAT)
+        .address_mode_v(vk::SamplerAddressMode::REPEAT)
+        .address_mode_w(vk::SamplerAddressMode::REPEAT)
+        .min_lod(0.0)
+        .max_lod(1.0);
+    let sampler = unsafe { device.create_sampler(&sampler_info, None) }.map_err(RenderError::Vulkan)?;
+
+    Ok((ImageAlloc { image, memory, view }, sampler))
 }
 
 fn create_sky_env_image(
@@ -17205,6 +18037,13 @@ mod tests {
             enabled: true,
             params: [0.0; 16],
         };
+        let stub_spec = super::CustomPostFxPassSpec {
+            name: "stub".to_string(),
+            wgsl: super::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string(),
+            enabled: true,
+            params: [0.0; 16],
+        };
+        assert!(super::validate_custom_postfx_wgsl(&stub_spec).is_ok());
         let bad = super::validate_custom_postfx_wgsl(&bad_spec);
         assert!(bad.is_err());
     }

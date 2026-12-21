@@ -6,6 +6,7 @@ use std::path::Path;
 
 pub const MAX_TEXTURE_DIM: u32 = 1024;
 pub const MAX_CACHED_TEXTURES: usize = 512;
+pub const DEFAULT_TEXTURE_CACHE_BUDGET_BYTES: usize = 192 * 1024 * 1024;
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum TextureColorSpace {
@@ -354,6 +355,18 @@ struct CachedTextureEntry {
     texture: GpuTexture,
     last_used: u64,
     avg_linear_rgb: [f32; 3],
+    vram_bytes: usize,
+}
+
+fn estimate_texture_vram_bytes(width: u32, height: u32, mip_levels: u32) -> usize {
+    let base = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if mip_levels > 1 {
+        base.saturating_mul(4) / 3
+    } else {
+        base
+    }
 }
 
 pub fn compute_average_linear_rgb(decoded: &DecodedTexture, color_space: TextureColorSpace) -> [f32; 3] {
@@ -421,6 +434,8 @@ pub struct GpuTextureCache {
     deferred_destroy: Vec<DeferredDestroyItem>,
     access_counter: u64,
     current_frame: u64,
+    total_vram_bytes: usize,
+    max_vram_bytes: usize,
 }
 
 impl GpuTextureCache {
@@ -556,6 +571,8 @@ impl GpuTextureCache {
             deferred_destroy: Vec::new(),
             access_counter: 0,
             current_frame: 0,
+            total_vram_bytes: 0,
+            max_vram_bytes: DEFAULT_TEXTURE_CACHE_BUDGET_BYTES,
         })
     }
 
@@ -638,8 +655,28 @@ impl GpuTextureCache {
         }
     }
 
+    pub fn set_memory_budget_mb(&mut self, budget_mb: u32) {
+        let clamped_mb = budget_mb.clamp(32, 2048) as usize;
+        self.max_vram_bytes = clamped_mb.saturating_mul(1024 * 1024);
+        self.evict_if_full();
+    }
+
+    pub fn total_vram_bytes(&self) -> usize {
+        self.total_vram_bytes
+    }
+
+    pub fn flush_deferred_destroy(&mut self, device: &ash::Device) {
+        for item in self.deferred_destroy.drain(..) {
+            unsafe {
+                destroy_gpu_texture(device, &item.texture);
+            }
+        }
+    }
+
     fn evict_if_full(&mut self) {
-        while self.entries.len() >= MAX_CACHED_TEXTURES {
+        while self.entries.len() >= MAX_CACHED_TEXTURES
+            || (self.total_vram_bytes > self.max_vram_bytes && self.entries.len() > 1)
+        {
             let lru_key = self
                 .entries
                 .iter()
@@ -647,6 +684,7 @@ impl GpuTextureCache {
                 .map(|(k, _)| k.clone());
             if let Some(key) = lru_key {
                 if let Some(removed) = self.entries.remove(&key) {
+                    self.total_vram_bytes = self.total_vram_bytes.saturating_sub(removed.vram_bytes);
                     self.deferred_destroy.push(DeferredDestroyItem {
                         retire_frame: self.current_frame.saturating_add(3),
                         texture: removed.texture,
@@ -668,6 +706,7 @@ impl GpuTextureCache {
             .collect();
         for key in stale_keys {
             if let Some(removed) = self.entries.remove(&key) {
+                self.total_vram_bytes = self.total_vram_bytes.saturating_sub(removed.vram_bytes);
                 self.deferred_destroy.push(DeferredDestroyItem {
                     retire_frame: self.current_frame.saturating_add(3),
                     texture: removed.texture,
@@ -768,17 +807,20 @@ impl GpuTextureCache {
                     key.clone(),
                     format!("ok({}x{}, mips={})", decoded.width, decoded.height, mip_levels),
                 );
-                self.evict_if_full();
+                let vram_bytes = estimate_texture_vram_bytes(decoded.width, decoded.height, mip_levels);
                 let view = gpu_tex.view;
                 let avg_linear_rgb = compute_average_linear_rgb(&decoded, color_space);
+                self.total_vram_bytes = self.total_vram_bytes.saturating_add(vram_bytes);
                 self.entries.insert(
                     key,
                     CachedTextureEntry {
                         texture: gpu_tex,
                         last_used: stamp,
                         avg_linear_rgb,
+                        vram_bytes,
                     },
                 );
+                self.evict_if_full();
                 Some(view)
             }
             Err(e) => {
@@ -840,18 +882,21 @@ impl GpuTextureCache {
             decoded,
             color_space,
         )?;
-        self.evict_if_full();
+        let vram_bytes = estimate_texture_vram_bytes(decoded.width, decoded.height, gpu_tex.mip_levels);
         let view = gpu_tex.view;
         self.failed_paths.remove(&full_key);
         let avg_linear_rgb = compute_average_linear_rgb(decoded, color_space);
+        self.total_vram_bytes = self.total_vram_bytes.saturating_add(vram_bytes);
         self.entries.insert(
             full_key,
             CachedTextureEntry {
                 texture: gpu_tex,
                 last_used: stamp,
                 avg_linear_rgb,
+                vram_bytes,
             },
         );
+        self.evict_if_full();
         Ok(view)
     }
 
@@ -878,6 +923,7 @@ impl GpuTextureCache {
             self.failed_paths.remove(&key);
             self.status_by_key.remove(&key);
             if let Some(old) = self.entries.remove(&key) {
+                self.total_vram_bytes = self.total_vram_bytes.saturating_sub(old.vram_bytes);
                 self.deferred_destroy.push(DeferredDestroyItem {
                     retire_frame: self.current_frame.saturating_add(3),
                     texture: old.texture,
@@ -895,6 +941,7 @@ impl GpuTextureCache {
             for (_, entry) in self.entries.drain() {
                 destroy_gpu_texture(device, &entry.texture);
             }
+            self.total_vram_bytes = 0;
             for item in self.deferred_destroy.drain(..) {
                 destroy_gpu_texture(device, &item.texture);
             }

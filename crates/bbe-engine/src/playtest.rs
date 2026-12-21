@@ -306,6 +306,7 @@ pub struct PlaytestSession {
     physics: PhysicsWorld,
     physics_bodies: Vec<(u64, BodyHandle)>,
     elapsed_secs: f32,
+    on_once: Option<(u16, u8)>,
     on_repeat: Option<(u16, u8)>,
     on_update: Option<(u16, u8)>,
     on_fixed_update: Option<(u16, u8)>,
@@ -313,6 +314,7 @@ pub struct PlaytestSession {
     on_trigger_stay: Option<(u16, u8)>,
     on_trigger_exit: Option<(u16, u8)>,
     main_fn: Option<(u16, u8)>,
+    start_hooks_ran: bool,
     pending_commands: Vec<HostCommand>,
     cmd_scratch: Vec<HostCommand>,
     node_positions: HashMap<u64, [f32; 3]>,
@@ -339,6 +341,34 @@ pub struct PlaytestSession {
 
 impl PlaytestSession {
     pub fn start(
+        script_source: &str,
+        snapshots: Vec<TransformSnapshot>,
+    ) -> Result<Self, String> {
+        let mut session = Self::start_deferred(script_source, snapshots)?;
+        session.run_start_hooks()?;
+        Ok(session)
+    }
+
+    pub fn run_start_hooks(&mut self) -> Result<(), String> {
+        if self.start_hooks_ran {
+            return Ok(());
+        }
+        self.start_hooks_ran = true;
+        if let Some((id, 0)) = self.on_once {
+            self.vm
+                .call_id(id, &[])
+                .map_err(|err| format_vm_error("on_once", err))?;
+        }
+        if let Some((id, 0)) = self.main_fn {
+            self.vm
+                .call_id(id, &[])
+                .map_err(|err| format_vm_error("main", err))?;
+        }
+        self.vm.drain_host_commands_into(&mut self.pending_commands);
+        Ok(())
+    }
+
+    pub fn start_deferred(
         script_source: &str,
         snapshots: Vec<TransformSnapshot>,
     ) -> Result<Self, String> {
@@ -375,16 +405,7 @@ impl PlaytestSession {
                 ),
             );
         }
-        if let Some((id, 0)) = on_once {
-            vm.call_id(id, &[])
-                .map_err(|err| format_vm_error("on_once", err))?;
-        }
-        if let Some((id, 0)) = main_fn {
-            vm.call_id(id, &[])
-                .map_err(|err| format_vm_error("main", err))?;
-        }
-        let mut pending_commands = Vec::new();
-        vm.drain_host_commands_into(&mut pending_commands);
+        let pending_commands = Vec::new();
 
         let mut physics = PhysicsWorld::default();
         let has_static_floor = snapshots.iter().any(|snap| {
@@ -434,8 +455,8 @@ impl PlaytestSession {
         });
         if !has_static_floor {
             let mut ground_col = ColliderDesc::cuboid(Vec3::new(500.0, 0.5, 500.0));
-            ground_col.friction = 0.65;
-            ground_col.restitution = 0.25;
+            ground_col.friction = 0.72;
+            ground_col.restitution = 0.0;
             physics.add_body_with_collider(
                 RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
                 ground_col,
@@ -545,6 +566,7 @@ impl PlaytestSession {
             physics,
             physics_bodies,
             elapsed_secs: 0.0,
+            on_once,
             on_repeat,
             on_update,
             on_fixed_update,
@@ -552,6 +574,7 @@ impl PlaytestSession {
             on_trigger_stay,
             on_trigger_exit,
             main_fn,
+            start_hooks_ran: false,
             pending_commands,
             cmd_scratch: Vec::new(),
             node_positions,
@@ -1339,15 +1362,27 @@ impl PlaytestSession {
                                 Vec3::from_array(wind.direction).normalize_or_zero()
                             };
                             let gust = 1.0 + 0.30 * (self.elapsed_secs * wind.gust_frequency * std::f32::consts::TAU).sin();
-                            let mut force = dir * (wind.strength * gust * falloff);
+                            let mut v_wind = dir * (wind.strength * gust * falloff);
                             if wind.turbulence > 1e-4 {
                                 let t_s = self.elapsed_secs;
                                 let tx = (pos.z * 0.8 + t_s * 2.1).sin();
                                 let ty = (pos.x * 0.7 - t_s * 1.6).cos() * 0.45;
                                 let tz = (pos.x * 0.8 - t_s * 1.9).cos();
-                                force += Vec3::new(tx, ty, tz) * (wind.turbulence * falloff * 1.6);
+                                v_wind += Vec3::new(tx, ty, tz) * (wind.strength.abs() * 0.25 * wind.turbulence * falloff);
                             }
-                            self.physics.apply_impulse(handle, force * clamped_dt);
+                            let v_rel = v_wind - vel;
+                            let rel_speed = v_rel.length();
+                            if rel_speed > 1e-4 {
+                                let sc = self.node_scales.get(&node_id).copied().unwrap_or([1.0, 1.0, 1.0]);
+                                let sx = sc[0].abs().max(0.2);
+                                let sy = sc[1].abs().max(0.2);
+                                let sz = sc[2].abs().max(0.2);
+                                let area = (sx * sy * dir.z.abs() + sy * sz * dir.x.abs() + sx * sz * dir.y.abs()).clamp(0.25, 25.0);
+                                let drag_coeff = 1.15_f32;
+                                let air_density = 1.225_f32;
+                                let force = v_rel * (0.5 * air_density * drag_coeff * area * rel_speed);
+                                self.physics.apply_impulse(handle, force * clamped_dt);
+                            }
                         }
                     }
                 }

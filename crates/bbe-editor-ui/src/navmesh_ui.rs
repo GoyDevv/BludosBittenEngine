@@ -98,59 +98,11 @@ pub fn navmesh_overlay_key(node_id: u32, props: &NavigationRegion3DProps, world_
     )
 }
 
-struct TerrainSampleCache {
-    origin: [f32; 3],
-    size_x: f32,
-    size_z: f32,
-    max_height: f32,
-    res: usize,
-    heights: Vec<f32>,
-}
-
-impl TerrainSampleCache {
-    fn sample(&self, wx: f32, wz: f32) -> Option<(f32, [f32; 3])> {
-        let half_x = self.size_x * 0.5;
-        let half_z = self.size_z * 0.5;
-        let lx = wx - self.origin[0];
-        let lz = wz - self.origin[2];
-        if lx < -half_x || lx > half_x || lz < -half_z || lz > half_z {
-            return None;
-        }
-        let u = ((lx + half_x) / self.size_x.max(1e-4)).clamp(0.0, 1.0);
-        let v = ((lz + half_z) / self.size_z.max(1e-4)).clamp(0.0, 1.0);
-        let max_i = self.res.saturating_sub(1);
-        let fx = u * max_i as f32;
-        let fz = v * max_i as f32;
-        let x0 = (fx.floor() as usize).min(max_i);
-        let z0 = (fz.floor() as usize).min(max_i);
-        let x1 = (x0 + 1).min(max_i);
-        let z1 = (z0 + 1).min(max_i);
-        let tx = fx - x0 as f32;
-        let tz = fz - z0 as f32;
-
-        let h00 = self.heights[z0 * self.res + x0];
-        let h10 = self.heights[z0 * self.res + x1];
-        let h01 = self.heights[z1 * self.res + x0];
-        let h11 = self.heights[z1 * self.res + x1];
-        let h0 = h00 + (h10 - h00) * tx;
-        let h1 = h01 + (h11 - h01) * tx;
-        let h = self.origin[1] + (h0 + (h1 - h0) * tz) * self.max_height;
-
-        let step_x = self.size_x / (max_i.max(1) as f32);
-        let step_z = self.size_z / (max_i.max(1) as f32);
-        let dh_dx = ((h10 - h00) * (1.0 - tz) + (h11 - h01) * tz) * self.max_height / step_x.max(1e-4);
-        let dh_dz = ((h01 - h00) * (1.0 - tx) + (h11 - h10) * tx) * self.max_height / step_z.max(1e-4);
-        let n = glam::Vec3::new(-dh_dx, 1.0, -dh_dz).normalize_or_zero();
-        Some((h, n.to_array()))
-    }
-}
-
 pub fn bake_scene_navmesh(scene: &SceneDocument, nav_node_id: u32) -> Option<NavMesh> {
     let nav_node = scene.node_by_id(nav_node_id)?;
     let wt = scene.world_transform(nav_node_id);
     let props = &nav_node.navigation_region;
 
-    let mut terrains: Vec<TerrainSampleCache> = Vec::new();
     let mut obstacles: Vec<NavObstacleBox> = Vec::new();
 
     for n in &scene.nodes {
@@ -159,20 +111,6 @@ pub fn bake_scene_navmesh(scene: &SceneDocument, nav_node_id: u32) -> Option<Nav
         }
         let nwt = scene.world_transform(n.id);
         match n.kind {
-            NodeKind::Terrain3D => {
-                let res = crate::terrain::terrain_grid_res(n.terrain.resolution);
-                let heights = crate::terrain::ensure_terrain_heights(&n.terrain);
-                if heights.len() == res * res {
-                    terrains.push(TerrainSampleCache {
-                        origin: nwt.position,
-                        size_x: n.terrain.size_x.abs().max(1.0) * nwt.scale[0].abs().max(0.01),
-                        size_z: n.terrain.size_z.abs().max(1.0) * nwt.scale[2].abs().max(0.01),
-                        max_height: n.terrain.max_height.abs().max(0.1) * nwt.scale[1].abs().max(0.01),
-                        res,
-                        heights,
-                    });
-                }
-            }
             NodeKind::WaterVolume3D => {
                 obstacles.push(NavObstacleBox {
                     center: nwt.position,
@@ -219,16 +157,8 @@ pub fn bake_scene_navmesh(scene: &SceneDocument, nav_node_id: u32) -> Option<Nav
         wt.position[1]
     };
 
-    Some(NavMesh::bake(config, &obstacles, |wx, wz| {
-        let mut best: Option<(f32, [f32; 3])> = None;
-        for t in &terrains {
-            if let Some((h, n)) = t.sample(wx, wz)
-                && best.is_none_or(|(bh, _)| h > bh)
-            {
-                best = Some((h, n));
-            }
-        }
-        best.unwrap_or((fallback_y, [0.0, 1.0, 0.0]))
+    Some(NavMesh::bake(config, &obstacles, |_wx, _wz| {
+        (fallback_y, [0.0, 1.0, 0.0])
     }))
 }
 

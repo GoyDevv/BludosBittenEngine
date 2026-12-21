@@ -2147,11 +2147,14 @@ fn vs_outline(
     let thickness_px = select(3.8, outline.screen_params.z, outline.screen_params.z > 0.1);
     if (clip_n_len > 1e-5 && clip_pos.w > 1e-4) {
         let ndc_offset = (clip_n / clip_n_len) * (thickness_px * 2.0 / screen_px) * clip_pos.w;
-        return vec4<f32>(clip_pos.xy + ndc_offset, clip_pos.z, clip_pos.w);
+        let z_biased = min(clip_pos.z + 0.0006 * clip_pos.w, clip_pos.w * 0.99999);
+        return vec4<f32>(clip_pos.xy + ndc_offset, z_biased, clip_pos.w);
     }
     let dist = length(outline.camera_pos.xyz - world_pos);
     let fallback_width = clamp(dist * 0.004, 0.006, 0.08);
-    return outline.view_proj * vec4<f32>(world_pos + n * fallback_width, 1.0);
+    var fb = outline.view_proj * vec4<f32>(world_pos + n * fallback_width, 1.0);
+    fb.z = min(fb.z + 0.0006 * fb.w, fb.w * 0.99999);
+    return fb;
 }
 
 @fragment
@@ -2228,7 +2231,6 @@ fn vs_outline_alpha(
     let raw_n = select(adj_n, -adj_n, det < 0.0);
     let n_len = length(raw_n);
     var clip_pos = outline.view_proj * vec4<f32>(world_pos, 1.0);
-    clip_pos.z = clip_pos.z - 0.00015 * clip_pos.w;
     out.clip_pos = clip_pos;
     out.world_pos = world_pos;
     out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
@@ -2265,16 +2267,15 @@ fn fs_outline_alpha(in: OutlineAlphaVsOut) -> @location(0) vec4<f32> {
     if (alpha < cutoff) {
         discard;
     }
-    let uv_border = mat_uv.x < 0.015 || mat_uv.x > 0.985 || mat_uv.y < 0.015 || mat_uv.y > 0.985;
-    var is_edge = !has_albedo_tex || uv_border;
-    if (!is_edge) {
-        let a_px = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(duv.x, 0.0), 0.0).a;
-        let a_nx = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(duv.x, 0.0), 0.0).a;
-        let a_py = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(0.0, duv.y), 0.0).a;
-        let a_ny = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(0.0, duv.y), 0.0).a;
-        let neighbor_min = min(min(a_px, a_nx), min(a_py, a_ny));
-        is_edge = neighbor_min < cutoff;
+    if (!has_albedo_tex) {
+        discard;
     }
+    let a_px = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(duv.x, 0.0), 0.0).a;
+    let a_nx = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(duv.x, 0.0), 0.0).a;
+    let a_py = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(0.0, duv.y), 0.0).a;
+    let a_ny = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(0.0, duv.y), 0.0).a;
+    let neighbor_min = min(min(a_px, a_nx), min(a_py, a_ny));
+    let is_edge = neighbor_min < cutoff;
     if (!is_edge) {
         discard;
     }
@@ -4041,11 +4042,14 @@ fn vs_outline_skinned(
     let thickness_px = select(3.8, outline.screen_params.z, outline.screen_params.z > 0.1);
     if (clip_n_len > 1e-5 && clip_pos.w > 1e-4) {
         let ndc_offset = (clip_n / clip_n_len) * (thickness_px * 2.0 / screen_px) * clip_pos.w;
-        return vec4<f32>(clip_pos.xy + ndc_offset, clip_pos.z, clip_pos.w);
+        let z_biased = min(clip_pos.z + 0.0006 * clip_pos.w, clip_pos.w * 0.99999);
+        return vec4<f32>(clip_pos.xy + ndc_offset, z_biased, clip_pos.w);
     }
     let dist = length(outline.camera_pos.xyz - world_pos);
     let fallback_width = clamp(dist * 0.004, 0.006, 0.08);
-    return outline.view_proj * vec4<f32>(world_pos + n * fallback_width, 1.0);
+    var fb = outline.view_proj * vec4<f32>(world_pos + n * fallback_width, 1.0);
+    fb.z = min(fb.z + 0.0006 * fb.w, fb.w * 0.99999);
+    return fb;
 }
 
 @fragment
@@ -4179,7 +4183,6 @@ fn vs_outline_alpha_skinned(
     let raw_n = select(adj_n, -adj_n, det < 0.0);
     let n_len = length(raw_n);
     var clip_pos = outline.view_proj * vec4<f32>(world_pos, 1.0);
-    clip_pos.z = clip_pos.z - 0.00015 * clip_pos.w;
     out.clip_pos = clip_pos;
     out.world_pos = world_pos;
     out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
@@ -4216,16 +4219,15 @@ fn fs_outline_alpha(in: OutlineAlphaVsOut) -> @location(0) vec4<f32> {
     if (alpha < cutoff) {
         discard;
     }
-    let uv_border = mat_uv.x < 0.015 || mat_uv.x > 0.985 || mat_uv.y < 0.015 || mat_uv.y > 0.985;
-    var is_edge = !has_albedo_tex || uv_border;
-    if (!is_edge) {
-        let a_px = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(duv.x, 0.0), 0.0).a;
-        let a_nx = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(duv.x, 0.0), 0.0).a;
-        let a_py = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(0.0, duv.y), 0.0).a;
-        let a_ny = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(0.0, duv.y), 0.0).a;
-        let neighbor_min = min(min(a_px, a_nx), min(a_py, a_ny));
-        is_edge = neighbor_min < cutoff;
+    if (!has_albedo_tex) {
+        discard;
     }
+    let a_px = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(duv.x, 0.0), 0.0).a;
+    let a_nx = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(duv.x, 0.0), 0.0).a;
+    let a_py = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(0.0, duv.y), 0.0).a;
+    let a_ny = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(0.0, duv.y), 0.0).a;
+    let neighbor_min = min(min(a_px, a_nx), min(a_py, a_ny));
+    let is_edge = neighbor_min < cutoff;
     if (!is_edge) {
         discard;
     }
