@@ -1041,32 +1041,32 @@ fn apply_cloud_reactors(
         }
         let strength = max(v_info.w, 0.0) * interact;
         let dist = sqrt(dist_sq);
-        let inner_r = rad * 0.72;
-        let outer_r = rad * (1.22 + 0.18 * clamp(strength, 0.0, 2.0));
+        let inner_r = rad * 0.82;
+        let outer_r = rad * (1.32 + 0.22 * clamp(strength, 0.0, 2.0));
         let local_carve = smoothstep(inner_r, outer_r, dist);
         carve_mul = carve_mul * mix(1.0, local_carve, clamp(strength, 0.0, 1.0));
 
-        let rim_center = rad * 1.38;
-        let rim_w = max(rad * 0.48, 0.25);
+        let rim_center = rad * 1.48;
+        let rim_w = max(rad * 0.50, 0.25);
         let rim_u = (dist - rim_center) / rim_w;
-        let rim_band = exp(-rim_u * rim_u);
-        rim_add = rim_add + rim_band * 0.45 * clamp(strength, 0.0, 1.6) * (0.55 + 0.45 * detail);
+        let rim_band = exp2(-rim_u * rim_u * 1.44269504);
+        rim_add = rim_add + rim_band * 0.72 * clamp(strength, 0.0, 1.8) * (0.45 + 0.55 * detail);
 
         if (speed_sq > 0.0225) {
             let speed = sqrt(speed_sq);
             let vel_dir = v_info.xyz / speed;
-            let wake_len = min(rad * 2.2 + speed * 0.65, 16.0);
+            let wake_len = min(rad * 2.8 + speed * 0.90, 18.0);
             let proj = dot(to_p, -vel_dir);
             if (proj > 0.0 && proj < wake_len) {
                 let wake_t = proj / wake_len;
                 let perp_v = to_p + vel_dir * proj;
                 let perp_dist = length(perp_v);
-                let wake_r = rad * mix(0.90, 1.55, wake_t);
-                let wake_fade = (1.0 - wake_t) * clamp(speed * 0.28, 0.0, 1.0);
-                let core_carve = smoothstep(wake_r * 0.35, wake_r * 1.02, perp_dist);
-                carve_mul = carve_mul * mix(1.0, core_carve, wake_fade * clamp(strength, 0.0, 1.0) * 0.85);
-                let edge_u = (perp_dist - wake_r * 1.15) / max(wake_r * 0.40, 0.25);
-                rim_add = rim_add + exp(-edge_u * edge_u) * wake_fade * 0.36 * clamp(strength, 0.0, 1.5);
+                let wake_r = rad * mix(1.00, 1.65, wake_t);
+                let wake_fade = (1.0 - wake_t) * clamp(speed * 0.35, 0.0, 1.0);
+                let core_carve = smoothstep(wake_r * 0.42, wake_r * 1.10, perp_dist);
+                carve_mul = carve_mul * mix(1.0, core_carve, wake_fade * clamp(strength, 0.0, 1.0) * 0.95);
+                let edge_u = (perp_dist - wake_r * 1.20) / max(wake_r * 0.42, 0.25);
+                rim_add = rim_add + exp2(-edge_u * edge_u * 1.44269504) * wake_fade * 0.52 * clamp(strength, 0.0, 1.6);
             }
         }
     }
@@ -1120,22 +1120,56 @@ fn sample_placed_volume_density(
     p: vec3<f32>,
     center: vec3<f32>,
     half_ext: vec3<f32>,
+    inv_eff_ext: vec3<f32>,
     shape_mode: f32,
     v_dens: f32,
     v_scale: f32,
     vparams: vec4<f32>,
     vanim: vec4<f32>,
+    form_fade: f32,
+    thresh: f32,
+    inv_thresh: f32,
+    wind_active: bool,
     with_detail: bool,
 ) -> f32 {
-    let form_p = clamp(vanim.y, 0.0, 1.0);
-    if (form_p <= 0.005) {
-        return 0.0;
-    }
-    let form_ease = smoothstep(0.0, 1.0, form_p);
-    let form_rad = mix(0.22, 1.0, form_ease);
-    let eff_ext = half_ext * form_rad;
+    let w_pos = vol.wind_jet_pos_force.xyz;
+    let w_force = vol.wind_jet_pos_force.w;
+    let w_dir = vol.wind_jet_dir_carve.xyz;
+    let w_carve = vol.wind_jet_dir_carve.w;
+    let gust_mod = max(vanim.w, 0.2);
 
-    let local = (p - center) / eff_ext;
+    var in_wind = 0.0;
+    var perp_d = 9999.0;
+    var wind_push = vec3<f32>(0.0);
+
+    if (wind_active) {
+        let rel_w = p - w_pos;
+        if (vol.wind_jet_box_extents.w > 0.5) {
+            let loc_w = q_rot_vec(vol.wind_jet_inv_rot, rel_w);
+            let bext = max(vol.wind_jet_box_extents.xyz, vec3<f32>(0.25, 0.25, 0.25));
+            let bn = abs(loc_w) / bext;
+            let bm = max(bn.x, max(bn.y, bn.z));
+            if (bm < 1.0) {
+                in_wind = 1.0 - smoothstep(0.68, 1.0, bm);
+            }
+        } else {
+            let wrad = max(vol.wind_jet_box_extents.x, 0.5);
+            let wd_len = length(rel_w);
+            if (wd_len < wrad) {
+                in_wind = 1.0 - smoothstep(wrad * 0.50, wrad, wd_len);
+            }
+        }
+
+        if (in_wind > 0.005) {
+            let along = dot(rel_w, w_dir);
+            perp_d = length(rel_w - w_dir * along);
+            let push_amt = min(w_force * 0.24 * gust_mod, 5.2) * in_wind;
+            wind_push = w_dir * push_amt;
+        }
+    }
+
+    let p_unpushed = p - wind_push * 0.62;
+    let local = (p_unpushed - center) * inv_eff_ext;
     let abs_l = abs(local);
     if (abs_l.x >= 1.0 || abs_l.y >= 1.0 || abs_l.z >= 1.0) {
         return 0.0;
@@ -1153,52 +1187,15 @@ fn sample_placed_volume_density(
         let m = max(abs_l.x, max(abs_l.y, abs_l.z));
         edge_mask = 1.0 - smoothstep(1.0 - softness, 1.0, m);
     }
-    let form_fade = smoothstep(0.0, 0.25, form_p);
     edge_mask = edge_mask * form_fade;
     if (edge_mask <= 0.002) {
         return 0.0;
     }
 
     let swirl_p = vanim.x;
-    let gust_mod = max(vanim.w, 0.2);
-    let w_pos = vol.wind_jet_pos_force.xyz;
-    let w_force = vol.wind_jet_pos_force.w;
-    let w_dir = vol.wind_jet_dir_carve.xyz;
-    let w_carve = vol.wind_jet_dir_carve.w;
-
-    var in_wind = 0.0;
-    var perp_d = 9999.0;
-    var wind_push = vec3<f32>(0.0);
-
-    if (w_force > 0.01) {
-        let rel_w = p - w_pos;
-        if (vol.wind_jet_box_extents.w > 0.5) {
-            let loc_w = q_rot_vec(vol.wind_jet_inv_rot, rel_w);
-            let bext = max(vol.wind_jet_box_extents.xyz, vec3<f32>(0.25, 0.25, 0.25));
-            let bn = abs(loc_w) / bext;
-            let bm = max(bn.x, max(bn.y, bn.z));
-            if (bm < 1.0) {
-                in_wind = 1.0 - smoothstep(0.72, 1.0, bm);
-            }
-        } else {
-            let wrad = max(vol.wind_jet_box_extents.x, 0.5);
-            let wd_len = length(rel_w);
-            if (wd_len < wrad) {
-                in_wind = 1.0 - smoothstep(wrad * 0.55, wrad, wd_len);
-            }
-        }
-
-        if (in_wind > 0.005) {
-            let along = dot(rel_w, w_dir);
-            perp_d = length(rel_w - w_dir * along);
-            let push_amt = min(w_force * 0.095 * gust_mod, 2.4) * in_wind;
-            wind_push = w_dir * push_amt;
-        }
-    }
-
     let lean_h = clamp(local.y * 0.5 + 0.5, 0.0, 1.0);
-    let p_warped = p - wind_push * (0.55 + 0.45 * lean_h);
-    let drift = w_dir * (vanim.z * 0.45 * in_wind) + vec3<f32>(
+    let p_warped = p - wind_push * (0.65 + 0.35 * lean_h);
+    let drift = w_dir * (vanim.z * 0.85 * in_wind) + vec3<f32>(
         sin(swirl_p * 0.45) * 0.35,
         swirl_p * 0.34,
         cos(swirl_p * 0.45) * 0.35
@@ -1210,22 +1207,20 @@ fn sample_placed_volume_density(
     var rim_boost = 0.0;
     if (in_wind > 0.005 && w_carve > 0.01) {
         let min_ext = min(half_ext.x, min(half_ext.y, half_ext.z));
-        let jet_w = min_ext * clamp(0.32 + w_force * 0.020, 0.32, 0.88) * clamp(w_carve, 0.0, 2.5);
+        let jet_w = min_ext * clamp(0.42 + w_force * 0.028, 0.42, 1.15) * clamp(w_carve, 0.0, 2.5);
         let eff_jet = jet_w * (0.76 + 0.48 * n0) * gust_mod;
         let hole_norm = perp_d / max(eff_jet, 0.15);
-        let hole_mask = (1.0 - smoothstep(0.42, 1.08, hole_norm)) * in_wind;
-        hole_cut = clamp(hole_mask * clamp(w_force * 0.16 * w_carve, 0.0, 1.0), 0.0, 1.0);
-        if (hole_cut >= 0.97) {
+        let hole_mask = (1.0 - smoothstep(0.45, 1.12, hole_norm)) * in_wind;
+        hole_cut = clamp(hole_mask * clamp(w_force * 0.24 * w_carve, 0.0, 1.0), 0.0, 1.0);
+        if (hole_cut >= 0.96) {
             return 0.0;
         }
-        let rim_band = smoothstep(0.65, 1.05, hole_norm) * (1.0 - smoothstep(1.05, 1.65, hole_norm));
-        rim_boost = rim_band * in_wind * min(w_force * 0.05 * w_carve, 0.60);
+        let rim_band = smoothstep(0.68, 1.10, hole_norm) * (1.0 - smoothstep(1.10, 1.75, hole_norm));
+        rim_boost = rim_band * in_wind * min(w_force * 0.08 * w_carve, 0.95);
     }
 
     let billow = mix(n0, 1.0 - abs(n0 * 2.0 - 1.0), 0.52);
-    let cov = clamp(vparams.x, 0.05, 0.98);
-    let thresh = (1.0 - cov) * 0.52;
-    let base_val = (billow * 0.76 + 0.24 * edge_mask - thresh) / max(1.0 - thresh, 0.15);
+    let base_val = (billow * 0.76 + 0.24 * edge_mask - thresh) * inv_thresh;
     if (!with_detail) {
         let d_c = clamp(base_val, 0.0, 1.0) * edge_mask * (1.0 - hole_cut) * (1.0 + rim_boost);
         return d_c * v_dens;
@@ -1238,10 +1233,12 @@ fn sample_placed_volume_density(
     let n1 = cloud_noise3(q_w * 2.35 + vec3<f32>(5.7, -swirl_p * 0.35, 9.3));
     let wispy = 1.0 - abs(n1 * 2.0 - 1.0);
     let combined = billow * 0.62 + wispy * 0.38;
-    var d = clamp((combined * 0.78 + 0.22 * edge_mask - thresh) / max(1.0 - thresh, 0.15), 0.0, 1.0) * edge_mask;
+    var d = clamp((combined * 0.78 + 0.22 * edge_mask - thresh) * inv_thresh, 0.0, 1.0) * edge_mask;
     d = d * (1.0 - hole_cut) * (1.0 + rim_boost);
-    let max_carve = min(half_ext.x, min(half_ext.y, half_ext.z)) * 0.58;
-    d = apply_cloud_reactors(p, d, n1, max(vparams.w, 0.0), edge_mask, max(max_carve, 0.55));
+    if (vol.cloud_color_count.w > 0.5 && vparams.w > 0.001) {
+        let max_carve = max(max(half_ext.x, max(half_ext.y, half_ext.z)) * 1.15, 0.85);
+        d = apply_cloud_reactors(p, d, n1, vparams.w, edge_mask, max_carve);
+    }
     return d * v_dens;
 }
 
@@ -1388,25 +1385,52 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
             let ext_dens = vol.cloud_vol_ext_dens[vi];
             let col_scale = vol.cloud_vol_color_scale[vi];
             let vparams = vol.cloud_vol_params[vi];
+            let vanim = vol.cloud_vol_anim[vi];
+            let form_p = clamp(vanim.y, 0.0, 1.0);
+            if (form_p <= 0.005) {
+                continue;
+            }
             let center = pos_shape.xyz;
             let shape_mode = pos_shape.w;
             let half_ext = max(ext_dens.xyz, vec3<f32>(0.25, 0.25, 0.25));
             let v_dens = max(ext_dens.w, 0.0);
+
+            let w_force = vol.wind_jet_pos_force.w;
+            let w_dir = vol.wind_jet_dir_carve.xyz;
+            let w_pos = vol.wind_jet_pos_force.xyz;
+            var wind_active = false;
+            var bound_center = center;
+            var bound_ext = half_ext;
+            if (w_force > 0.01) {
+                let w_reach = length(vol.wind_jet_box_extents.xyz) + length(half_ext) + 2.0;
+                let d_wc = center - w_pos;
+                if (dot(d_wc, d_wc) <= w_reach * w_reach) {
+                    wind_active = true;
+                    let spread = min(w_force * 0.16 * max(vanim.w, 0.2), 4.2);
+                    bound_center = center + w_dir * (spread * 0.45);
+                    bound_ext = half_ext + abs(w_dir) * (spread * 0.65);
+                }
+            }
+
             var hit: vec2<f32>;
             if (shape_mode < 0.5) {
-                hit = ray_ellipsoid_hit(cam_pos, rd, center, half_ext);
+                hit = ray_ellipsoid_hit(cam_pos, rd, bound_center, bound_ext);
             } else {
-                hit = ray_aabb_hit(cam_pos, rd, center - half_ext, center + half_ext);
+                hit = ray_aabb_hit(cam_pos, rd, bound_center - bound_ext, bound_center + bound_ext);
             }
             let t_s = max(hit.x, 0.05);
             let t_e = min(hit.y, scene_limit);
             if (t_e <= t_s + 0.02) {
                 continue;
             }
-            let vanim = vol.cloud_vol_anim[vi];
-            if (vanim.y <= 0.005) {
-                continue;
-            }
+            let form_ease = smoothstep(0.0, 1.0, form_p);
+            let form_rad = mix(0.22, 1.0, form_ease);
+            let inv_eff_ext = vec3<f32>(1.0, 1.0, 1.0) / max(half_ext * form_rad, vec3<f32>(0.05, 0.05, 0.05));
+            let form_fade = smoothstep(0.0, 0.25, form_p);
+            let cov = clamp(vparams.x, 0.05, 0.98);
+            let thresh = (1.0 - cov) * 0.52;
+            let inv_thresh = 1.0 / max(1.0 - thresh, 0.15);
+
             let v_steps = 12;
             let v_step = (t_e - t_s) / f32(v_steps);
             let v_tint = col_scale.rgb;
@@ -1423,7 +1447,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                     break;
                 }
                 let p = cam_pos + rd * t_cur;
-                let rho = sample_placed_volume_density(p, center, half_ext, shape_mode, v_dens, v_scale, vparams, vanim, true);
+                let rho = sample_placed_volume_density(p, center, half_ext, inv_eff_ext, shape_mode, v_dens, v_scale, vparams, vanim, form_fade, thresh, inv_thresh, wind_active, true);
                 if (rho > 0.004) {
                     empty_streak = 0;
                     let h = clamp(((p.y - center.y) / half_ext.y) * 0.5 + 0.5, 0.0, 1.0);
@@ -1433,11 +1457,16 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                             p + sun_dir * light_stride,
                             center,
                             half_ext,
+                            inv_eff_ext,
                             shape_mode,
                             v_dens,
                             v_scale,
                             vparams,
                             vanim,
+                            form_fade,
+                            thresh,
+                            inv_thresh,
+                            wind_active,
                             false
                         );
                     }

@@ -2170,6 +2170,8 @@ pub struct VulkanLiveRenderer {
     cloud_elapsed_secs: f32,
     prev_cloud_reactor_pos: HashMap<u64, [f32; 3]>,
     cloud_reactor_vels: HashMap<u64, [f32; 3]>,
+    smoke_wake_holes: Vec<SmokeWakeHole>,
+    last_wake_drop_pos: HashMap<u64, [f32; 3]>,
     scratch_skin_palette_data: Vec<[f32; 4]>,
     logged_material_diag: HashSet<String>,
     pending_material_diag: Vec<String>,
@@ -4904,6 +4906,8 @@ impl VulkanLiveRenderer {
             cloud_elapsed_secs: 0.0,
             prev_cloud_reactor_pos: HashMap::new(),
             cloud_reactor_vels: HashMap::new(),
+            smoke_wake_holes: Vec::with_capacity(16),
+            last_wake_drop_pos: HashMap::new(),
             scratch_skin_palette_data: Vec::with_capacity(BONE_PALETTE_VEC4_CAPACITY),
             baked_sky_params: initial_params.clone(),
             baked_objects: init_prim_objects,
@@ -6300,6 +6304,14 @@ impl VulkanLiveRenderer {
                     &mut self.prev_cloud_reactor_pos,
                     &mut self.cloud_reactor_vels,
                 );
+                update_smoke_wake_holes(
+                    &self.params,
+                    ae_dt,
+                    &mut self.smoke_wake_holes,
+                    &mut self.last_wake_drop_pos,
+                );
+            } else {
+                self.smoke_wake_holes.clear();
             }
         }
         if run_volumetric {
@@ -6310,6 +6322,7 @@ impl VulkanLiveRenderer {
                 self.frame_counter,
                 self.cloud_elapsed_secs,
                 &self.cloud_reactor_vels,
+                &self.smoke_wake_holes,
             );
             write_buffer_data(
                 &self.device,
@@ -6325,6 +6338,7 @@ impl VulkanLiveRenderer {
                 self.frame_counter,
                 self.cloud_elapsed_secs,
                 &self.cloud_reactor_vels,
+                &self.smoke_wake_holes,
             );
             write_buffer_data(
                 &self.device,
@@ -12400,6 +12414,87 @@ fn live_object_world_pos_and_scale(obj: &LiveSceneObject) -> ([f32; 3], [f32; 3]
     }
 }
 
+#[derive(Clone, Copy)]
+struct SmokeWakeHole {
+    pos: [f32; 3],
+    radius: f32,
+    age: f32,
+    max_age: f32,
+}
+
+fn update_smoke_wake_holes(
+    params: &LiveSceneParams,
+    dt: f32,
+    holes: &mut Vec<SmokeWakeHole>,
+    last_drop: &mut HashMap<u64, [f32; 3]>,
+) {
+    for h in holes.iter_mut() {
+        h.age += dt;
+    }
+    holes.retain(|h| h.age < h.max_age);
+
+    let clouds_on = params.volumetric_clouds.enabled
+        && params.volumetric_clouds.density > 0.0001
+        && params.volumetric_clouds.object_interaction > 0.001;
+    let base_alt = params.volumetric_clouds.base_altitude.clamp(-20.0, 120.0);
+    let top_alt = base_alt + params.volumetric_clouds.thickness.clamp(2.0, 80.0);
+    let mut seen: HashSet<u64> = HashSet::with_capacity(params.objects.len());
+
+    for obj in &params.objects {
+        if obj.is_fully_transparent() {
+            continue;
+        }
+        if obj.shape == PrimitiveShape::Plane && obj.mesh_path.is_none() {
+            continue;
+        }
+        if obj
+            .mesh_path
+            .as_deref()
+            .is_some_and(|p| p.starts_with("__terrain") || p.starts_with("__water"))
+        {
+            continue;
+        }
+        let (pos, scale) = live_object_world_pos_and_scale(obj);
+        let horiz = scale[0].max(scale[2]);
+        if scale[1] <= 1.25 && horiz >= 8.0 && horiz >= scale[1] * 4.0 {
+            continue;
+        }
+        let rad = (0.5 * horiz.max(scale[1])).clamp(0.30, 18.0);
+        let near_slab = clouds_on && pos[1] + rad * 2.2 >= base_alt && pos[1] - rad * 2.2 <= top_alt;
+        let near_vol = params.volumetric_cloud_volumes.iter().any(|v| {
+            v.density > 0.0001
+                && v.object_interaction > 0.001
+                && (pos[0] - v.position[0]).abs() <= v.extents[0] + rad * 2.0 + 1.5
+                && (pos[1] - v.position[1]).abs() <= v.extents[1] + rad * 2.0 + 1.5
+                && (pos[2] - v.position[2]).abs() <= v.extents[2] + rad * 2.0 + 1.5
+        });
+        if !near_slab && !near_vol {
+            continue;
+        }
+        seen.insert(obj.id);
+        let step_thresh = (rad * 0.42).max(0.28);
+        if let Some(prev) = last_drop.get(&obj.id).copied() {
+            let moved = (Vec3::from(pos) - Vec3::from(prev)).length();
+            if moved >= step_thresh {
+                holes.push(SmokeWakeHole {
+                    pos: prev,
+                    radius: rad * 1.18,
+                    age: 0.0,
+                    max_age: 3.6,
+                });
+                last_drop.insert(obj.id, pos);
+            }
+        } else {
+            last_drop.insert(obj.id, pos);
+        }
+    }
+    last_drop.retain(|id, _| seen.contains(id));
+    if holes.len() > 16 {
+        let excess = holes.len() - 16;
+        holes.drain(0..excess);
+    }
+}
+
 fn update_cloud_reactor_velocities(
     objects: &[LiveSceneObject],
     dt: f32,
@@ -12444,6 +12539,7 @@ fn build_volumetric_uniform(
     frame_counter: u64,
     cloud_time_secs: f32,
     reactor_vels: &HashMap<u64, [f32; 3]>,
+    wake_holes: &[SmokeWakeHole],
 ) -> VolumetricUniform {
     let vf = &params.volumetric_fog;
     let vc = &params.volumetric_clouds;
@@ -12580,12 +12676,29 @@ fn build_volumetric_uniform(
             }
             let dist_sq = (Vec3::from(pos) - cam_pos).length_squared();
             let v = reactor_vels.get(&obj.id).copied().unwrap_or([0.0, 0.0, 0.0]);
-            candidates.push((dist_sq, [pos[0], pos[1], pos[2], rad], [v[0], v[1], v[2], 1.0]));
+            candidates.push((dist_sq, [pos[0], pos[1], pos[2], rad], [v[0], v[1], v[2], 1.35]));
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, r_pack, v_pack) in candidates.into_iter().take(8) {
+        let obj_slots = if wake_holes.is_empty() { 8 } else { 4 };
+        for (_, r_pack, v_pack) in candidates.into_iter().take(obj_slots) {
             cloud_reactors[reactor_count] = r_pack;
             cloud_reactor_vel[reactor_count] = v_pack;
+            reactor_count += 1;
+        }
+        for hole in wake_holes.iter().rev() {
+            if reactor_count >= 8 {
+                break;
+            }
+            let t = (hole.age / hole.max_age.max(0.1)).clamp(0.0, 1.0);
+            let heal_u = ((t - 0.18) / 0.82).clamp(0.0, 1.0);
+            let smooth_heal = heal_u * heal_u * (3.0 - 2.0 * heal_u);
+            let strength = (1.0 - smooth_heal) * 1.25;
+            if strength <= 0.02 {
+                continue;
+            }
+            let eff_rad = hole.radius * (1.0 - 0.52 * t);
+            cloud_reactors[reactor_count] = [hole.pos[0], hole.pos[1], hole.pos[2], eff_rad];
+            cloud_reactor_vel[reactor_count] = [0.0, 0.0, 0.0, strength];
             reactor_count += 1;
         }
     }
@@ -18174,6 +18287,7 @@ mod tests {
             4,
             12.5,
             &vels,
+            &[],
         );
         assert_eq!(vu.height_params[0], 1.0);
         assert_eq!(vu.sun_dir_density[3], 0.0);
@@ -18242,6 +18356,7 @@ mod tests {
             1,
             2.0,
             &std::collections::HashMap::new(),
+            &[],
         );
         assert!((u.cloud_volume_count[0] - 1.0).abs() < 1e-4);
         assert!((u.cloud_volume_count[1] - 1.4).abs() < 1e-4);
@@ -18256,6 +18371,7 @@ mod tests {
             1,
             2.0,
             &std::collections::HashMap::new(),
+            &[],
         );
         assert!(u_off.cloud_volume_count[1].abs() < 1e-6);
     }

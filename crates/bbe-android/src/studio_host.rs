@@ -879,6 +879,11 @@ struct StudioHost {
     cloud_drift_phase: [f32; 3],
     wind_gust_phase: f32,
     wind_zone_flow_phase: f32,
+    wind_carve_envelope: f32,
+    last_wind_jet_pos_force: [f32; 4],
+    last_wind_jet_dir_carve: [f32; 4],
+    last_wind_jet_box_extents: [f32; 4],
+    last_wind_jet_inv_rot: [f32; 4],
     smoke_swirl_phase: HashMap<u32, f32>,
     smoke_form_age: HashMap<u32, f32>,
     last_vol_phase_time: Instant,
@@ -960,6 +965,11 @@ impl StudioHost {
             cloud_drift_phase: [0.0; 3],
             wind_gust_phase: 0.0,
             wind_zone_flow_phase: 0.0,
+            wind_carve_envelope: 0.0,
+            last_wind_jet_pos_force: [0.0; 4],
+            last_wind_jet_dir_carve: [1.0, 0.0, 0.0, 1.0],
+            last_wind_jet_box_extents: [4.0, 4.0, 4.0, 1.0],
+            last_wind_jet_inv_rot: [0.0, 0.0, 0.0, 1.0],
             smoke_swirl_phase: HashMap::new(),
             smoke_form_age: HashMap::new(),
             last_vol_phase_time: now,
@@ -3714,6 +3724,36 @@ impl StudioHost {
                 self.wind_zone_flow_phase =
                     (self.wind_zone_flow_phase + force * dt_vol).rem_euclid(4096.0);
             }
+        }
+
+        if wind_jet_pos_force[3] > 0.01 {
+            self.wind_carve_envelope = (self.wind_carve_envelope + dt_vol * 4.5).min(1.0);
+            self.last_wind_jet_pos_force = wind_jet_pos_force;
+            self.last_wind_jet_dir_carve = wind_jet_dir_carve;
+            self.last_wind_jet_box_extents = wind_jet_box_extents;
+            self.last_wind_jet_inv_rot = wind_jet_inv_rot;
+            wind_jet_pos_force[3] *= self.wind_carve_envelope;
+            wind_jet_dir_carve[3] *= self.wind_carve_envelope;
+        } else if self.wind_carve_envelope > 0.002 {
+            self.wind_carve_envelope = (self.wind_carve_envelope - dt_vol * 0.36).max(0.0);
+            let env_w = self.wind_carve_envelope;
+            wind_jet_pos_force = [
+                self.last_wind_jet_pos_force[0],
+                self.last_wind_jet_pos_force[1],
+                self.last_wind_jet_pos_force[2],
+                self.last_wind_jet_pos_force[3] * env_w,
+            ];
+            wind_jet_dir_carve = [
+                self.last_wind_jet_dir_carve[0],
+                self.last_wind_jet_dir_carve[1],
+                self.last_wind_jet_dir_carve[2],
+                self.last_wind_jet_dir_carve[3] * env_w,
+            ];
+            wind_jet_box_extents = self.last_wind_jet_box_extents;
+            wind_jet_inv_rot = self.last_wind_jet_inv_rot;
+            self.wind_zone_flow_phase = (self.wind_zone_flow_phase
+                + self.last_wind_jet_pos_force[3] * env_w * 0.45 * dt_vol)
+                .rem_euclid(4096.0);
         }
 
         let base_cloud_spd = self.ui.scene.environment.volumetric_clouds.wind_speed.clamp(0.0, 20.0);

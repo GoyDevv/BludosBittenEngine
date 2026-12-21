@@ -1281,11 +1281,14 @@ fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
 }
 
 fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+    let ndl = max(dot(n, l), 0.0);
+    if (ndl <= 0.001) {
+        return 0.0;
+    }
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
         return 1.0;
     }
-    let ndl = max(dot(n, l), 0.0);
     let texel_world = max(scene.camera_pos.w, 0.002);
     let normal_offset = texel_world * (0.75 + 1.35 * (1.0 - ndl));
     let biased_world = world_pos + n * normal_offset;
@@ -2721,11 +2724,14 @@ fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
 }
 
 fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+    let ndl = max(dot(n, l), 0.0);
+    if (ndl <= 0.001) {
+        return 0.0;
+    }
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
         return 1.0;
     }
-    let ndl = max(dot(n, l), 0.0);
     let texel_world = max(scene.camera_pos.w, 0.002);
     let normal_offset = texel_world * (0.75 + 1.35 * (1.0 - ndl));
     let biased_world = world_pos + n * normal_offset;
