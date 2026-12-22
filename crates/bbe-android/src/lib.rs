@@ -1200,12 +1200,14 @@ impl SharedEditorScene {
         let mut visited = std::collections::HashSet::new();
         visited.insert(node_id);
         let mut w_pos = bbe_core::Vec3::from_array(pos);
-        let euler_deg_to_quat = |r: [f32; 3]| -> bbe_core::Quat {
-            bbe_core::Quat::from_rotation_y(r[1].to_radians())
-                * bbe_core::Quat::from_rotation_x(r[0].to_radians())
-                * bbe_core::Quat::from_rotation_z(r[2].to_radians())
+        let safe_quat = |q: bbe_core::Quat| -> bbe_core::Quat {
+            if q.is_finite() && q.length_squared() > 1e-12 {
+                q.normalize()
+            } else {
+                bbe_core::Quat::IDENTITY
+            }
         };
-        let mut w_rot = euler_deg_to_quat(rot);
+        let mut w_rot = safe_quat(bbe_core::math::euler_yxz_deg_to_quat(rot));
         let mut w_scale = bbe_core::Vec3::from_array(scale);
         while let Some(&pid) = self.parent_map.get(&cur) {
             if !visited.insert(pid) || visited.len() > 64 {
@@ -1213,28 +1215,21 @@ impl SharedEditorScene {
             }
             if let Some(parent) = by_id.get(&pid) {
                 let p_scale = bbe_core::Vec3::from_array(parent.scale);
-                let p_rot = euler_deg_to_quat(parent.rotation_deg);
+                let p_rot = safe_quat(bbe_core::math::euler_yxz_deg_to_quat(parent.rotation_deg));
                 let p_pos = bbe_core::Vec3::from_array(parent.position);
                 w_pos = p_pos + p_rot * (w_pos * p_scale);
-                w_rot = (p_rot * w_rot).normalize();
+                w_rot = safe_quat(p_rot * w_rot);
                 w_scale *= p_scale;
                 cur = pid;
             } else {
                 break;
             }
         }
-        let m = bbe_core::Mat3::from_quat(w_rot);
-        let sin_x = (-m.z_axis.y).clamp(-1.0, 1.0);
-        let rx = sin_x.asin();
-        let (ry, rz) = if sin_x.abs() < 0.99999 {
-            (m.z_axis.x.atan2(m.z_axis.z), m.x_axis.y.atan2(m.y_axis.y))
-        } else {
-            ((-m.x_axis.z).atan2(m.x_axis.x), 0.0)
-        };
+        let raw_rot = bbe_core::math::quat_to_euler_yxz_deg(w_rot);
         let out_rot = [
-            rx.to_degrees().rem_euclid(360.0),
-            ry.to_degrees().rem_euclid(360.0),
-            rz.to_degrees().rem_euclid(360.0),
+            raw_rot[0].rem_euclid(360.0),
+            raw_rot[1].rem_euclid(360.0),
+            raw_rot[2].rem_euclid(360.0),
         ];
         (w_pos.to_array(), out_rot, w_scale.to_array())
     }
@@ -3071,5 +3066,25 @@ mod parent_compose_tests {
         let (cpos, _, _) =
             state.compose_with_parents(2, child.position, child.rotation_deg, child.scale, &by_id);
         assert!(cpos[0].is_finite() && cpos[1].is_finite() && cpos[2].is_finite());
+    }
+
+    #[test]
+    fn wave05_compose_with_parents_guards_nan_rotation_to_identity() {
+        let mut state = SharedEditorScene::default();
+        let mut parent = LiveSceneObject::default();
+        parent.id = 1;
+        parent.rotation_deg = [f32::NAN, f32::INFINITY, 0.0];
+        let mut child = LiveSceneObject::default();
+        child.id = 2;
+        child.position = [1.0, 2.0, 3.0];
+        child.rotation_deg = [f32::NAN, 0.0, 0.0];
+        state.parent_map.insert(2, 1);
+        let mut by_id = HashMap::new();
+        by_id.insert(1u64, &parent);
+        by_id.insert(2u64, &child);
+        let (wp, wr, ws) = state.compose_with_parents(2, child.position, child.rotation_deg, child.scale, &by_id);
+        assert!(wp.iter().all(|v| v.is_finite()));
+        assert!(wr.iter().all(|v| v.is_finite()));
+        assert!(ws.iter().all(|v| v.is_finite()));
     }
 }

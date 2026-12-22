@@ -462,6 +462,27 @@ pub fn verify_module(module: &CompiledModule) -> Result<(), VerifyError> {
                             len: num_funcs,
                         });
                     }
+                    let callee = &module.functions[c];
+                    let arity = callee.arity as usize;
+                    if arity > 0 {
+                        check_reg(fn_id, pc, b + arity - 1)?;
+                        if b + arity > func.max_regs as usize {
+                            return Err(VerifyError::RegisterOutOfBounds {
+                                fn_id,
+                                pc,
+                                reg: b + arity - 1,
+                                frame_limit: func.max_regs as usize,
+                            });
+                        }
+                    }
+                    if callee.max_regs as usize > REG_FRAME_GUARD {
+                        return Err(VerifyError::RegisterOutOfBounds {
+                            fn_id: c,
+                            pc: 0,
+                            reg: callee.max_regs as usize,
+                            frame_limit: REG_FRAME_GUARD,
+                        });
+                    }
                 }
                 OP_HOST_CALL => {
                     check_reg(fn_id, pc, a)?;
@@ -623,7 +644,7 @@ impl Vm {
     }
 
     pub fn set_max_call_depth(&mut self, max_depth: usize) {
-        self.max_call_depth = max_depth;
+        self.max_call_depth = max_depth.clamp(1, 4096);
     }
 
     pub fn new_verified(module: CompiledModule) -> Result<Self, VerifyError> {
@@ -878,7 +899,7 @@ impl Vm {
 
     pub fn function_arity(&self, name: &str) -> Option<u8> {
         let &id = self.module.fn_lookup.get(name)?;
-        Some(self.module.functions[id as usize].arity)
+        self.module.functions.get(id as usize).map(|f| f.arity)
     }
 
     pub fn call_id(&mut self, fn_id: u16, args: &[Value]) -> Result<Value, VmError> {
@@ -1224,11 +1245,15 @@ impl Vm {
                     }
                     sp -= 1;
                     let prev = unsafe { *frames_ptr.add(sp) };
+                    // SAFETY: prev.ret_reg was verified against caller max_regs and self.regs is grown on OP_CALL.
+                    unsafe {
+                        *regs.add(prev.ret_reg) = Value::NIL;
+                    }
                     fn_id = prev.fn_id;
                     base = prev.base;
                     pc = prev.pc;
                     let prev_max = unsafe { (*funcs.add(fn_id)).max_regs as usize };
-                    self.active_reg_top = base + prev_max;
+                    self.active_reg_top = (base + prev_max).max(prev.ret_reg + 1);
                     code = unsafe { (*funcs.add(fn_id)).code.as_ptr() };
                 }
                 OP_NEW_LIST => {
@@ -2817,5 +2842,69 @@ fn drive_speed(s: f64) {
             vm.cast_aabb_query([0.0, 0.0, 0.0], [1.0e-7, 0.0, 0.0], 0.0, 10.0),
             Some((42, 1.0))
         );
+    }
+
+    #[test]
+    fn wave05_op_call_arity_oob_rejected_and_ret_void_clears_ret_reg() {
+        use crate::bytecode::{encode_abc, CompiledModule, FunctionProto, Op};
+        use crate::vm::{verify_module, VerifyError};
+
+        let bad_mod = CompiledModule {
+            functions: vec![
+                FunctionProto {
+                    name: "caller".into(),
+                    arity: 0,
+                    max_regs: 2,
+                    code: vec![
+                        encode_abc(Op::Call, 0, 1, 1),
+                        encode_abc(Op::RetVoid, 0, 0, 0),
+                    ],
+                },
+                FunctionProto {
+                    name: "callee".into(),
+                    arity: 3,
+                    max_regs: 3,
+                    code: vec![encode_abc(Op::RetVoid, 0, 0, 0)],
+                },
+            ],
+            constants: vec![],
+            string_constants: vec![],
+            fn_lookup: [("caller".into(), 0), ("callee".into(), 1)].into_iter().collect(),
+            version: 1,
+        };
+        assert!(matches!(verify_module(&bad_mod), Err(VerifyError::RegisterOutOfBounds { .. })));
+
+        let ok_mod = CompiledModule {
+            functions: vec![
+                FunctionProto {
+                    name: "main".into(),
+                    arity: 0,
+                    max_regs: 2,
+                    code: vec![
+                        encode_abc(Op::LoadK, 0, 0, 0),
+                        encode_abc(Op::Call, 0, 1, 1),
+                        encode_abc(Op::Ret, 0, 0, 0),
+                    ],
+                },
+                FunctionProto {
+                    name: "void_fn".into(),
+                    arity: 0,
+                    max_regs: 1,
+                    code: vec![encode_abc(Op::RetVoid, 0, 0, 0)],
+                },
+            ],
+            constants: vec![Value::from_i32(42)],
+            string_constants: vec![],
+            fn_lookup: [("main".into(), 0), ("void_fn".into(), 1)].into_iter().collect(),
+            version: 1,
+        };
+        let mut vm = Vm::new_verified(ok_mod).expect("ok_mod must verify");
+        vm.set_max_call_depth(0);
+        assert_eq!(vm.max_call_depth, 1);
+        vm.set_max_call_depth(100_000);
+        assert_eq!(vm.max_call_depth, 4096);
+        let res = vm.call("main", &[]).expect("main must succeed");
+        assert_eq!(res, Value::NIL, "OP_RET_VOID must clear caller ret_reg to NIL, got {res:?}");
+        assert_eq!(vm.function_arity("missing_fn"), None);
     }
 }
