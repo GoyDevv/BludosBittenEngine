@@ -284,7 +284,7 @@ impl World {
         let Some(col_idx) = arch.column_index(meta_reg.id) else {
             return false;
         };
-        let cell_tick = arch.columns[col_idx].changed_ticks[meta.row as usize];
+        let cell_tick = arch.columns[col_idx].changed_tick(meta.row as usize);
         (cell_tick.wrapping_sub(since_tick) as i32) > 0
     }
 
