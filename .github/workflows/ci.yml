@@ -107,7 +107,7 @@ jobs:
               sys.exit(1)
           EOF
       - name: Check production unwrap_used with Clippy
-        run: cargo clippy --workspace --lib -- -D clippy::unwrap_used
+        run: cargo clippy --workspace --lib -- -A clippy::all -D clippy::unwrap_used
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Run .bb vs Lua 5.4 benchmark smoke

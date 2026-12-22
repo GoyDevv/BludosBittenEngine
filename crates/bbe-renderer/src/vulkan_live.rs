@@ -2300,6 +2300,194 @@ struct ImageAlloc {
     view: vk::ImageView,
 }
 
+struct GiSolveJob {
+    gi: crate::gi::LiveGlobalIlluminationParams,
+    sky_sh: ShL2,
+    focus_center: Vec3,
+    sun_dir: Vec3,
+    sun_color: Vec3,
+    surfaces: Vec<crate::gi::GiSurfaceSample>,
+    lights: Vec<crate::gi::GiLightSample>,
+}
+
+struct GiWorkerShared {
+    pending: Option<GiSolveJob>,
+    completed: Option<crate::gi::GiProbeVolume>,
+    shutdown: bool,
+}
+
+struct GiWorker {
+    state: std::sync::Arc<(std::sync::Mutex<GiWorkerShared>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl GiWorker {
+    fn new() -> Self {
+        let state = std::sync::Arc::new((
+            std::sync::Mutex::new(GiWorkerShared {
+                pending: None,
+                completed: None,
+                shutdown: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let bg = std::sync::Arc::clone(&state);
+        let handle = std::thread::Builder::new()
+            .name("bbe-gi-worker".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*bg;
+                loop {
+                    let job = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while guard.pending.is_none() && !guard.shutdown {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if guard.shutdown {
+                            break;
+                        }
+                        guard.pending.take()
+                    };
+                    if let Some(job) = job {
+                        let vol = crate::gi::solve_world_gi_volume(
+                            &job.gi,
+                            &job.sky_sh,
+                            job.focus_center,
+                            job.sun_dir,
+                            job.sun_color,
+                            &job.surfaces,
+                            &job.lights,
+                        );
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        guard.completed = Some(vol);
+                    }
+                }
+            })
+            .ok();
+        Self { state, handle }
+    }
+
+    fn submit(&self, job: GiSolveJob) {
+        let (lock, cvar) = &*self.state;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.pending = Some(job);
+        cvar.notify_one();
+    }
+
+    fn poll_completed(&self) -> Option<crate::gi::GiProbeVolume> {
+        let (lock, _) = &*self.state;
+        if let Ok(mut guard) = lock.try_lock() {
+            guard.completed.take()
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for GiWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            guard.shutdown = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn compute_gi_job_hash(
+    params: &LiveSceneParams,
+    sky_sh: &ShL2,
+    focus_center: Vec3,
+    sun_dir: Vec3,
+    sun_color: Vec3,
+) -> u64 {
+    #[inline]
+    fn mix_u64(h: &mut u64, v: u64) {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    }
+    #[inline]
+    fn mix_f32(h: &mut u64, x: f32) {
+        let q = if x.is_finite() { (x * 100.0).round() as i64 as u64 } else { 0 };
+        mix_u64(h, q);
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    mix_u64(&mut h, params.env_gi.enabled as u64);
+    mix_f32(&mut h, params.env_gi.intensity);
+    mix_f32(&mut h, params.env_gi.bounce_strength);
+    mix_u64(&mut h, params.env_gi.multi_bounce as u64);
+    mix_f32(&mut h, params.env_gi.sky_strength);
+    mix_f32(&mut h, params.env_gi.sun_bounce);
+    mix_f32(&mut h, params.env_gi.ground_factor);
+    mix_f32(&mut h, params.env_gi.bounce_albedo);
+    mix_f32(&mut h, params.env_gi.ambient);
+    mix_f32(&mut h, params.env_gi.ambient_color[0]);
+    mix_f32(&mut h, params.env_gi.ambient_color[1]);
+    mix_f32(&mut h, params.env_gi.ambient_color[2]);
+    mix_f32(&mut h, params.env_gi.probe_range);
+    mix_f32(&mut h, (focus_center.x * 2.0).round() * 0.5);
+    mix_f32(&mut h, (focus_center.y * 2.0).round() * 0.5);
+    mix_f32(&mut h, (focus_center.z * 2.0).round() * 0.5);
+    mix_f32(&mut h, sun_dir.x);
+    mix_f32(&mut h, sun_dir.y);
+    mix_f32(&mut h, sun_dir.z);
+    mix_f32(&mut h, sun_color.x);
+    mix_f32(&mut h, sun_color.y);
+    mix_f32(&mut h, sun_color.z);
+    for c in &sky_sh.coeffs {
+        mix_f32(&mut h, c.x);
+        mix_f32(&mut h, c.y);
+        mix_f32(&mut h, c.z);
+    }
+    mix_u64(&mut h, params.objects.len().min(96) as u64);
+    for obj in params.objects.iter().take(96) {
+        mix_f32(&mut h, obj.position[0]);
+        mix_f32(&mut h, obj.position[1]);
+        mix_f32(&mut h, obj.position[2]);
+        mix_f32(&mut h, obj.scale[0]);
+        mix_f32(&mut h, obj.scale[1]);
+        mix_f32(&mut h, obj.scale[2]);
+        mix_f32(&mut h, obj.base_color[0]);
+        mix_f32(&mut h, obj.base_color[1]);
+        mix_f32(&mut h, obj.base_color[2]);
+        mix_f32(&mut h, obj.emissive[0]);
+        mix_f32(&mut h, obj.emissive[1]);
+        mix_f32(&mut h, obj.emissive[2]);
+    }
+    mix_u64(&mut h, params.lights.len().min(32) as u64);
+    for l in params.lights.iter().take(32) {
+        if l.intensity > 1e-4 && l.range > 1e-3 {
+            mix_f32(&mut h, l.position[0]);
+            mix_f32(&mut h, l.position[1]);
+            mix_f32(&mut h, l.position[2]);
+            mix_f32(&mut h, l.color[0]);
+            mix_f32(&mut h, l.color[1]);
+            mix_f32(&mut h, l.color[2]);
+            mix_f32(&mut h, l.intensity);
+            mix_f32(&mut h, l.range);
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
 pub struct VulkanLiveRenderer {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -2489,6 +2677,10 @@ pub struct VulkanLiveRenderer {
     bone_palette_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
     gi_probe_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
     gi_probes_scratch: Vec<crate::gi::GiProbeL1>,
+    gi_worker: GiWorker,
+    latest_gi_volume: Option<crate::gi::GiProbeVolume>,
+    gi_probes_dirty_mask: u8,
+    last_gi_job_hash: u64,
     scene_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     local_shadow_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     atmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
@@ -3176,13 +3368,24 @@ impl VulkanLiveRenderer {
         let atmo_params = initial_params.atmosphere_params();
         let cached_sky_sh =
             bake_atmosphere_sh(&atmo_params, SKY_SH_SAMPLES).convolve_lambertian();
-        let (init_scene, init_atmo, init_local_shadow, _) = build_uniforms_with_local_shadows(
+        let mut init_local_jobs = Vec::new();
+        let mut init_scored_lights = Vec::new();
+        let mut init_partitioned = Vec::new();
+        let (init_scene, init_atmo, init_local_shadow, _) = build_uniforms_with_local_shadows_into(
             &initial_params,
             logical_extent,
             &cached_sky_sh,
             0,
             [0.0; 4],
             supports_wireframe,
+            None,
+            None,
+            false,
+            &mut init_local_jobs,
+            &mut init_scored_lights,
+            &mut init_partitioned,
+            None,
+            Some(None),
         );
 
         let scene_ubos = [
@@ -5502,6 +5705,10 @@ impl VulkanLiveRenderer {
             bone_palette_bufs,
             gi_probe_bufs,
             gi_probes_scratch: Vec::with_capacity(crate::gi::MAX_GI_PROBES),
+            gi_worker: GiWorker::new(),
+            latest_gi_volume: None,
+            gi_probes_dirty_mask: 0,
+            last_gi_job_hash: 0,
             scene_ubos,
             local_shadow_ubos,
             atmo_ubos,
@@ -7227,6 +7434,64 @@ impl VulkanLiveRenderer {
                 raw_shadow_focus
             }
         };
+        if self.params.env_gi.enabled && self.params.env_gi.intensity > 1e-4 {
+            let cel_gi = self.params.evaluate_celestial();
+            let focus_gi = self.params.camera_target();
+            let gi_hash = compute_gi_job_hash(
+                &self.params,
+                &self.cached_sky_sh,
+                focus_gi,
+                cel_gi.active_light_dir,
+                cel_gi.active_light_color,
+            );
+            if gi_hash != self.last_gi_job_hash {
+                self.last_gi_job_hash = gi_hash;
+                let mut surfaces = Vec::with_capacity(self.params.objects.len().min(96));
+                for obj in self.params.objects.iter().take(96) {
+                    surfaces.push(crate::gi::GiSurfaceSample {
+                        position: Vec3::from_array(obj.position),
+                        half_extents: Vec3::new(
+                            obj.scale[0].abs().max(0.1) * 0.5,
+                            obj.scale[1].abs().max(0.1) * 0.5,
+                            obj.scale[2].abs().max(0.1) * 0.5,
+                        ),
+                        albedo: Vec3::from_array(obj.base_color),
+                        emissive: Vec3::from_array(obj.emissive),
+                    });
+                }
+                let mut lights = Vec::with_capacity(self.params.lights.len().min(32));
+                for l in self.params.lights.iter().take(32) {
+                    if l.intensity > 1e-4 && l.range > 1e-3 {
+                        lights.push(crate::gi::GiLightSample {
+                            position: Vec3::from_array(l.position),
+                            color: Vec3::from_array(l.color),
+                            intensity: l.intensity,
+                            range: l.range,
+                        });
+                    }
+                }
+                self.gi_worker.submit(GiSolveJob {
+                    gi: self.params.env_gi,
+                    sky_sh: self.cached_sky_sh,
+                    focus_center: focus_gi,
+                    sun_dir: cel_gi.active_light_dir,
+                    sun_color: cel_gi.active_light_color,
+                    surfaces,
+                    lights,
+                });
+            }
+            if let Some(vol) = self.gi_worker.poll_completed() {
+                self.gi_probes_scratch.clear();
+                self.gi_probes_scratch.extend_from_slice(&vol.probes);
+                self.latest_gi_volume = Some(vol);
+                self.gi_probes_dirty_mask = (1u8 << FRAMES_IN_FLIGHT) - 1;
+            }
+        } else {
+            self.latest_gi_volume = None;
+            self.gi_probes_scratch.clear();
+            self.gi_probes_dirty_mask = 0;
+            self.last_gi_job_hash = 0;
+        }
         let (mut scene_u, atmo_u, local_shadow_u, frustum_planes) =
             build_uniforms_with_local_shadows_into(
                 &self.params,
@@ -7241,7 +7506,8 @@ impl VulkanLiveRenderer {
                 &mut self.scratch_local_shadow_jobs,
                 &mut self.scratch_scored_lights,
                 &mut self.scratch_partitioned_lights,
-                Some(&mut self.gi_probes_scratch),
+                None,
+                Some(self.latest_gi_volume.as_ref()),
             );
         if !self.scratch_local_shadow_jobs.is_empty() && self.local_shadow_img.is_none() {
             self.ensure_local_shadow_atlas()?;
@@ -7281,13 +7547,15 @@ impl VulkanLiveRenderer {
             &self.scene_ubos[fi],
             std::slice::from_ref(&scene_u),
         )?;
-        if !self.gi_probes_scratch.is_empty() {
+        let gi_bit = 1u8 << fi;
+        if (self.gi_probes_dirty_mask & gi_bit) != 0 && !self.gi_probes_scratch.is_empty() {
             let count = self.gi_probes_scratch.len().min(crate::gi::MAX_GI_PROBES);
             write_buffer_data(
                 &self.device,
                 &self.gi_probe_bufs[fi],
                 &self.gi_probes_scratch[..count],
             )?;
+            self.gi_probes_dirty_mask &= !gi_bit;
         }
         write_buffer_data(
             &self.device,
@@ -12997,6 +13265,7 @@ fn build_uniforms(
     (scene_u, atmo_u)
 }
 
+#[allow(dead_code)]
 fn build_uniforms_with_local_shadows(
     params: &LiveSceneParams,
     extent: vk::Extent2D,
@@ -13027,6 +13296,7 @@ fn build_uniforms_with_local_shadows(
         &mut scored_lights,
         &mut partitioned,
         None,
+        None,
     );
     (scene_u, atmo_u, local_shadow_u, local_shadow_jobs)
 }
@@ -13046,6 +13316,7 @@ fn build_uniforms_with_local_shadows_into(
     scored_lights: &mut Vec<(usize, f32)>,
     partitioned: &mut Vec<usize>,
     out_gi_probes: Option<&mut Vec<crate::gi::GiProbeL1>>,
+    cached_gi_volume: Option<Option<&crate::gi::GiProbeVolume>>,
 ) -> (
     SceneUniform,
     AtmosphereUniform,
@@ -13094,7 +13365,23 @@ fn build_uniforms_with_local_shadows_into(
     let exposure = params.exposure.max(0.05);
     let gi_scale = exposure;
     let (mut scaled_sh, gi_grid_origin_inv_x, gi_grid_cell_size_enabled, gi_grid_dims_intensity) =
-        if params.env_gi.enabled && params.env_gi.intensity > 1e-4 {
+        if let Some(cached_opt) = cached_gi_volume {
+            if let Some(vol) = cached_opt {
+                (
+                    vol.center_sh,
+                    [vol.origin.x, vol.origin.y, vol.origin.z, 1.0 / vol.cell_size.x.max(1e-4)],
+                    [vol.cell_size.x, vol.cell_size.y, vol.cell_size.z, 1.0],
+                    [vol.dims[0] as f32, vol.dims[1] as f32, vol.dims[2] as f32, vol.intensity],
+                )
+            } else {
+                (
+                    *sky_sh,
+                    [0.0, 0.0, 0.0, 1.0],
+                    [1.0, 1.0, 1.0, 0.0],
+                    [1.0, 1.0, 1.0, 0.0],
+                )
+            }
+        } else if params.env_gi.enabled && params.env_gi.intensity > 1e-4 {
             let mut gi_surfs = Vec::with_capacity(params.objects.len().min(96));
             for obj in params.objects.iter().take(96) {
                 gi_surfs.push(crate::gi::GiSurfaceSample {
@@ -15807,12 +16094,18 @@ fn create_volumetric_noise_lut_3d(
             &[to_shader],
         );
         device.end_command_buffer(cmd).map_err(RenderError::Vulkan)?;
+        let fence = device
+            .create_fence(&vk::FenceCreateInfo::default(), None)
+            .map_err(RenderError::Vulkan)?;
         let cmds = [cmd];
         let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-        device.queue_submit(queue, &submit, vk::Fence::null()).map_err(RenderError::Vulkan)?;
-        device.queue_wait_idle(queue).map_err(RenderError::Vulkan)?;
+        let submit_res = device
+            .queue_submit(queue, &submit, fence)
+            .and_then(|()| device.wait_for_fences(&[fence], true, u64::MAX));
+        device.destroy_fence(fence, None);
         device.free_command_buffers(command_pool, &[cmd]);
         destroy_buffer(device, &staging);
+        submit_res.map_err(RenderError::Vulkan)?;
     }
 
     let sampler_info = vk::SamplerCreateInfo::default()
@@ -20011,6 +20304,7 @@ mod tests {
             &mut scored,
             &mut partitioned,
             None,
+            None,
         );
         assert!(scene_low.sun_dir[3].abs() < 1e-6);
 
@@ -20027,6 +20321,7 @@ mod tests {
             &mut jobs,
             &mut scored,
             &mut partitioned,
+            None,
             None,
         );
         assert!((scene_low.camera_pos[3] / scene_high.camera_pos[3] - 2.0).abs() < 1e-4);
@@ -20101,6 +20396,7 @@ mod tests {
             &mut jobs,
             &mut scored,
             &mut partitioned,
+            None,
             None,
         );
         let vu = super::build_volumetric_uniform(
@@ -20197,5 +20493,39 @@ mod tests {
             &[],
         );
         assert!(u_off.cloud_volume_count[1].abs() < 1e-6);
+    }
+
+    #[test]
+    fn gi_worker_solves_asynchronously_and_shuts_down_cleanly() {
+        let worker = super::GiWorker::new();
+        let mut gi = crate::gi::LiveGlobalIlluminationParams::default();
+        gi.enabled = true;
+        gi.intensity = 1.0;
+        let sky = crate::gi::ShL2::default();
+        worker.submit(super::GiSolveJob {
+            gi,
+            sky_sh: sky,
+            focus_center: bbe_core::Vec3::ZERO,
+            sun_dir: bbe_core::Vec3::new(0.2, 0.9, 0.3).normalize(),
+            sun_color: bbe_core::Vec3::splat(1.0),
+            surfaces: vec![crate::gi::GiSurfaceSample {
+                position: bbe_core::Vec3::new(0.0, -1.0, 0.0),
+                half_extents: bbe_core::Vec3::new(4.0, 0.5, 4.0),
+                albedo: bbe_core::Vec3::new(0.8, 0.2, 0.2),
+                emissive: bbe_core::Vec3::ZERO,
+            }],
+            lights: Vec::new(),
+        });
+        let mut got = None;
+        for _ in 0..200 {
+            if let Some(vol) = worker.poll_completed() {
+                got = Some(vol);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let vol = got.expect("GiWorker should produce a solved GiProbeVolume");
+        assert!(vol.enabled);
+        assert!(!vol.probes.is_empty());
     }
 }

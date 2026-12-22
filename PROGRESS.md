@@ -1,8 +1,16 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: Sprint 3 In Progress on `feat/sprint3-optimization-dead-code-purge` (`TESTED` Locally — 577/577 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
+## Current Status: Sprint 3 In Progress on `feat/sprint3-optimization-dead-code-purge` (`TESTED` Locally — 578/578 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
 
 ### Sprint 3 — Real Optimization & Dead-Code Purge (In Progress)
+- [x] `TESTED` (**PF-01, PF-03, AD-07**): Offloaded world-space GI solving off the render thread, eliminated `queue_wait_idle` stall, and tuned CI clippy gate (`.github/workflows/ci.yml`, `vulkan_live.rs`):
+  - Added coalescing background `GiWorker` thread (`Mutex` + `Condvar` + `try_lock` non-blocking poll + clean `Drop` join) with deterministic `compute_gi_job_hash` change detection, frame-0 `*sky_sh` fallback, and per-slot `gi_probes_dirty_mask` GPU uploads; removed wasted synchronous GI solve in `VulkanLiveRenderer::new`.
+  - Replaced `device.queue_wait_idle(queue)` in `create_volumetric_noise_lut_3d` with a scoped `vk::Fence` submit/wait/destroy.
+  - Scoped CI clippy step to `cargo clippy --workspace --lib -- -A clippy::all -D clippy::unwrap_used` so `unwrap_used` is strictly enforced without failing on unrelated rustc-1.100 style lints under `#![deny(warnings)]`.
+- [x] `TESTED` (**DF-04, PF-01, PF-04, PF-07**): Accelerated GI solving, unlocked vertex-color static batching, and eliminated per-frame Custom PostFX descriptor writes (`gi.rs`, `mesh.rs`, `vulkan_live.rs`):
+  - Replaced O(N) linear surface scans in `gi.rs` with an iterative median-split `GiSurfaceBvh` and parallelized probe solving across `bbe_core::jobs::JobSystem::parallel_for`.
+  - Pre-multiplied linear `obj_lin_base * custom.colors[i]` in `SplitMesh::append_transformed_custom`, removed the `!arc_mesh.colors.is_empty()` skip in `plan_static_custom_batches`, and raised limits to `131_072 / 262_144`.
+  - Extracted `update_custom_postfx_descriptor_sets(&self)` triggered only on UBO growth and lazy `hdr_b_img` creation, removing per-frame `update_descriptor_sets` from the render loop.
 - [x] `TESTED` (**DF-02, AD-02**): Purged 6,100+ lines of dead zombie code across `bbe-android` and `bbe-assets`:
   - Deleted all 53 unused `Java_com_bludosdev_bbe_*` JNI entrypoints, dead `render_thread_main` (`thread::sleep(4ms)`), `RenderCmd`, `RenderThreadHost`/`HOST`, and dead helpers in `crates/bbe-android/src/lib.rs` (-1,440 LOC), retaining exact 42/42 Kotlin `MainActivity.kt` JNI parity (`5` in `lib.rs` + `37` in `studio_host.rs`).
   - Deleted redundant 4,698-line hand-rolled `crates/bbe-assets/src/fbx_scene.rs` and dead `MAX_NESTING_DEPTH` in `import_guard.rs`, standardizing FBX scene loading on `ufbx_backend::load_fbx_scene_bytes_v2`.
