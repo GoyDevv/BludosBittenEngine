@@ -723,6 +723,12 @@ fn fs_custom_postfx(in: VsOut) -> @location(0) vec4<f32> {{
     )
 }
 
+pub fn compute_dynamic_ubo_stride(struct_size: usize, min_alignment: u64) -> usize {
+    let align = (min_alignment as usize).max(1);
+    let size = struct_size.max(1);
+    size.div_ceil(align) * align
+}
+
 pub fn validate_custom_postfx_wgsl(
     spec: &CustomPostFxPassSpec,
 ) -> Result<crate::CompiledShader, String> {
@@ -2461,8 +2467,11 @@ pub struct VulkanLiveRenderer {
     custom_postfx_copy_pipeline: vk::Pipeline,
     custom_postfx_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
     custom_postfx_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
+    custom_postfx_ubo_stride: usize,
+    custom_postfx_ubo_capacity: usize,
     hdr_color_custom_fb: vk::Framebuffer,
     compiled_custom_postfx: HashMap<String, (String, Option<vk::Pipeline>)>,
+    custom_postfx_errors: HashMap<String, String>,
     dfg_img: ImageAlloc,
     sky_env_img: ImageAlloc,
     shadow_sampler: vk::Sampler,
@@ -4558,7 +4567,15 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
-        let custom_postfx_init_bytes = vec![0u8; 8 * 256];
+        let custom_postfx_ubo_stride = compute_dynamic_ubo_stride(
+            std::mem::size_of::<CustomPostFxUniform>(),
+            physical_device_properties
+                .limits
+                .min_uniform_buffer_offset_alignment,
+        );
+        let custom_postfx_ubo_capacity: usize = 8;
+        let custom_postfx_init_bytes =
+            vec![0u8; custom_postfx_ubo_capacity * custom_postfx_ubo_stride];
         let custom_postfx_ubos = [
             create_buffer_with_data(
                 &instance,
@@ -5421,8 +5438,11 @@ impl VulkanLiveRenderer {
             custom_postfx_copy_pipeline,
             custom_postfx_sets,
             custom_postfx_ubos,
+            custom_postfx_ubo_stride,
+            custom_postfx_ubo_capacity,
             hdr_color_custom_fb,
             compiled_custom_postfx: HashMap::new(),
+            custom_postfx_errors: HashMap::new(),
             dfg_img,
             sky_env_img,
             shadow_sampler,
@@ -5520,6 +5540,10 @@ impl VulkanLiveRenderer {
             pending_material_diag: Vec::new(),
             quirks,
         })
+    }
+
+    pub fn custom_postfx_errors(&self) -> &HashMap<String, String> {
+        &self.custom_postfx_errors
     }
 
     pub fn last_frame_timings(&self) -> FrameTimings {
@@ -6865,34 +6889,108 @@ impl VulkanLiveRenderer {
                     None => true,
                 };
                 if needs_compile {
-                    let built = validate_custom_postfx_wgsl(spec).ok().and_then(|compiled| {
-                        let module = create_shader_module(&self.device, &compiled.spirv).ok()?;
-                        let pipe = create_fullscreen_pipeline(
-                            &self.device,
-                            self.pipeline_cache,
-                            self.custom_postfx_rp,
-                            self.custom_postfx_pipeline_layout,
-                            module,
-                            c"vs_custom_postfx",
-                            c"fs_custom_postfx",
-                            false,
-                        )
-                        .ok();
-                        unsafe {
-                            self.device.destroy_shader_module(module, None);
+                    let built = match validate_custom_postfx_wgsl(spec) {
+                        Ok(compiled) => match create_shader_module(&self.device, &compiled.spirv) {
+                            Ok(module) => {
+                                let pipe_res = create_fullscreen_pipeline(
+                                    &self.device,
+                                    self.pipeline_cache,
+                                    self.custom_postfx_rp,
+                                    self.custom_postfx_pipeline_layout,
+                                    module,
+                                    c"vs_custom_postfx",
+                                    c"fs_custom_postfx",
+                                    false,
+                                );
+                                unsafe {
+                                    self.device.destroy_shader_module(module, None);
+                                }
+                                match pipe_res {
+                                    Ok(pipe) => {
+                                        self.custom_postfx_errors.remove(&spec.name);
+                                        Some(pipe)
+                                    }
+                                    Err(err) => {
+                                        let msg = format!("{err:?}");
+                                        eprintln!(
+                                            "[BBE CustomPostFX '{}'] pipeline creation failed: {msg}",
+                                            spec.name
+                                        );
+                                        self.custom_postfx_errors.insert(spec.name.clone(), msg);
+                                        None
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let msg = format!("{err:?}");
+                                eprintln!(
+                                    "[BBE CustomPostFX '{}'] shader module creation failed: {msg}",
+                                    spec.name
+                                );
+                                self.custom_postfx_errors.insert(spec.name.clone(), msg);
+                                None
+                            }
+                        },
+                        Err(err) => {
+                            let msg = format!("{err}");
+                            eprintln!(
+                                "[BBE CustomPostFX '{}'] WGSL compile error: {msg}",
+                                spec.name
+                            );
+                            self.custom_postfx_errors.insert(spec.name.clone(), msg);
+                            None
                         }
-                        pipe
-                    });
+                    };
                     if let Some((_, Some(old_pipe))) = self
                         .compiled_custom_postfx
                         .insert(spec.name.clone(), (spec.wgsl.clone(), built))
                     {
                         unsafe {
-                            let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
+                            if let Err(err) =
+                                self.device.wait_for_fences(&self.in_flight, true, u64::MAX)
+                            {
+                                eprintln!("[BBE CustomPostFX] wait_for_fences failed: {err:?}");
+                            }
                             self.device.destroy_pipeline(old_pipe, None);
                         }
                     }
                 }
+            }
+            let needed_slots = self
+                .params
+                .custom_postfx
+                .iter()
+                .filter(|p| p.enabled)
+                .count();
+            if needed_slots > self.custom_postfx_ubo_capacity {
+                let new_cap = needed_slots.next_power_of_two();
+                let new_bytes = vec![0u8; new_cap * self.custom_postfx_ubo_stride];
+                let new_ubos = [
+                    create_buffer_with_data(
+                        &self.instance,
+                        self.physical_device,
+                        &self.device,
+                        &new_bytes,
+                        vk::BufferUsageFlags::UNIFORM_BUFFER,
+                    )?,
+                    create_buffer_with_data(
+                        &self.instance,
+                        self.physical_device,
+                        &self.device,
+                        &new_bytes,
+                        vk::BufferUsageFlags::UNIFORM_BUFFER,
+                    )?,
+                ];
+                unsafe {
+                    self.device
+                        .wait_for_fences(&self.in_flight, true, u64::MAX)
+                        .map_err(RenderError::Vulkan)?;
+                    for old in &self.custom_postfx_ubos {
+                        destroy_buffer(&self.device, old);
+                    }
+                }
+                self.custom_postfx_ubos = new_ubos;
+                self.custom_postfx_ubo_capacity = new_cap;
             }
             let active_names: std::collections::HashSet<&str> = self
                 .params
@@ -10435,8 +10533,9 @@ impl VulkanLiveRenderer {
                     let w_f = self.hdr_extent.width.max(1) as f32;
                     let h_f = self.hdr_extent.height.max(1) as f32;
                     let elapsed_now = self.init_instant.elapsed().as_secs_f32();
-                    let pass_count = active_custom.len().min(8);
-                    let mut packed_ubos = vec![0u8; 8 * 256];
+                    let stride = self.custom_postfx_ubo_stride;
+                    let pass_count = active_custom.len().min(self.custom_postfx_ubo_capacity);
+                    let mut packed_ubos = vec![0u8; self.custom_postfx_ubo_capacity * stride];
                     for (slot, (_, p_arr)) in active_custom.iter().take(pass_count).enumerate() {
                         let custom_u = CustomPostFxUniform {
                             time_info: [
@@ -10455,9 +10554,14 @@ impl VulkanLiveRenderer {
                             (&custom_u as *const CustomPostFxUniform) as *const u8,
                             std::mem::size_of::<CustomPostFxUniform>(),
                         );
-                        packed_ubos[slot * 256..slot * 256 + u_bytes.len()].copy_from_slice(u_bytes);
+                        packed_ubos[slot * stride..slot * stride + u_bytes.len()]
+                            .copy_from_slice(u_bytes);
                     }
-                    let _ = write_buffer_data(&self.device, &self.custom_postfx_ubos[fi], &packed_ubos);
+                    if let Err(err) =
+                        write_buffer_data(&self.device, &self.custom_postfx_ubos[fi], &packed_ubos)
+                    {
+                        eprintln!("[BBE CustomPostFX] UBO upload failed: {err:?}");
+                    }
 
                     let c_vp = [vk::Viewport {
                         x: 0.0,
@@ -10479,7 +10583,7 @@ impl VulkanLiveRenderer {
                         } else {
                             self.custom_postfx_sets[fi][0]
                         };
-                        let dyn_off = [(slot * 256) as u32];
+                        let dyn_off = [(slot * stride) as u32];
                         let rp_begin = vk::RenderPassBeginInfo::default()
                             .render_pass(self.custom_postfx_rp)
                             .framebuffer(dst_fb)
@@ -18647,6 +18751,14 @@ mod tests {
         assert!(super::validate_custom_postfx_wgsl(&stub_spec).is_ok());
         let bad = super::validate_custom_postfx_wgsl(&bad_spec);
         assert!(bad.is_err());
+        if let Err(err) = bad {
+            let msg = format!("{err}");
+            assert!(!msg.trim().is_empty());
+        }
+        assert_eq!(super::compute_dynamic_ubo_stride(96, 256), 256);
+        assert_eq!(super::compute_dynamic_ubo_stride(96, 512), 512);
+        assert_eq!(super::compute_dynamic_ubo_stride(300, 256), 512);
+        assert_eq!(super::compute_dynamic_ubo_stride(96, 64), 128);
     }
 
     #[test]
