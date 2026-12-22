@@ -902,6 +902,8 @@ impl SplitMesh {
         let vert_count = custom.positions.len();
         let has_normals = custom.normals.len() == vert_count;
         let has_uvs = custom.uvs.len() == vert_count;
+        let has_colors = custom.colors.len() == vert_count;
+        let obj_lin_base = srgb_to_linear_rgb(obj.base_color);
         let flags = encode_vertex_flags(obj.receive_shadows, has_uvs);
         let mut computed_normals = if has_normals {
             Vec::new()
@@ -947,7 +949,16 @@ impl SplitMesh {
             self.positions.push(PositionVertex { pos: wp.to_array() });
             self.attributes.push(AttributeVertex {
                 normal: final_n.to_array(),
-                base_color: srgb_to_linear_rgb(obj.base_color),
+                base_color: if has_colors {
+                    let vc = custom.colors[i];
+                    [
+                        obj_lin_base[0] * vc[0],
+                        obj_lin_base[1] * vc[1],
+                        obj_lin_base[2] * vc[2],
+                    ]
+                } else {
+                    obj_lin_base
+                },
                 metallic: obj.metallic,
                 roughness: obj.roughness,
                 emissive: srgb_to_linear_rgb(obj.emissive),

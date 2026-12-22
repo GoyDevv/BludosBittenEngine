@@ -5993,6 +5993,74 @@ impl VulkanLiveRenderer {
         .map_err(|e| format!("{:?}", e))
     }
 
+    fn update_custom_postfx_descriptor_sets(&self) {
+        let Some(hdr_b_img) = self.hdr_b_img.as_ref() else {
+            return;
+        };
+        let smp_info = [vk::DescriptorImageInfo::default().sampler(self.postfx_sampler)];
+        let depth_info = [vk::DescriptorImageInfo::default()
+            .image_view(self.hdr_depth_img.view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+        let hdr_a_info = [vk::DescriptorImageInfo::default()
+            .image_view(self.hdr_color_img.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let hdr_b_info = [vk::DescriptorImageInfo::default()
+            .image_view(hdr_b_img.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let ubo_range = std::mem::size_of::<CustomPostFxUniform>() as u64;
+        for fi in 0..FRAMES_IN_FLIGHT {
+            let ubo_info = [vk::DescriptorBufferInfo::default()
+                .buffer(self.custom_postfx_ubos[fi].buffer)
+                .offset(0)
+                .range(ubo_range)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.custom_postfx_sets[fi][0])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&hdr_a_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.custom_postfx_sets[fi][0])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&smp_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.custom_postfx_sets[fi][0])
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&depth_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.custom_postfx_sets[fi][0])
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                    .buffer_info(&ubo_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.custom_postfx_sets[fi][1])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&hdr_b_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.custom_postfx_sets[fi][1])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&smp_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.custom_postfx_sets[fi][1])
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&depth_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.custom_postfx_sets[fi][1])
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+                    .buffer_info(&ubo_info),
+            ];
+            unsafe {
+                self.device.update_descriptor_sets(&writes, &[]);
+            }
+        }
+    }
+
     fn recreate_shadow_target(&mut self, new_size: u32) -> Result<(), RenderError> {
         let size = new_size.clamp(256, 4096);
         if size == self.shadow_size {
@@ -7081,6 +7149,7 @@ impl VulkanLiveRenderer {
                 }
                 self.custom_postfx_ubos = new_ubos;
                 self.custom_postfx_ubo_capacity = new_cap;
+                self.update_custom_postfx_descriptor_sets();
             }
             let active_names: std::collections::HashSet<&str> = self
                 .params
@@ -7134,6 +7203,7 @@ impl VulkanLiveRenderer {
                 )?;
                 self.hdr_b_img = Some(img_b);
                 self.hdr_b_fb = Some(fb_b);
+                self.update_custom_postfx_descriptor_sets();
             }
         }
 
@@ -10567,64 +10637,7 @@ impl VulkanLiveRenderer {
                     })
                     .collect();
                 if !active_custom.is_empty() {
-                    let smp_info = [vk::DescriptorImageInfo::default().sampler(self.postfx_sampler)];
-                    let depth_info = [vk::DescriptorImageInfo::default()
-                        .image_view(self.hdr_depth_img.view)
-                        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
-                    let hdr_a_info = [vk::DescriptorImageInfo::default()
-                        .image_view(self.hdr_color_img.view)
-                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                    let hdr_b_info = [vk::DescriptorImageInfo::default()
-                        .image_view(hdr_b_img.view)
-                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                    let ubo_info = [vk::DescriptorBufferInfo::default()
-                        .buffer(self.custom_postfx_ubos[fi].buffer)
-                        .offset(0)
-                        .range(std::mem::size_of::<CustomPostFxUniform>() as u64)];
-                    let writes = [
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.custom_postfx_sets[fi][0])
-                            .dst_binding(0)
-                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                            .image_info(&hdr_a_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.custom_postfx_sets[fi][0])
-                            .dst_binding(1)
-                            .descriptor_type(vk::DescriptorType::SAMPLER)
-                            .image_info(&smp_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.custom_postfx_sets[fi][0])
-                            .dst_binding(2)
-                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                            .image_info(&depth_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.custom_postfx_sets[fi][0])
-                            .dst_binding(3)
-                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                            .buffer_info(&ubo_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.custom_postfx_sets[fi][1])
-                            .dst_binding(0)
-                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                            .image_info(&hdr_b_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.custom_postfx_sets[fi][1])
-                            .dst_binding(1)
-                            .descriptor_type(vk::DescriptorType::SAMPLER)
-                            .image_info(&smp_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.custom_postfx_sets[fi][1])
-                            .dst_binding(2)
-                            .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                            .image_info(&depth_info),
-                        vk::WriteDescriptorSet::default()
-                            .dst_set(self.custom_postfx_sets[fi][1])
-                            .dst_binding(3)
-                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                            .buffer_info(&ubo_info),
-                    ];
-                    self.device.update_descriptor_sets(&writes, &[]);
-
+                    let _ = hdr_b_img;
                     let w_f = self.hdr_extent.width.max(1) as f32;
                     let h_f = self.hdr_extent.height.max(1) as f32;
                     let elapsed_now = self.init_instant.elapsed().as_secs_f32();
@@ -12352,8 +12365,8 @@ fn plan_static_custom_batches(
     params: &LiveSceneParams,
     custom_draw_indices: &[(usize, usize, Option<usize>)],
 ) -> Vec<PlannedStaticCustomBatch> {
-    const MAX_PER_OBJ_VERTS: usize = 16_384;
-    const MAX_BATCH_VERTS: usize = u16::MAX as usize;
+    const MAX_PER_OBJ_VERTS: usize = 131_072;
+    const MAX_BATCH_VERTS: usize = 262_144;
     let mut groups: HashMap<(usize, u8, bool, u32), Vec<usize>> = HashMap::new();
     for &(obj_idx, slot, ov_slot) in custom_draw_indices {
         if ov_slot.is_some() {
@@ -12381,7 +12394,6 @@ fn plan_static_custom_batches(
         if arc_mesh.positions.is_empty()
             || arc_mesh.indices.len() < 3
             || arc_mesh.positions.len() > MAX_PER_OBJ_VERTS
-            || !arc_mesh.colors.is_empty()
         {
             continue;
         }
