@@ -2719,6 +2719,7 @@ pub struct VulkanLiveRenderer {
     image_available: [vk::Semaphore; FRAMES_IN_FLIGHT],
     render_finished: Vec<vk::Semaphore>,
     in_flight: [vk::Fence; FRAMES_IN_FLIGHT],
+    fence_waitable: [bool; FRAMES_IN_FLIGHT],
     frame_index: usize,
     frame_counter: u64,
     init_instant: std::time::Instant,
@@ -5747,6 +5748,7 @@ impl VulkanLiveRenderer {
             image_available,
             render_finished,
             in_flight,
+            fence_waitable: [true; FRAMES_IN_FLIGHT],
             frame_index: 0,
             frame_counter: 0,
             init_instant: std::time::Instant::now(),
@@ -5854,15 +5856,19 @@ impl VulkanLiveRenderer {
         let empty_delta = egui::TexturesDelta::default();
         self.render_frame_internal(1.0, &empty_delta, &[], None)?;
         let prev_fi = (self.frame_index + FRAMES_IN_FLIGHT - 1) % FRAMES_IN_FLIGHT;
-        let fence = self.in_flight[prev_fi];
-        unsafe {
-            self.device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(RenderError::Vulkan)?;
+        if self.fence_waitable[prev_fi] {
+            let fence = self.in_flight[prev_fi];
+            unsafe {
+                self.device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .map_err(RenderError::Vulkan)?;
+            }
         }
         self.read_frame_timestamps(prev_fi);
         let readback = self.headless_readback.as_ref().ok_or(RenderError::SurfaceLost)?;
-        let byte_len = (self.logical_extent.width as usize) * (self.logical_extent.height as usize) * 4;
+        let byte_len = (self.physical_extent.width as usize)
+            .saturating_mul(self.physical_extent.height as usize)
+            .saturating_mul(4);
         let mut pixels = vec![0u8; byte_len];
         unsafe {
             if !readback.mapped.is_null() {
@@ -6273,11 +6279,8 @@ impl VulkanLiveRenderer {
         if size == self.shadow_size {
             return Ok(());
         }
-        unsafe {
-            self.device
-                .wait_for_fences(&self.in_flight, true, u64::MAX)
-                .map_err(RenderError::Vulkan)?;
-        }
+        self.wait_all_submitted_fences()
+            .map_err(RenderError::Vulkan)?;
         let (new_img, new_layer_views) = create_csm_shadow_image(
             &self.instance,
             self.physical_device,
@@ -6512,11 +6515,8 @@ impl VulkanLiveRenderer {
     }
 
     fn recreate_offscreen_targets(&mut self, new_hdr_extent: vk::Extent2D) -> Result<(), RenderError> {
-        unsafe {
-            self.device
-                .wait_for_fences(&self.in_flight, true, u64::MAX)
-                .map_err(RenderError::Vulkan)?;
-        }
+        self.wait_all_submitted_fences()
+            .map_err(RenderError::Vulkan)?;
 
         let (
             new_hdr_color,
@@ -6597,6 +6597,15 @@ impl VulkanLiveRenderer {
             self.depth_format,
         )?;
 
+        let new_hdr_color_custom_fb = create_framebuffer(
+            &self.device,
+            self.custom_postfx_rp,
+            &[new_hdr_color.view],
+            new_hdr_extent.width.max(1),
+            new_hdr_extent.height.max(1),
+        )?;
+        self.rebind_custom_postfx_sets_to_fallback(true);
+
         unsafe {
             if let Some(fb) = self.vol_blur_fb.take() {
                 self.device.destroy_framebuffer(fb, None);
@@ -6640,13 +6649,7 @@ impl VulkanLiveRenderer {
             destroy_image(&self.device, &self.hdr_color_img);
         }
 
-        self.hdr_color_custom_fb = create_framebuffer(
-            &self.device,
-            self.custom_postfx_rp,
-            &[new_hdr_color.view],
-            new_hdr_extent.width.max(1),
-            new_hdr_extent.height.max(1),
-        )?;
+        self.hdr_color_custom_fb = new_hdr_color_custom_fb;
         self.hdr_extent = new_hdr_extent;
         self.hdr_color_img = new_hdr_color;
         self.hdr_depth_img = new_hdr_depth;
@@ -6713,11 +6716,8 @@ impl VulkanLiveRenderer {
         &mut self,
         new_ao_extent: vk::Extent2D,
     ) -> Result<(), RenderError> {
-        unsafe {
-            self.device
-                .wait_for_fences(&self.in_flight, true, u64::MAX)
-                .map_err(RenderError::Vulkan)?;
-        }
+        self.wait_all_submitted_fences()
+            .map_err(RenderError::Vulkan)?;
         let (new_ao_raw, new_ao_blur, actual_extent, new_ao_raw_fb, new_ao_blur_fb) =
             create_ao_targets(
                 &self.instance,
@@ -6789,11 +6789,8 @@ impl VulkanLiveRenderer {
         &mut self,
         new_vol_extent: vk::Extent2D,
     ) -> Result<(), RenderError> {
-        unsafe {
-            self.device
-                .wait_for_fences(&self.in_flight, true, u64::MAX)
-                .map_err(RenderError::Vulkan)?;
-        }
+        self.wait_all_submitted_fences()
+            .map_err(RenderError::Vulkan)?;
         let (new_vol_raw, new_vol_blur, actual_extent, new_vol_raw_fb, new_vol_blur_fb) =
             create_volumetric_targets(
                 &self.instance,
@@ -6862,9 +6859,7 @@ impl VulkanLiveRenderer {
         {
             return;
         }
-        unsafe {
-            let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
-        }
+        let _ = self.wait_all_submitted_fences();
         let fallback_info = [vk::DescriptorImageInfo::default()
             .image_view(self.texture_cache.black_view())
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -6900,12 +6895,72 @@ impl VulkanLiveRenderer {
         self.vol_extent = vk::Extent2D { width: 0, height: 0 };
     }
 
+    fn wait_all_submitted_fences(&self) -> Result<(), vk::Result> {
+        let mut active = [vk::Fence::null(); FRAMES_IN_FLIGHT];
+        let mut count = 0usize;
+        for i in 0..FRAMES_IN_FLIGHT {
+            if self.fence_waitable[i] {
+                active[count] = self.in_flight[i];
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        unsafe { self.device.wait_for_fences(&active[..count], true, u64::MAX) }
+    }
+
+    fn rebind_custom_postfx_sets_to_fallback(&self, include_primary: bool) {
+        let black_info = [vk::DescriptorImageInfo::default()
+            .image_view(self.texture_cache.black_view())
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        for fi in 0..FRAMES_IN_FLIGHT {
+            if include_primary {
+                let writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.custom_postfx_sets[fi][0])
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&black_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.custom_postfx_sets[fi][0])
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&black_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.custom_postfx_sets[fi][1])
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&black_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.custom_postfx_sets[fi][1])
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&black_info),
+                ];
+                unsafe {
+                    self.device.update_descriptor_sets(&writes, &[]);
+                }
+            } else {
+                let writes = [vk::WriteDescriptorSet::default()
+                    .dst_set(self.custom_postfx_sets[fi][1])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&black_info)];
+                unsafe {
+                    self.device.update_descriptor_sets(&writes, &[]);
+                }
+            }
+        }
+    }
+
     fn release_custom_postfx_target(&mut self) {
         if self.hdr_b_img.is_none() && self.hdr_b_fb.is_none() {
             return;
         }
+        let _ = self.wait_all_submitted_fences();
+        self.rebind_custom_postfx_sets_to_fallback(false);
         unsafe {
-            let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
             if let Some(fb) = self.hdr_b_fb.take() {
                 self.device.destroy_framebuffer(fb, None);
             }
@@ -6923,9 +6978,7 @@ impl VulkanLiveRenderer {
             self.release_custom_postfx_target();
         }
         if aggressive {
-            unsafe {
-                let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
-            }
+            let _ = self.wait_all_submitted_fences();
             self.texture_cache.trim_unused(&self.device, 0);
             self.texture_cache.flush_deferred_destroy(&self.device);
         } else {
@@ -6938,11 +6991,8 @@ impl VulkanLiveRenderer {
         if self.local_shadow_img.is_some() {
             return Ok(());
         }
-        unsafe {
-            self.device
-                .wait_for_fences(&self.in_flight, true, u64::MAX)
-                .map_err(RenderError::Vulkan)?;
-        }
+        self.wait_all_submitted_fences()
+            .map_err(RenderError::Vulkan)?;
         let img = create_image(
             &self.instance,
             self.physical_device,
@@ -7022,10 +7072,12 @@ impl VulkanLiveRenderer {
         }
         let fi = self.frame_index;
         let fence = self.in_flight[fi];
-        unsafe {
-            self.device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(RenderError::Vulkan)?;
+        if self.fence_waitable[fi] {
+            unsafe {
+                self.device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .map_err(RenderError::Vulkan)?;
+            }
         }
         if self.params.gpu_profiler_enabled || self.headless_image.is_some() {
             self.read_frame_timestamps(fi);
@@ -7061,11 +7113,8 @@ impl VulkanLiveRenderer {
             let atmo_params = self.params.atmosphere_params();
             self.cached_sky_sh =
                 bake_atmosphere_sh(&atmo_params, SKY_SH_SAMPLES).convolve_lambertian();
-            unsafe {
-                self.device
-                    .wait_for_fences(&self.in_flight, true, u64::MAX)
-                    .map_err(RenderError::Vulkan)?;
-            }
+            self.wait_all_submitted_fences()
+                .map_err(RenderError::Vulkan)?;
             upload_sky_env_mips(
                 &self.instance,
                 self.physical_device,
@@ -7081,11 +7130,8 @@ impl VulkanLiveRenderer {
         }
 
         if self.mesh_dirty {
-            unsafe {
-                self.device
-                    .wait_for_fences(&self.in_flight, true, u64::MAX)
-                    .map_err(RenderError::Vulkan)?;
-            }
+            self.wait_all_submitted_fences()
+                .map_err(RenderError::Vulkan)?;
             let prim_objects =
                 primitive_objects_only(&self.params.objects, &self.params.custom_meshes);
             let (mesh, draw_batches) =
@@ -7129,11 +7175,8 @@ impl VulkanLiveRenderer {
         }
 
         if self.outline_dirty {
-            unsafe {
-                self.device
-                    .wait_for_fences(&self.in_flight, true, u64::MAX)
-                    .map_err(RenderError::Vulkan)?;
-            }
+            self.wait_all_submitted_fences()
+                .map_err(RenderError::Vulkan)?;
             let sel_objs = selected_primitive_outline_objects(&self.params);
             let (outline_verts, outline_indices) =
                 build_selection_outline_mesh(&sel_objs, &self.params.custom_meshes);
@@ -7312,7 +7355,7 @@ impl VulkanLiveRenderer {
                     {
                         unsafe {
                             if let Err(err) =
-                                self.device.wait_for_fences(&self.in_flight, true, u64::MAX)
+                                self.wait_all_submitted_fences()
                             {
                                 eprintln!("[BBE CustomPostFX] wait_for_fences failed: {err:?}");
                             }
@@ -7347,8 +7390,7 @@ impl VulkanLiveRenderer {
                     )?,
                 ];
                 unsafe {
-                    self.device
-                        .wait_for_fences(&self.in_flight, true, u64::MAX)
+                    self.wait_all_submitted_fences()
                         .map_err(RenderError::Vulkan)?;
                     for old in &self.custom_postfx_ubos {
                         destroy_buffer(&self.device, old);
@@ -7371,9 +7413,7 @@ impl VulkanLiveRenderer {
                 .cloned()
                 .collect();
             if !stale_keys.is_empty() {
-                unsafe {
-                    let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
-                }
+                let _ = self.wait_all_submitted_fences();
                 for key in stale_keys {
                     if let Some((_, Some(pipe))) = self.compiled_custom_postfx.remove(&key) {
                         unsafe {
@@ -8338,9 +8378,6 @@ impl VulkanLiveRenderer {
         let ts_pool = if self.params.gpu_profiler_enabled || self.headless_image.is_some() { self.timestamp_pool } else { None };
 
         unsafe {
-            self.device
-                .reset_fences(&[fence])
-                .map_err(RenderError::Vulkan)?;
             let cmd = self.command_buffers[fi];
             self.device
                 .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
@@ -8533,6 +8570,7 @@ impl VulkanLiveRenderer {
                             .sort_unstable_by_key(|&(mesh_ptr, _)| mesh_ptr);
                         let mut bound_shadow_pipe = self.shadow_pipeline;
                         let mut bound_shadow_mesh: Option<usize> = None;
+                        let mut bound_shadow_ib: Option<(vk::Buffer, vk::IndexType)> = None;
                         let mut bound_shadow_skin_vb: Option<vk::Buffer> = None;
                         for &(mesh_ptr, obj_idx) in &self.scratch_shadow_custom_draws {
                             let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) else {
@@ -8578,13 +8616,17 @@ impl VulkanLiveRenderer {
                                     &[meta.mesh_vb_pos],
                                     &[0],
                                 );
+                                bound_shadow_mesh = Some(mesh_ptr);
+                            }
+                            let ib_key = (meta.mesh_ib, meta.mesh_index_type);
+                            if bound_shadow_ib != Some(ib_key) {
                                 self.device.cmd_bind_index_buffer(
                                     cmd,
                                     meta.mesh_ib,
                                     0,
                                     meta.mesh_index_type,
                                 );
-                                bound_shadow_mesh = Some(mesh_ptr);
+                                bound_shadow_ib = Some(ib_key);
                             }
                             self.device.cmd_draw_indexed(
                                 cmd,
@@ -8711,6 +8753,7 @@ impl VulkanLiveRenderer {
                                 .sort_unstable_by_key(|&(mesh_ptr, _, slot)| (slot, mesh_ptr));
                             let mut bound_alpha_pipe = self.shadow_alpha_pipeline;
                             let mut bound_alpha_mesh: Option<usize> = None;
+                            let mut bound_alpha_ib: Option<(vk::Buffer, vk::IndexType)> = None;
                             let mut bound_alpha_skin_vb: Option<vk::Buffer> = None;
                             for &(mesh_ptr, obj_idx, slot) in
                                 &self.scratch_shadow_alpha_custom_draws
@@ -8771,13 +8814,17 @@ impl VulkanLiveRenderer {
                                         &[meta.mesh_vb_pos, meta.mesh_vb_attr],
                                         &[0, 0],
                                     );
+                                    bound_alpha_mesh = Some(mesh_ptr);
+                                }
+                                let ib_key = (meta.mesh_ib, meta.mesh_index_type);
+                                if bound_alpha_ib != Some(ib_key) {
                                     self.device.cmd_bind_index_buffer(
                                         cmd,
                                         meta.mesh_ib,
                                         0,
                                         meta.mesh_index_type,
                                     );
-                                    bound_alpha_mesh = Some(mesh_ptr);
+                                    bound_alpha_ib = Some(ib_key);
                                 }
                                 self.device.cmd_draw_indexed(
                                     cmd,
@@ -9087,6 +9134,7 @@ impl VulkanLiveRenderer {
                                 }
                             }
                             let mut bound_local_mesh: Option<usize> = None;
+                            let mut bound_local_ib: Option<(vk::Buffer, vk::IndexType)> = None;
                             let mut bound_local_skin_vb: Option<vk::Buffer> = None;
                             for &(mesh_ptr, obj_idx) in &self.scratch_shadow_custom_draws {
                                 let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) else {
@@ -9141,13 +9189,17 @@ impl VulkanLiveRenderer {
                                         &[meta.mesh_vb_pos],
                                         &[0],
                                     );
+                                    bound_local_mesh = Some(mesh_ptr);
+                                }
+                                let ib_key = (meta.mesh_ib, meta.mesh_index_type);
+                                if bound_local_ib != Some(ib_key) {
                                     self.device.cmd_bind_index_buffer(
                                         cmd,
                                         meta.mesh_ib,
                                         0,
                                         meta.mesh_index_type,
                                     );
-                                    bound_local_mesh = Some(mesh_ptr);
+                                    bound_local_ib = Some(ib_key);
                                 }
                                 self.device.cmd_draw_indexed(
                                     cmd,
@@ -9287,6 +9339,7 @@ impl VulkanLiveRenderer {
                                     }
                                 }
                                 let mut bound_local_alpha_mesh: Option<usize> = None;
+                                let mut bound_local_alpha_ib: Option<(vk::Buffer, vk::IndexType)> = None;
                                 let mut bound_local_alpha_skin_vb: Option<vk::Buffer> = None;
                                 for &(mesh_ptr, obj_idx, slot) in
                                     &self.scratch_shadow_alpha_custom_draws
@@ -9356,13 +9409,17 @@ impl VulkanLiveRenderer {
                                             &[meta.mesh_vb_pos, meta.mesh_vb_attr],
                                             &[0, 0],
                                         );
+                                        bound_local_alpha_mesh = Some(mesh_ptr);
+                                    }
+                                    let ib_key = (meta.mesh_ib, meta.mesh_index_type);
+                                    if bound_local_alpha_ib != Some(ib_key) {
                                         self.device.cmd_bind_index_buffer(
                                             cmd,
                                             meta.mesh_ib,
                                             0,
                                             meta.mesh_index_type,
                                         );
-                                        bound_local_alpha_mesh = Some(mesh_ptr);
+                                        bound_local_alpha_ib = Some(ib_key);
                                     }
                                     self.device.cmd_draw_indexed(
                                         cmd,
@@ -9802,6 +9859,7 @@ impl VulkanLiveRenderer {
                     {
                         let mut bound_dp: Option<vk::Pipeline> = None;
                         let mut bound_dp_mesh: Option<usize> = None;
+                        let mut bound_dp_ib: Option<(vk::Buffer, vk::IndexType)> = None;
                         let mut bound_dp_skin_vb: Option<vk::Buffer> = None;
                         for &(am, _, cull_key, _, mesh_ptr, obj_idx) in
                             &self.scratch_visible_custom_draws
@@ -9845,13 +9903,17 @@ impl VulkanLiveRenderer {
                                     &[meta.mesh_vb_pos],
                                     &[0],
                                 );
+                                bound_dp_mesh = Some(mesh_ptr);
+                            }
+                            let ib_key = (meta.mesh_ib, meta.mesh_index_type);
+                            if bound_dp_ib != Some(ib_key) {
                                 self.device.cmd_bind_index_buffer(
                                     cmd,
                                     meta.mesh_ib,
                                     0,
                                     meta.mesh_index_type,
                                 );
-                                bound_dp_mesh = Some(mesh_ptr);
+                                bound_dp_ib = Some(ib_key);
                             }
                             let mut pc = meta.push_const;
                             if let Some((svb, sp)) = skin {
@@ -9881,6 +9943,7 @@ impl VulkanLiveRenderer {
                     let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
                     let mut bound_mesh_ptr: Option<usize> = None;
+                    let mut bound_ib: Option<(vk::Buffer, vk::IndexType)> = None;
                     let mut bound_skin_vb: Option<vk::Buffer> = None;
                     for &(am, _, cull_key, slot, mesh_ptr, obj_idx) in
                         &self.scratch_visible_custom_draws
@@ -9934,13 +9997,17 @@ impl VulkanLiveRenderer {
                                 &[meta.mesh_vb_pos, meta.mesh_vb_attr],
                                 &[0, 0],
                             );
+                            bound_mesh_ptr = Some(mesh_ptr);
+                        }
+                        let ib_key = (meta.mesh_ib, meta.mesh_index_type);
+                        if bound_ib != Some(ib_key) {
                             self.device.cmd_bind_index_buffer(
                                 cmd,
                                 meta.mesh_ib,
                                 0,
                                 meta.mesh_index_type,
                             );
-                            bound_mesh_ptr = Some(mesh_ptr);
+                            bound_ib = Some(ib_key);
                         }
                         let mut pc = meta.push_const;
                         if let Some((svb, sp)) = skin {
@@ -10485,6 +10552,7 @@ impl VulkanLiveRenderer {
                     }
                     let mut bound_outline_alpha_pipe = self.outline_alpha_pipeline;
                     let mut bound_outline_mesh: Option<usize> = None;
+                    let mut bound_outline_ib: Option<(vk::Buffer, vk::IndexType)> = None;
                     let mut bound_outline_skin_vb: Option<vk::Buffer> = None;
                     for &(obj_idx, slot) in &self.scratch_selected_alpha_custom_outlines {
                         let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m)
@@ -10543,13 +10611,17 @@ impl VulkanLiveRenderer {
                                 &[meta.mesh_vb_pos, meta.mesh_vb_attr],
                                 &[0, 0],
                             );
+                            bound_outline_mesh = Some(meta.mesh_ptr);
+                        }
+                        let ib_key = (meta.mesh_ib, meta.mesh_index_type);
+                        if bound_outline_ib != Some(ib_key) {
                             self.device.cmd_bind_index_buffer(
                                 cmd,
                                 meta.mesh_ib,
                                 0,
                                 meta.mesh_index_type,
                             );
-                            bound_outline_mesh = Some(meta.mesh_ptr);
+                            bound_outline_ib = Some(ib_key);
                         }
                         self.device.cmd_draw_indexed(
                             cmd,
@@ -10616,16 +10688,12 @@ impl VulkanLiveRenderer {
                         &post_barriers,
                     );
                 } else {
-                    let dep_flags = if run_bloom || use_full_postfx {
-                        vk::DependencyFlags::empty()
-                    } else {
-                        vk::DependencyFlags::BY_REGION
-                    };
+                    let _ = (run_bloom, use_full_postfx);
                     self.device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                         vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        dep_flags,
+                        vk::DependencyFlags::empty(),
                         &[],
                         &[],
                         &[color_barrier],
@@ -11180,6 +11248,23 @@ impl VulkanLiveRenderer {
                     h_buf.buffer,
                     &copy_region,
                 );
+                let host_barrier = [vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::HOST_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(h_buf.buffer)
+                    .offset(0)
+                    .size(vk::WHOLE_SIZE)];
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &host_barrier,
+                    &[],
+                );
             }
 
             self.device
@@ -11199,8 +11284,13 @@ impl VulkanLiveRenderer {
                     .command_buffers(&cmds)
                     .signal_semaphores(&sig_sems)];
                 self.device
+                    .reset_fences(&[fence])
+                    .map_err(RenderError::Vulkan)?;
+                self.fence_waitable[fi] = false;
+                self.device
                     .queue_submit(self.graphics_queue, &submit, fence)
                     .map_err(RenderError::Vulkan)?;
+                self.fence_waitable[fi] = true;
 
                 let swapchains = [sw];
                 let indices = [img_idx];
@@ -11230,8 +11320,13 @@ impl VulkanLiveRenderer {
             } else {
                 let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
                 self.device
+                    .reset_fences(&[fence])
+                    .map_err(RenderError::Vulkan)?;
+                self.fence_waitable[fi] = false;
+                self.device
                     .queue_submit(self.graphics_queue, &submit, fence)
                     .map_err(RenderError::Vulkan)?;
+                self.fence_waitable[fi] = true;
             }
         }
         if ts_pool.is_some() {
@@ -17061,7 +17156,7 @@ fn create_offscreen_scene_render_pass(
             vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                 | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         )
-        .dependency_flags(vk::DependencyFlags::BY_REGION)];
+        .dependency_flags(vk::DependencyFlags::empty())];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
         .subpasses(&subpass)
@@ -17097,7 +17192,7 @@ fn create_ao_render_pass(
             .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dependency_flags(vk::DependencyFlags::BY_REGION),
+            .dependency_flags(vk::DependencyFlags::empty()),
         vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
@@ -17105,7 +17200,7 @@ fn create_ao_render_pass(
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .dependency_flags(vk::DependencyFlags::BY_REGION),
+            .dependency_flags(vk::DependencyFlags::empty()),
     ];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
@@ -17142,7 +17237,7 @@ fn create_postfx_overwrite_render_pass(
             .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dependency_flags(vk::DependencyFlags::BY_REGION),
+            .dependency_flags(vk::DependencyFlags::empty()),
         vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
@@ -17150,7 +17245,7 @@ fn create_postfx_overwrite_render_pass(
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .dependency_flags(vk::DependencyFlags::BY_REGION),
+            .dependency_flags(vk::DependencyFlags::empty()),
     ];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
@@ -17185,16 +17280,30 @@ fn create_swapchain_render_pass(
     let subpass = [vk::SubpassDescription::default()
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
         .color_attachments(&color_ref)];
-    let deps = [vk::SubpassDependency::default()
+    let dep_in = vk::SubpassDependency::default()
         .src_subpass(vk::SUBPASS_EXTERNAL)
         .dst_subpass(0)
         .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
         .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
+        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE);
+    let dep_out = vk::SubpassDependency::default()
+        .src_subpass(0)
+        .dst_subpass(vk::SUBPASS_EXTERNAL)
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_READ);
+    let deps_headless = [dep_in, dep_out];
+    let deps_swapchain = [dep_in];
+    let deps: &[vk::SubpassDependency] = if is_headless {
+        &deps_headless
+    } else {
+        &deps_swapchain
+    };
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
         .subpasses(&subpass)
-        .dependencies(&deps);
+        .dependencies(deps);
     unsafe { device.create_render_pass(&info, None) }.map_err(RenderError::Vulkan)
 }
 
@@ -20528,4 +20637,46 @@ mod tests {
         assert!(vol.enabled);
         assert!(!vol.probes.is_empty());
     }
+    #[test]
+    fn lod_ib_cache_rebinds_on_same_mesh_ptr_different_ib() {
+        use ash::vk::Handle;
+        let mut bound_mesh: Option<usize> = None;
+        let mut bound_ib: Option<(vk::Buffer, vk::IndexType)> = None;
+        let ib_lod0 = vk::Buffer::from_raw(0x1001);
+        let ib_lod1 = vk::Buffer::from_raw(0x2002);
+        let draws = [
+            (0xDEADusize, ib_lod0, vk::IndexType::UINT32),
+            (0xDEADusize, ib_lod1, vk::IndexType::UINT16),
+            (0xDEADusize, ib_lod1, vk::IndexType::UINT16),
+        ];
+        let mut vb_binds = 0usize;
+        let mut ib_binds = 0usize;
+        for (mesh_ptr, ib, idx_ty) in draws {
+            if bound_mesh != Some(mesh_ptr) {
+                vb_binds += 1;
+                bound_mesh = Some(mesh_ptr);
+            }
+            let ib_key = (ib, idx_ty);
+            if bound_ib != Some(ib_key) {
+                ib_binds += 1;
+                bound_ib = Some(ib_key);
+            }
+        }
+        assert_eq!(vb_binds, 1);
+        assert_eq!(ib_binds, 2);
+    }
+
+    #[test]
+    fn headless_vulkan_render_and_trim_cycle_succeeds_under_lavapipe() {
+        let params = LiveSceneParams::default();
+        let Ok(mut renderer) = super::VulkanLiveRenderer::new_headless(256, 256, params, None) else {
+            return;
+        };
+        let frame = renderer.render_frame_headless().expect("headless frame 1");
+        assert_eq!(frame.len(), 256 * 256 * 4);
+        renderer.trim_memory(true);
+        let frame2 = renderer.render_frame_headless().expect("headless frame 2");
+        assert_eq!(frame2.len(), 256 * 256 * 4);
+    }
 }
+
