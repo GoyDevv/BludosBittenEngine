@@ -8,9 +8,9 @@
 - **Secrets**: Never commit secrets, keystores, `.jks`, `.p12`, or API tokens.
 
 ## 1. Quality & Coding Standards
-- **Zero Code Comments**: No code comments (`//`, `/* */`, `///`) in any Kotlin or Rust file. Encode invariants via descriptive types, `assert!`/`debug_assert!`, and `DECISIONS.md`.
+- **Comment Discipline**: Every `unsafe` block must carry a `// SAFETY:` proof, every `pub unsafe fn` must carry `# Safety` documentation, and non-obvious math/physics/graphics formulas must carry concise citations. Noise/narration comments and CI-evasion tricks (such as `concat!("/", "/")`) remain prohibited.
 - **Zero Stubs or Fake Features**: No placeholders, mocked backends, or hardcoded demos.
-- **Honest Verification**: Mark every item `TESTED` or `UNVERIFIED`. Never claim a test or benchmark not actually run. CI-compiled Android artifacts are `UNVERIFIED (CI-built only)` until verified on physical hardware (MediaTek Helio G85 / Mali-G52).
+- **Honest Verification**: Mark every item `VERIFIED_HOST`, `VERIFIED_LAVAPIPE`, `VERIFIED_DEVICE(<SoC>)`, or `UNVERIFIED(<exact blocker>)`. Never claim a test or benchmark not actually run. CI-compiled Android artifacts are `UNVERIFIED (CI-built only)` until verified on physical hardware (MediaTek Helio G85 / Mali-G52).
 - **Testing & CI**: Unit tests, integration tests, license checks, and CI from day one.
 - **License Hygiene**: Zero GPL/AGPL/LGPL contamination. Every dependency's license must be verified and logged in `LICENSES.md`.
 
