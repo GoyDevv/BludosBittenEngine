@@ -24,6 +24,7 @@ import kotlin.math.exp
 import kotlin.math.sin
 
 object BbeAudioPlayer {
+    const val IS_STUB_SYNTH_BACKEND = true
     private const val SAMPLE_RATE = 22050
     private const val MAX_ACTIVE_TRACKS = 8
     private const val VARIANT_COUNT = 5

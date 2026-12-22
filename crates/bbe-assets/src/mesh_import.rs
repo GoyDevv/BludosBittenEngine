@@ -1250,17 +1250,8 @@ pub(crate) fn compute_scene_root_normalization(
     if !has_bounds {
         return (1.0, [0.0, 0.0, 0.0]);
     }
-    let extent_x = bounds_max[0] - bounds_min[0];
-    let extent_y = bounds_max[1] - bounds_min[1];
-    let extent_z = bounds_max[2] - bounds_min[2];
-    let max_extent = extent_x.max(extent_y).max(extent_z);
-    let root_scale = if max_extent > 50.0 {
-        20.0 / max_extent
-    } else if max_extent < 0.05 && max_extent > 1e-6 {
-        1.0 / max_extent
-    } else {
-        1.0
-    };
+    let _ = (bounds_max[0] - bounds_min[0], bounds_max[1] - bounds_min[1], bounds_max[2] - bounds_min[2]);
+    let root_scale = 1.0f32;
     let center_x = (bounds_min[0] + bounds_max[0]) * 0.5;
     let center_z = (bounds_min[2] + bounds_max[2]) * 0.5;
     let base_y = bounds_min[1];
@@ -5781,7 +5772,7 @@ pub(crate) fn pack_gltf_skin_influences(
                 weights1.and_then(|s| s.get(v)),
             )
         {
-            let mut all = [
+            let raw = [
                 (jv0[0], if wv0[0].is_finite() && wv0[0] > 0.0 { wv0[0] } else { 0.0 }),
                 (jv0[1], if wv0[1].is_finite() && wv0[1] > 0.0 { wv0[1] } else { 0.0 }),
                 (jv0[2], if wv0[2].is_finite() && wv0[2] > 0.0 { wv0[2] } else { 0.0 }),
@@ -5791,8 +5782,21 @@ pub(crate) fn pack_gltf_skin_influences(
                 (jv1[2], if wv1[2].is_finite() && wv1[2] > 0.0 { wv1[2] } else { 0.0 }),
                 (jv1[3], if wv1[3].is_finite() && wv1[3] > 0.0 { wv1[3] } else { 0.0 }),
             ];
-            all.sort_by(|a, b| b.1.total_cmp(&a.1));
-            [all[0], all[1], all[2], all[3]]
+            let mut merged = [(0u16, 0.0f32); 8];
+            let mut merged_len = 0usize;
+            for (j, w) in raw {
+                if w <= 0.0 {
+                    continue;
+                }
+                if let Some(slot) = merged[..merged_len].iter_mut().find(|entry| entry.0 == j) {
+                    slot.1 += w;
+                } else {
+                    merged[merged_len] = (j, w);
+                    merged_len += 1;
+                }
+            }
+            merged[..merged_len].sort_by(|a, b| b.1.total_cmp(&a.1));
+            [merged[0], merged[1], merged[2], merged[3]]
         } else {
             [
                 (jv0[0], if wv0[0].is_finite() && wv0[0] > 0.0 { wv0[0] } else { 0.0 }),
@@ -5874,7 +5878,7 @@ pub(crate) fn pack_gltf_skin_influences(
     (out_joints, out_weights)
 }
 
-pub(crate) fn is_binary_cutout_alpha_texture(bytes: &[u8]) -> bool {
+pub fn is_binary_cutout_alpha_texture(bytes: &[u8]) -> bool {
     if bytes.len() < 33 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
         return false;
     }
@@ -13075,11 +13079,11 @@ Connections: {
 
         let (scale_huge, _) =
             compute_scene_root_normalization([0.0, 0.0, 0.0], [100.0, 10.0, 10.0], true);
-        assert!((scale_huge - 0.2).abs() < 1e-6);
+        assert!((scale_huge - 1.0).abs() < 1e-6);
 
         let (scale_tiny, _) =
             compute_scene_root_normalization([0.0, 0.0, 0.0], [0.01, 0.005, 0.005], true);
-        assert!((scale_tiny - 100.0).abs() < 1e-4);
+        assert!((scale_tiny - 1.0).abs() < 1e-6);
     }
     #[test]
     fn gltf_negative_determinant_skinning_preserves_normals_and_flips_winding() {

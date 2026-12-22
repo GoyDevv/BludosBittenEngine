@@ -911,6 +911,8 @@ struct StudioHost {
     last_reported_project_name: Option<String>,
     mouse_cursor_px: Option<[f32; 2]>,
     pointer_captured: bool,
+    last_stylus_pressure: f32,
+    last_stylus_tilt: f32,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -998,6 +1000,8 @@ impl StudioHost {
             last_reported_project_name: None,
             mouse_cursor_px: None,
             pointer_captured: false,
+            last_stylus_pressure: 0.0,
+            last_stylus_tilt: 0.0,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -1009,7 +1013,7 @@ impl StudioHost {
 
     fn update_density(&mut self, density: f32) {
         if density.is_finite() && density > 0.0 {
-            self.pixels_per_point = (density * 0.85).clamp(1.25, 3.0);
+            self.pixels_per_point = density.clamp(0.75, 6.0);
         }
     }
 
@@ -4802,9 +4806,9 @@ impl StudioHost {
         } else {
             0.0
         };
-        params.gi_intensity = 0.0;
-        params.gi_specular_intensity = 0.0;
         let egi = &self.ui.scene.environment.global_illumination;
+        params.gi_intensity = if egi.enabled { egi.intensity.clamp(0.0, 3.0) } else { 0.0 };
+        params.gi_specular_intensity = if egi.enabled { egi.bounce_strength.clamp(0.0, 2.0) } else { 0.0 };
         params.env_gi = bbe_renderer::LiveGlobalIlluminationParams {
             enabled: egi.enabled,
             intensity: egi.intensity.clamp(0.0, 3.0),
@@ -7766,10 +7770,54 @@ impl StudioHost {
 
     fn evaluate_playtest_pointers(&mut self, scene: &mut super::SharedEditorScene) {
         self.ui.pressed_ui_buttons.clear();
-        scene.input_x = 0.0;
-        scene.input_y = 0.0;
-        self.ui.joystick_axis = [0.0, 0.0];
-        scene.input_pressed_mask = 0;
+        let mut joy_x = 0.0f32;
+        let mut joy_y = 0.0f32;
+        let mut mask = 0u64;
+        let ppp = self.effective_ppp().max(0.5);
+        let screen_w = (self.screen_px[0].max(1) as f32) / ppp;
+        let screen_h = (self.screen_px[1].max(1) as f32) / ppp;
+        let joy_center = (screen_w * 0.14, screen_h * 0.78);
+        let joy_radius = (screen_w.min(screen_h) * 0.14).clamp(42.0, 96.0);
+
+        for (&_pid, &(lx, ly)) in &self.playtest_pointers {
+            let mut hit_widget = false;
+            for n in &self.ui.scene.nodes {
+                if !n.visible {
+                    continue;
+                }
+                if let bbe_editor_ui::model::NodeKind::UiTextButton
+                | bbe_editor_ui::model::NodeKind::UiImageButton = n.kind
+                {
+                    let rw = n.ui.width.max(1.0);
+                    let rh = n.ui.height.max(1.0);
+                    let rx = n.ui.anchor_x * screen_w + n.ui.pos_x - n.ui.pivot_x * rw;
+                    let ry = n.ui.anchor_y * screen_h + n.ui.pos_y - n.ui.pivot_y * rh;
+                    if lx >= rx && lx <= rx + rw && ly >= ry && ly <= ry + rh {
+                        self.ui.pressed_ui_buttons.insert(n.id);
+                        mask |= 1u64 << 4;
+                        hit_widget = true;
+                    }
+                }
+            }
+            if !hit_widget && lx < screen_w * 0.45 && ly > screen_h * 0.45 {
+                let dx = lx - joy_center.0;
+                let dy = ly - joy_center.1;
+                let dist = (dx * dx + dy * dy).sqrt();
+                if dist > 2.0 {
+                    let norm = (dist / joy_radius).min(1.0);
+                    joy_x = (dx / dist) * norm;
+                    joy_y = -(dy / dist) * norm;
+                }
+            }
+        }
+        if joy_x < -0.2 { mask |= 1 << 0; }
+        if joy_x > 0.2 { mask |= 1 << 1; }
+        if joy_y > 0.2 { mask |= 1 << 2; }
+        if joy_y < -0.2 { mask |= 1 << 3; }
+        scene.input_x = joy_x.clamp(-1.0, 1.0);
+        scene.input_y = joy_y.clamp(-1.0, 1.0);
+        self.ui.joystick_axis = [scene.input_x, scene.input_y];
+        scene.input_pressed_mask = mask;
     }
 
     fn handle_multi_touch(
@@ -7826,6 +7874,8 @@ impl StudioHost {
             4 => Some(egui::PointerButton::Middle),
             8 => Some(egui::PointerButton::Extra1),
             16 => Some(egui::PointerButton::Extra2),
+            32 => Some(egui::PointerButton::Secondary),
+            64 => Some(egui::PointerButton::Middle),
             _ => None,
         }
     }
@@ -7979,18 +8029,16 @@ impl StudioHost {
         if !x_px.is_finite() || !y_px.is_finite() {
             return;
         }
-        let _ = (
-            if pressure.is_finite() {
-                pressure.clamp(0.0, 1.0)
-            } else {
-                0.0
-            },
-            if tilt.is_finite() {
-                tilt.clamp(-1.5708, 1.5708)
-            } else {
-                0.0
-            },
-        );
+        self.last_stylus_pressure = if pressure.is_finite() {
+            pressure.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.last_stylus_tilt = if tilt.is_finite() {
+            tilt.clamp(-1.5708, 1.5708)
+        } else {
+            0.0
+        };
         match action {
             0 | 1 | 2 | 3 => {
                 self.push_pointer_event(action, x_px, y_px);
@@ -8226,7 +8274,7 @@ impl StudioHost {
             self.ui.editor_joystick_axis = [0.0, 0.0];
         }
         self.was_editor_joystick_active = joy_allowed_now;
-        let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
+        let inst_fps = (1.0 / dt).clamp(1.0, 1000.0);
         self.smoothed_fps = self.smoothed_fps * 0.9 + inst_fps * 0.1;
         if now.duration_since(self.last_fps_display_update).as_secs_f32() >= 0.25 {
             self.displayed_fps = self.smoothed_fps;
@@ -8242,7 +8290,7 @@ impl StudioHost {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
             time: Some((now - self.start_time).as_secs_f64()),
             predicted_dt: dt,
-            max_texture_side: Some(2048),
+            max_texture_side: Some(4096),
             events: std::mem::take(&mut self.pending_events),
             ..Default::default()
         };
@@ -8647,7 +8695,7 @@ impl StudioHost {
                 }
                 self.ui.log_info(line);
             }
-            let fps_x10 = (self.smoothed_fps * 10.0).round().clamp(0.0, 2400.0) as u32;
+            let fps_x10 = (self.smoothed_fps * 10.0).round().clamp(0.0, 10000.0) as u32;
             super::RENDER_FPS_X10.store(fps_x10, Ordering::Relaxed);
             frame_rendered = rendered;
         }
@@ -9844,7 +9892,7 @@ mod tests {
                 egui::Pos2::ZERO,
                 egui::vec2(640.0, 360.0),
             )),
-            max_texture_side: Some(2048),
+            max_texture_side: Some(4096),
             ..Default::default()
         };
         let first = host.egui_ctx.run(raw.clone(), |ctx| {
@@ -9901,7 +9949,7 @@ mod tests {
                 egui::Pos2::ZERO,
                 egui::vec2(640.0, 360.0),
             )),
-            max_texture_side: Some(2048),
+            max_texture_side: Some(4096),
             ..Default::default()
         };
 

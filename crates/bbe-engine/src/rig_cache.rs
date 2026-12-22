@@ -53,7 +53,7 @@ impl RigRuntimeCache {
             .map(|b| b.bone_index as usize)
             .max()
             .unwrap_or(0)
-            .min(1023);
+            .min(u16::MAX as usize);
 
         self.scratch_globals.clear();
         self.scratch_globals.resize(max_idx + 1, Mat4::IDENTITY);

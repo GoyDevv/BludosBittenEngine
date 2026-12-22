@@ -643,7 +643,8 @@ private class StudioSurfaceView(
                             val cy = (y0 + y1) * 0.5f
                             val dx = cx - lastPinchCx
                             val dy = cy - lastPinchCy
-                            val scaleFactor = if (lastPinchSpan >= 32f && currSpan >= 32f) {
+                            val minPinchPx = 16f * resources.displayMetrics.density
+                            val scaleFactor = if (lastPinchSpan >= minPinchPx && currSpan >= minPinchPx) {
                                 (currSpan / lastPinchSpan).coerceIn(0.5f, 2.0f)
                             } else {
                                 1.0f

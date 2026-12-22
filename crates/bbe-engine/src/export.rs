@@ -46,6 +46,8 @@ pub enum ExportError {
     EmptyVersionName,
     EmptyTargetAbis,
     InvalidScript(String),
+    InvalidAssetPath(String),
+    InvalidSceneJson(String),
     ArchiveBuild(BbpakError),
     ArchiveVerification(BbpakError),
     MissingVerifiedAsset(&'static str),
@@ -68,6 +70,8 @@ impl fmt::Display for ExportError {
             Self::EmptyVersionName => write!(f, "version_name must not be empty"),
             Self::EmptyTargetAbis => write!(f, "target_abis must contain at least one non-empty ABI"),
             Self::InvalidScript(msg) => write!(f, "script validation failed: {msg}"),
+            Self::InvalidAssetPath(path) => write!(f, "invalid or unsafe export asset path: {path}"),
+            Self::InvalidSceneJson(msg) => write!(f, "invalid scene json: {msg}"),
             Self::ArchiveBuild(err) => write!(f, "failed to pack .bbpak archive: {err}"),
             Self::ArchiveVerification(err) => write!(f, "failed to verify .bbpak archive: {err}"),
             Self::MissingVerifiedAsset(name) => {
@@ -122,8 +126,14 @@ pub fn infer_asset_kind(path: &str) -> AssetKind {
         || lower.ends_with(".frag")
     {
         AssetKind::Shader
-    } else {
+    } else if lower.ends_with(".bb") {
         AssetKind::Script
+    } else if lower.ends_with(".bbscene") {
+        AssetKind::Scene
+    } else if lower.ends_with("manifest.json") {
+        AssetKind::Manifest
+    } else {
+        AssetKind::Raw
     }
 }
 
@@ -158,10 +168,25 @@ pub fn export_project_bbpak_with_options(
     options: &ExportManifestOptions,
 ) -> Result<(Vec<u8>, ExportReport), ExportError> {
     validate_config(config)?;
+    let trimmed_scene = scene_json.trim();
+    if trimmed_scene.is_empty() || !trimmed_scene.starts_with('{') || !trimmed_scene.ends_with('}') {
+        return Err(ExportError::InvalidSceneJson(
+            "scene payload must be a JSON object".to_string(),
+        ));
+    }
     compile_source(script_source)
         .map_err(|diags| ExportError::InvalidScript(format_diagnostics(script_source, &diags)))?;
 
     for asset in extra_assets {
+        if asset.path.is_empty()
+            || asset.path.starts_with('/')
+            || asset.path.starts_with('\\')
+            || asset.path.contains('\0')
+            || asset.path.contains('\\')
+            || asset.path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            return Err(ExportError::InvalidAssetPath(asset.path.clone()));
+        }
         if asset.kind == AssetKind::Script && asset.path.to_ascii_lowercase().ends_with(".bb") {
             let src = std::str::from_utf8(&asset.bytes).map_err(|_| {
                 ExportError::InvalidScript(format!("script '{}' is not valid UTF-8", asset.path))
@@ -189,10 +214,10 @@ pub fn export_project_bbpak_with_options(
 
     let mut writer = BbpakWriter::new();
     writer
-        .add_asset(MANIFEST_ASSET_PATH, AssetKind::Script, manifest_bytes.to_vec())
+        .add_asset(MANIFEST_ASSET_PATH, AssetKind::Manifest, manifest_bytes.to_vec())
         .map_err(ExportError::ArchiveBuild)?;
     writer
-        .add_asset(SCENE_ASSET_PATH, AssetKind::Script, scene_bytes.to_vec())
+        .add_asset(SCENE_ASSET_PATH, AssetKind::Scene, scene_bytes.to_vec())
         .map_err(ExportError::ArchiveBuild)?;
     writer
         .add_asset(SCRIPT_ASSET_PATH, AssetKind::Script, script_bytes.to_vec())

@@ -299,6 +299,7 @@ struct SharedEditorScene {
     pending_ui_text_updates: Vec<(u64, String)>,
     pending_ui_color_updates: Vec<(u64, [f32; 4])>,
     pending_ui_pos_updates: Vec<(u64, [f32; 2])>,
+    pending_host_commands: Vec<HostCommand>,
     pending_active_camera: Option<u64>,
     pending_camera_pos_updates: Vec<(u64, [f32; 3])>,
     pending_camera_rot_updates: Vec<(u64, [f32; 3])>,
@@ -352,6 +353,7 @@ impl Default for SharedEditorScene {
             pending_ui_text_updates: Vec::new(),
             pending_ui_color_updates: Vec::new(),
             pending_ui_pos_updates: Vec::new(),
+            pending_host_commands: Vec::new(),
             pending_active_camera: None,
             pending_camera_pos_updates: Vec::new(),
             pending_camera_rot_updates: Vec::new(),
@@ -1713,7 +1715,7 @@ impl SharedEditorScene {
                 HostCommand::SetActiveCamera { node_id } => {
                     self.pending_active_camera = if node_id == 0 { None } else { Some(u64::from(node_id)) };
                 }
-                HostCommand::PlayAnim { .. }
+                ref queued @ (HostCommand::PlayAnim { .. }
                 | HostCommand::StopAnim { .. }
                 | HostCommand::SetAnimSpeed { .. }
                 | HostCommand::MoveAndSlide { .. }
@@ -1724,7 +1726,9 @@ impl SharedEditorScene {
                 | HostCommand::NavMoveTo { .. }
                 | HostCommand::NavStop { .. }
                 | HostCommand::PhysicsExplosion { .. }
-                | HostCommand::JointSetMotor { .. } => {}
+                | HostCommand::JointSetMotor { .. }) => {
+                    self.pending_host_commands.push(queued.clone());
+                }
                 HostCommand::SetFov { node_id, fov_deg } => {
                     for (&nid, cam) in &mut self.camera_nodes {
                         if node_id == 0 || nid == u64::from(node_id) {

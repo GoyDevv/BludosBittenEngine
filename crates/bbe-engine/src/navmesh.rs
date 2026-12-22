@@ -92,14 +92,14 @@ impl NavMesh {
     where
         F: Fn(f32, f32) -> (f32, [f32; 3]),
     {
-        let size_x = config.bounds_size[0].abs().clamp(1.0, 512.0);
-        let size_y = config.bounds_size[1].abs().clamp(1.0, 256.0);
-        let size_z = config.bounds_size[2].abs().clamp(1.0, 512.0);
+        let size_x = config.bounds_size[0].abs().clamp(1.0, 2048.0);
+        let size_y = config.bounds_size[1].abs().clamp(1.0, 512.0);
+        let size_z = config.bounds_size[2].abs().clamp(1.0, 2048.0);
         let max_dim = size_x.max(size_z);
-        let min_cell_for_cap = max_dim / 128.0;
+        let min_cell_for_cap = max_dim / 512.0;
         let cell_size = config.cell_size.max(min_cell_for_cap).clamp(0.15, 8.0);
-        let cols = ((size_x / cell_size).ceil() as usize).clamp(2, 128);
-        let rows = ((size_z / cell_size).ceil() as usize).clamp(2, 128);
+        let cols = ((size_x / cell_size).ceil() as usize).clamp(2, 512);
+        let rows = ((size_z / cell_size).ceil() as usize).clamp(2, 512);
 
         let bounds_min_x = config.origin[0] - size_x * 0.5;
         let bounds_min_z = config.origin[2] - size_z * 0.5;

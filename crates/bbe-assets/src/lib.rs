@@ -34,6 +34,9 @@ pub enum AssetKind {
     Shader = 3,
     Audio = 4,
     Script = 5,
+    Scene = 6,
+    Manifest = 7,
+    Raw = 8,
 }
 
 impl AssetKind {
@@ -48,6 +51,9 @@ impl AssetKind {
             3 => Ok(Self::Shader),
             4 => Ok(Self::Audio),
             5 => Ok(Self::Script),
+            6 => Ok(Self::Scene),
+            7 => Ok(Self::Manifest),
+            8 => Ok(Self::Raw),
             _ => Err(BbpakError::InvalidAssetKind(raw)),
         }
     }
