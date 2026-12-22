@@ -40,7 +40,6 @@ use std::sync::{Mutex, OnceLock};
 
 const BACKEND_NONE: u8 = 0;
 const BACKEND_VULKAN: u8 = 1;
-const BACKEND_GLES3: u8 = 2;
 
 static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(BACKEND_NONE);
 #[cfg(target_os = "android")]
@@ -91,63 +90,15 @@ pub(crate) fn clear_import_progress_bridge() {
 #[cfg(target_os = "android")]
 enum LiveBackend {
     Vulkan(Box<bbe_renderer::VulkanLiveRenderer>),
-    Gles(Box<bbe_renderer::gles::GlesFallbackRenderer>),
 }
 
 #[cfg(target_os = "android")]
-#[cfg(target_os = "android")]
 impl LiveBackend {
-    fn set_params(&mut self, params: LiveSceneParams) {
-        if let Self::Vulkan(v) = self {
-            v.set_params(params);
-        }
-    }
-
     fn resize(&mut self, width: u32, height: u32) {
         use bbe_renderer::RenderBackend;
         match self {
             Self::Vulkan(v) => {
                 let _ = v.resize(width, height);
-            }
-            Self::Gles(g) => {
-                let _ = g.resize(width, height);
-            }
-        }
-    }
-
-    fn render_frame(&mut self) {
-        use bbe_renderer::RenderBackend;
-        match self {
-            Self::Vulkan(v) => {
-                let _ = v.render_frame();
-            }
-            Self::Gles(g) => {
-                let _ = g.render_frame();
-            }
-        }
-    }
-
-    fn render_frame_with_egui_layered(
-        &mut self,
-        params: &LiveSceneParams,
-        pixels_per_point: f32,
-        textures_delta: &egui::TexturesDelta,
-        primitives: &[egui::ClippedPrimitive],
-        foreground_egui_start: Option<usize>,
-    ) {
-        use bbe_renderer::RenderBackend;
-        match self {
-            Self::Vulkan(v) => {
-                let _ = v.render_frame_with_egui_layered(
-                    params,
-                    pixels_per_point,
-                    textures_delta,
-                    primitives,
-                    foreground_egui_start,
-                );
-            }
-            Self::Gles(g) => {
-                let _ = g.render_frame();
             }
         }
     }
@@ -2138,7 +2089,6 @@ fn scene_state() -> &'static Mutex<SharedEditorScene> {
 pub fn active_backend_label() -> &'static str {
     match ACTIVE_BACKEND.load(Ordering::Relaxed) {
         BACKEND_VULKAN => "Vulkan 1.1+",
-        BACKEND_GLES3 => "GLES 3.0",
         _ => "None",
     }
 }
@@ -2343,7 +2293,7 @@ mod tests {
     #[test]
     fn active_backend_label_is_valid() {
         let label = active_backend_label();
-        assert!(matches!(label, "None" | "Vulkan 1.1+" | "GLES 3.0"));
+        assert!(matches!(label, "None" | "Vulkan 1.1+"));
     }
 
     #[test]

@@ -8617,7 +8617,6 @@ impl StudioHost {
         #[cfg(target_os = "android")]
         {
             let mut rendered = false;
-            let _ = super::LiveBackend::render_frame_with_egui_layered;
             let mut mat_diag_logs = Vec::new();
             if let Some(backend) = self.renderer.as_mut() {
                 match &mut backend.0 {
@@ -8638,17 +8637,6 @@ impl StudioHost {
                         }
                         self.ui.frame_timings = v.last_frame_timings();
                         mat_diag_logs = v.take_material_diag_logs();
-                    }
-                    super::LiveBackend::Gles(g) => {
-                        use bbe_renderer::RenderBackend;
-                        match g.render_frame() {
-                            Ok(()) => {
-                                rendered = true;
-                            }
-                            Err(err) => {
-                                self.ui.log_error(format!("GLES render error: {err:?}"));
-                            }
-                        }
                     }
                 }
             }
@@ -8922,32 +8910,12 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
                                 host.reset_egui_context();
                             }
                             Err(vk_err) => {
-                            let msg = format!("Vulkan init failed, falling back to GLES3: {vk_err:?}");
-                            crate::crash_guard::push_log("ERROR", &msg);
-                            host.ui.log_error(msg);
-                            if let Ok(shader) = bbe_renderer::compile_wgsl(
-                                bbe_renderer::shader::TRIANGLE_WGSL,
-                                "vs_main",
-                                "fs_main",
-                            ) {
-                                let gl_res = unsafe {
-                                    bbe_renderer::gles::GlesFallbackRenderer::new_android(
-                                        win_ptr,
-                                        w,
-                                        h,
-                                        &shader.glsl_vs,
-                                        &shader.glsl_fs,
-                                    )
-                                };
-                                if let Ok(gl_r) = gl_res {
-                                    super::ACTIVE_BACKEND
-                                        .store(super::BACKEND_GLES3, Ordering::Relaxed);
-                                    host.renderer =
-                                        Some(SendBackend(super::LiveBackend::Gles(Box::new(gl_r))));
-                                    host.reset_egui_context();
-                                }
+                                let msg = format!(
+                                    "Vulkan 1.1+ renderer initialization failed (device requires Vulkan): {vk_err:?}"
+                                );
+                                crate::crash_guard::push_log("ERROR", &msg);
+                                host.ui.log_error(msg);
                             }
-                        }
                         }
                     }
                 }

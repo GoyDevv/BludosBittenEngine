@@ -1,8 +1,11 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: Sprint 3 In Progress on `feat/sprint3-optimization-dead-code-purge` (`TESTED` Locally — 578/578 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
+## Current Status: Sprint 3 In Progress on `feat/sprint3-optimization-dead-code-purge` (`TESTED` Locally — 579/579 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
 
 ### Sprint 3 — Real Optimization & Dead-Code Purge (In Progress)
+- [x] `TESTED` (**DF-01, RM-12**, `android-release` CI fix): Purged 1-triangle GLES stub, fixed `LiveBackend` Android `dead_code` compile error, and upgraded LOD decimation to Garland-Heckbert QEM (`gles.rs`, `bbe-renderer/Cargo.toml`, `bbe-renderer/src/lib.rs`, `bbe-android/src/lib.rs`, `studio_host.rs`, `lod.rs`):
+  - Deleted `crates/bbe-renderer/src/gles.rs`, removed `glow` and `khronos-egl` from `crates/bbe-renderer/Cargo.toml`, removed `BackendKind::Gles3` and `RenderError::Egl`, removed `BACKEND_GLES3` / `LiveBackend::Gles` / dead `LiveBackend::{set_params, render_frame, render_frame_with_egui_layered}`, and replaced the GLES fallback in `studio_host.rs` with clean Vulkan-unavailable error logging.
+  - Replaced `cluster_decimate_indices` in `crates/bbe-renderer/src/lod.rs` with zero-unwrap Garland-Heckbert QEM (`SymMat4` in `f64`) index-only edge collapse (preserving shared LOD0 vertex buffers), adding perpendicular boundary-preservation planes, normal-flip rejection, single-pass LOD1 (`48%`) → LOD2 (`22%`) chaining, and ridge-silhouette/boundary preservation unit test (`qem_preserves_ridge_silhouette_and_boundary_while_collapsing_flat_interior`).
 - [x] `TESTED` (**PF-01, PF-03, AD-07**): Offloaded world-space GI solving off the render thread, eliminated `queue_wait_idle` stall, and tuned CI clippy gate (`.github/workflows/ci.yml`, `vulkan_live.rs`):
   - Added coalescing background `GiWorker` thread (`Mutex` + `Condvar` + `try_lock` non-blocking poll + clean `Drop` join) with deterministic `compute_gi_job_hash` change detection, frame-0 `*sky_sh` fallback, and per-slot `gi_probes_dirty_mask` GPU uploads; removed wasted synchronous GI solve in `VulkanLiveRenderer::new`.
   - Replaced `device.queue_wait_idle(queue)` in `create_volumetric_noise_lut_3d` with a scoped `vk::Fence` submit/wait/destroy.

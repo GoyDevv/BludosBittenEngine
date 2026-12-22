@@ -9,9 +9,7 @@ authors.workspace = true
 bbe-core = { workspace = true }
 egui = { workspace = true }
 ash = "0.38.0"
-glow = "0.18.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-khronos-egl = { version = "6.0.0", features = ["dynamic"] }
 naga = { version = "29.0.1", features = ["wgsl-in", "spv-out", "glsl-out"] }
 
 [dev-dependencies]

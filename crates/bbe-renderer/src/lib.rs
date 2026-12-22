@@ -5,7 +5,6 @@ pub mod egui_pass;
 pub mod gi;
 pub use gi::LiveGlobalIlluminationParams;
 pub mod gizmo_mesh;
-pub mod gles;
 pub mod lod;
 pub mod mesh;
 pub mod pbr;
@@ -65,7 +64,6 @@ pub use vulkan_live::{
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BackendKind {
     Vulkan,
-    Gles3,
 }
 
 #[derive(Debug)]
@@ -73,7 +71,6 @@ pub enum RenderError {
     NoSuitableDevice,
     ShaderCompile(String),
     Vulkan(ash::vk::Result),
-    Egl(String),
     SurfaceLost,
 }
 
