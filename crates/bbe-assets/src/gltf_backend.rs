@@ -73,8 +73,8 @@ fn load_parsed_gltf<F: FnMut(f32, &str)>(
                 if uri.starts_with("data:") {
                     buffers.push(decode_data_uri(uri)?);
                 } else if let Some(dir) = base_dir {
-                    let clean = uri.trim_start_matches("./");
-                    let path = dir.join(clean);
+                    let path = crate::import_guard::safe_resolve_companion_path(dir, uri)
+                        .ok_or_else(|| format!("rejected unsafe external buffer path '{uri}'"))?;
                     let data = std::fs::read(&path)
                         .map_err(|e| format!("failed to read external buffer '{uri}': {e}"))?;
                     buffers.push(data);
@@ -113,8 +113,9 @@ fn load_parsed_gltf<F: FnMut(f32, &str)>(
                         .unwrap_or_else(|| infer_data_uri_mime(uri));
                     (decode_data_uri(uri).unwrap_or_default(), mime)
                 } else if let Some(dir) = base_dir {
-                    let clean = uri.trim_start_matches("./");
-                    let raw = std::fs::read(dir.join(clean)).unwrap_or_default();
+                    let raw = crate::import_guard::safe_resolve_companion_path(dir, uri)
+                        .and_then(|p| std::fs::read(&p).ok())
+                        .unwrap_or_default();
                     let mime = mime_type
                         .map(str::to_string)
                         .unwrap_or_else(|| infer_path_mime(uri));

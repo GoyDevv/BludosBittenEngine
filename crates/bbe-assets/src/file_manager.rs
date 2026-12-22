@@ -850,8 +850,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
         let entry = entry.map_err(|e| format!("failed to iterate directory: {e}"))?;
         let src_child = entry.path();
         let dst_child = dst.join(entry.file_name());
-        let meta = fs::metadata(&src_child)
+        let meta = fs::symlink_metadata(&src_child)
             .map_err(|e| format!("failed to read metadata '{}': {e}", src_child.display()))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             copy_dir_recursive(&src_child, &dst_child)?;
         } else {

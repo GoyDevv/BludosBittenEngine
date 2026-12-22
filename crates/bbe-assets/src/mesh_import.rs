@@ -5929,9 +5929,10 @@ pub(crate) fn is_binary_cutout_alpha_texture(bytes: &[u8]) -> bool {
         Some(v) if v <= 64 * 1024 * 1024 => v,
         _ => return false,
     };
-    let mut raw = Vec::new();
-    let mut dec = flate2::read::ZlibDecoder::new(idat.as_slice());
-    if std::io::Read::read_to_end(&mut dec, &mut raw).is_err() || raw.len() < expected {
+    let Ok(raw) = crate::import_guard::read_bounded_zlib(idat.as_slice(), expected as u64) else {
+        return false;
+    };
+    if raw.len() < expected {
         return false;
     }
     let mut prev = vec![0u8; row_bytes];
@@ -14332,5 +14333,33 @@ Connections: {
         let expected_eye = head_bp + Vec3::new(0.1, 0.05, 0.12);
         let err = (Vec3::from(eye_pos[0]) - expected_eye).length();
         assert!(err < 0.12, "single-joint eye mesh drifted by {err}");
+    }
+
+    #[test]
+    fn png_alpha_probe_rejects_zlib_bomb_without_oom() {
+        use flate2::Compression;
+        use flate2::write::ZlibEncoder;
+        use std::io::Write;
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&vec![0u8; 256 * 1024]).expect("write bomb");
+        let idat_payload = enc.finish().expect("finish bomb");
+        let mut png = Vec::new();
+        png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&1u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&(ihdr.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(&(idat_payload.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&idat_payload);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&0u32.to_be_bytes());
+        assert!(!super::is_binary_cutout_alpha_texture(&png));
     }
 }
