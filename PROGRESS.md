@@ -1,8 +1,12 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: Sprint 1 Complete on `feat/sprint1-zero-downgrades-safety` (`TESTED` Locally — 587/587 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
+## Current Status: Sprint 2 In Progress on `feat/sprint2-real-math-pbr` (`TESTED` Locally — 586/586 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
 
 ### Sprint 2 — Real Math & Physically Based Rendering Parity (In Progress)
+- [x] `TESTED` (**RM-04, DF-07**): Wired 4-cascade Reverse-Z Cascaded Shadow Maps (`csm.rs` -> `vulkan_live.rs` -> `pbr_shader.rs` -> `postfx_pass.rs`):
+  - Expanded `csm.rs` to `CASCADE_COUNT = 4` with practical split scheme, texel/Z snapping, and `CsmGpuUniform`; deleted legacy `compute_camera_following_shadow_matrix`.
+  - Upgraded directional shadow map in `vulkan_live.rs` to a 4-layer `vk::ImageViewType::TYPE_2D_ARRAY` (`shadow_img`) with 4 per-layer `TYPE_2D` views/framebuffers, Reverse-Z depth clear `0.0` + `CompareOp::GREATER` + negative depth bias on directional shadow pipelines, dedicated Reverse-Z `csm_compare_sampler` (`GREATER_OR_EQUAL`, `FLOAT_OPAQUE_BLACK`) at `@group(0) @binding(11)` (keeping local point/spot shadow atlas Standard-Z `LESS_OR_EQUAL` intact), per-cascade BVH frustum culling, and cascade 3 bound to volumetric fog marching.
+  - Upgraded `sample_shadow` in `pbr_shader.rs` to select cascade by view depth with smooth 12% cascade border blending and 8-tap rotated Vogel-disk PCF; removed the `horizon_fade <= 0.001 => return 1.0` low-sun shadow disappearance bug and moved smooth horizon attenuation onto `sun_radiance`.
 - [x] `TESTED` (**RM-01, RM-02, RM-03, RM-05, RM-06, RM-07, PF-02**): Physically based PBR math parity & instant DFG LUT startup:
   - Replaced Hammon linear `v_smith_ggx_correlated` with exact Heitz 2014 height-correlated Smith-GGX `V` (isotropic + `v_smith_ggx_correlated_anisotropic`) matching `gi.rs`.
   - Embedded precomputed 64 KB 128×128×128 `RG16F` DFG LUT (`crates/bbe-renderer/assets/dfg_lut_128x128_rg16f.bin`), wired `DfgLut::generate_default()` to decode it without 1M-sample CPU stalls, sampled `dfg_lut_tex` in all PBR shaders (`PBR_WGSL`, full PBR, fast-opaque PBR), and removed the fake `0.38 * smooth_gloss^3 * grazing_fresnel` hack.
@@ -21,7 +25,7 @@
 - [x] `TESTED` (Host License Gate) / `UNVERIFIED` (GitHub Actions Clippy Runner) (**AD-06, AD-07**): Added `libc` (`0.2.191`, `MIT OR Apache-2.0`) to `LICENSES.md`, added SPDX-aware `Cargo.lock` permissive-license verification and `cargo clippy --workspace --lib -- -D clippy::unwrap_used` to `.github/workflows/ci.yml`.
 
 ### Subsystem Ground Truth Notice (Per Audit AD-03)
-- Historical phase logs below reflect past milestones; note that several subsystems (`csm.rs`, `DfgLut`, `bbe-ecs`, `bbe-core::jobs`, `bbe-audio`, `bbe-input`) remain `UNIT-TESTED ONLY (UNWIRED)` in the live Vulkan runtime and are scheduled for Sprints 2–3 (see `BUGS.md`).
+- Historical phase logs below reflect past milestones; note that several subsystems (`bbe-ecs`, `bbe-core::jobs`, `bbe-audio`, `bbe-input`) remain `UNIT-TESTED ONLY (UNWIRED)` in the live Vulkan runtime and are scheduled for Sprint 3 (see `BUGS.md`; `csm.rs` and `DfgLut` are now live-wired in Sprint 2).
 - Physical Vivo Y27 (MediaTek Helio G85 / ARM Mali-G52 MC2) runtime, GitHub Actions `cargo clippy` (clippy component not installed in this sandbox), and Android NDK/Gradle APK assembly remain `UNVERIFIED`.
 
 ---

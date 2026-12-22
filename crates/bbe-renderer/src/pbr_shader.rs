@@ -76,6 +76,10 @@ struct SceneUniform {
     gi_grid_origin_inv_x: vec4<f32>,
     gi_grid_cell_size_enabled: vec4<f32>,
     gi_grid_dims_intensity: vec4<f32>,
+    csm_view_proj: array<mat4x4<f32>, 4>,
+    csm_splits: vec4<f32>,
+    csm_texel_sizes: vec4<f32>,
+    camera_forward: vec4<f32>,
 };
 
 struct LocalShadowUniform {
@@ -105,7 +109,8 @@ fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
     let world_pos = pc.model * vec4<f32>(pos, 1.0);
     let shadow_mode = pc.obj_flags.w;
     if (shadow_mode < 0.5) {
-        return scene.light_view_proj * world_pos;
+        let cascade_idx = min(pc.skin_params.z, 3u);
+        return scene.csm_view_proj[cascade_idx] * world_pos;
     }
     let tile_idx = min(u32(max(pc.obj_flags.z, 0.0) + 0.5), 23u);
     return local_shadows.tile_mat[tile_idx] * world_pos;
@@ -158,6 +163,10 @@ struct SceneUniform {
     gi_grid_origin_inv_x: vec4<f32>,
     gi_grid_cell_size_enabled: vec4<f32>,
     gi_grid_dims_intensity: vec4<f32>,
+    csm_view_proj: array<mat4x4<f32>, 4>,
+    csm_splits: vec4<f32>,
+    csm_texel_sizes: vec4<f32>,
+    camera_forward: vec4<f32>,
 };
 
 struct ObjectPushConstants {
@@ -225,6 +234,10 @@ struct SceneUniform {
     gi_grid_origin_inv_x: vec4<f32>,
     gi_grid_cell_size_enabled: vec4<f32>,
     gi_grid_dims_intensity: vec4<f32>,
+    csm_view_proj: array<mat4x4<f32>, 4>,
+    csm_splits: vec4<f32>,
+    csm_texel_sizes: vec4<f32>,
+    camera_forward: vec4<f32>,
 };
 
 struct LocalShadowUniform {
@@ -304,7 +317,8 @@ fn vs_shadow_alpha(
     out.flags = flags;
     let shadow_mode = pc.obj_flags.w;
     if (shadow_mode < 0.5) {
-        out.clip_pos = scene.light_view_proj * world_pos;
+        let cascade_idx = min(pc.skin_params.z, 3u);
+        out.clip_pos = scene.csm_view_proj[cascade_idx] * world_pos;
     } else {
         let tile_idx = min(u32(max(pc.obj_flags.z, 0.0) + 0.5), 23u);
         out.clip_pos = local_shadows.tile_mat[tile_idx] * world_pos;
@@ -379,6 +393,10 @@ struct SceneUniform {
     gi_grid_origin_inv_x: vec4<f32>,
     gi_grid_cell_size_enabled: vec4<f32>,
     gi_grid_dims_intensity: vec4<f32>,
+    csm_view_proj: array<mat4x4<f32>, 4>,
+    csm_splits: vec4<f32>,
+    csm_texel_sizes: vec4<f32>,
+    camera_forward: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -889,6 +907,10 @@ struct SceneUniform {
     gi_grid_origin_inv_x: vec4<f32>,
     gi_grid_cell_size_enabled: vec4<f32>,
     gi_grid_dims_intensity: vec4<f32>,
+    csm_view_proj: array<mat4x4<f32>, 4>,
+    csm_splits: vec4<f32>,
+    csm_texel_sizes: vec4<f32>,
+    camera_forward: vec4<f32>,
 };
 
 struct ObjectPushConstants {
@@ -918,7 +940,7 @@ struct MaterialUniform {
 var<uniform> scene: SceneUniform;
 
 @group(0) @binding(1)
-var shadow_tex: texture_depth_2d;
+var shadow_tex: texture_depth_2d_array;
 
 @group(0) @binding(2)
 var shadow_sampler: sampler_comparison;
@@ -960,6 +982,9 @@ struct GiProbeVolumeUniform {
 
 @group(0) @binding(10)
 var<uniform> gi_volume: GiProbeVolumeUniform;
+
+@group(0) @binding(11)
+var csm_sampler: sampler_comparison;
 
 @group(1) @binding(0)
 var<uniform> material: MaterialUniform;
@@ -1367,20 +1392,45 @@ fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
     return clamp(v, vec3<f32>(0.0), vec3<f32>(65000.0));
 }
 
-fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
-    let ndl = max(dot(n, l), 0.0);
-    if (ndl <= 0.001) {
-        return 0.0;
+fn csm_split_at(idx: i32) -> f32 {
+    if (idx <= 0) {
+        return scene.csm_splits.x;
     }
-    let horizon_fade = smoothstep(0.03, 0.22, l.y);
-    if (horizon_fade <= 0.001) {
-        return 1.0;
+    if (idx == 1) {
+        return scene.csm_splits.y;
     }
-    let texel_world = max(scene.camera_pos.w, 0.002);
-    let normal_offset = texel_world * (0.75 + 1.35 * (1.0 - ndl));
+    if (idx == 2) {
+        return scene.csm_splits.z;
+    }
+    return scene.csm_splits.w;
+}
+
+fn csm_texel_at(idx: i32) -> f32 {
+    if (idx <= 0) {
+        return scene.csm_texel_sizes.x;
+    }
+    if (idx == 1) {
+        return scene.csm_texel_sizes.y;
+    }
+    if (idx == 2) {
+        return scene.csm_texel_sizes.z;
+    }
+    return scene.csm_texel_sizes.w;
+}
+
+fn sample_shadow_cascade(
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    ndl: f32,
+    cascade_idx: i32,
+    frag_xy: vec2<f32>,
+) -> f32 {
+    let cidx = clamp(cascade_idx, 0, 3);
+    let texel_world = max(csm_texel_at(cidx), 0.001);
+    let normal_offset = texel_world * (0.75 + 1.45 * (1.0 - ndl));
     let biased_world = world_pos + n * normal_offset;
-    let light_clip = scene.light_view_proj * vec4<f32>(biased_world, 1.0);
-    let inv_lw = 1.0 / light_clip.w;
+    let light_clip = scene.csm_view_proj[cidx] * vec4<f32>(biased_world, 1.0);
+    let inv_lw = 1.0 / max(abs(light_clip.w), 1e-6);
     let ndc = light_clip.xyz * inv_lw;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z;
@@ -1389,24 +1439,64 @@ fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     if (edge_dist >= 1.0 || depth < 0.0 || depth > 1.0) {
         return 1.0;
     }
-    let border_fade = 1.0 - smoothstep(0.85, 1.0, edge_dist);
 
     let base_bias = select(0.0005, scene.sun_color.w, scene.sun_color.w > 1e-6);
     let slope = clamp(1.0 - ndl, 0.0, 1.0);
-    let bias = base_bias * (0.20 + slope * 0.35);
-    let ref_depth = clamp(depth - bias, 0.0, 1.0);
+    let bias = base_bias * (0.18 + slope * 0.35);
+    let ref_depth = clamp(depth + bias, 0.0, 1.0);
     if (scene.sun_dir.w <= 1e-6) {
-        let raw_vis = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth);
-        return mix(1.0, raw_vis, horizon_fade * border_fade);
+        return textureSampleCompareLevel(shadow_tex, csm_sampler, uv, cidx, ref_depth);
     }
-    let t = scene.sun_dir.w * 0.65;
-    let raw_vis = (
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, -t), ref_depth) +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, -t), ref_depth) +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, t), ref_depth) +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, t), ref_depth)
-    ) * 0.25;
-    return mix(1.0, raw_vis, horizon_fade * border_fade);
+
+    let filter_radius = scene.sun_dir.w * 1.5;
+    let ign = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+    let base_angle = ign * 6.2831853;
+    var vis = 0.0;
+    for (var k: i32 = 0; k < 8; k = k + 1) {
+        let r = sqrt((f32(k) + 0.5) * 0.125) * filter_radius;
+        let theta = f32(k) * 2.39996323 + base_angle;
+        let off = vec2<f32>(cos(theta), sin(theta)) * r;
+        vis = vis + textureSampleCompareLevel(shadow_tex, csm_sampler, uv + off, cidx, ref_depth);
+    }
+    return vis * 0.125;
+}
+
+fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+    let ndl = max(dot(n, l), 0.0);
+    if (ndl <= 0.001) {
+        return 0.0;
+    }
+    let view_depth = dot(world_pos - scene.camera_pos.xyz, scene.camera_forward.xyz);
+    let far_max = scene.csm_splits.w;
+    if (view_depth < 0.0 || view_depth > far_max) {
+        return 1.0;
+    }
+
+    var cidx = 3;
+    if (view_depth <= scene.csm_splits.x) {
+        cidx = 0;
+    } else if (view_depth <= scene.csm_splits.y) {
+        cidx = 1;
+    } else if (view_depth <= scene.csm_splits.z) {
+        cidx = 2;
+    }
+
+    var vis = sample_shadow_cascade(world_pos, n, ndl, cidx, frag_xy);
+    if (cidx < 3) {
+        let split_far = csm_split_at(cidx);
+        let split_near = select(scene.camera_forward.w, csm_split_at(cidx - 1), cidx > 0);
+        let blend_band = max((split_far - split_near) * 0.12, 0.25);
+        let dist_to_edge = split_far - view_depth;
+        if (dist_to_edge < blend_band) {
+            let next_vis = sample_shadow_cascade(world_pos, n, ndl, cidx + 1, frag_xy);
+            let t = smoothstep(blend_band, 0.0, dist_to_edge);
+            vis = mix(vis, next_vis, t);
+        }
+    } else {
+        let far_fade = 1.0 - smoothstep(far_max * 0.88, far_max, view_depth);
+        vis = mix(1.0, vis, far_fade);
+    }
+    return vis;
 }
 "#;
 
@@ -1755,11 +1845,12 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
     let diff_base = albedo * ((1.0 - metal) * (1.0 - trans_w) * 0.31830989);
     var direct = vec3<f32>(0.0);
     var sun_shadow = 1.0;
-    if (max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
-        let sun_radiance = scene.sun_color.xyz;
+    let sun_horizon = smoothstep(-0.02, 0.08, l.y);
+    if (sun_horizon > 1e-4 && max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
+        let sun_radiance = scene.sun_color.xyz * sun_horizon;
         if (n_dot_l > 0.0) {
             if (receive_shadows) {
-                sun_shadow = sample_shadow(in.world_pos, n_geom, l);
+                sun_shadow = sample_shadow(in.world_pos, n_geom, l, in.clip_pos.xy);
             }
             if (sun_shadow > 1e-4) {
                 let h = normalize(v + l);
@@ -2323,10 +2414,11 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let diff_base = albedo * ((1.0 - metal) * 0.31830989);
 
     var direct = vec3<f32>(0.0);
-    if (n_dot_l > 0.0 && max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
+    let sun_horizon = smoothstep(-0.02, 0.08, l.y);
+    if (n_dot_l > 0.0 && sun_horizon > 1e-4 && max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
         var sun_shadow = 1.0;
         if (receive_shadows) {
-            sun_shadow = sample_shadow(in.world_pos, n_geom, l);
+            sun_shadow = sample_shadow(in.world_pos, n_geom, l, in.clip_pos.xy);
         }
         if (sun_shadow > 1e-4) {
             let h = normalize(v + l);
@@ -2337,7 +2429,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let f = f_schlick(v_dot_h, f0);
             let spec_direct = (d * vis) * f * energy_comp;
             let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
-            direct = (diff_direct + spec_direct) * (scene.sun_color.xyz * (n_dot_l * sun_shadow));
+            direct = (diff_direct + spec_direct) * ((scene.sun_color.xyz * sun_horizon) * (n_dot_l * sun_shadow));
         }
     }
 
@@ -2673,6 +2765,10 @@ struct SceneUniform {
     gi_grid_origin_inv_x: vec4<f32>,
     gi_grid_cell_size_enabled: vec4<f32>,
     gi_grid_dims_intensity: vec4<f32>,
+    csm_view_proj: array<mat4x4<f32>, 4>,
+    csm_splits: vec4<f32>,
+    csm_texel_sizes: vec4<f32>,
+    camera_forward: vec4<f32>,
 };
 
 struct ObjectPushConstants {
@@ -2769,6 +2865,10 @@ struct SceneUniform {
     gi_grid_origin_inv_x: vec4<f32>,
     gi_grid_cell_size_enabled: vec4<f32>,
     gi_grid_dims_intensity: vec4<f32>,
+    csm_view_proj: array<mat4x4<f32>, 4>,
+    csm_splits: vec4<f32>,
+    csm_texel_sizes: vec4<f32>,
+    camera_forward: vec4<f32>,
 };
 
 struct LocalShadowUniform {
@@ -2827,7 +2927,8 @@ fn vs_shadow_skinned(
     let world_pos = pc.model * vec4<f32>(skinned_pos, 1.0);
     let shadow_mode = pc.obj_flags.w;
     if (shadow_mode < 0.5) {
-        return scene.light_view_proj * world_pos;
+        let cascade_idx = min(pc.skin_params.z, 3u);
+        return scene.csm_view_proj[cascade_idx] * world_pos;
     }
     let tile_idx = min(u32(max(pc.obj_flags.z, 0.0) + 0.5), 23u);
     return local_shadows.tile_mat[tile_idx] * world_pos;
@@ -2879,6 +2980,10 @@ struct SceneUniform {
     gi_grid_origin_inv_x: vec4<f32>,
     gi_grid_cell_size_enabled: vec4<f32>,
     gi_grid_dims_intensity: vec4<f32>,
+    csm_view_proj: array<mat4x4<f32>, 4>,
+    csm_splits: vec4<f32>,
+    csm_texel_sizes: vec4<f32>,
+    camera_forward: vec4<f32>,
 };
 
 struct LocalShadowUniform {
@@ -3015,7 +3120,8 @@ fn vs_shadow_alpha_skinned(
     out.flags = flags;
     let shadow_mode = pc.obj_flags.w;
     if (shadow_mode < 0.5) {
-        out.clip_pos = scene.light_view_proj * world_pos;
+        let cascade_idx = min(pc.skin_params.z, 3u);
+        out.clip_pos = scene.csm_view_proj[cascade_idx] * world_pos;
     } else {
         let tile_idx = min(u32(max(pc.obj_flags.z, 0.0) + 0.5), 23u);
         out.clip_pos = local_shadows.tile_mat[tile_idx] * world_pos;

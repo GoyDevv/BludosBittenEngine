@@ -20,7 +20,7 @@ pub mod texture_cache;
 pub mod vulkan;
 pub mod vulkan_live;
 
-pub use csm::compute_camera_following_shadow_matrix;
+pub use csm::{CASCADE_COUNT, CsmConfig, CsmData, CsmGpuUniform};
 pub use egui_pass::{EGUI_WGSL, EguiVulkanPass};
 pub use gi::{DFG_LUT_SIZE, DfgLut, IrradianceProbeGrid, ShL2};
 pub use gizmo_mesh::{

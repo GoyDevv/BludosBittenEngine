@@ -1018,7 +1018,7 @@ fn sample_volumetric_shadow_clip(lclip: vec4<f32>) -> f32 {
     if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || ndc_z <= 0.0 || ndc_z >= 1.0) {
         return 1.0;
     }
-    return textureSampleCompareLevel(t_shadow, s_shadow, suv, clamp(ndc_z - 0.0025, 0.0, 1.0));
+    return textureSampleCompareLevel(t_shadow, s_shadow, suv, clamp(ndc_z + 0.0025, 0.0, 1.0));
 }
 
 fn sample_vol_lut(p: vec3<f32>) -> vec4<f32> {

@@ -1,4 +1,4 @@
-use crate::csm::compute_camera_following_shadow_matrix;
+use crate::csm::{CASCADE_COUNT, CsmConfig, CsmData};
 use crate::egui_pass::EguiVulkanPass;
 use crate::gi::{DfgLut, ShL2};
 use crate::gizmo_mesh::{
@@ -1702,6 +1702,43 @@ impl LiveSceneParams {
         }
     }
 
+    pub fn camera_view_and_projection_info(&self, aspect: f32) -> (Mat4, Vec3, f32, f32) {
+        let _asp = if aspect.is_finite() {
+            aspect.clamp(0.1, 10.0)
+        } else {
+            1.0
+        };
+        if let Some(cam) = self.active_camera_override {
+            let pos = Vec3::from_array(cam.position);
+            let rot = Self::override_rotation(cam.rotation_deg);
+            let forward = (rot * Vec3::NEG_Z).normalize_or_zero();
+            let target = pos + forward;
+            let up = (rot * Vec3::Y).normalize_or_zero();
+            let view = Mat4::look_at_rh(
+                pos,
+                target,
+                if up.length_squared() > 1e-4 { up } else { Vec3::Y },
+            );
+            let near = cam.near_clip.clamp(0.01, 10.0);
+            let fov = cam.fov_deg.clamp(20.0, 120.0).to_radians();
+            return (view, forward, fov, near);
+        }
+        let camera_pos = self.camera_position();
+        let target = self.camera_target();
+        let right = Vec3::new(self.camera_yaw.cos(), 0.0, -self.camera_yaw.sin());
+        let forward = (target - camera_pos).normalize_or_zero();
+        let raw_up = right.cross(forward).normalize_or_zero();
+        let up = if raw_up.length_squared() > 1e-4 {
+            raw_up
+        } else {
+            Vec3::Y
+        };
+        let view = Mat4::look_at_rh(camera_pos, target, up);
+        let (near, _, _) = self.editor_clip_planes();
+        let fov = self.camera_fov_deg.clamp(20.0, 120.0).to_radians();
+        (view, forward, fov, near)
+    }
+
     pub fn view_proj_matrix(&self, aspect: f32) -> [[f32; 4]; 4] {
         let asp = if aspect.is_finite() {
             aspect.clamp(0.1, 10.0)
@@ -1818,6 +1855,10 @@ struct SceneUniform {
     gi_grid_origin_inv_x: [f32; 4],
     gi_grid_cell_size_enabled: [f32; 4],
     gi_grid_dims_intensity: [f32; 4],
+    csm_view_proj: [[[f32; 4]; 4]; CASCADE_COUNT],
+    csm_splits: [f32; 4],
+    csm_texel_sizes: [f32; 4],
+    camera_forward: [f32; 4],
 }
 
 struct BufferAlloc {
@@ -1880,7 +1921,7 @@ struct LocalShadowCacheKey {
 
 #[derive(Clone, Copy, PartialEq)]
 struct ShadowCacheKey {
-    light_view_proj: [[f32; 4]; 4],
+    csm_view_proj: [[[f32; 4]; 4]; CASCADE_COUNT],
     cast_shadows: bool,
     sun_enabled: bool,
     index_count: u32,
@@ -2322,8 +2363,9 @@ pub struct VulkanLiveRenderer {
     vol_raw_fb: Option<vk::Framebuffer>,
     vol_blur_fb: Option<vk::Framebuffer>,
     shadow_img: ImageAlloc,
+    shadow_layer_views: [vk::ImageView; CASCADE_COUNT],
     shadow_rp: vk::RenderPass,
-    shadow_fb: vk::Framebuffer,
+    shadow_fbs: [vk::Framebuffer; CASCADE_COUNT],
     shadow_depth_format: vk::Format,
     shadow_size: u32,
     dummy_depth_img: ImageAlloc,
@@ -2476,6 +2518,7 @@ pub struct VulkanLiveRenderer {
     sky_env_img: ImageAlloc,
     shadow_sampler: vk::Sampler,
     shadow_compare_sampler: vk::Sampler,
+    csm_compare_sampler: vk::Sampler,
     dfg_sampler: vk::Sampler,
     sky_env_sampler: vk::Sampler,
     postfx_sampler: vk::Sampler,
@@ -3048,21 +3091,17 @@ impl VulkanLiveRenderer {
 
         let max_shadow = 4096;
         let shadow_size = initial_params.shadow_resolution.clamp(256, max_shadow);
-        let shadow_img = create_image(
+        let (shadow_img, shadow_layer_views) = create_csm_shadow_image(
             &instance,
             physical_device,
             &device,
             shadow_size,
-            shadow_size,
             shadow_depth_format,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::DEPTH,
         )?;
-        let shadow_fb = create_framebuffer(
+        let shadow_fbs = create_csm_framebuffers(
             &device,
             shadow_rp,
-            &[shadow_img.view],
-            shadow_size,
+            &shadow_layer_views,
             shadow_size,
         )?;
         let dummy_depth_img = create_dummy_depth_image(
@@ -3472,6 +3511,7 @@ impl VulkanLiveRenderer {
         )?;
         let shadow_sampler = create_shadow_sampler(&device)?;
         let shadow_compare_sampler = create_shadow_compare_sampler(&device)?;
+        let csm_compare_sampler = create_csm_compare_sampler(&device)?;
         let dfg_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
         let sky_env_sampler = create_sky_env_sampler(&device, quirks.use_nearest_sky_env_mips())?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
@@ -3530,6 +3570,11 @@ impl VulkanLiveRenderer {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(10)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(11)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
@@ -4089,7 +4134,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + 20)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + 24)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -4237,6 +4282,7 @@ impl VulkanLiveRenderer {
                 .image_view(shadow_img.view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
             let shadow_smp_info = [vk::DescriptorImageInfo::default().sampler(shadow_compare_sampler)];
+            let csm_smp_info = [vk::DescriptorImageInfo::default().sampler(csm_compare_sampler)];
             let dfg_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(dfg_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -4325,6 +4371,11 @@ impl VulkanLiveRenderer {
                     .dst_binding(10)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .buffer_info(&gi_probe_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(pbr_sets[i])
+                    .dst_binding(11)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&csm_smp_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(sky_sets[i])
                     .dst_binding(0)
@@ -4421,8 +4472,8 @@ impl VulkanLiveRenderer {
             &ao_ubos,
             &postfx_ubos,
             &volumetric_ubos,
-            shadow_img.view,
-            shadow_compare_sampler,
+            shadow_layer_views[CASCADE_COUNT - 1],
+            csm_compare_sampler,
             vol_noise_img.view,
             vol_noise_sampler,
             quirks.compact_mobile_bloom(),
@@ -4646,6 +4697,7 @@ impl VulkanLiveRenderer {
             pbr_pipeline_layout,
             shadow_mod,
             false,
+            true,
         )?;
         let shadow_skinned_pipeline = create_shadow_pipeline(
             &device,
@@ -4653,6 +4705,7 @@ impl VulkanLiveRenderer {
             shadow_rp,
             pbr_pipeline_layout,
             shadow_skinned_mod,
+            true,
             true,
         )?;
         let shadow_alpha_pipeline = create_shadow_alpha_pipeline(
@@ -4662,6 +4715,7 @@ impl VulkanLiveRenderer {
             pbr_pipeline_layout,
             shadow_alpha_mod,
             false,
+            true,
         )?;
         let shadow_alpha_skinned_pipeline = create_shadow_alpha_pipeline(
             &device,
@@ -4669,6 +4723,7 @@ impl VulkanLiveRenderer {
             shadow_rp,
             pbr_pipeline_layout,
             shadow_alpha_skinned_mod,
+            true,
             true,
         )?;
         let local_shadow_pipeline = create_shadow_pipeline(
@@ -4678,6 +4733,7 @@ impl VulkanLiveRenderer {
             pbr_pipeline_layout,
             shadow_mod,
             false,
+            false,
         )?;
         let local_shadow_skinned_pipeline = create_shadow_pipeline(
             &device,
@@ -4686,6 +4742,7 @@ impl VulkanLiveRenderer {
             pbr_pipeline_layout,
             shadow_skinned_mod,
             true,
+            false,
         )?;
         let local_shadow_alpha_pipeline = create_shadow_alpha_pipeline(
             &device,
@@ -4693,6 +4750,7 @@ impl VulkanLiveRenderer {
             local_shadow_rp,
             pbr_pipeline_layout,
             shadow_alpha_mod,
+            false,
             false,
         )?;
         let local_shadow_alpha_skinned_pipeline = create_shadow_alpha_pipeline(
@@ -4702,6 +4760,7 @@ impl VulkanLiveRenderer {
             pbr_pipeline_layout,
             shadow_alpha_skinned_mod,
             true,
+            false,
         )?;
         let sky_pipeline = create_sky_pipeline(
             &device,
@@ -5295,8 +5354,9 @@ impl VulkanLiveRenderer {
             vol_raw_fb,
             vol_blur_fb,
             shadow_img,
+            shadow_layer_views,
             shadow_rp,
-            shadow_fb,
+            shadow_fbs,
             shadow_depth_format,
             shadow_size,
             dummy_depth_img,
@@ -5449,6 +5509,7 @@ impl VulkanLiveRenderer {
             sky_env_img,
             shadow_sampler,
             shadow_compare_sampler,
+            csm_compare_sampler,
             dfg_sampler,
             sky_env_sampler,
             postfx_sampler,
@@ -5920,30 +5981,35 @@ impl VulkanLiveRenderer {
                 .wait_for_fences(&self.in_flight, true, u64::MAX)
                 .map_err(RenderError::Vulkan)?;
         }
-        let new_img = create_image(
+        let (new_img, new_layer_views) = create_csm_shadow_image(
             &self.instance,
             self.physical_device,
             &self.device,
             size,
-            size,
             self.shadow_depth_format,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::DEPTH,
         )?;
-        let new_fb = create_framebuffer(
+        let new_fbs = create_csm_framebuffers(
             &self.device,
             self.shadow_rp,
-            &[new_img.view],
-            size,
+            &new_layer_views,
             size,
         )?;
-        let old_fb = std::mem::replace(&mut self.shadow_fb, new_fb);
+        let old_fbs = std::mem::replace(&mut self.shadow_fbs, new_fbs);
+        let old_layer_views = std::mem::replace(&mut self.shadow_layer_views, new_layer_views);
         let old_img = std::mem::replace(&mut self.shadow_img, new_img);
         unsafe {
-            self.device.destroy_framebuffer(old_fb, None);
+            for fb in old_fbs {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            for view in old_layer_views {
+                self.device.destroy_image_view(view, None);
+            }
             destroy_image(&self.device, &old_img);
             let shadow_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(self.shadow_img.view)
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+            let vol_shadow_img_info = [vk::DescriptorImageInfo::default()
+                .image_view(self.shadow_layer_views[CASCADE_COUNT - 1])
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
             for i in 0..FRAMES_IN_FLIGHT {
                 let writes = [
@@ -5956,7 +6022,7 @@ impl VulkanLiveRenderer {
                         .dst_set(self.vol_march_sets[i])
                         .dst_binding(2)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&shadow_img_info),
+                        .image_info(&vol_shadow_img_info),
                 ];
                 self.device.update_descriptor_sets(&writes, &[]);
             }
@@ -6337,8 +6403,8 @@ impl VulkanLiveRenderer {
             &self.ao_ubos,
             &self.postfx_ubos,
             &self.volumetric_ubos,
-            self.shadow_img.view,
-            self.shadow_compare_sampler,
+            self.shadow_layer_views[CASCADE_COUNT - 1],
+            self.csm_compare_sampler,
             self.vol_noise_img.view,
             self.vol_noise_sampler,
             self.quirks.compact_mobile_bloom(),
@@ -6413,8 +6479,8 @@ impl VulkanLiveRenderer {
             &self.ao_ubos,
             &self.postfx_ubos,
             &self.volumetric_ubos,
-            self.shadow_img.view,
-            self.shadow_compare_sampler,
+            self.shadow_layer_views[CASCADE_COUNT - 1],
+            self.csm_compare_sampler,
             self.vol_noise_img.view,
             self.vol_noise_sampler,
             self.quirks.compact_mobile_bloom(),
@@ -7936,7 +8002,7 @@ impl VulkanLiveRenderer {
 
             if viewport_3d.is_some() {
                 let shadow_key = ShadowCacheKey {
-                    light_view_proj: scene_u.light_view_proj,
+                    csm_view_proj: scene_u.csm_view_proj,
                     cast_shadows: self.params.cast_shadows,
                     sun_enabled: self.params.sun_enabled,
                     index_count: self.index_count,
@@ -7944,14 +8010,20 @@ impl VulkanLiveRenderer {
                 if self.shadow_dirty || self.last_shadow_key != Some(shadow_key) {
                     let shadow_clear = [vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
-                            depth: 1.0,
+                            depth: 0.0,
                             stencil: 0,
                         },
                     }];
                     let cur_shadow_size = self.shadow_size;
+                    stat_csm_rendered = true;
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base);
+                        self.timestamp_pass_written[fi][0] = true;
+                    }
+                    for cascade_idx in 0..CASCADE_COUNT {
                     let shadow_begin = vk::RenderPassBeginInfo::default()
                         .render_pass(self.shadow_rp)
-                        .framebuffer(self.shadow_fb)
+                        .framebuffer(self.shadow_fbs[cascade_idx])
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
                             extent: vk::Extent2D {
@@ -7960,12 +8032,6 @@ impl VulkanLiveRenderer {
                             },
                         })
                         .clear_values(&shadow_clear);
-
-                    stat_csm_rendered = true;
-                    if let Some(pool) = ts_pool {
-                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base);
-                        self.timestamp_pass_written[fi][0] = true;
-                    }
                     self.device.cmd_begin_render_pass(
                         cmd,
                         &shadow_begin,
@@ -8005,7 +8071,8 @@ impl VulkanLiveRenderer {
                             &[],
                         );
                         if self.index_count > 0 {
-                            let id_pc = ObjectPushConstants::identity();
+                            let mut id_pc = ObjectPushConstants::identity();
+                            id_pc.skin_params[2] = cascade_idx as u32;
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
@@ -8049,7 +8116,8 @@ impl VulkanLiveRenderer {
                                 }
                             }
                         }
-                        let light_vp_mat = Mat4::from_cols_array_2d(&scene_u.light_view_proj);
+                        let light_vp_mat =
+                            Mat4::from_cols_array_2d(&scene_u.csm_view_proj[cascade_idx]);
                         let shadow_frustum_planes = extract_frustum_planes(&light_vp_mat);
                         self.scratch_shadow_custom_draws.clear();
                         self.scratch_shadow_alpha_custom_draws.clear();
@@ -8137,6 +8205,7 @@ impl VulkanLiveRenderer {
                                     bound_shadow_skin_vb = Some(svb);
                                 }
                             }
+                            pc.skin_params[2] = cascade_idx as u32;
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
@@ -8177,7 +8246,8 @@ impl VulkanLiveRenderer {
                                     self.shadow_pipeline,
                                 );
                             }
-                            let id_pc = ObjectPushConstants::identity();
+                            let mut id_pc = ObjectPushConstants::identity();
+                            id_pc.skin_params[2] = cascade_idx as u32;
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
@@ -8227,7 +8297,8 @@ impl VulkanLiveRenderer {
                             );
                             let mut bound_alpha_slot: Option<usize> = None;
                             if has_alpha_shadow_batches {
-                                let id_pc = ObjectPushConstants::identity();
+                                let mut id_pc = ObjectPushConstants::identity();
+                                id_pc.skin_params[2] = cascade_idx as u32;
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,
@@ -8327,6 +8398,7 @@ impl VulkanLiveRenderer {
                                         bound_alpha_skin_vb = Some(svb);
                                     }
                                 }
+                                pc.skin_params[2] = cascade_idx as u32;
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,
@@ -8362,6 +8434,7 @@ impl VulkanLiveRenderer {
                         }
                     }
                     self.device.cmd_end_render_pass(cmd);
+                    }
                     if let Some(pool) = ts_pool {
                         self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 1);
                     }
@@ -10951,7 +11024,12 @@ impl Drop for VulkanLiveRenderer {
             if let Some(fb) = self.local_shadow_fb.take() {
                 self.device.destroy_framebuffer(fb, None);
             }
-            self.device.destroy_framebuffer(self.shadow_fb, None);
+            for fb in self.shadow_fbs {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            for view in self.shadow_layer_views {
+                self.device.destroy_image_view(view, None);
+            }
             self.device.destroy_pipeline(self.postfx_full_pipeline, None);
             self.device.destroy_pipeline(self.postfx_fast_pipeline, None);
             self.device.destroy_pipeline(self.vol_blur_pipeline, None);
@@ -11098,6 +11176,7 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_sampler(self.sky_env_sampler, None);
             self.device.destroy_sampler(self.dfg_sampler, None);
             self.device.destroy_sampler(self.shadow_compare_sampler, None);
+            self.device.destroy_sampler(self.csm_compare_sampler, None);
             self.device.destroy_sampler(self.shadow_sampler, None);
             if let Some(img) = self.vol_blur_img.take() {
                 destroy_image(&self.device, &img);
@@ -12956,24 +13035,29 @@ fn build_uniforms_with_local_shadows_into(
 
     let cel = params.evaluate_celestial();
     let light_dir = cel.active_light_dir;
-    let shadow_dir = Vec3::new(light_dir.x, light_dir.y.max(0.26), light_dir.z).normalize();
-    let shadow_focus = shadow_focus_override.unwrap_or_else(|| {
-        if params.active_camera_override.is_some() {
-            camera_pos + (focus_center - camera_pos).normalize_or_zero() * 12.0
-        } else {
-            focus_center
-        }
-    });
+    let shadow_dir = Vec3::new(light_dir.x, light_dir.y.max(0.12), light_dir.z).normalize();
+    let (camera_view_mat, camera_forward_dir, camera_fov_rad, camera_near_plane) =
+        params.camera_view_and_projection_info(aspect);
+    let _ = shadow_focus_override;
     let shadow_dist = params.shadow_distance.clamp(12.0, 120.0);
     let shadow_res = actual_shadow_res.unwrap_or(params.shadow_resolution).clamp(256, 4096);
-    let shadow_radius = ((shadow_dist * 0.5) * 4.0).ceil() / 4.0;
-    let shadow_texel_world = (2.0 * shadow_radius) / shadow_res as f32;
-    let light_view_proj = compute_camera_following_shadow_matrix(
-        shadow_focus,
+    let csm_config = CsmConfig {
+        shadow_map_resolution: shadow_res,
+        split_lambda: 0.72,
+        near_plane: camera_near_plane.max(0.1),
+        shadow_distance: shadow_dist,
+        z_pullback: (shadow_dist * 0.45).max(25.0),
+    };
+    let csm_data = CsmData::compute(
+        camera_view_mat,
+        camera_fov_rad,
+        aspect,
         shadow_dir,
-        shadow_dist,
-        shadow_res,
+        csm_config,
     );
+    let csm_gpu = csm_data.to_gpu_uniform();
+    let shadow_texel_world = csm_gpu.texel_world_sizes[0];
+    let light_view_proj = Mat4::from_cols_array_2d(&csm_gpu.light_view_proj[CASCADE_COUNT - 1]);
 
     let exposure = params.exposure.max(0.05);
     let gi_scale = exposure;
@@ -13512,6 +13596,15 @@ fn build_uniforms_with_local_shadows_into(
         gi_grid_origin_inv_x,
         gi_grid_cell_size_enabled,
         gi_grid_dims_intensity,
+        csm_view_proj: csm_gpu.light_view_proj,
+        csm_splits: csm_gpu.split_depths,
+        csm_texel_sizes: csm_gpu.texel_world_sizes,
+        camera_forward: [
+            camera_forward_dir.x,
+            camera_forward_dir.y,
+            camera_forward_dir.z,
+            csm_config.near_plane,
+        ],
     };
 
     let atmo_params = params.atmosphere_params();
@@ -15330,6 +15423,94 @@ fn create_image(
     )
 }
 
+fn create_csm_shadow_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    size: u32,
+    format: vk::Format,
+) -> Result<(ImageAlloc, [vk::ImageView; CASCADE_COUNT]), RenderError> {
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width: size,
+            height: size,
+            depth: 1,
+        })
+        .mip_levels(1)
+        .array_layers(CASCADE_COUNT as u32)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.create_image(&info, None) }.map_err(RenderError::Vulkan)?;
+    let req = unsafe { device.get_image_memory_requirements(image) };
+    let mem_type = find_memory_type(
+        instance,
+        physical_device,
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(mem_type);
+    let memory = unsafe { device.allocate_memory(&alloc_info, None) }
+        .map_err(RenderError::Vulkan)?;
+    unsafe { device.bind_image_memory(image, memory, 0) }.map_err(RenderError::Vulkan)?;
+    let array_view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+        .format(format)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::DEPTH,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: CASCADE_COUNT as u32,
+        });
+    let array_view = unsafe { device.create_image_view(&array_view_info, None) }
+        .map_err(RenderError::Vulkan)?;
+    let mut layer_views = [vk::ImageView::null(); CASCADE_COUNT];
+    for (i, slot) in layer_views.iter_mut().enumerate() {
+        let lv_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::DEPTH,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: i as u32,
+                layer_count: 1,
+            });
+        *slot = unsafe { device.create_image_view(&lv_info, None) }
+            .map_err(RenderError::Vulkan)?;
+    }
+    Ok((
+        ImageAlloc {
+            image,
+            memory,
+            view: array_view,
+        },
+        layer_views,
+    ))
+}
+
+fn create_csm_framebuffers(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    layer_views: &[vk::ImageView; CASCADE_COUNT],
+    size: u32,
+) -> Result<[vk::Framebuffer; CASCADE_COUNT], RenderError> {
+    let mut fbs = [vk::Framebuffer::null(); CASCADE_COUNT];
+    for i in 0..CASCADE_COUNT {
+        fbs[i] = create_framebuffer(device, render_pass, &[layer_views[i]], size, size)?;
+    }
+    Ok(fbs)
+}
+
 fn select_sky_env_format(instance: &ash::Instance, physical_device: vk::PhysicalDevice) -> vk::Format {
     let required = vk::FormatFeatureFlags::SAMPLED_IMAGE
         | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
@@ -16155,6 +16336,19 @@ fn create_shadow_compare_sampler(device: &ash::Device) -> Result<vk::Sampler, Re
     unsafe { device.create_sampler(&info, None) }.map_err(RenderError::Vulkan)
 }
 
+fn create_csm_compare_sampler(device: &ash::Device) -> Result<vk::Sampler, RenderError> {
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .compare_enable(true)
+        .compare_op(vk::CompareOp::GREATER_OR_EQUAL)
+        .border_color(vk::BorderColor::FLOAT_OPAQUE_BLACK);
+    unsafe { device.create_sampler(&info, None) }.map_err(RenderError::Vulkan)
+}
+
 fn create_shader_module(
     device: &ash::Device,
     spirv: &[u32],
@@ -16702,6 +16896,7 @@ fn create_shadow_pipeline(
     layout: vk::PipelineLayout,
     module: vk::ShaderModule,
     skinned: bool,
+    reverse_z: bool,
 ) -> Result<vk::Pipeline, RenderError> {
     let vs_name = if skinned { c"vs_shadow_skinned" } else { c"vs_shadow" };
     let stages = [vk::PipelineShaderStageCreateInfo::default()
@@ -16761,20 +16956,25 @@ fn create_shadow_pipeline(
     let viewport_state = vk::PipelineViewportStateCreateInfo::default()
         .viewports(&viewports)
         .scissors(&scissors);
+    let bias_sign = if reverse_z { -1.0 } else { 1.0 };
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(vk::CullModeFlags::BACK)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(true)
-        .depth_bias_constant_factor(0.5)
-        .depth_bias_slope_factor(1.0)
+        .depth_bias_constant_factor(0.5 * bias_sign)
+        .depth_bias_slope_factor(1.0 * bias_sign)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(true)
-        .depth_compare_op(vk::CompareOp::LESS);
+        .depth_compare_op(if reverse_z {
+            vk::CompareOp::GREATER
+        } else {
+            vk::CompareOp::LESS
+        });
     let blend = vk::PipelineColorBlendStateCreateInfo::default();
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic_state =
@@ -16807,6 +17007,7 @@ fn create_shadow_alpha_pipeline(
     layout: vk::PipelineLayout,
     module: vk::ShaderModule,
     skinned: bool,
+    reverse_z: bool,
 ) -> Result<vk::Pipeline, RenderError> {
     let vs_name = if skinned {
         c"vs_shadow_alpha_skinned"
@@ -16903,20 +17104,25 @@ fn create_shadow_alpha_pipeline(
     let viewport_state = vk::PipelineViewportStateCreateInfo::default()
         .viewports(&viewports)
         .scissors(&scissors);
+    let bias_sign = if reverse_z { -1.0 } else { 1.0 };
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(true)
-        .depth_bias_constant_factor(0.5)
-        .depth_bias_slope_factor(1.0)
+        .depth_bias_constant_factor(0.5 * bias_sign)
+        .depth_bias_slope_factor(1.0 * bias_sign)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(true)
-        .depth_compare_op(vk::CompareOp::LESS);
+        .depth_compare_op(if reverse_z {
+            vk::CompareOp::GREATER
+        } else {
+            vk::CompareOp::LESS
+        });
     let blend = vk::PipelineColorBlendStateCreateInfo::default();
     let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic_state =
@@ -17900,7 +18106,7 @@ mod tests {
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 7504);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 7808);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -18118,7 +18324,7 @@ mod tests {
 
     #[test]
     fn scene_uniform_alignment_and_sun_fog_spotlight_defaults() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 7504);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 7808);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -18137,6 +18343,19 @@ mod tests {
         let expected_default_fog = crate::mesh::srgb_to_linear_rgb([0.68, 0.76, 0.86]);
         assert_eq!(default_u.fog_color_density[3], 0.0);
         assert_eq!(default_u.fog_color_density[0], expected_default_fog[0]);
+        for ci in 0..(super::CASCADE_COUNT - 1) {
+            assert!(default_u.csm_splits[ci] < default_u.csm_splits[ci + 1]);
+            assert!(default_u.csm_texel_sizes[ci] < default_u.csm_texel_sizes[ci + 1]);
+            assert_ne!(default_u.csm_view_proj[ci], default_u.csm_view_proj[ci + 1]);
+        }
+        assert_eq!(default_u.light_view_proj, default_u.csm_view_proj[super::CASCADE_COUNT - 1]);
+        let fwd_len = bbe_core::Vec3::new(
+            default_u.camera_forward[0],
+            default_u.camera_forward[1],
+            default_u.camera_forward[2],
+        )
+        .length();
+        assert!((fwd_len - 1.0).abs() < 1e-4);
         assert_eq!(default_u.fog_color_density[1], expected_default_fog[1]);
         assert_eq!(default_u.fog_color_density[2], expected_default_fog[2]);
 
