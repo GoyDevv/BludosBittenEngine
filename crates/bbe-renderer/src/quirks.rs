@@ -31,11 +31,11 @@ impl DeviceQuirks {
     }
 
     pub fn prefer_16bit_shadows(&self) -> bool {
-        true
+        false
     }
 
     pub fn max_anisotropy(&self) -> f32 {
-        8.0
+        16.0
     }
 
     pub fn compact_mobile_bloom(&self) -> bool {
@@ -47,7 +47,7 @@ impl DeviceQuirks {
     }
 
     pub fn default_render_scale_cap(&self) -> f32 {
-        1.0
+        2.0
     }
 }
 
@@ -69,10 +69,11 @@ mod tests {
             assert_eq!(q.tier, DeviceTier::Universal);
             assert!(!q.disable_msaa);
             assert!(!q.avoid_subpass_post_process);
-            assert_eq!(q.default_render_scale_cap(), 1.0);
+            assert_eq!(q.default_render_scale_cap(), 2.0);
+            assert!(!q.prefer_16bit_shadows());
             assert!(!q.compact_mobile_bloom());
             assert!(!q.use_nearest_sky_env_mips());
-            assert_eq!(q.max_anisotropy(), 8.0);
+            assert_eq!(q.max_anisotropy(), 16.0);
         }
     }
 }

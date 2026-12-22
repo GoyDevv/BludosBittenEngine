@@ -3186,6 +3186,9 @@ impl BbeStudioUi {
         params.aces_white_clip = pp.aces_white_clip.clamp(0.0, 0.5);
 
         params.render_scale = self.settings.render_scale.clamp(0.5, 1.5);
+        params.ao_resolution_scale = self.settings.ao_resolution_scale.clamp(0.25, 1.0);
+        params.volumetric_resolution_scale =
+            self.settings.volumetric_resolution_scale.clamp(0.25, 1.0);
         params.focus_lerp_speed = self.settings.focus_lerp_speed.clamp(1.0, 30.0);
         params.camera_locked_to_selection = self.camera_locked_to_selection;
         params.show_grid = self.show_grid && !self.playtest_running;

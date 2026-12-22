@@ -67,9 +67,6 @@ const LIGHT_TILE_COLS: usize = 16;
 const LIGHT_TILE_ROWS: usize = 9;
 const LIGHT_TILE_COUNT: usize = LIGHT_TILE_COLS * LIGHT_TILE_ROWS;
 const LIGHT_TILE_PACKED: usize = LIGHT_TILE_COUNT / 2;
-#[cfg(target_os = "android")]
-const LOCAL_SHADOW_ATLAS_SIZE: u32 = 1024;
-#[cfg(not(target_os = "android"))]
 const LOCAL_SHADOW_ATLAS_SIZE: u32 = 2048;
 const MAX_LOCAL_SHADOW_TILES: usize = 24;
 const MAX_LOCAL_SHADOW_LIGHTS: usize = 4;
@@ -930,6 +927,8 @@ pub struct LiveSceneParams {
     pub camera_locked_to_selection: bool,
     pub focus_lerp_speed: f32,
     pub render_scale: f32,
+    pub ao_resolution_scale: f32,
+    pub volumetric_resolution_scale: f32,
     pub shadow_bias: f32,
     pub shadow_distance: f32,
     pub shadow_resolution: u32,
@@ -1076,6 +1075,8 @@ impl PartialEq for LiveSceneParams {
             && self.camera_locked_to_selection == other.camera_locked_to_selection
             && self.focus_lerp_speed == other.focus_lerp_speed
             && self.render_scale == other.render_scale
+            && self.ao_resolution_scale == other.ao_resolution_scale
+            && self.volumetric_resolution_scale == other.volumetric_resolution_scale
             && self.shadow_bias == other.shadow_bias
             && self.shadow_distance == other.shadow_distance
             && self.shadow_resolution == other.shadow_resolution
@@ -1219,6 +1220,8 @@ impl Default for LiveSceneParams {
             camera_locked_to_selection: false,
             focus_lerp_speed: 10.0,
             render_scale: 1.0,
+            ao_resolution_scale: 1.0,
+            volumetric_resolution_scale: 1.0,
             shadow_bias: 0.0001,
             shadow_distance: 24.0,
             shadow_resolution: SHADOW_SIZE,
@@ -2281,6 +2284,7 @@ pub struct VulkanLiveRenderer {
     logical_extent: vk::Extent2D,
     physical_extent: vk::Extent2D,
     pre_transform: vk::SurfaceTransformFlagsKHR,
+    max_framebuffer_extent: vk::Extent2D,
     hdr_extent: vk::Extent2D,
     image_views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
@@ -2938,8 +2942,17 @@ impl VulkanLiveRenderer {
         };
 
         let init_vp = resolve_viewport_3d(initial_params.viewport_rect_px, logical_extent);
+        let max_framebuffer_extent = vk::Extent2D {
+            width: physical_device_properties.limits.max_framebuffer_width.max(1),
+            height: physical_device_properties.limits.max_framebuffer_height.max(1),
+        };
         let init_render_scale = effective_render_scale(initial_params.render_scale, &quirks);
-        let hdr_extent = compute_hdr_extent(init_vp, logical_extent, init_render_scale);
+        let hdr_extent = compute_hdr_extent(
+            init_vp,
+            logical_extent,
+            init_render_scale,
+            max_framebuffer_extent,
+        );
 
         let (hdr_color_img, hdr_depth_img, hdr_depth_transient_img, scene_fb_discard, scene_fb_store) =
             create_offscreen_scene_target(
@@ -2970,20 +2983,21 @@ impl VulkanLiveRenderer {
                 hdr_extent,
             )?;
 
+        let init_ao_extent =
+            compute_scaled_extent(hdr_extent, initial_params.ao_resolution_scale);
         let (ao_raw_img, ao_blur_img, ao_extent, ao_raw_fb, ao_blur_fb) = create_ao_targets(
             &instance,
             physical_device,
             &device,
             ao_rp,
             ao_format,
-            hdr_extent,
-            2,
+            init_ao_extent,
         )?;
 
         let init_vol_enabled = volumetric_pass_active(&initial_params);
         let (vol_raw_img, vol_blur_img, vol_extent, vol_raw_fb, vol_blur_fb) = if init_vol_enabled {
             let init_vol_extent =
-                compute_volumetric_extent(hdr_extent, volumetric_effective_preset(&initial_params));
+                compute_volumetric_extent(hdr_extent, initial_params.volumetric_resolution_scale);
             let (raw, blur, ext, raw_fb, blur_fb) = create_volumetric_targets(
                 &instance,
                 physical_device,
@@ -5230,6 +5244,7 @@ impl VulkanLiveRenderer {
             logical_extent,
             physical_extent,
             pre_transform,
+            max_framebuffer_extent,
             hdr_extent,
             image_views,
             framebuffers,
@@ -5775,6 +5790,10 @@ impl VulkanLiveRenderer {
             self.params.camera_locked_to_selection = params.camera_locked_to_selection;
             self.params.focus_lerp_speed = params.focus_lerp_speed;
             self.params.render_scale = params.render_scale;
+            self.params.ao_resolution_scale = params.ao_resolution_scale;
+            self.params.volumetric_resolution_scale = params.volumetric_resolution_scale;
+            self.params.ao_resolution_scale = params.ao_resolution_scale;
+            self.params.volumetric_resolution_scale = params.volumetric_resolution_scale;
             self.params.shadow_bias = params.shadow_bias;
             self.params.shadow_distance = params.shadow_distance;
             self.params.shadow_resolution = params.shadow_resolution;
@@ -6019,6 +6038,7 @@ impl VulkanLiveRenderer {
             vp,
             new_logical_extent,
             effective_render_scale(self.params.render_scale, &self.quirks),
+            self.max_framebuffer_extent,
         );
         if desired_hdr != self.hdr_extent {
             self.recreate_offscreen_targets(desired_hdr)?;
@@ -6096,6 +6116,7 @@ impl VulkanLiveRenderer {
             vp,
             new_logical_extent,
             effective_render_scale(self.params.render_scale, &self.quirks),
+            self.max_framebuffer_extent,
         );
         self.recreate_offscreen_targets(desired_hdr)?;
         Ok(())
@@ -6133,6 +6154,8 @@ impl VulkanLiveRenderer {
                 self.bloom_format,
                 new_hdr_extent,
             )?;
+        let desired_ao_extent =
+            compute_scaled_extent(new_hdr_extent, self.params.ao_resolution_scale);
         let (new_ao_raw, new_ao_blur, new_ao_extent, new_ao_raw_fb, new_ao_blur_fb) =
             create_ao_targets(
                 &self.instance,
@@ -6140,13 +6163,14 @@ impl VulkanLiveRenderer {
                 &self.device,
                 self.ao_rp,
                 self.ao_format,
-                new_hdr_extent,
-                2,
+                desired_ao_extent,
             )?;
         let (new_vol_raw, new_vol_blur, new_vol_extent, new_vol_raw_fb, new_vol_blur_fb) =
             if self.vol_raw_img.is_some() {
-                let desired_vol_extent =
-                    compute_volumetric_extent(new_hdr_extent, volumetric_effective_preset(&self.params));
+                let desired_vol_extent = compute_volumetric_extent(
+                    new_hdr_extent,
+                    self.params.volumetric_resolution_scale,
+                );
                 let (raw, blur, ext, raw_fb, blur_fb) = create_volumetric_targets(
                     &self.instance,
                     self.physical_device,
@@ -6255,6 +6279,82 @@ impl VulkanLiveRenderer {
         self.vol_extent = new_vol_extent;
         self.vol_raw_fb = new_vol_raw_fb;
         self.vol_blur_fb = new_vol_blur_fb;
+        let vol_raw_view = self
+            .vol_raw_img
+            .as_ref()
+            .map(|i| i.view)
+            .unwrap_or_else(|| self.texture_cache.black_view());
+        let vol_blur_view = self
+            .vol_blur_img
+            .as_ref()
+            .map(|i| i.view)
+            .unwrap_or_else(|| self.texture_cache.black_view());
+        update_multipass_descriptor_sets(
+            &self.device,
+            &self.bloom_down_sets,
+            &self.bloom_up_sets,
+            &self.gtao_sets,
+            &self.ao_blur_sets,
+            &self.vol_march_sets,
+            &self.vol_blur_sets,
+            &self.postfx_sets,
+            self.hdr_color_img.view,
+            self.hdr_depth_img.view,
+            &self.bloom_imgs,
+            &self.bloom_up_imgs,
+            self.ao_raw_img.view,
+            self.ao_blur_img.view,
+            vol_raw_view,
+            vol_blur_view,
+            self.postfx_sampler,
+            &self.bloom_ubos,
+            &self.ao_ubos,
+            &self.postfx_ubos,
+            &self.volumetric_ubos,
+            self.shadow_img.view,
+            self.shadow_compare_sampler,
+            self.vol_noise_img.view,
+            self.vol_noise_sampler,
+            self.quirks.compact_mobile_bloom(),
+        );
+        Ok(())
+    }
+
+    fn recreate_ao_targets(
+        &mut self,
+        new_ao_extent: vk::Extent2D,
+    ) -> Result<(), RenderError> {
+        unsafe {
+            self.device
+                .wait_for_fences(&self.in_flight, true, u64::MAX)
+                .map_err(RenderError::Vulkan)?;
+        }
+        let (new_ao_raw, new_ao_blur, actual_extent, new_ao_raw_fb, new_ao_blur_fb) =
+            create_ao_targets(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.ao_rp,
+                self.ao_format,
+                new_ao_extent,
+            )?;
+        transition_color_images_to_shader_read(
+            &self.device,
+            self.graphics_queue,
+            self.command_pool,
+            &[new_ao_raw.image, new_ao_blur.image],
+        )?;
+        unsafe {
+            self.device.destroy_framebuffer(self.ao_blur_fb, None);
+            self.device.destroy_framebuffer(self.ao_raw_fb, None);
+            destroy_image(&self.device, &self.ao_blur_img);
+            destroy_image(&self.device, &self.ao_raw_img);
+        }
+        self.ao_raw_img = new_ao_raw;
+        self.ao_blur_img = new_ao_blur;
+        self.ao_extent = actual_extent;
+        self.ao_raw_fb = new_ao_raw_fb;
+        self.ao_blur_fb = new_ao_blur_fb;
         let vol_raw_view = self
             .vol_raw_img
             .as_ref()
@@ -6675,15 +6775,26 @@ impl VulkanLiveRenderer {
 
         let viewport_3d = resolve_viewport_3d(self.params.viewport_rect_px, self.logical_extent);
         let eff_render_scale = effective_render_scale(self.params.render_scale, &self.quirks);
-        let desired_hdr_extent =
-            compute_hdr_extent(viewport_3d, self.logical_extent, eff_render_scale);
+        let desired_hdr_extent = compute_hdr_extent(
+            viewport_3d,
+            self.logical_extent,
+            eff_render_scale,
+            self.max_framebuffer_extent,
+        );
         if desired_hdr_extent != self.hdr_extent {
             self.recreate_offscreen_targets(desired_hdr_extent)?;
         }
+        let desired_ao_extent =
+            compute_scaled_extent(self.hdr_extent, self.params.ao_resolution_scale);
+        if desired_ao_extent != self.ao_extent {
+            self.recreate_ao_targets(desired_ao_extent)?;
+        }
         let vol_enabled = volumetric_pass_active(&self.params);
         if vol_enabled {
-            let desired_vol_extent =
-                compute_volumetric_extent(self.hdr_extent, volumetric_effective_preset(&self.params));
+            let desired_vol_extent = compute_volumetric_extent(
+                self.hdr_extent,
+                self.params.volumetric_resolution_scale,
+            );
             if self.vol_raw_img.is_none() || desired_vol_extent != self.vol_extent {
                 self.recreate_volumetric_targets(desired_vol_extent)?;
             }
@@ -12533,28 +12644,39 @@ fn build_collider_wireframe_lines(colliders: &[DebugWireframeCollider]) -> Vec<G
     out
 }
 
-fn effective_render_scale(requested_scale: f32, _quirks: &DeviceQuirks) -> f32 {
-    requested_scale.clamp(0.5, 1.0)
+fn effective_render_scale(requested_scale: f32, quirks: &DeviceQuirks) -> f32 {
+    if requested_scale.is_finite() {
+        requested_scale.clamp(0.5, quirks.default_render_scale_cap())
+    } else {
+        1.0
+    }
 }
 
 fn compute_hdr_extent(
     viewport_3d: Option<(vk::Viewport, vk::Rect2D)>,
     swapchain_extent: vk::Extent2D,
     render_scale: f32,
+    max_framebuffer_extent: vk::Extent2D,
 ) -> vk::Extent2D {
-    let max_w = swapchain_extent.width.max(1);
-    let max_h = swapchain_extent.height.max(1);
+    let swap_w = swapchain_extent.width.max(1);
+    let swap_h = swapchain_extent.height.max(1);
+    let fb_w = max_framebuffer_extent.width.max(swap_w);
+    let fb_h = max_framebuffer_extent.height.max(swap_h);
     let (base_w, base_h) = match viewport_3d {
-        Some((_, sc)) => (sc.extent.width.min(max_w), sc.extent.height.min(max_h)),
-        None => (max_w, max_h),
+        Some((_, sc)) => (sc.extent.width.min(swap_w), sc.extent.height.min(swap_h)),
+        None => (swap_w, swap_h),
     };
-    let scale = render_scale.clamp(0.5, 1.0);
+    let scale = if render_scale.is_finite() {
+        render_scale.clamp(0.5, 2.0)
+    } else {
+        1.0
+    };
     let scaled_w = (base_w as f32 * scale).round() as u32;
     let scaled_h = (base_h as f32 * scale).round() as u32;
-    let min_w = HDR_MIN_EXTENT.min(max_w);
-    let min_h = HDR_MIN_EXTENT.min(max_h);
-    let width = scaled_w.clamp(min_w, max_w);
-    let height = scaled_h.clamp(min_h, max_h);
+    let min_w = HDR_MIN_EXTENT.min(fb_w);
+    let min_h = HDR_MIN_EXTENT.min(fb_h);
+    let width = scaled_w.clamp(min_w, fb_w);
+    let height = scaled_h.clamp(min_h, fb_h);
     vk::Extent2D { width, height }
 }
 
@@ -13331,13 +13453,7 @@ fn volumetric_pass_active(params: &LiveSceneParams) -> bool {
     fog_on || clouds_on || placed_on
 }
 
-fn volumetric_effective_preset(params: &LiveSceneParams) -> u32 {
-    if params.volumetric_fog.enabled && params.volumetric_fog.density > 0.0001 {
-        params.volumetric_fog.preset
-    } else {
-        1
-    }
-}
+
 
 fn live_object_world_pos_and_scale(obj: &LiveSceneObject) -> ([f32; 3], [f32; 3]) {
     if let Some(m) = obj.world_matrix {
@@ -14432,12 +14548,20 @@ fn create_bloom_pyramid_targets(
     Ok((img_arr, up_img_arr, extents, fbs, up_fbs))
 }
 
-fn compute_volumetric_extent(hdr_extent: vk::Extent2D, preset: u32) -> vk::Extent2D {
-    let div = if preset == 0 { 4 } else { 2 };
+fn compute_scaled_extent(hdr_extent: vk::Extent2D, scale: f32) -> vk::Extent2D {
+    let s = if scale.is_finite() {
+        scale.clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
     vk::Extent2D {
-        width: (hdr_extent.width / div).max(1),
-        height: (hdr_extent.height / div).max(1),
+        width: ((hdr_extent.width.max(1) as f32 * s).round() as u32).max(1),
+        height: ((hdr_extent.height.max(1) as f32 * s).round() as u32).max(1),
     }
+}
+
+fn compute_volumetric_extent(hdr_extent: vk::Extent2D, resolution_scale: f32) -> vk::Extent2D {
+    compute_scaled_extent(hdr_extent, resolution_scale)
 }
 
 fn create_volumetric_targets(
@@ -14564,7 +14688,6 @@ fn create_ao_targets(
     ao_rp: vk::RenderPass,
     ao_format: vk::Format,
     extent: vk::Extent2D,
-    divisor: u32,
 ) -> Result<
     (
         ImageAlloc,
@@ -14575,9 +14698,8 @@ fn create_ao_targets(
     ),
     RenderError,
 > {
-    let d = divisor.max(1);
-    let w = (extent.width / d).max(1);
-    let h = (extent.height / d).max(1);
+    let w = extent.width.max(1);
+    let h = extent.height.max(1);
     let ao_raw = create_image(
         instance,
         physical_device,
@@ -17986,17 +18108,25 @@ mod tests {
             width: 2408,
             height: 1080,
         };
+        let max_fb = vk::Extent2D {
+            width: 8192,
+            height: 8192,
+        };
         let sub_vp = super::resolve_viewport_3d(Some([200.0, 48.0, 1600.0, 900.0]), swapchain);
-        let full = super::compute_hdr_extent(sub_vp, swapchain, 1.0);
+        let full = super::compute_hdr_extent(sub_vp, swapchain, 1.0, max_fb);
         assert_eq!(full.width, 1600);
         assert_eq!(full.height, 900);
 
-        let scaled = super::compute_hdr_extent(sub_vp, swapchain, 0.75);
+        let supersampled = super::compute_hdr_extent(sub_vp, swapchain, 1.5, max_fb);
+        assert_eq!(supersampled.width, 2400);
+        assert_eq!(supersampled.height, 1350);
+
+        let scaled = super::compute_hdr_extent(sub_vp, swapchain, 0.75, max_fb);
         assert_eq!(scaled.width, 1200);
         assert_eq!(scaled.height, 675);
 
         let tiny_vp = super::resolve_viewport_3d(Some([0.0, 0.0, 40.0, 32.0]), swapchain);
-        let clamped = super::compute_hdr_extent(tiny_vp, swapchain, 1.0);
+        let clamped = super::compute_hdr_extent(tiny_vp, swapchain, 1.0, max_fb);
         assert_eq!(clamped.width, 64);
         assert_eq!(clamped.height, 64);
 
@@ -19422,8 +19552,22 @@ mod tests {
             ash::vk::make_api_version(0, 1, 2, 182),
         );
         assert!((super::effective_render_scale(1.0, &low) - 1.0).abs() < 1e-6);
+        assert!((super::effective_render_scale(1.5, &low) - 1.5).abs() < 1e-6);
         assert!((super::effective_render_scale(0.75, &low) - 0.75).abs() < 1e-6);
-        assert!((super::effective_render_scale(1.0, &mid) - 1.0).abs() < 1e-6);
+        assert!((super::effective_render_scale(1.5, &mid) - 1.5).abs() < 1e-6);
+        assert_eq!(super::LOCAL_SHADOW_ATLAS_SIZE, 2048);
+        let ext = vk::Extent2D {
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(super::compute_scaled_extent(ext, 1.0), ext);
+        assert_eq!(
+            super::compute_volumetric_extent(ext, 0.5),
+            vk::Extent2D {
+                width: 960,
+                height: 540
+            }
+        );
     }
 
     #[test]

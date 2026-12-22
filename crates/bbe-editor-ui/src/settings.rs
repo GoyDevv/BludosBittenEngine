@@ -135,6 +135,8 @@ pub struct StudioSettings {
     pub focus_lerp_speed: f32,
 
     pub render_scale: f32,
+    pub ao_resolution_scale: f32,
+    pub volumetric_resolution_scale: f32,
     pub shadow_enabled: bool,
     pub shadow_bias: f32,
     pub bloom_enabled: bool,
@@ -191,6 +193,8 @@ impl Default for StudioSettings {
             focus_lerp_speed: 10.0,
 
             render_scale: 1.0,
+            ao_resolution_scale: 1.0,
+            volumetric_resolution_scale: 1.0,
             shadow_enabled: true,
             shadow_bias: 0.0001,
             bloom_enabled: true,
@@ -303,6 +307,8 @@ impl StudioSettings {
             }
             SettingsCategory::Renderer | SettingsCategory::Rendering => {
                 f32_differs(self.render_scale, d.render_scale)
+                    || f32_differs(self.ao_resolution_scale, d.ao_resolution_scale)
+                    || f32_differs(self.volumetric_resolution_scale, d.volumetric_resolution_scale)
                     || self.show_fps_overlay != d.show_fps_overlay
                     || self.msaa_samples != d.msaa_samples
                     || self.vsync_mailbox != d.vsync_mailbox
@@ -365,6 +371,8 @@ impl StudioSettings {
             }
             SettingsCategory::Renderer | SettingsCategory::Rendering => {
                 self.render_scale = d.render_scale;
+                self.ao_resolution_scale = d.ao_resolution_scale;
+                self.volumetric_resolution_scale = d.volumetric_resolution_scale;
                 self.show_fps_overlay = d.show_fps_overlay;
                 self.msaa_samples = d.msaa_samples;
                 self.vsync_mailbox = d.vsync_mailbox;
@@ -1019,8 +1027,26 @@ fn render_studio_category_content(
                 "Render Scale",
                 &mut settings.render_scale,
                 d.render_scale,
-                0.50..=1.00,
+                0.50..=1.50,
                 0.05,
+                "x",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "AO Resolution Scale",
+                &mut settings.ao_resolution_scale,
+                d.ao_resolution_scale,
+                0.25..=1.00,
+                0.25,
+                "x",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Volumetric Resolution Scale",
+                &mut settings.volumetric_resolution_scale,
+                d.volumetric_resolution_scale,
+                0.25..=1.00,
+                0.25,
                 "x",
             );
             render_section_header(ui, "Quality & Frame Pacing");
