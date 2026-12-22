@@ -4707,7 +4707,7 @@ impl VulkanLiveRenderer {
 
         let pbr_layouts = [pbr_ds_layout, material_ds_layout];
         let pbr_push_ranges = [vk::PushConstantRange {
-            stage_flags: vk::ShaderStageFlags::VERTEX,
+            stage_flags: vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
             offset: 0,
             size: std::mem::size_of::<ObjectPushConstants>() as u32,
         }];
@@ -6709,6 +6709,7 @@ impl VulkanLiveRenderer {
             self.vol_noise_sampler,
             self.quirks.compact_mobile_bloom(),
         );
+        self.update_custom_postfx_descriptor_sets();
         Ok(())
     }
 
@@ -8471,7 +8472,7 @@ impl VulkanLiveRenderer {
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
-                                vk::ShaderStageFlags::VERTEX,
+                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                 0,
                                 push_constants_bytes(&id_pc),
                             );
@@ -8605,7 +8606,7 @@ impl VulkanLiveRenderer {
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
-                                vk::ShaderStageFlags::VERTEX,
+                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                 0,
                                 push_constants_bytes(&pc),
                             );
@@ -8651,7 +8652,7 @@ impl VulkanLiveRenderer {
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
-                                vk::ShaderStageFlags::VERTEX,
+                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                 0,
                                 push_constants_bytes(&id_pc),
                             );
@@ -8702,7 +8703,7 @@ impl VulkanLiveRenderer {
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,
-                                    vk::ShaderStageFlags::VERTEX,
+                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                     0,
                                     push_constants_bytes(&id_pc),
                                 );
@@ -8803,7 +8804,7 @@ impl VulkanLiveRenderer {
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,
-                                    vk::ShaderStageFlags::VERTEX,
+                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                     0,
                                     push_constants_bytes(&pc),
                                 );
@@ -9093,7 +9094,7 @@ impl VulkanLiveRenderer {
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,
-                                    vk::ShaderStageFlags::VERTEX,
+                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                     0,
                                     push_constants_bytes(&tile_pc),
                                 );
@@ -9178,7 +9179,7 @@ impl VulkanLiveRenderer {
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,
-                                    vk::ShaderStageFlags::VERTEX,
+                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                     0,
                                     push_constants_bytes(&tile_pc),
                                 );
@@ -9226,7 +9227,7 @@ impl VulkanLiveRenderer {
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,
-                                    vk::ShaderStageFlags::VERTEX,
+                                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                     0,
                                     push_constants_bytes(&tile_pc),
                                 );
@@ -9297,7 +9298,7 @@ impl VulkanLiveRenderer {
                                             self.device.cmd_push_constants(
                                                 cmd,
                                                 self.pbr_pipeline_layout,
-                                                vk::ShaderStageFlags::VERTEX,
+                                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                                 0,
                                                 push_constants_bytes(&tile_pc),
                                             );
@@ -9398,7 +9399,7 @@ impl VulkanLiveRenderer {
                                     self.device.cmd_push_constants(
                                         cmd,
                                         self.pbr_pipeline_layout,
-                                        vk::ShaderStageFlags::VERTEX,
+                                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                         0,
                                         push_constants_bytes(&tile_pc),
                                     );
@@ -9522,7 +9523,7 @@ impl VulkanLiveRenderer {
                     self.device.cmd_push_constants(
                         cmd,
                         self.pbr_pipeline_layout,
-                        vk::ShaderStageFlags::VERTEX,
+                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                         0,
                         push_constants_bytes(&id_pc),
                     );
@@ -9926,7 +9927,7 @@ impl VulkanLiveRenderer {
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
-                                vk::ShaderStageFlags::VERTEX,
+                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                 0,
                                 push_constants_bytes(&pc),
                             );
@@ -9942,8 +9943,7 @@ impl VulkanLiveRenderer {
                     }
                     let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
-                    let mut bound_mesh_ptr: Option<usize> = None;
-                    let mut bound_ib: Option<(vk::Buffer, vk::IndexType)> = None;
+                    let mut mesh_bind_cache: MeshBufferBindCache<usize> = MeshBufferBindCache::default();
                     let mut bound_skin_vb: Option<vk::Buffer> = None;
                     for &(am, _, cull_key, slot, mesh_ptr, obj_idx) in
                         &self.scratch_visible_custom_draws
@@ -9990,24 +9990,21 @@ impl VulkanLiveRenderer {
                             );
                             bound_slot = Some(slot);
                         }
-                        if bound_mesh_ptr != Some(mesh_ptr) {
+                        if mesh_bind_cache.needs_vb_bind(mesh_ptr) {
                             self.device.cmd_bind_vertex_buffers(
                                 cmd,
                                 0,
                                 &[meta.mesh_vb_pos, meta.mesh_vb_attr],
                                 &[0, 0],
                             );
-                            bound_mesh_ptr = Some(mesh_ptr);
                         }
-                        let ib_key = (meta.mesh_ib, meta.mesh_index_type);
-                        if bound_ib != Some(ib_key) {
+                        if mesh_bind_cache.needs_ib_bind(meta.mesh_ib, meta.mesh_index_type) {
                             self.device.cmd_bind_index_buffer(
                                 cmd,
                                 meta.mesh_ib,
                                 0,
                                 meta.mesh_index_type,
                             );
-                            bound_ib = Some(ib_key);
                         }
                         let mut pc = meta.push_const;
                         if let Some((svb, sp)) = skin {
@@ -10020,7 +10017,7 @@ impl VulkanLiveRenderer {
                         self.device.cmd_push_constants(
                             cmd,
                             self.pbr_pipeline_layout,
-                            vk::ShaderStageFlags::VERTEX,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                             0,
                             push_constants_bytes(&pc),
                         );
@@ -10044,7 +10041,7 @@ impl VulkanLiveRenderer {
                         self.device.cmd_push_constants(
                             cmd,
                             self.pbr_pipeline_layout,
-                            vk::ShaderStageFlags::VERTEX,
+                            vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                             0,
                             push_constants_bytes(&id_pc),
                         );
@@ -10134,9 +10131,8 @@ impl VulkanLiveRenderer {
                     );
                     let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
-                    let mut bound_vb_pos: Option<vk::Buffer> = None;
+                    let mut blend_bind_cache: MeshBufferBindCache<vk::Buffer> = MeshBufferBindCache::default();
                     let mut bound_vb_skin: Option<vk::Buffer> = None;
-                    let mut bound_ib: Option<vk::Buffer> = None;
                     for &item in &self.scratch_blend_indices {
                         let custom_skin = if item.is_custom {
                             self.cached_custom_meta
@@ -10199,27 +10195,25 @@ impl VulkanLiveRenderer {
                                     self.device.cmd_push_constants(
                                         cmd,
                                         self.pbr_pipeline_layout,
-                                        vk::ShaderStageFlags::VERTEX,
+                                        vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                         0,
                                         push_constants_bytes(&obj_pc),
                                     );
-                                    if bound_vb_pos != Some(meta.mesh_vb_pos) {
+                                    if blend_bind_cache.needs_vb_bind(meta.mesh_vb_pos) {
                                         self.device.cmd_bind_vertex_buffers(
                                             cmd,
                                             0,
                                             &[meta.mesh_vb_pos, meta.mesh_vb_attr],
                                             &[0, 0],
                                         );
-                                        bound_vb_pos = Some(meta.mesh_vb_pos);
                                     }
-                                    if bound_ib != Some(meta.mesh_ib) {
+                                    if blend_bind_cache.needs_ib_bind(meta.mesh_ib, meta.mesh_index_type) {
                                         self.device.cmd_bind_index_buffer(
                                             cmd,
                                             meta.mesh_ib,
                                             0,
                                             meta.mesh_index_type,
                                         );
-                                        bound_ib = Some(meta.mesh_ib);
                                     }
                                     self.device.cmd_draw_indexed(
                                         cmd,
@@ -10248,27 +10242,25 @@ impl VulkanLiveRenderer {
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
-                                vk::ShaderStageFlags::VERTEX,
+                                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
                                 0,
                                 push_constants_bytes(&pc),
                             );
-                            if bound_vb_pos != Some(self.pos_buf.buffer) {
+                            if blend_bind_cache.needs_vb_bind(self.pos_buf.buffer) {
                                 self.device.cmd_bind_vertex_buffers(
                                     cmd,
                                     0,
                                     &[self.pos_buf.buffer, self.attr_buf.buffer],
                                     &[0, 0],
                                 );
-                                bound_vb_pos = Some(self.pos_buf.buffer);
                             }
-                            if bound_ib != Some(self.idx_buf.buffer) {
+                            if blend_bind_cache.needs_ib_bind(self.idx_buf.buffer, self.scene_index_type) {
                                 self.device.cmd_bind_index_buffer(
                                     cmd,
                                     self.idx_buf.buffer,
                                     0,
                                     self.scene_index_type,
                                 );
-                                bound_ib = Some(self.idx_buf.buffer);
                             }
                             self.device.cmd_draw_indexed(
                                 cmd,
@@ -12217,6 +12209,36 @@ impl VulkanLiveRenderer {
         }
         dedup_map.insert(key, slot);
         slot
+    }
+}
+
+
+#[derive(Default)]
+struct MeshBufferBindCache<V: Copy + PartialEq> {
+    bound_vb: Option<V>,
+    bound_ib: Option<(vk::Buffer, vk::IndexType)>,
+}
+
+impl<V: Copy + PartialEq> MeshBufferBindCache<V> {
+    #[inline]
+    fn needs_vb_bind(&mut self, vb: V) -> bool {
+        if self.bound_vb != Some(vb) {
+            self.bound_vb = Some(vb);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn needs_ib_bind(&mut self, ib: vk::Buffer, index_type: vk::IndexType) -> bool {
+        let key = (ib, index_type);
+        if self.bound_ib != Some(key) {
+            self.bound_ib = Some(key);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -20637,46 +20659,73 @@ mod tests {
         assert!(vol.enabled);
         assert!(!vol.probes.is_empty());
     }
+    fn require_vulkan_in_env() -> bool {
+        std::env::var_os("VK_ICD_FILENAMES").is_some() || std::env::var_os("CI").is_some()
+    }
+
     #[test]
     fn lod_ib_cache_rebinds_on_same_mesh_ptr_different_ib() {
         use ash::vk::Handle;
-        let mut bound_mesh: Option<usize> = None;
-        let mut bound_ib: Option<(vk::Buffer, vk::IndexType)> = None;
+        let mut cache: super::MeshBufferBindCache<usize> = super::MeshBufferBindCache::default();
         let ib_lod0 = vk::Buffer::from_raw(0x1001);
         let ib_lod1 = vk::Buffer::from_raw(0x2002);
-        let draws = [
-            (0xDEADusize, ib_lod0, vk::IndexType::UINT32),
-            (0xDEADusize, ib_lod1, vk::IndexType::UINT16),
-            (0xDEADusize, ib_lod1, vk::IndexType::UINT16),
-        ];
-        let mut vb_binds = 0usize;
-        let mut ib_binds = 0usize;
-        for (mesh_ptr, ib, idx_ty) in draws {
-            if bound_mesh != Some(mesh_ptr) {
-                vb_binds += 1;
-                bound_mesh = Some(mesh_ptr);
-            }
-            let ib_key = (ib, idx_ty);
-            if bound_ib != Some(ib_key) {
-                ib_binds += 1;
-                bound_ib = Some(ib_key);
-            }
-        }
-        assert_eq!(vb_binds, 1);
-        assert_eq!(ib_binds, 2);
+        assert!(cache.needs_vb_bind(0xDEADusize));
+        assert!(cache.needs_ib_bind(ib_lod0, vk::IndexType::UINT32));
+        assert!(!cache.needs_vb_bind(0xDEADusize));
+        assert!(cache.needs_ib_bind(ib_lod1, vk::IndexType::UINT16));
+        assert!(!cache.needs_ib_bind(ib_lod1, vk::IndexType::UINT16));
+        assert!(cache.needs_ib_bind(ib_lod1, vk::IndexType::UINT32));
     }
 
     #[test]
     fn headless_vulkan_render_and_trim_cycle_succeeds_under_lavapipe() {
         let params = LiveSceneParams::default();
-        let Ok(mut renderer) = super::VulkanLiveRenderer::new_headless(256, 256, params, None) else {
-            return;
+        let mut renderer = match super::VulkanLiveRenderer::new_headless(256, 256, params, None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
         };
         let frame = renderer.render_frame_headless().expect("headless frame 1");
         assert_eq!(frame.len(), 256 * 256 * 4);
         renderer.trim_memory(true);
         let frame2 = renderer.render_frame_headless().expect("headless frame 2");
         assert_eq!(frame2.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn headless_vulkan_renders_box_object_without_sigsegv_under_lavapipe() {
+        let mut params = LiveSceneParams::default();
+        params.objects.push(super::LiveSceneObject::default());
+        let mut renderer = match super::VulkanLiveRenderer::new_headless(256, 256, params, None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
+        let frame1 = renderer.render_frame_headless().expect("box headless frame 1");
+        assert_eq!(frame1.len(), 256 * 256 * 4);
+        assert!(frame1.iter().any(|&b| b != 0), "rendered box frame must not be all-zero");
+        let frame2 = renderer.render_frame_headless().expect("box headless frame 2");
+        assert_eq!(frame2.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn headless_recreate_offscreen_targets_rebinds_custom_postfx_under_lavapipe() {
+        let mut params = LiveSceneParams::default();
+        params.objects.push(super::LiveSceneObject::default());
+        let mut renderer = match super::VulkanLiveRenderer::new_headless(256, 256, params, None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
+        let _ = renderer.render_frame_headless().expect("pre-resize frame");
+        let new_ext = vk::Extent2D { width: 128, height: 128 };
+        renderer
+            .recreate_offscreen_targets(new_ext)
+            .expect("recreate_offscreen_targets must succeed");
+        assert_eq!(renderer.hdr_extent, new_ext);
+        let frame_after = renderer.render_frame_headless().expect("post-resize frame");
+        assert_eq!(frame_after.len(), 256 * 256 * 4);
+        assert!(frame_after.iter().any(|&b| b != 0), "post-resize frame must not be all-zero");
     }
 }
 

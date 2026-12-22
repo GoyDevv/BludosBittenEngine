@@ -2322,15 +2322,9 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let has_ao_tex = material.ao_params.x > 0.5;
     let has_metal_tex = material.ao_params.z > 0.5;
     let has_rough_tex = material.ao_params.w > 0.5;
-    let any_tex = has_albedo_tex || has_emit_tex || has_norm_tex || has_orm_tex || has_ao_tex || has_metal_tex || has_rough_tex;
-
-    var mat_uv = vec2<f32>(0.0, 0.0);
-    var lod_bias_offset = 0.0;
-    if (any_tex) {
-        let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
-        mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
-        lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
-    }
+    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
+    let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
 
     var albedo = in.base_color * material.albedo_tint.rgb;
     if (material.pbr_params.w > 0.5) {
