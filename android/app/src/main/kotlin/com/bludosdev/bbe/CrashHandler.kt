@@ -238,13 +238,9 @@ object CrashHandler {
                     val savedFile = saveCrashReport(appContext, project, report)
                     appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                         .edit()
-                        .putLong(KEY_LAST_RECORDED_EXIT_TS, System.currentTimeMillis() + 5000L)
+                        .putLong(KEY_LAST_RECORDED_EXIT_TS, System.currentTimeMillis())
                         .commit()
                     launchCrashActivity(appContext, savedFile.absolutePath, project, title)
-                    try {
-                        Thread.sleep(150L)
-                    } catch (_: InterruptedException) {
-                    }
                 } catch (_: Throwable) {
                 }
             }
@@ -307,13 +303,9 @@ object CrashHandler {
         val savedFile = saveCrashReport(appContext, resolvedProject, sb.toString())
         appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putLong(KEY_LAST_RECORDED_EXIT_TS, System.currentTimeMillis() + 5000L)
+            .putLong(KEY_LAST_RECORDED_EXIT_TS, System.currentTimeMillis())
             .commit()
         launchCrashActivity(appContext, savedFile.absolutePath, resolvedProject, title)
-        try {
-            Thread.sleep(150L)
-        } catch (_: InterruptedException) {
-        }
         Process.killProcess(Process.myPid())
         exitProcess(10)
     }
@@ -567,41 +559,19 @@ object CrashHandler {
     }
 
     private fun collectLogcat(pid: Int?): String {
-        if (pid != null && pid > 0) {
-            val pidLog = runLogcatCommand(arrayOf("logcat", "-d", "-v", "threadtime", "--pid=$pid"))
-            if (pidLog.isNotBlank()) {
-                return pidLog
-            }
+        if (pid == null || pid <= 0) {
+            return "(app logcat unavailable)"
         }
-        val allLog = runLogcatCommand(arrayOf("logcat", "-d", "-v", "threadtime"))
-        if (allLog.isBlank()) {
-            return "(logcat unavailable)"
-        }
-        val keywords = arrayOf(
-            "com.bludosdev.bbe",
-            "bbe",
-            "vulkan",
-            "libc",
-            "androidruntime",
-            "fatal",
-            "sigsegv",
-            "sigabrt",
-            "wgpu",
-            "debug"
-        )
-        val filtered = allLog.lineSequence()
-            .filter { line ->
-                val lower = line.lowercase(Locale.US)
-                keywords.any { kw -> lower.contains(kw) }
-            }
-            .joinToString("\n")
-        return if (filtered.isNotBlank()) filtered else allLog
+        val pidLog = runLogcatCommand(arrayOf("logcat", "-d", "-v", "threadtime", "--pid=$pid"))
+        return if (pidLog.isNotBlank()) pidLog else "(app logcat unavailable)"
     }
 
     private fun runLogcatCommand(cmd: Array<String>): String {
         var proc: java.lang.Process? = null
         return try {
-            proc = Runtime.getRuntime().exec(cmd)
+            proc = ProcessBuilder(*cmd)
+                .redirectErrorStream(true)
+                .start()
             val out = ByteArrayOutputStream()
             val buf = ByteArray(8192)
             proc.inputStream.use { input ->
@@ -619,11 +589,12 @@ object CrashHandler {
                     }
                 }
             }
+            proc.waitFor(2, java.util.concurrent.TimeUnit.SECONDS)
             out.toString(Charsets.UTF_8.name()).trim()
         } catch (_: Throwable) {
             ""
         } finally {
-            runCatching { proc?.destroy() }
+            runCatching { proc?.destroyForcibly() }
         }
     }
 

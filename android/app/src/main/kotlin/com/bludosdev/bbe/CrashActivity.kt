@@ -243,7 +243,20 @@ class CrashActivity : Activity() {
         if (path.isBlank()) {
             return "No crash report path provided."
         }
-        val file = File(path)
+        val file = runCatching { File(path).canonicalFile }.getOrNull()
+            ?: return "Crash report path is invalid."
+        val allowedRoots = listOfNotNull(
+            runCatching { filesDir.canonicalPath }.getOrNull(),
+            runCatching { cacheDir.canonicalPath }.getOrNull(),
+            runCatching { getExternalFilesDir(null)?.canonicalPath }.getOrNull()
+        )
+        val canonicalPath = file.path
+        val isContained = allowedRoots.any { root ->
+            canonicalPath == root || canonicalPath.startsWith(root + File.separator)
+        }
+        if (!isContained) {
+            return "Crash report path is outside allowed app storage."
+        }
         if (!file.exists() || !file.isFile) {
             return "Crash report file is missing or unavailable."
         }
@@ -435,6 +448,10 @@ class CrashActivity : Activity() {
     }
 
     private fun copyLogToClipboard() {
+        if (reportText.isBlank()) {
+            Toast.makeText(this, "Crash report is still loading", Toast.LENGTH_SHORT).show()
+            return
+        }
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         if (cm == null) {
             Toast.makeText(this, "Clipboard unavailable", Toast.LENGTH_SHORT).show()

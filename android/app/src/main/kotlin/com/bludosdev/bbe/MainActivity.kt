@@ -94,6 +94,7 @@ object BbeNativeBridge {
     external fun studioWantsMultilineIme(): Boolean
     external fun studioSetStorageAccessGranted(granted: Boolean)
     external fun studioPollStorageAccessRequest(): Boolean
+    external fun studioTakeInitError(): String
     external fun studioOnPinchEnd()
     external fun studioTakePendingCrashReport(): String
     external fun studioGetActiveProjectName(): String
@@ -792,6 +793,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 renderResumed = false
                 stopRenderFrameOnThread()
                 BbeAudioPlayer.stopAll()
+                val initErr = BbeNativeBridge.studioTakeInitError().ifBlank {
+                    "Renderer failed to initialize or encountered a fatal error (status $status)."
+                }
+                runOnUiThread {
+                    showFatalStartupError(initErr)
+                }
+                return@FrameCallback
+            }
+            val initErr = BbeNativeBridge.studioTakeInitError()
+            if (initErr.isNotBlank()) {
+                renderResumed = false
+                stopRenderFrameOnThread()
+                BbeAudioPlayer.stopAll()
+                runOnUiThread {
+                    showFatalStartupError(initErr)
+                }
                 return@FrameCallback
             }
             scheduleRenderFrameOnThread()
@@ -805,6 +822,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     dismissStartupOverlay()
                 }
             }
+        }
+        run {
             if ((flags and BbeNativeBridge.FRAME_STATUS_ACTIVE_PROJECT_CHANGED) != 0) {
                 val activeProject = BbeNativeBridge.studioGetActiveProjectName()
                 if (activeProject != lastSyncedProjectName) {
@@ -1633,6 +1652,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
             }
         }
+    }
+
+    private var fatalStartupErrorShown = false
+
+    private fun showFatalStartupError(message: String) {
+        if (isActivityDestroyed || fatalStartupErrorShown) return
+        fatalStartupErrorShown = true
+        dismissStartupOverlay()
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Vulkan Initialization Failed")
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton("Close") { _, _ -> finish() }
+            .show()
     }
 
     private fun dismissStartupOverlay() {

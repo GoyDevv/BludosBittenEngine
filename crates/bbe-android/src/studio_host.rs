@@ -1301,8 +1301,7 @@ impl StudioHost {
                             } else {
                                 sanitize_filename_token(&tex.name)
                             };
-                            let ext = tex.extension.trim().trim_start_matches('.');
-                            let ext = if ext.is_empty() { "png" } else { ext };
+                            let ext = sanitize_extension_token(&tex.extension);
                             let content_hash8 = format!("{:08x}", (chash & 0xFFFF_FFFF) as u32);
                             let rel = format!("{tex_subdir}/{tex_name}_{idx}_{content_hash8}.{ext}");
                             let abs = project_root.join(&rel);
@@ -2566,8 +2565,7 @@ impl StudioHost {
                     } else {
                         sanitize_filename_token(&tex.name)
                     };
-                    let ext = tex.extension.trim().trim_start_matches('.');
-                    let ext = if ext.is_empty() { "png" } else { ext };
+                    let ext = sanitize_extension_token(&tex.extension);
                     let rel = format!("textures/{model_stem}_{raw_name}_{idx}.{ext}");
                     let abs = fm.root().join(&rel);
                     if let Err(err) = bbe_engine::write_atomic_bytes(&abs, &tex.bytes) {
@@ -3136,19 +3134,8 @@ impl StudioHost {
                     .map(|p| self.ui.storage.project_dir(p))
             });
         let resolve_tex = |raw: &str| -> Option<String> {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            let p = Path::new(trimmed);
-            if p.is_absolute() {
-                return Some(trimmed.to_string());
-            }
-            if let Some(root) = project_root.as_ref() {
-                Some(root.join(trimmed).to_string_lossy().into_owned())
-            } else {
-                Some(trimmed.to_string())
-            }
+            resolve_project_contained_path(project_root.as_deref(), raw)
+                .map(|p| p.to_string_lossy().into_owned())
         };
         let build_mat = |mat: &bbe_editor_ui::MaterialProps,
                          mesh: &bbe_editor_ui::MeshProps,
@@ -4882,7 +4869,14 @@ impl StudioHost {
             let wgsl = if !pass.wgsl_code.trim().is_empty() {
                 pass.wgsl_code.clone()
             } else if !pass.shader_path.trim().is_empty() {
-                std::fs::read_to_string(&pass.shader_path).unwrap_or_default()
+                let shader_proj_root = self
+                    .ui
+                    .active_project
+                    .as_deref()
+                    .map(|p| self.ui.storage.project_dir(p));
+                resolve_project_contained_path(shader_proj_root.as_deref(), &pass.shader_path)
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .unwrap_or_default()
             } else {
                 String::new()
             };
@@ -7833,7 +7827,7 @@ impl StudioHost {
         if (button_state & 2) != 0 || self.ui.playtest_running {
             let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0) * 0.005;
             let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
-            if let Ok(mut scene) = super::scene_state().lock() {
+            { let mut scene = lock_scene();
                 let locked = !self.ui.playtest_running && self.ui.camera_locked_to_selection;
                 Self::rotate_editor_camera(
                     &mut scene.params,
@@ -7847,7 +7841,7 @@ impl StudioHost {
         if (button_state & 4) != 0 {
             let ppp = self.effective_ppp();
             let pan_sens = self.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
-            if let Ok(mut scene) = super::scene_state().lock() {
+            { let mut scene = lock_scene();
                 if !scene.params.camera_locked_to_selection {
                     let pan_scale =
                         (scene.params.camera_dist * 0.0018).clamp(0.0005, 5.0) * pan_sens;
@@ -7899,7 +7893,7 @@ impl StudioHost {
         if over_3d_viewport && vscroll.abs() > 1e-4 {
             let zoom_sens = self.ui.settings.zoom_sensitivity.clamp(0.25, 4.0);
             let sf = (vscroll * zoom_sens * 0.12).exp().clamp(0.5, 2.0);
-            if let Ok(mut scene) = super::scene_state().lock() {
+            { let mut scene = lock_scene();
                 scene.params.zoom_infinite(sf);
                 scene.params.camera_far = scene
                     .params
@@ -8023,7 +8017,7 @@ impl StudioHost {
                 if let Some((ppp, focus_offset, zoom_sens, pan_sens)) =
                     self.resolve_pinch_zoom(scale_factor, pan_dx, pan_dy, focus_x, focus_y)
                 {
-                    if let Ok(mut scene) = super::scene_state().lock() {
+                    { let mut scene = lock_scene();
                         StudioHost::apply_pinch_to_scene(
                             &mut scene,
                             scale_factor,
@@ -8046,7 +8040,7 @@ impl StudioHost {
                 x,
                 y,
             } => {
-                if let Ok(mut scene) = super::scene_state().lock() {
+                { let mut scene = lock_scene();
                     self.handle_multi_touch(&mut scene, pointer_id, action, x, y);
                 }
             }
@@ -8192,7 +8186,7 @@ impl StudioHost {
             self.ui.editor_joystick_active = true;
             self.ui.editor_joystick_origin_logical = [joy_ox / ppp_joy, joy_oy / ppp_joy];
             self.ui.editor_joystick_axis = [joy_dx, joy_dy];
-            if let Ok(mut scene) = super::scene_state().lock() {
+            { let mut scene = lock_scene();
                 Self::reanchor_camera_for_joystick(&mut scene.params);
                 let mag = (joy_dx * joy_dx + joy_dy * joy_dy).sqrt().min(1.0);
                 if mag > 0.03 {
@@ -8248,14 +8242,13 @@ impl StudioHost {
             .or_default()
             .native_pixels_per_point = Some(ppp);
 
-        let (yaw, pitch, camera_dist) = if let Ok(scene) = super::scene_state().lock() {
+        let (yaw, pitch, camera_dist) = {
+            let scene = lock_scene();
             (
                 scene.params.camera_yaw,
                 scene.params.camera_pitch,
                 scene.params.camera_dist,
             )
-        } else {
-            (0.0, 0.14, self.ui.camera_dist)
         };
         self.ui.camera_dist = camera_dist;
         let backend_label = super::active_backend_label();
@@ -8315,8 +8308,8 @@ impl StudioHost {
             self.last_autosave_time = now;
         }
 
-        let mut has_audio_cues = false;
-        if let Ok(mut scene) = super::scene_state().lock() {
+        let has_audio_cues;
+        { let mut scene = lock_scene();
             if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
                 if vw > 1.0 && vh > 1.0 {
                     self.last_viewport_rect_logical = egui::Rect::from_min_size(
@@ -8587,11 +8580,6 @@ impl StudioHost {
                 }
             }
             has_audio_cues = !scene.pending_audio_cues.is_empty();
-        } else {
-            self.cached_render_params = LiveSceneParams::default();
-            self.cached_render_params_valid = false;
-            self.last_locked_sync_revision = u64::MAX;
-            self.last_selection_fingerprint = (None, None, false, u64::MAX);
         }
 
         let (primitives, fg_split) = if self.ui.is_playtest_foreground() {
@@ -8739,6 +8727,112 @@ impl StudioHost {
 
 static STUDIO_HOST: OnceLock<Mutex<StudioHost>> = OnceLock::new();
 
+static LAST_INIT_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(any(target_os = "android", test))]
+fn set_last_init_error(msg: Option<String>) {
+    let mut slot = LAST_INIT_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+    *slot = msg;
+}
+
+fn take_last_init_error() -> String {
+    let mut slot = LAST_INIT_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+    slot.take().unwrap_or_default()
+}
+
+fn sanitize_extension_token(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(10)
+        .collect();
+    if cleaned.is_empty() {
+        "png".to_string()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
+}
+
+fn resolve_project_contained_path(project_root: Option<&Path>, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(trimmed);
+    let Some(root) = project_root else {
+        if rel_path.is_absolute() {
+            return None;
+        }
+        for comp in rel_path.components() {
+            if matches!(
+                comp,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            ) {
+                return None;
+            }
+        }
+        return Some(rel_path.to_path_buf());
+    };
+    if rel_path.is_absolute() {
+        let canon_root = root.canonicalize().ok()?;
+        let canon_candidate = rel_path.canonicalize().ok()?;
+        if !canon_candidate.starts_with(&canon_root) {
+            return None;
+        }
+        return Some(canon_candidate);
+    }
+    for comp in rel_path.components() {
+        if matches!(
+            comp,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        ) {
+            return None;
+        }
+    }
+    let candidate = root.join(rel_path);
+    if root.exists() {
+        let canon_root = root.canonicalize().ok()?;
+        let mut prefix = root.to_path_buf();
+        for comp in rel_path.components() {
+            prefix.push(comp);
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return None;
+                    }
+                    let canon_prefix = prefix.canonicalize().ok()?;
+                    if !canon_prefix.starts_with(&canon_root) {
+                        return None;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return None,
+            }
+        }
+    }
+    Some(candidate)
+}
+
+fn lock_host() -> std::sync::MutexGuard<'static, StudioHost> {
+    studio_host().lock().unwrap_or_else(|e| {
+        crate::crash_guard::push_log("WARN", "recovered poisoned studio_host mutex");
+        e.into_inner()
+    })
+}
+
+fn lock_scene() -> std::sync::MutexGuard<'static, super::SharedEditorScene> {
+    super::scene_state().lock().unwrap_or_else(|e| {
+        crate::crash_guard::push_log("WARN", "recovered poisoned scene_state mutex");
+        e.into_inner()
+    })
+}
+
 fn studio_host() -> &'static Mutex<StudioHost> {
     STUDIO_HOST.get_or_init(|| Mutex::new(StudioHost::new()))
 }
@@ -8791,7 +8885,7 @@ fn take_stashed_or_guard_crash_report() -> Option<String> {
 }
 
 pub(crate) fn studio_set_config_dir(dir: PathBuf) {
-    if let Ok(mut host) = studio_host().lock() {
+    { let mut host = lock_host();
         host.set_config_dir(dir);
     }
 }
@@ -8801,10 +8895,8 @@ pub(crate) fn studio_poll_import_request() -> bool {
 }
 
 pub(crate) fn studio_deliver_imported_file(filename: &str, data: &[u8]) -> bool {
-    if let Ok(mut host) = studio_host().lock() {
-        return host.deliver_imported_file(filename, data);
-    }
-    false
+    let mut host = lock_host();
+    host.deliver_imported_file(filename, data)
 }
 
 #[unsafe(no_mangle)]
@@ -8823,7 +8915,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetStorageRo
         }
         let root_path = PathBuf::from(root);
         crate::crash_guard::set_storage_root(&root_path);
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             if host.ui.active_project.is_none() {
                 let _ = std::fs::create_dir_all(root_path.join("projects"));
                 host.ui.set_storage_root(root_path);
@@ -8847,12 +8939,16 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
     crate::crash_guard::run_guarded("studioOnSurfaceCreated", (), || {
         crate::crash_guard::install_panic_hook();
         #[cfg(target_os = "android")]
-        let window_addr = unsafe {
-            let win = ndk_sys::ANativeWindow_fromSurface(
-                unowned_env.as_raw() as *mut _,
-                surface.as_raw() as _,
-            );
-            win as usize
+        let window_addr = if surface.is_null() {
+            0usize
+        } else {
+            unsafe {
+                let win = ndk_sys::ANativeWindow_fromSurface(
+                    unowned_env.as_raw() as *mut _,
+                    surface.as_raw() as _,
+                );
+                win as usize
+            }
         };
         #[cfg(not(target_os = "android"))]
         let window_addr = {
@@ -8862,20 +8958,24 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
 
         let w = width.max(1) as u32;
         let h = height.max(1) as u32;
-        let initial_params = if let Ok(mut scene) = super::scene_state().lock() {
+        let initial_params = {
+            let mut scene = lock_scene();
             scene.aspect = w as f32 / h as f32;
             scene.params.clone()
-        } else {
-            LiveSceneParams::default()
         };
 
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             host.screen_px = [w, h];
             host.update_density(density);
 
             #[cfg(target_os = "android")]
             {
                 if host.active_window != 0 {
+                    if let Some(SendBackend(super::LiveBackend::Vulkan(vk_r))) =
+                        host.renderer.as_mut()
+                    {
+                        vk_r.detach_surface();
+                    }
                     unsafe {
                         ndk_sys::ANativeWindow_release(host.active_window as *mut ndk_sys::ANativeWindow);
                     }
@@ -8889,6 +8989,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
                     {
                         let attach_res = unsafe { vk_r.attach_android_surface(win_ptr, w, h) };
                         if attach_res.is_ok() {
+                            set_last_init_error(None);
                             super::ACTIVE_BACKEND.store(super::BACKEND_VULKAN, Ordering::Relaxed);
                             reattached = true;
                         }
@@ -8901,6 +9002,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
                         };
                         match vk_res {
                             Ok(vk_r) => {
+                                set_last_init_error(None);
                                 super::ACTIVE_BACKEND.store(super::BACKEND_VULKAN, Ordering::Relaxed);
                                 host.renderer = Some(SendBackend(super::LiveBackend::Vulkan(Box::new(vk_r))));
                                 host.reset_egui_context();
@@ -8909,6 +9011,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
                                 let msg = format!(
                                     "Vulkan 1.1+ renderer initialization failed (device requires Vulkan): {vk_err:?}"
                                 );
+                                set_last_init_error(Some(msg.clone()));
                                 crate::crash_guard::push_log("ERROR", &msg);
                                 host.ui.log_error(msg);
                             }
@@ -8925,6 +9028,19 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioTakeInitError<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    crate::crash_guard::run_guarded("studioTakeInitError", JString::default(), || {
+        let msg = take_last_init_error();
+        unowned_env
+            .with_env(|env| env.new_string(&msg))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceChanged<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -8935,10 +9051,10 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCha
     crate::crash_guard::run_guarded("studioOnSurfaceChanged", (), || {
         let w = width.max(1) as u32;
         let h = height.max(1) as u32;
-        if let Ok(mut scene) = super::scene_state().lock() {
+        { let mut scene = lock_scene();
             scene.aspect = w as f32 / h as f32;
         }
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             host.screen_px = [w, h];
             host.update_density(density);
             #[cfg(target_os = "android")]
@@ -8956,7 +9072,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceDes
 ) {
     crate::crash_guard::run_guarded("studioOnSurfaceDestroyed", (), || {
         #[cfg(target_os = "android")]
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             let mut keep_vulkan = false;
             if let Some(SendBackend(super::LiveBackend::Vulkan(vk_r))) = host.renderer.as_mut() {
                 vk_r.detach_surface();
@@ -9063,20 +9179,19 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnBackPresse
     _class: JClass<'local>,
 ) -> jboolean {
     crate::crash_guard::run_guarded("studioOnBackPressed", false, || {
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             let mut actions = Vec::new();
             let ctx = host.egui_ctx.clone();
             let consumed = host.ui.handle_back_pressed(&ctx, &mut actions);
             if !actions.is_empty() {
-                if let Ok(mut scene) = super::scene_state().lock() {
+                { let mut scene = lock_scene();
                     host.apply_studio_actions(&mut scene, actions);
                 }
             }
             crate::crash_guard::set_active_project(host.ui.active_project.as_deref());
             host.apply_pending_storage_root_if_idle();
-            return consumed;
+            consumed
         }
-        false
     })
 }
 
@@ -9121,7 +9236,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioImportProjec
                     .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
                 if staging.is_empty() {
                     "Empty staging directory".to_string()
-                } else if let Ok(mut host) = studio_host().lock() {
+                } else {
+                    let mut host = lock_host();
                     let now = host.elapsed_secs();
                     match host
                         .ui
@@ -9142,8 +9258,6 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioImportProjec
                             err
                         }
                     }
-                } else {
-                    "Studio host busy".to_string()
                 }
             };
             unowned_env
@@ -9163,7 +9277,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioNotifyProjec
         let msg = unowned_env
             .with_env(|env| reason.try_to_string(env))
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             let now = host.elapsed_secs();
             host.ui.hub_status_toast = Some((msg, true, now + 5.5));
         }
@@ -9212,7 +9326,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnTrimMemory
     level: jint,
 ) {
     crate::crash_guard::run_guarded("studioOnTrimMemory", (), || {
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             host.on_trim_memory(level);
         }
     });
@@ -9224,7 +9338,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioAutoSave<'lo
     _class: JClass<'local>,
 ) {
     crate::crash_guard::run_guarded("studioAutoSave", (), || {
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             host.autosave_settings_if_dirty();
             if !host.ui.settings.autosave_enabled || host.ui.scene_load_failed {
                 return;
@@ -9306,10 +9420,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioShouldStopAu
     _class: JClass<'local>,
 ) -> jboolean {
     crate::crash_guard::run_guarded("studioShouldStopAudio", false, || {
-        if let Ok(mut host) = studio_host().lock() {
-            return host.consume_stop_audio_requested();
-        }
-        false
+        let mut host = lock_host();
+        host.consume_stop_audio_requested()
     })
 }
 
@@ -9402,7 +9514,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioNotifyImport
                 Ok::<_, jni::errors::Error>((f, r))
             })
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             let now = host.elapsed_secs();
             let toast_exp = now + 4.0;
             let msg = if fname.is_empty() {
@@ -9438,7 +9550,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetStorageAc
     granted: jboolean,
 ) {
     crate::crash_guard::run_guarded("studioSetStorageAccessGranted", (), || {
-        if let Ok(mut host) = studio_host().lock() {
+        { let mut host = lock_host();
             host.ui.storage_access_granted = granted;
         }
     });
@@ -9450,10 +9562,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioPollStorageA
     _class: JClass<'local>,
 ) -> jboolean {
     crate::crash_guard::run_guarded("studioPollStorageAccessRequest", false, || {
-        if let Ok(mut host) = studio_host().lock() {
-            return host.ui.take_storage_access_request();
-        }
-        false
+        let mut host = lock_host();
+        host.ui.take_storage_access_request()
     })
 }
 
@@ -9596,10 +9706,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioRenderFrame<
                 installed.set(true);
             }
         });
-        if let Ok(mut host) = studio_host().lock() {
-            return host.render_frame_packed(frame_time_nanos);
-        }
-        -1
+        let mut host = lock_host();
+        host.render_frame_packed(frame_time_nanos)
     });
     if res < 0 {
         if peek_has_pending_crash_report() {
@@ -11678,13 +11786,13 @@ f 5 7 8
         assert!(host.consume_stop_audio_requested());
         assert!(host.ui.take_storage_access_request());
         host.pointer_captured = false;
-        if let Ok(mut scene) = crate::scene_state().lock() {
+        { let mut scene = super::lock_scene();
             let _ = scene.set_playtest_mode(true, "");
         }
         host.ui.playtest_running = true;
 
         let bits_second = host.render_frame_packed(1_016_666_667);
-        if let Ok(mut scene) = crate::scene_state().lock() {
+        { let mut scene = super::lock_scene();
             let _ = scene.set_playtest_mode(false, "");
         }
         let flags_second = crate::frame_status::FrameStatusFlags::from_bits(bits_second);
@@ -12328,5 +12436,34 @@ f 5 7 8
             }
         }
         assert!(undo_steps <= 4, "aggressive trim must cap undo stack to <= 4, got {undo_steps}");
+    }
+
+    #[test]
+    fn sanitize_extension_strips_traversal_and_special_chars() {
+        assert_eq!(super::sanitize_extension_token("../evil/png"), "evilpng");
+        assert_eq!(super::sanitize_extension_token("...JPG"), "jpg");
+        assert_eq!(super::sanitize_extension_token("../../"), "png");
+    }
+
+    #[test]
+    fn project_contained_path_blocks_traversal_and_outside_files() {
+        let tmp = std::env::temp_dir().join(format!("bbe_sh_path_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj = tmp.join("project");
+        let outside = tmp.join("secret.txt");
+        std::fs::create_dir_all(proj.join("textures")).unwrap();
+        std::fs::write(proj.join("textures/a.png"), b"ok").unwrap();
+        std::fs::write(&outside, b"secret").unwrap();
+        assert!(super::resolve_project_contained_path(Some(&proj), "textures/a.png").is_some());
+        assert!(super::resolve_project_contained_path(Some(&proj), "../secret.txt").is_none());
+        assert!(super::resolve_project_contained_path(Some(&proj), outside.to_str().unwrap()).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn init_error_slot_sets_and_drains_once() {
+        super::set_last_init_error(Some("Vulkan failed".to_string()));
+        assert_eq!(super::take_last_init_error(), "Vulkan failed");
+        assert_eq!(super::take_last_init_error(), "");
     }
 }

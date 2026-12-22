@@ -1191,34 +1191,52 @@ impl SharedEditorScene {
     fn compose_with_parents(
         &self,
         node_id: u64,
-        mut pos: [f32; 3],
-        mut rot: [f32; 3],
-        mut scale: [f32; 3],
+        pos: [f32; 3],
+        rot: [f32; 3],
+        scale: [f32; 3],
         by_id: &HashMap<u64, &LiveSceneObject>,
     ) -> ([f32; 3], [f32; 3], [f32; 3]) {
         let mut cur = node_id;
-        let mut depth = 0usize;
+        let mut visited = std::collections::HashSet::new();
+        visited.insert(node_id);
+        let mut w_pos = bbe_core::Vec3::from_array(pos);
+        let euler_deg_to_quat = |r: [f32; 3]| -> bbe_core::Quat {
+            bbe_core::Quat::from_rotation_y(r[1].to_radians())
+                * bbe_core::Quat::from_rotation_x(r[0].to_radians())
+                * bbe_core::Quat::from_rotation_z(r[2].to_radians())
+        };
+        let mut w_rot = euler_deg_to_quat(rot);
+        let mut w_scale = bbe_core::Vec3::from_array(scale);
         while let Some(&pid) = self.parent_map.get(&cur) {
-            if depth >= 16 || pid == node_id {
+            if !visited.insert(pid) || visited.len() > 64 {
                 break;
             }
             if let Some(parent) = by_id.get(&pid) {
-                pos[0] = parent.position[0] + pos[0] * parent.scale[0];
-                pos[1] = parent.position[1] + pos[1] * parent.scale[1];
-                pos[2] = parent.position[2] + pos[2] * parent.scale[2];
-                rot[0] = (parent.rotation_deg[0] + rot[0]).rem_euclid(360.0);
-                rot[1] = (parent.rotation_deg[1] + rot[1]).rem_euclid(360.0);
-                rot[2] = (parent.rotation_deg[2] + rot[2]).rem_euclid(360.0);
-                scale[0] *= parent.scale[0];
-                scale[1] *= parent.scale[1];
-                scale[2] *= parent.scale[2];
+                let p_scale = bbe_core::Vec3::from_array(parent.scale);
+                let p_rot = euler_deg_to_quat(parent.rotation_deg);
+                let p_pos = bbe_core::Vec3::from_array(parent.position);
+                w_pos = p_pos + p_rot * (w_pos * p_scale);
+                w_rot = (p_rot * w_rot).normalize();
+                w_scale *= p_scale;
                 cur = pid;
-                depth += 1;
             } else {
                 break;
             }
         }
-        (pos, rot, scale)
+        let m = bbe_core::Mat3::from_quat(w_rot);
+        let sin_x = (-m.z_axis.y).clamp(-1.0, 1.0);
+        let rx = sin_x.asin();
+        let (ry, rz) = if sin_x.abs() < 0.99999 {
+            (m.z_axis.x.atan2(m.z_axis.z), m.x_axis.y.atan2(m.y_axis.y))
+        } else {
+            ((-m.x_axis.z).atan2(m.x_axis.x), 0.0)
+        };
+        let out_rot = [
+            rx.to_degrees().rem_euclid(360.0),
+            ry.to_degrees().rem_euclid(360.0),
+            rz.to_degrees().rem_euclid(360.0),
+        ];
+        (w_pos.to_array(), out_rot, w_scale.to_array())
     }
 
     fn render_params(&self) -> LiveSceneParams {
@@ -2150,7 +2168,11 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestAudio
     _class: JClass<'local>,
 ) -> JFloatArray<'local> {
     crate::crash_guard::run_guarded("drainPlaytestAudioCues", JFloatArray::default(), || {
-        let packed: Vec<f32> = if let Ok(mut scene) = scene_state().lock() {
+        let packed: Vec<f32> = {
+            let mut scene = scene_state().lock().unwrap_or_else(|e| {
+                crate::crash_guard::push_log("WARN", "recovered poisoned scene mutex in drainPlaytestAudioCues");
+                e.into_inner()
+            });
             let cues = scene.drain_audio_cues();
             let mut out = Vec::with_capacity(cues.len() * 4);
             for c in cues {
@@ -2160,8 +2182,6 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestAudio
                 out.push(if c.looping { 1.0 } else { 0.0 });
             }
             out
-        } else {
-            Vec::new()
         };
         unowned_env
             .with_env(|env| {
@@ -2496,7 +2516,10 @@ mod tests {
 
         let composed = scene.render_params();
         let child = composed.objects.iter().find(|o| o.id == 2).unwrap();
-        assert!((child.position[0] - 4.0).abs() < 1e-4);
+        let expected_x = 2.0 + 2.0 * std::f32::consts::FRAC_1_SQRT_2;
+        let expected_z = -2.0 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((child.position[0] - expected_x).abs() < 1e-4);
+        assert!((child.position[2] - expected_z).abs() < 1e-4);
         assert!((child.position[1] - 2.0).abs() < 1e-4);
         assert!((child.rotation_deg[1] - 60.0).abs() < 1e-4);
         assert!((child.scale[0] - 1.0).abs() < 1e-4);
@@ -2515,7 +2538,7 @@ on repeat(dt) {
         let parent_after = after.objects.iter().find(|o| o.id == 1).unwrap();
         let child_after = after.objects.iter().find(|o| o.id == 2).unwrap();
         assert!((parent_after.position[0] - 4.0).abs() < 1e-4);
-        assert!((child_after.position[0] - 6.0).abs() < 1e-4);
+        assert!((child_after.position[0] - (expected_x + 2.0)).abs() < 1e-4);
 
         assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
         assert!((scene.params.time_of_day_hours - initial_time).abs() < 1e-4);
@@ -3010,5 +3033,43 @@ on repeat(dt) {
         assert!(ui_updates.iter().any(|u| u.node_id == 101 && (u.value - 1.0).abs() < 1e-5));
         assert!(ui_updates.iter().any(|u| u.node_id == 102 && (u.value - 2.0).abs() < 1e-5));
         assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+    }
+}
+
+#[cfg(test)]
+mod parent_compose_tests {
+    use super::*;
+
+    #[test]
+    fn compose_with_parents_rotates_child_offset_and_breaks_cycles() {
+        let mut state = SharedEditorScene::default();
+        let parent = LiveSceneObject {
+            id: 1,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 90.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            ..LiveSceneObject::default()
+        };
+        let child = LiveSceneObject {
+            id: 2,
+            position: [2.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            ..LiveSceneObject::default()
+        };
+        state.parent_map.insert(2, 1);
+        let mut by_id = HashMap::new();
+        by_id.insert(1, &parent);
+        by_id.insert(2, &child);
+        let (pos, rot, _scale) =
+            state.compose_with_parents(2, child.position, child.rotation_deg, child.scale, &by_id);
+        assert!(pos[0].abs() < 1e-4, "expected x ~ 0, got {}", pos[0]);
+        assert!((pos[2] + 2.0).abs() < 1e-4, "expected z ~ -2, got {}", pos[2]);
+        assert!((rot[1] - 90.0).abs() < 1e-3, "expected yaw ~ 90, got {}", rot[1]);
+
+        state.parent_map.insert(1, 2);
+        let (cpos, _, _) =
+            state.compose_with_parents(2, child.position, child.rotation_deg, child.scale, &by_id);
+        assert!(cpos[0].is_finite() && cpos[1].is_finite() && cpos[2].is_finite());
     }
 }
