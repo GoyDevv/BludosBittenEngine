@@ -1,5 +1,5 @@
 use crate::pbr_shader::{
-    LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL, PBR_TEXTURED_WGSL,
+    LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL, PbrShaderKey, compose_pbr_wgsl,
 };
 use crate::postfx_pass::{
     AO_BLUR_WGSL, AO_DEPTH_WGSL, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, GTAO_WGSL, POSTFX_FAST_WGSL, POSTFX_WGSL,
@@ -202,8 +202,9 @@ pub fn analyze_spirv_words(name: &str, stage: &str, words: &[u32]) -> ShaderSpvS
 }
 
 pub fn collect_core_shader_stats() -> Vec<ShaderSpvStats> {
+    let pbr_textured_src = compose_pbr_wgsl(PbrShaderKey::RIGID_ALPHA);
     let specs: &[(&str, &str, &str, &str)] = &[
-        ("pbr_textured", PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr"),
+        ("pbr_textured", &pbr_textured_src, "vs_pbr", "fs_pbr"),
         ("shadow", LIVE_SHADOW_WGSL, "vs_shadow", "fs_shadow"),
         ("shadow_alpha", LIVE_SHADOW_ALPHA_WGSL, "vs_shadow_alpha", "fs_shadow_alpha"),
         ("ao_depth", AO_DEPTH_WGSL, "vs_ao", "fs_ao_depth"),

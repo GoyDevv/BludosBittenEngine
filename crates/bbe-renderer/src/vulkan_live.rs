@@ -14,7 +14,7 @@ use crate::pbr_shader::{
     DEBUG_LINE_WGSL, DEPTH_PREPASS_SKINNED_WGSL, DEPTH_PREPASS_WGSL, GRID_WGSL,
     LIVE_SHADOW_ALPHA_SKINNED_WGSL, LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_SKINNED_WGSL,
     LIVE_SHADOW_WGSL, OUTLINE_ALPHA_SKINNED_WGSL, OUTLINE_ALPHA_WGSL, OUTLINE_SKINNED_WGSL,
-    OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_SKINNED_WGSL, PBR_TEXTURED_WGSL, pbr_fast_opaque_wgsl, pbr_opaque_wgsl,
+    OUTLINE_WGSL, PARTICLE_WGSL, PbrShaderKey, compose_pbr_wgsl,
 };
 use crate::shader::compile_wgsl_spirv;
 use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace};
@@ -2672,18 +2672,20 @@ impl VulkanLiveRenderer {
         let shadow_alpha_spv =
             compile_wgsl(LIVE_SHADOW_ALPHA_WGSL, "vs_shadow_alpha", "fs_shadow_alpha")?;
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
-        let pbr_opaque_src = pbr_opaque_wgsl(PBR_TEXTURED_WGSL);
+        let pbr_opaque_src = compose_pbr_wgsl(PbrShaderKey::RIGID_OPAQUE);
         let pbr_opaque_spv = compile_wgsl(&pbr_opaque_src, "vs_pbr", "fs_pbr")?;
-        let pbr_fast_src = pbr_fast_opaque_wgsl();
+        let pbr_fast_src = compose_pbr_wgsl(PbrShaderKey::RIGID_FAST_OPAQUE);
         let pbr_fast_spv = compile_wgsl(&pbr_fast_src, "vs_pbr", "fs_pbr")?;
-        let pbr_spv = compile_wgsl(PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr")?;
+        let pbr_src = compose_pbr_wgsl(PbrShaderKey::RIGID_ALPHA);
+        let pbr_spv = compile_wgsl(&pbr_src, "vs_pbr", "fs_pbr")?;
         let grid_spv = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid")?;
         let outline_spv = compile_wgsl(OUTLINE_WGSL, "vs_outline", "fs_outline")?;
         let outline_alpha_spv =
             compile_wgsl(OUTLINE_ALPHA_WGSL, "vs_outline_alpha", "fs_outline_alpha")?;
-        let pbr_skinned_opaque_src = pbr_opaque_wgsl(PBR_TEXTURED_SKINNED_WGSL);
+        let pbr_skinned_opaque_src = compose_pbr_wgsl(PbrShaderKey::SKINNED_OPAQUE);
         let pbr_skinned_opaque_spv = compile_wgsl_spirv(&pbr_skinned_opaque_src)?;
-        let pbr_skinned_spv = compile_wgsl_spirv(PBR_TEXTURED_SKINNED_WGSL)?;
+        let pbr_skinned_src = compose_pbr_wgsl(PbrShaderKey::SKINNED_ALPHA);
+        let pbr_skinned_spv = compile_wgsl_spirv(&pbr_skinned_src)?;
         let depth_prepass_skinned_spv = compile_wgsl_spirv(DEPTH_PREPASS_SKINNED_WGSL)?;
         let shadow_skinned_spv = compile_wgsl_spirv(LIVE_SHADOW_SKINNED_WGSL)?;
         let shadow_alpha_skinned_spv = compile_wgsl_spirv(LIVE_SHADOW_ALPHA_SKINNED_WGSL)?;
@@ -18410,7 +18412,8 @@ mod tests {
 
     #[test]
     fn benchmark_spirv_instructions_and_mesh_outline_builders() {
-        let pbr = crate::compile_wgsl(crate::PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr").unwrap();
+        let pbr_src = crate::compose_pbr_wgsl(crate::PbrShaderKey::RIGID_ALPHA);
+        let pbr = crate::compile_wgsl(&pbr_src, "vs_pbr", "fs_pbr").unwrap();
         let outline = crate::compile_wgsl(crate::OUTLINE_WGSL, "vs_outline", "fs_outline").unwrap();
         assert_eq!(std::mem::size_of::<super::OutlineUniform>(), 112);
         assert_eq!(std::mem::size_of::<super::OutlineVertex>(), 24);
@@ -19871,7 +19874,7 @@ mod tests {
 
     #[test]
     fn fast_pbr_opaque_shader_compiles_and_gates_extended_features() {
-        let fast_src = crate::pbr_shader::pbr_fast_opaque_wgsl();
+        let fast_src = crate::pbr_shader::compose_pbr_wgsl(crate::pbr_shader::PbrShaderKey::RIGID_FAST_OPAQUE);
         let compiled = super::compile_wgsl(&fast_src, "vs_pbr", "fs_pbr")
             .expect("pbr_fast_opaque_wgsl must compile to SPIR-V");
         assert!(!compiled.spirv.is_empty());

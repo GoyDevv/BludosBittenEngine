@@ -2,6 +2,9 @@
 
 ## Current Status: Sprint 1 Complete on `feat/sprint1-zero-downgrades-safety` (`TESTED` Locally — 587/587 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
 
+### Sprint 2 — Real Math & Physically Based Rendering Parity (In Progress)
+- [x] `TESTED` (**PF-05**): Unified `PBR_TEXTURED_WGSL`, `PBR_TEXTURED_SKINNED_WGSL`, `pbr_opaque_wgsl`, and `pbr_fast_opaque_wgsl` into a single-source modular WGSL composer (`PbrShaderKey` + `compose_pbr_wgsl()` in `crates/bbe-renderer/src/pbr_shader.rs`), removing 1,042 lines of duplicated WGSL and all brittle `String::find`/`expect`/`assert!`/`replacen` slicing.
+
 ### Sprint 1 — Zero Silent Downgrades, Crash Safety & CI Gates (`LIVE & TESTED` on Host, `UNVERIFIED` on Device)
 - [x] `TESTED` (`42b2e21`, **SD-01..SD-04**): Removed all silent OS/device downgrades and hidden quality caps:
   - Unified `LOCAL_SHADOW_ATLAS_SIZE = 2048` across all platforms (removed `#[cfg(target_os = "android")] = 1024`).
