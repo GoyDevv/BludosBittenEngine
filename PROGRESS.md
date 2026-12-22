@@ -1,6 +1,11 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: Sprint 2 Complete on `feat/sprint2-real-math-pbr` (`TESTED` Locally — 587/587 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
+## Current Status: Sprint 3 In Progress on `feat/sprint3-optimization-dead-code-purge` (`TESTED` Locally — 577/577 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
+
+### Sprint 3 — Real Optimization & Dead-Code Purge (In Progress)
+- [x] `TESTED` (**DF-02, AD-02**): Purged 6,100+ lines of dead zombie code across `bbe-android` and `bbe-assets`:
+  - Deleted all 53 unused `Java_com_bludosdev_bbe_*` JNI entrypoints, dead `render_thread_main` (`thread::sleep(4ms)`), `RenderCmd`, `RenderThreadHost`/`HOST`, and dead helpers in `crates/bbe-android/src/lib.rs` (-1,440 LOC), retaining exact 42/42 Kotlin `MainActivity.kt` JNI parity (`5` in `lib.rs` + `37` in `studio_host.rs`).
+  - Deleted redundant 4,698-line hand-rolled `crates/bbe-assets/src/fbx_scene.rs` and dead `MAX_NESTING_DEPTH` in `import_guard.rs`, standardizing FBX scene loading on `ufbx_backend::load_fbx_scene_bytes_v2`.
 
 ### Sprint 2 — Real Math & Physically Based Rendering Parity (`LIVE & TESTED` on Host, `UNVERIFIED` on Device)
 - [x] `TESTED` (**RM-11, RM-10, PF-06, SD-06**): Fixed GTAO silhouette normal reconstruction and removed the 86-tap full-res SSGI/SSR composite hack (`postfx_pass.rs`, `vulkan_live.rs`):

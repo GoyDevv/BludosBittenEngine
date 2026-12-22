@@ -1184,9 +1184,8 @@ pub fn load_model_scene_with_progress<F: FnMut(f32, &str)>(
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read FBX file: {e}"))?;
             on_progress(0.50, "Parsing FBX scene");
-            match crate::ufbx_backend::load_fbx_scene_bytes_v2(&bytes, path.parent(), &root_name)
-                .or_else(|_| crate::fbx_scene::load_fbx_scene_bytes(&bytes, path.parent()))
-            {
+            match crate::ufbx_backend::load_fbx_scene_bytes_v2(&bytes, path.parent(), &root_name) {
+
                 Ok(mut fbx_scene) => {
                     if fbx_scene.root_name.is_empty() || fbx_scene.root_name == "Model" {
                         fbx_scene.root_name = root_name;

@@ -7,7 +7,6 @@ pub const MAX_VERTICES: usize = 2_000_000;
 pub const MAX_INDICES: usize = 6_000_000;
 #[allow(dead_code)]
 pub const MAX_TEXTURES: usize = 256;
-pub const MAX_NESTING_DEPTH: usize = 64;
 
 pub fn read_bounded_zlib(input: &[u8], max_bytes: u64) -> Result<Vec<u8>, String> {
     read_bounded(ZlibDecoder::new(input), max_bytes, "zlib")
