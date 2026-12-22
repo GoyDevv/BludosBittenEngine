@@ -294,11 +294,26 @@ fn importance_sample_ggx(xi: (f32, f32), alpha: f32) -> Vec3 {
     Vec3::new(phi.cos() * sin_theta, phi.sin() * sin_theta, cos_theta)
 }
 
-fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
+pub fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, alpha: f32) -> f32 {
     let a2 = alpha * alpha;
     let ggx_v = n_dot_l * (n_dot_v * n_dot_v * (1.0 - a2) + a2).max(0.0).sqrt();
     let ggx_l = n_dot_v * (n_dot_l * n_dot_l * (1.0 - a2) + a2).max(0.0).sqrt();
     0.5 / (ggx_v + ggx_l).max(1e-7)
+}
+
+pub fn v_smith_ggx_correlated_anisotropic(
+    at: f32,
+    ab: f32,
+    to_v: f32,
+    bo_v: f32,
+    to_l: f32,
+    bo_l: f32,
+    n_dot_v: f32,
+    n_dot_l: f32,
+) -> f32 {
+    let lambda_v = n_dot_l * Vec3::new(at * to_v, ab * bo_v, n_dot_v).length();
+    let lambda_l = n_dot_v * Vec3::new(at * to_l, ab * bo_l, n_dot_l).length();
+    0.5 / (lambda_v + lambda_l).max(1e-7)
 }
 
 pub fn integrate_dfg_brdf(n_dot_v: f32, roughness: f32, sample_count: u32) -> [f32; 4] {
@@ -379,6 +394,34 @@ pub fn f32_to_f16(value: f32) -> u16 {
     sign | ((unbiased_exp as u16) << 10) | ((rounded_mant >> 13) as u16)
 }
 
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1F) as i32;
+    let mant = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = -14_i32;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f_exp | (m << 13));
+    }
+    if exp == 31 {
+        let f_mant = if mant == 0 { 0 } else { (mant << 13) | 0x0040_0000 };
+        return f32::from_bits(sign | 0x7F80_0000 | f_mant);
+    }
+    let f_exp = ((exp - 15 + 127) as u32) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
+}
+
+const EMBEDDED_DFG_LUT_RG16F: &[u8] = include_bytes!("../assets/dfg_lut_128x128_rg16f.bin");
+
 #[derive(Clone, Debug)]
 pub struct DfgLut {
     width: u32,
@@ -405,7 +448,28 @@ impl DfgLut {
     }
 
     pub fn generate_default() -> Self {
-        Self::generate(DFG_LUT_SIZE, DFG_LUT_SIZE, 64)
+        Self::from_embedded_default()
+    }
+
+    pub fn from_embedded_default() -> Self {
+        let count = (DFG_LUT_SIZE * DFG_LUT_SIZE) as usize;
+        if EMBEDDED_DFG_LUT_RG16F.len() != count * 4 {
+            return Self::generate(DFG_LUT_SIZE, DFG_LUT_SIZE, 64);
+        }
+        let mut rgba32f = Vec::with_capacity(count);
+        for chunk in EMBEDDED_DFG_LUT_RG16F.chunks_exact(4) {
+            let r_bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            let g_bits = u16::from_le_bytes([chunk[2], chunk[3]]);
+            let scale = f16_to_f32(r_bits).clamp(0.0, 1.0);
+            let bias = f16_to_f32(g_bits).clamp(0.0, 1.0);
+            let directional_albedo = (scale + bias).clamp(0.0, 1.0);
+            rgba32f.push([scale, bias, directional_albedo, 1.0]);
+        }
+        Self {
+            width: DFG_LUT_SIZE,
+            height: DFG_LUT_SIZE,
+            rgba32f,
+        }
     }
 
     pub fn width(&self) -> u32 {
@@ -649,7 +713,7 @@ impl GiProbeVolume {
         }
         match self.sample_irradiance_unscaled(world_pos, normal) {
             Some(v) => v * self.intensity,
-            None => self.center_sh.evaluate_irradiance(normal) * (0.16 * self.intensity),
+            None => self.center_sh.evaluate_irradiance(normal) * self.intensity,
         }
     }
 }
@@ -1227,6 +1291,47 @@ mod tests {
             center_irrad
         );
         assert_eq!(grid.as_gpu_buffer().len(), 8 * 9);
+    }
+
+    #[test]
+    fn embedded_dfg_lut_matches_monte_carlo_and_anisotropic_smith_ggx_matches_isotropic() {
+        let lut = DfgLut::generate_default();
+        assert_eq!(lut.width(), DFG_LUT_SIZE);
+        assert_eq!(lut.height(), DFG_LUT_SIZE);
+        for &(nov, rough) in &[(0.95_f32, 0.05_f32), (0.5, 0.5), (0.15, 0.85), (0.8, 0.25)] {
+            let sampled = lut.sample(nov, rough);
+            let integrated = super::integrate_dfg_brdf(nov, rough, 128);
+            assert!(
+                (sampled[0] - integrated[0]).abs() < 0.025,
+                "scale mismatch at ({nov}, {rough}): {} vs {}",
+                sampled[0],
+                integrated[0]
+            );
+            assert!(
+                (sampled[1] - integrated[1]).abs() < 0.025,
+                "bias mismatch at ({nov}, {rough}): {} vs {}",
+                sampled[1],
+                integrated[1]
+            );
+        }
+        let n = Vec3::Y;
+        let t = Vec3::X;
+        let b = Vec3::Z;
+        let v = Vec3::new(0.45, 0.72, 0.52).normalize();
+        let l = Vec3::new(-0.35, 0.81, 0.47).normalize();
+        let a = 0.32_f32;
+        let iso = super::v_smith_ggx_correlated(n.dot(v), n.dot(l), a);
+        let aniso = super::v_smith_ggx_correlated_anisotropic(
+            a,
+            a,
+            t.dot(v),
+            b.dot(v),
+            t.dot(l),
+            b.dot(l),
+            n.dot(v),
+            n.dot(l),
+        );
+        assert!((iso - aniso).abs() < 1e-5, "iso={iso} vs aniso={aniso}");
     }
 
     #[test]

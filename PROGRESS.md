@@ -3,6 +3,10 @@
 ## Current Status: Sprint 1 Complete on `feat/sprint1-zero-downgrades-safety` (`TESTED` Locally — 587/587 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
 
 ### Sprint 2 — Real Math & Physically Based Rendering Parity (In Progress)
+- [x] `TESTED` (**RM-01, RM-02, RM-03, RM-05, RM-06, RM-07, PF-02**): Physically based PBR math parity & instant DFG LUT startup:
+  - Replaced Hammon linear `v_smith_ggx_correlated` with exact Heitz 2014 height-correlated Smith-GGX `V` (isotropic + `v_smith_ggx_correlated_anisotropic`) matching `gi.rs`.
+  - Embedded precomputed 64 KB 128×128×128 `RG16F` DFG LUT (`crates/bbe-renderer/assets/dfg_lut_128x128_rg16f.bin`), wired `DfgLut::generate_default()` to decode it without 1M-sample CPU stalls, sampled `dfg_lut_tex` in all PBR shaders (`PBR_WGSL`, full PBR, fast-opaque PBR), and removed the fake `0.38 * smooth_gloss^3 * grazing_fresnel` hack.
+  - Switched dielectric `F0` to `0.16 * reflectance * reflectance`, wired DFG-sampled clearcoat IBL with `(1 - cc_f_env)` base attenuation, removed arbitrary `* 4.2` / `* 0.16` / `* 0.95` multipliers, and raised finite HDR clamp from `64.0` to `65000.0`.
 - [x] `TESTED` (**PF-05**): Unified `PBR_TEXTURED_WGSL`, `PBR_TEXTURED_SKINNED_WGSL`, `pbr_opaque_wgsl`, and `pbr_fast_opaque_wgsl` into a single-source modular WGSL composer (`PbrShaderKey` + `compose_pbr_wgsl()` in `crates/bbe-renderer/src/pbr_shader.rs`), removing 1,042 lines of duplicated WGSL and all brittle `String::find`/`expect`/`assert!`/`replacen` slicing.
 
 ### Sprint 1 — Zero Silent Downgrades, Crash Safety & CI Gates (`LIVE & TESTED` on Host, `UNVERIFIED` on Device)

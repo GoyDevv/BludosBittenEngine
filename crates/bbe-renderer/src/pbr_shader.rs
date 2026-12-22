@@ -537,9 +537,10 @@ fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
 }
 
 fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, a: f32) -> f32 {
-    let ggx_v = n_dot_l * (n_dot_v * (1.0 - a) + a);
-    let ggx_l = n_dot_v * (n_dot_l * (1.0 - a) + a);
-    return 0.5 / (ggx_v + ggx_l + 1e-5);
+    let a2 = a * a;
+    let ggx_v = n_dot_l * sqrt(max(n_dot_v * n_dot_v * (1.0 - a2) + a2, 0.0));
+    let ggx_l = n_dot_v * sqrt(max(n_dot_l * n_dot_l * (1.0 - a2) + a2, 0.0));
+    return 0.5 / max(ggx_v + ggx_l, 1e-7);
 }
 
 fn f_schlick(v_dot_h: f32, f0: vec3<f32>) -> vec3<f32> {
@@ -701,7 +702,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     if (n_dot_l > 0.0) {
         shadow = sample_shadow(in.light_clip, n, l, in.clip_pos.xy);
     }
-    let sun_radiance = scene.sun_color.xyz * 4.2;
+    let sun_radiance = scene.sun_color.xyz;
     var direct = (diff_direct + spec_direct) * sun_radiance * n_dot_l * shadow;
 
     let light_count = min(scene.point_light_count.x, 4u);
@@ -754,24 +755,15 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
 
     let r_dir = reflect(-v, n);
     let prefiltered = sample_sky_ibl(r_dir, rough, l);
-    let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
-    let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
-    let gf_x2 = gf_x * gf_x;
-    let grazing_fresnel = gf_x2 * gf_x2 * gf_x;
-    let smooth_gloss = clamp(1.0 - rough, 0.0, 1.0);
-    let f_env = clamp(
-        f_env_base + (vec3<f32>(1.0) - f_env_base) * (0.38 * smooth_gloss * smooth_gloss * smooth_gloss * grazing_fresnel),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0)
-    );
+    let f_env = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
     let spec_ibl = prefiltered * f_env * energy_comp;
 
-    let irradiance = eval_sh_irradiance(n) * 0.16;
+    let irradiance = eval_sh_irradiance(n);
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance;
 
     let ibl = diff_ibl + spec_ibl;
-    var color = (direct + ibl) * 0.95 + emissive;
+    var color = direct + ibl + emissive;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
@@ -783,7 +775,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color * 0.22, vec3<f32>(0.35, 0.78, 1.0), wire);
     }
 
-    let safe_color = select(vec3<f32>(0.0), clamp(color, vec3<f32>(0.0), vec3<f32>(64.0)), color == color);
+    let safe_color = select(vec3<f32>(0.0), clamp(color, vec3<f32>(0.0), vec3<f32>(65000.0)), color == color);
     return vec4<f32>(safe_color, 1.0);
 }
 "#;
@@ -1259,9 +1251,25 @@ fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
 }
 
 fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, a: f32) -> f32 {
-    let ggx_v = n_dot_l * (n_dot_v * (1.0 - a) + a);
-    let ggx_l = n_dot_v * (n_dot_l * (1.0 - a) + a);
-    return 0.5 / (ggx_v + ggx_l + 1e-5);
+    let a2 = a * a;
+    let ggx_v = n_dot_l * sqrt(max(n_dot_v * n_dot_v * (1.0 - a2) + a2, 0.0));
+    let ggx_l = n_dot_v * sqrt(max(n_dot_l * n_dot_l * (1.0 - a2) + a2, 0.0));
+    return 0.5 / max(ggx_v + ggx_l, 1e-7);
+}
+
+fn v_smith_ggx_correlated_anisotropic(
+    at: f32,
+    ab: f32,
+    to_v: f32,
+    bo_v: f32,
+    to_l: f32,
+    bo_l: f32,
+    n_dot_v: f32,
+    n_dot_l: f32,
+) -> f32 {
+    let lambda_v = n_dot_l * length(vec3<f32>(at * to_v, ab * bo_v, n_dot_v));
+    let lambda_l = n_dot_v * length(vec3<f32>(at * to_l, ab * bo_l, n_dot_l));
+    return 0.5 / max(lambda_v + lambda_l, 1e-7);
 }
 
 fn f_schlick(v_dot_h: f32, f0: vec3<f32>) -> vec3<f32> {
@@ -1333,7 +1341,7 @@ fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> 
         }
     }
     if (w_sum <= 1e-5) {
-        return eval_sh_irradiance(normal) * 0.16;
+        return eval_sh_irradiance(normal);
     }
     return (acc / w_sum) * scene.gi_grid_dims_intensity.w;
 }
@@ -1356,7 +1364,7 @@ fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
     if (any(v != v)) {
         return vec3<f32>(0.0);
     }
-    return clamp(v, vec3<f32>(0.0), vec3<f32>(64.0));
+    return clamp(v, vec3<f32>(0.0), vec3<f32>(65000.0));
 }
 
 fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
@@ -1736,13 +1744,11 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
     let n_dot_v = max(dot(n, v), 1e-4);
     let n_dot_l = max(dot(n, l), 0.0);
 
-    let dielectric_f0 = vec3<f32>(0.08 * clamp(material.pbr_params.y, 0.0, 1.0));
+    let reflectance = clamp(material.pbr_params.y, 0.0, 1.0);
+    let dielectric_f0 = vec3<f32>(0.16 * reflectance * reflectance);
     let f0 = mix(dielectric_f0, albedo, metal);
-    let c0_brdf = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1_brdf = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let r_brdf = rough * c0_brdf + c1_brdf;
-    let a004_brdf = min(r_brdf.x * r_brdf.x, exp2(-9.28 * n_dot_v)) * r_brdf.x + r_brdf.y;
-    let dfg = vec2<f32>(-1.04, 1.04) * a004_brdf + r_brdf.zw;
+    let dfg_uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0));
+    let dfg = textureSampleLevel(dfg_lut_tex, dfg_lut_sampler, dfg_uv, 0.0).rg;
     let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
 
     let trans_w = transmission * (1.0 - metal);
@@ -1750,7 +1756,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
     var direct = vec3<f32>(0.0);
     var sun_shadow = 1.0;
     if (max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
-        let sun_radiance = scene.sun_color.xyz * 4.2;
+        let sun_radiance = scene.sun_color.xyz;
         if (n_dot_l > 0.0) {
             if (receive_shadows) {
                 sun_shadow = sample_shadow(in.world_pos, n_geom, l);
@@ -1760,6 +1766,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                 let n_dot_h = max(dot(n, h), 0.0);
                 let v_dot_h = max(dot(v, h), 0.0);
                 var d = d_ggx(n_dot_h, a);
+                var vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
                 if (abs(aniso) > 0.001) {
                     let up_a = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
                     let t_a = normalize(cross(up_a, n));
@@ -1770,8 +1777,17 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                     let bh = dot(b_a, h);
                     let denom_a = (th * th) / (at * at) + (bh * bh) / (ab * ab) + n_dot_h * n_dot_h;
                     d = 1.0 / (3.14159265 * at * ab * denom_a * denom_a + 1e-5);
+                    vis = v_smith_ggx_correlated_anisotropic(
+                        at,
+                        ab,
+                        dot(t_a, v),
+                        dot(b_a, v),
+                        dot(t_a, l),
+                        dot(b_a, l),
+                        n_dot_v,
+                        n_dot_l,
+                    );
                 }
-                let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
                 let f = f_schlick(v_dot_h, f0);
                 let spec_direct = (d * vis) * f * energy_comp;
                 let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
@@ -2048,7 +2064,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    var irradiance = select(eval_sh_irradiance(n) * 0.16, sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
+    var irradiance = select(eval_sh_irradiance(n), sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
     let base_irradiance = irradiance;
     let probe_count = min(scene.probe_counts.x, 8u);
     if (probe_count > 0u) {
@@ -2099,16 +2115,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
             }
         }
     }
-    let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
-    let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
-    let gf_x2 = gf_x * gf_x;
-    let grazing_fresnel = gf_x2 * gf_x2 * gf_x;
-    let smooth_gloss = clamp(1.0 - rough, 0.0, 1.0);
-    let f_env = clamp(
-        f_env_base + (vec3<f32>(1.0) - f_env_base) * (0.38 * smooth_gloss * smooth_gloss * smooth_gloss * grazing_fresnel),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0)
-    );
+    let f_env = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
     var spec_occ: f32 = 1.0;
     if (mat_ao < 0.999) {
         spec_occ = clamp(mat_ao + (1.0 - mat_ao) * n_dot_v * (1.0 - rough * 0.5), 0.0, 1.0);
@@ -2132,7 +2139,13 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
 
     var ibl = diff_ibl + spec_ibl;
     if (clearcoat > 0.001) {
-        let cc_f_env = (0.04 + 0.96 * grazing_fresnel) * clearcoat;
+        let cc_dfg = textureSampleLevel(
+            dfg_lut_tex,
+            dfg_lut_sampler,
+            vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(cc_rough, 0.0, 1.0)),
+            0.0,
+        ).rg;
+        let cc_f_env = clamp((0.04 * cc_dfg.x + cc_dfg.y) * clearcoat, 0.0, 1.0);
         let cc_r = reflect(-v, n);
         let cc_env = max(
             textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(cc_r), cc_rough * 4.0).rgb,
@@ -2140,7 +2153,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
         );
         ibl = ibl * (1.0 - cc_f_env) + cc_env * (cc_f_env * spec_occ * horizon_occ);
     }
-    var color = (direct + ibl) * 0.95 + emission;
+    var color = direct + ibl + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
@@ -2301,11 +2314,11 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let n_dot_v = max(dot(n, v), 1e-4);
     let n_dot_l = max(dot(n, l), 0.0);
 
-    let dielectric_f0 = vec3<f32>(0.08 * clamp(material.pbr_params.y, 0.0, 1.0));
+    let reflectance = clamp(material.pbr_params.y, 0.0, 1.0);
+    let dielectric_f0 = vec3<f32>(0.16 * reflectance * reflectance);
     let f0 = mix(dielectric_f0, albedo, metal);
-    let brdf_r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let brdf_a004 = min(brdf_r.x * brdf_r.x, exp2(-9.28 * n_dot_v)) * brdf_r.x + brdf_r.y;
-    let dfg = max(vec2<f32>(-1.04, 1.04) * brdf_a004 + brdf_r.zw, vec2<f32>(0.0));
+    let dfg_uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0));
+    let dfg = textureSampleLevel(dfg_lut_tex, dfg_lut_sampler, dfg_uv, 0.0).rg;
     let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
     let diff_base = albedo * ((1.0 - metal) * 0.31830989);
 
@@ -2324,7 +2337,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let f = f_schlick(v_dot_h, f0);
             let spec_direct = (d * vis) * f * energy_comp;
             let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
-            direct = (diff_direct + spec_direct) * (scene.sun_color.xyz * (4.2 * n_dot_l * sun_shadow));
+            direct = (diff_direct + spec_direct) * (scene.sun_color.xyz * (n_dot_l * sun_shadow));
         }
     }
 
@@ -2333,17 +2346,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    let irradiance = select(eval_sh_irradiance(n) * 0.16, sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
-    let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
-    let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
-    let gf_x2 = gf_x * gf_x;
-    let grazing_fresnel = gf_x2 * gf_x2 * gf_x;
-    let smooth_gloss = clamp(1.0 - rough, 0.0, 1.0);
-    let f_env = clamp(
-        f_env_base + (vec3<f32>(1.0) - f_env_base) * (0.38 * smooth_gloss * smooth_gloss * smooth_gloss * grazing_fresnel),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0)
-    );
+    let irradiance = select(eval_sh_irradiance(n), sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
+    let f_env = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
     var spec_occ: f32 = 1.0;
     if (mat_ao < 0.999) {
         spec_occ = clamp(mat_ao + (1.0 - mat_ao) * n_dot_v * (1.0 - rough * 0.5), 0.0, 1.0);
@@ -2354,7 +2358,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
 
-    var color = (direct + diff_ibl + spec_ibl) * 0.95 + emission;
+    var color = direct + diff_ibl + spec_ibl + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let cam_dist = cam_dist_sq * inv_cam_dist;
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
@@ -3392,6 +3396,13 @@ mod tests {
         assert!(pbr_alpha.contains("sky_env_sampler"));
         assert!(pbr_alpha.contains("dir_to_oct_uv"));
         assert!(pbr_alpha.contains("clamp_hdr_finite"));
+        assert!(pbr_alpha.contains("v_smith_ggx_correlated_anisotropic"));
+        assert!(pbr_alpha.contains("textureSampleLevel(dfg_lut_tex, dfg_lut_sampler"));
+        assert!(pbr_alpha.contains("0.16 * reflectance * reflectance"));
+        assert!(!pbr_alpha.contains("grazing_fresnel"));
+        assert!(!pbr_alpha.contains("* 4.2"));
+        assert!(!pbr_alpha.contains("* 0.95"));
+        assert!(pbr_alpha.contains("65000.0"));
         assert!(pbr_alpha.contains("discard;"));
 
         let pbr_opaque = compose_pbr_wgsl(PbrShaderKey::RIGID_OPAQUE);
