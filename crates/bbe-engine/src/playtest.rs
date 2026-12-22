@@ -2490,6 +2490,7 @@ fn format_vm_error(entry: &str, err: VmError) -> String {
         VmError::InvalidOpcode(op) => format!("runtime error in {entry}: invalid opcode {op}"),
         VmError::FuelExhausted => format!("runtime error in {entry}: instruction fuel exhausted"),
         VmError::CallDepthExceeded => format!("runtime error in {entry}: call depth exceeded"),
+        VmError::VerificationFailed(verr) => format!("bytecode verification error in {entry}: {verr:?}"),
     }
 }
 

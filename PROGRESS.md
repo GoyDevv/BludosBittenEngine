@@ -1,6 +1,23 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
+## Current Status: Sprint 1 Complete on `feat/sprint1-zero-downgrades-safety` (`TESTED` Locally — 587/587 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
+
+### Sprint 1 — Zero Silent Downgrades, Crash Safety & CI Gates (`LIVE & TESTED` on Host, `UNVERIFIED` on Device)
+- [x] `TESTED` (`42b2e21`, **SD-01..SD-04**): Removed all silent OS/device downgrades and hidden quality caps:
+  - Unified `LOCAL_SHADOW_ATLAS_SIZE = 2048` across all platforms (removed `#[cfg(target_os = "android")] = 1024`).
+  - Removed `1.0` / `1280` px caps in `effective_render_scale` / `compute_hdr_extent`; honored `0.5..=2.0` clamped only by `VkPhysicalDeviceLimits::maxFramebufferWidth/Height`; widened Editor UI Render Scale slider to `0.50..=1.50`.
+  - Replaced hardcoded AO half-res divisor `2` and silent `volumetric_effective_preset` downgrade with explicit user-controlled `ao_resolution_scale` and `volumetric_resolution_scale` (`0.25..=1.0`, default `1.0`) wired into `LiveSceneParams` and Editor UI.
+  - Updated `quirks.rs` to `prefer_16bit_shadows() -> false`, `max_anisotropy() -> 16.0`, `default_render_scale_cap() -> 2.0`.
+- [x] `TESTED` (`4050b15`, **SC-01, SC-02**): Eliminated all production `.unwrap()` / `.expect()` panics across runtime and editor crates (`mesh_import.rs`, `studio_host.rs`, `vulkan_live.rs`, `egui_pass.rs`, `animator.rs`, `profiler.rs`, `skybox.rs`, `texture_cache.rs`, `studio.rs`, `bbe-ecs/src/world.rs`, `bbe-bb-bench/src/lib.rs`) — **0** production `.unwrap()` calls remaining across `crates/*/src/**/*.rs`.
+- [x] `TESTED` (`85a0569`, **SC-03**): Added linear-time load-time bytecode verifier `verify_module(&CompiledModule) -> Result<(), VerifyError>` in `crates/bbe-bb/src/vm.rs` (run in `Vm::new` and `Vm::hot_reload`, gated in `Vm::call_id`) with negative corruption tests (`bytecode_verifier_rejects_corrupted_modules_without_ub`).
+- [x] `TESTED` (`b53af6f`, **SC-04**): Fixed Custom PostFX dynamic UBO stride via `compute_dynamic_ubo_stride(struct_size, min_uniform_buffer_offset_alignment)`, dynamic buffer growth beyond 8 passes, and surfaced Naga WGSL compile diagnostics into `custom_postfx_errors` instead of swallowing via `.ok()`.
+- [x] `TESTED` (Host License Gate) / `UNVERIFIED` (GitHub Actions Clippy Runner) (**AD-06, AD-07**): Added `libc` (`0.2.191`, `MIT OR Apache-2.0`) to `LICENSES.md`, added SPDX-aware `Cargo.lock` permissive-license verification and `cargo clippy --workspace --lib -- -D clippy::unwrap_used` to `.github/workflows/ci.yml`.
+
+### Subsystem Ground Truth Notice (Per Audit AD-03)
+- Historical phase logs below reflect past milestones; note that several subsystems (`csm.rs`, `DfgLut`, `bbe-ecs`, `bbe-core::jobs`, `bbe-audio`, `bbe-input`) remain `UNIT-TESTED ONLY (UNWIRED)` in the live Vulkan runtime and are scheduled for Sprints 2–3 (see `BUGS.md`).
+- Physical Vivo Y27 (MediaTek Helio G85 / ARM Mali-G52 MC2) runtime, GitHub Actions `cargo clippy` (clippy component not installed in this sandbox), and Android NDK/Gradle APK assembly remain `UNVERIFIED`.
+
+---
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).

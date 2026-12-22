@@ -13,6 +13,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Install Mesa Lavapipe Vulkan ICD for headless tests
         run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
       - name: Check zero code comments in Rust and Kotlin
@@ -21,6 +23,91 @@ jobs:
             echo "Code comments are forbidden by AGENT_RULES.md"
             exit 1
           fi
+      - name: Verify Cargo.lock permissive licenses
+        run: |
+          python3 - << 'EOF'
+          import json, re, subprocess, sys
+
+          ALLOWED = {
+              "MIT",
+              "Apache-2.0",
+              "Apache-2.0 WITH LLVM-exception",
+              "BSD-2-Clause",
+              "BSD-3-Clause",
+              "Zlib",
+              "ISC",
+              "Unicode-3.0",
+              "OFL-1.1",
+              "Ubuntu-font-1.0",
+              "Unlicense",
+              "0BSD",
+              "CC0-1.0",
+              "BSL-1.0",
+          }
+
+          def is_permissive(expr: str) -> bool:
+              expr = expr.strip()
+              if not expr:
+                  return False
+              expr = re.sub(r"\s*/\s*", " OR ", expr)
+              tokens = re.findall(r"\(|\)|\bAND\b|\bOR\b|[^()\s]+(?:\s+WITH\s+[^()\s]+)?", expr)
+              pos = 0
+
+              def parse_or() -> bool:
+                  nonlocal pos
+                  val = parse_and()
+                  while pos < len(tokens) and tokens[pos] == "OR":
+                      pos += 1
+                      rhs = parse_and()
+                      val = val or rhs
+                  return val
+
+              def parse_and() -> bool:
+                  nonlocal pos
+                  val = parse_atom()
+                  while pos < len(tokens) and tokens[pos] == "AND":
+                      pos += 1
+                      rhs = parse_atom()
+                      val = val and rhs
+                  return val
+
+              def parse_atom() -> bool:
+                  nonlocal pos
+                  if pos >= len(tokens):
+                      return False
+                  tok = tokens[pos]
+                  if tok == "(":
+                      pos += 1
+                      val = parse_or()
+                      if pos < len(tokens) and tokens[pos] == ")":
+                          pos += 1
+                      return val
+                  pos += 1
+                  return tok in ALLOWED
+
+              ok = parse_or()
+              return ok and pos == len(tokens)
+
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1"], text=True))
+          ws_ids = set(meta["workspace_members"])
+          violations = []
+          checked = 0
+          for pkg in meta["packages"]:
+              if pkg["id"] in ws_ids:
+                  continue
+              checked += 1
+              lic = pkg.get("license") or ""
+              if not is_permissive(lic):
+                  violations.append((pkg["name"], pkg["version"], lic or "<NONE>"))
+
+          print(f"Verified {checked} external Cargo.lock packages.")
+          if violations:
+              for name, ver, lic in violations:
+                  print(f"LICENSE VIOLATION: {name} {ver}: {lic}", file=sys.stderr)
+              sys.exit(1)
+          EOF
+      - name: Check production unwrap_used with Clippy
+        run: cargo clippy --workspace --lib -- -D clippy::unwrap_used
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Run .bb vs Lua 5.4 benchmark smoke
