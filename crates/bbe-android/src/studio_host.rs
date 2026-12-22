@@ -1114,10 +1114,8 @@ impl StudioHost {
         self.loaded_custom_meshes.clear();
         self.failed_mesh_paths.clear();
         #[cfg(target_os = "android")]
-        if let Some(backend) = self.renderer.as_mut() {
-            if let super::LiveBackend::Vulkan(vk) = &mut backend.0 {
-                vk.reset_material_diag_logs();
-            }
+        if let Some(SendBackend(super::LiveBackend::Vulkan(vk))) = self.renderer.as_mut() {
+            vk.reset_material_diag_logs();
         }
         match self.ui.active_project.clone() {
             Some(proj) => {
@@ -1418,11 +1416,9 @@ impl StudioHost {
 
     fn finalize_model_import(&mut self, import: PendingModelImport) {
         #[cfg(target_os = "android")]
-        if let Some(backend) = self.renderer.as_mut() {
-            if let super::LiveBackend::Vulkan(vk) = &mut backend.0 {
-                for abs_tex in &import.newly_written_tex_abs {
-                    vk.invalidate_texture_path(&abs_tex.to_string_lossy());
-                }
+        if let Some(SendBackend(super::LiveBackend::Vulkan(vk))) = self.renderer.as_mut() {
+            for abs_tex in &import.newly_written_tex_abs {
+                vk.invalidate_texture_path(&abs_tex.to_string_lossy());
             }
         }
         #[cfg(not(target_os = "android"))]
