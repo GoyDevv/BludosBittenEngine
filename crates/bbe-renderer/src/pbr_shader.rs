@@ -855,10 +855,11 @@ pub fn compose_pbr_wgsl(key: PbrShaderKey) -> String {
         out.push_str(PBR_LOCAL_SHADOW_HELPERS_WGSL);
         out.push_str("\n\n");
         out.push_str(PBR_FS_HEADER_AND_ALBEDO_WGSL);
+        out.push_str(PBR_FS_SURFACE_MATERIAL_WGSL);
         if key.alpha_discard {
             out.push_str(PBR_FS_ALPHA_DISCARD_WGSL);
         }
-        out.push_str(PBR_FS_SURFACE_MATERIAL_WGSL);
+        out.push_str(PBR_FS_POST_DISCARD_SETUP_WGSL);
         if !key.skinned {
             out.push_str(PBR_FS_WATER_RIPPLE_WGSL);
         }
@@ -1724,6 +1725,9 @@ const PBR_FS_SURFACE_MATERIAL_WGSL: &str = r#"    var out_alpha = select(1.0, cl
         emission = max(in.emissive, vec3<f32>(0.0));
     }
 
+"#;
+
+const PBR_FS_POST_DISCARD_SETUP_WGSL: &str = r#"
     let mat_unshaded = material.pbr_params.z > 0.5;
     if (shading_mode > 1.5 || mat_unshaded) {
         return vec4<f32>(clamp_hdr_finite(albedo + emission), out_alpha);
@@ -1941,7 +1945,10 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                     let sp = scene.point_lights_spot_params[li];
                     let l_right = sp.xyz;
                     let half_h = max(sp.w, 0.02);
-                    let l_up = normalize(cross(l_fwd, l_right));
+                    let l_up_raw = cross(l_fwd, l_right);
+                    let l_up_len_sq = dot(l_up_raw, l_up_raw);
+                    let l_up_fallback = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(l_fwd.y) < 0.99);
+                    let l_up = select(normalize(cross(l_fwd, l_up_fallback)), l_up_raw * inverseSqrt(l_up_len_sq), l_up_len_sq > 1e-8);
                     let rel = in.world_pos - pos_inv_r2.xyz;
                     let area_shape = (flags >> 8u) & 3u;
                     let two_sided = ((flags >> 10u) & 1u) != 0u;
@@ -1973,7 +1980,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                     let pl_d = to_diff * d_inv;
                     let pn_dot_l = d_ndl_raw * d_inv;
                     var side_atten = 1.0;
-                    if (area_shape != 3u) {
+                    if (area_shape == 1u || area_shape == 2u) {
                         let face_cos = dot(-pl_d, l_fwd);
                         side_atten = select(max(face_cos, 0.0), abs(face_cos), two_sided);
                         if (side_atten <= 1e-4) {
@@ -1992,7 +1999,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                     }
                     let r_vec = reflect(-v, n);
                     var spec_pt = diff_pt;
-                    if (area_shape != 3u) {
+                    if (area_shape == 1u || area_shape == 2u) {
                         let denom = dot(r_vec, l_fwd);
                         if (abs(denom) > 1e-4) {
                             let t_hit = dot(pos_inv_r2.xyz - in.world_pos, l_fwd) / denom;
@@ -2026,7 +2033,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                     let s_len = max(length(to_spec), 1e-4);
                     let pl_s = to_spec / s_len;
                     let pn_dot_ls = max(dot(n, pl_s), 0.001);
-                    let light_rad = select(max(half_w, half_h) * 0.5, half_h, area_shape == 3u);
+                    let light_rad = select(half_h, max(half_w, half_h) * 0.5, area_shape == 1u || area_shape == 2u);
                     let a_prime = clamp(a + light_rad / (2.0 * s_len), 0.02, 1.0);
                     let norm_a = a / a_prime;
                     let spec_norm = norm_a * norm_a * spec_scale;
@@ -2253,7 +2260,8 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
     if (fog_vol_count > 0u) {
         let ro = scene.camera_pos.xyz;
         let rd = (in.world_pos - ro) / max(cam_dist, 1e-5);
-        let safe_rd = select(rd, vec3<f32>(1e-5), abs(rd) < vec3<f32>(1e-5));
+        let rd_sign = select(vec3<f32>(1.0), vec3<f32>(-1.0), rd < vec3<f32>(0.0));
+        let safe_rd = select(rd, rd_sign * 1e-5, abs(rd) < vec3<f32>(1e-5));
         let inv_rd = vec3<f32>(1.0) / safe_rd;
         let sun_scatter = scene.sun_color.xyz * 0.45 + max(scene.sh_irradiance[0].xyz * 0.2820948, vec3<f32>(0.01));
         for (var fi: u32 = 0u; fi < fog_vol_count; fi = fi + 1u) {

@@ -484,7 +484,7 @@ impl SplitMesh {
                 self.positions.push(PositionVertex { pos: [px, py, pz] });
                 self.attributes.push(AttributeVertex {
                     normal: [nx, ny, nz],
-                    base_color,
+                    base_color: srgb_to_linear_rgb(base_color),
                     metallic,
                     roughness,
                     emissive: [0.0, 0.0, 0.0],
@@ -590,7 +590,7 @@ impl SplitMesh {
                 });
                 self.attributes.push(AttributeVertex {
                     normal,
-                    base_color,
+                    base_color: srgb_to_linear_rgb(base_color),
                     metallic,
                     roughness,
                     emissive: [0.0, 0.0, 0.0],
@@ -677,7 +677,7 @@ impl SplitMesh {
                     base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: srgb_to_linear_rgb(obj.emissive),
+                    emissive: obj.emissive,
                     uv: face_uvs[ci],
                     flags,
                 });
@@ -713,7 +713,7 @@ impl SplitMesh {
                     base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: srgb_to_linear_rgb(obj.emissive),
+                    emissive: obj.emissive,
                     uv: [u, v],
                     flags,
                 });
@@ -754,7 +754,7 @@ impl SplitMesh {
                 base_color: srgb_to_linear_rgb(obj.base_color),
                 metallic: obj.metallic,
                 roughness: obj.roughness,
-                emissive: srgb_to_linear_rgb(obj.emissive),
+                emissive: obj.emissive,
                 uv,
                 flags,
             });
@@ -784,7 +784,7 @@ impl SplitMesh {
                     base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: srgb_to_linear_rgb(obj.emissive),
+                    emissive: obj.emissive,
                     uv: [u, v],
                     flags,
                 });
@@ -809,7 +809,7 @@ impl SplitMesh {
                 base_color: srgb_to_linear_rgb(obj.base_color),
                 metallic: obj.metallic,
                 roughness: obj.roughness,
-                emissive: srgb_to_linear_rgb(obj.emissive),
+                emissive: obj.emissive,
                 uv: [0.5, 0.5],
                 flags,
             });
@@ -824,7 +824,7 @@ impl SplitMesh {
                     base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: srgb_to_linear_rgb(obj.emissive),
+                    emissive: obj.emissive,
                     uv: [0.5 + ct * 0.5, 0.5 + st * 0.5],
                     flags,
                 });
@@ -874,7 +874,7 @@ impl SplitMesh {
                     base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: srgb_to_linear_rgb(obj.emissive),
+                    emissive: obj.emissive,
                     uv: [u_uv, v_uv],
                     flags,
                 });
@@ -961,7 +961,7 @@ impl SplitMesh {
                 },
                 metallic: obj.metallic,
                 roughness: obj.roughness,
-                emissive: srgb_to_linear_rgb(obj.emissive),
+                emissive: obj.emissive,
                 uv,
                 flags,
             });
@@ -1261,7 +1261,7 @@ mod tests {
         let max_idx = mesh.indices.iter().copied().max().unwrap() as usize;
         assert!(max_idx < mesh.positions.len());
         assert_eq!(std::mem::size_of::<AttributeVertex>(), 56);
-        let expected_emissive = srgb_to_linear_rgb([1.5, 0.3, 0.0]);
+        let expected_emissive = [1.5, 0.3, 0.0];
         assert!(mesh.attributes.iter().any(|a| a.emissive == expected_emissive));
         assert!(mesh.attributes.iter().any(|a| a.uv[0] > 0.5 && a.uv[1] > 0.5));
     }
@@ -1303,7 +1303,7 @@ mod tests {
         assert_eq!(mesh.indices.len() % 3, 0);
         let max_idx = mesh.indices.iter().copied().max().unwrap() as usize;
         assert!(max_idx < mesh.positions.len());
-        let expected_emissive = srgb_to_linear_rgb([0.0, 2.0, 1.0]);
+        let expected_emissive = [0.0, 2.0, 1.0];
         assert!(mesh.attributes.iter().any(|a| a.emissive == expected_emissive));
 
         let def_obj = LiveSceneObject::default();

@@ -671,7 +671,9 @@ impl GiProbeVolume {
                     let px = (bx + dx).min(max_idx[0]) as usize;
                     let wx = if dx == 1 { fx } else { 1.0 - fx };
                     let idx = self.probe_index(px, py, pz);
-                    let p = self.probes[idx];
+                    let Some(&p) = self.probes.get(idx) else {
+                        continue;
+                    };
                     if p.meta[0] < 0.5 {
                         continue;
                     }
@@ -1100,6 +1102,28 @@ struct CachedProbeRay {
     hit_surface: bool,
 }
 
+pub fn clamp_gi_dims(dims: [u32; 3]) -> [u32; 3] {
+    let mut d = [dims[0].max(1), dims[1].max(1), dims[2].max(1)];
+    while (d[0] as usize)
+        .saturating_mul(d[1] as usize)
+        .saturating_mul(d[2] as usize)
+        > MAX_GI_PROBES
+    {
+        let max_axis = if d[0] >= d[1] && d[0] >= d[2] {
+            0
+        } else if d[1] >= d[2] {
+            1
+        } else {
+            2
+        };
+        if d[max_axis] <= 1 {
+            break;
+        }
+        d[max_axis] -= 1;
+    }
+    d
+}
+
 pub fn solve_world_gi_volume_with_grid(
     gi: &LiveGlobalIlluminationParams,
     sky_sh: &ShL2,
@@ -1112,10 +1136,11 @@ pub fn solve_world_gi_volume_with_grid(
     surfaces: &[GiSurfaceSample],
     lights: &[GiLightSample],
 ) -> GiProbeVolume {
-    let dx = dims[0].max(1) as usize;
-    let dy = dims[1].max(1) as usize;
-    let dz = dims[2].max(1) as usize;
-    let total = (dx * dy * dz).min(MAX_GI_PROBES);
+    let dims = clamp_gi_dims(dims);
+    let dx = dims[0] as usize;
+    let dy = dims[1] as usize;
+    let dz = dims[2] as usize;
+    let total = dx * dy * dz;
     if !gi.enabled || gi.intensity <= 1e-4 {
         return GiProbeVolume {
             origin,
@@ -1817,4 +1842,31 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn oversized_gi_dims_clamped_and_safe_to_sample() {
+        let clamped = super::clamp_gi_dims([10, 10, 10]);
+        let product = (clamped[0] as usize) * (clamped[1] as usize) * (clamped[2] as usize);
+        assert!(product <= super::MAX_GI_PROBES);
+        let mut gi = super::LiveGlobalIlluminationParams::default();
+        gi.enabled = false;
+        let vol = super::solve_world_gi_volume_with_grid(
+            &gi,
+            &super::ShL2::default(),
+            bbe_core::Vec3::ZERO,
+            bbe_core::Vec3::ONE,
+            [10, 10, 10],
+            16,
+            bbe_core::Vec3::Y,
+            bbe_core::Vec3::ONE,
+            &[],
+            &[],
+        );
+        assert_eq!(
+            vol.probes.len(),
+            (vol.dims[0] as usize) * (vol.dims[1] as usize) * (vol.dims[2] as usize)
+        );
+        assert!(vol.probes.len() <= super::MAX_GI_PROBES);
+        let _ = vol.sample_irradiance_unscaled(bbe_core::Vec3::new(99.0, 99.0, 99.0), bbe_core::Vec3::Y);
+    }
 }

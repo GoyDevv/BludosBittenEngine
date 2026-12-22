@@ -328,7 +328,7 @@ pub fn convert_grayscale_bump_to_normal_if_needed(mut decoded: DecodedTexture) -
             let dx = ((tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)) * strength;
             let dy = ((bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)) * strength;
             let nx = -dx;
-            let ny = -dy;
+            let ny = dy;
             let nz = 1.0_f32;
             let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
             let base = (y * w + x) * 4;
@@ -1797,5 +1797,27 @@ mod tests {
         let nz = out[2] as f32 * (2.0 / 255.0) - 1.0;
         let len = (nx * nx + ny * ny + nz * nz).sqrt();
         assert!((len - 1.0).abs() < 0.03);
+    }
+
+    #[test]
+    fn bump_to_normal_y_polarity_matches_tangent_bitangent_down() {
+        let mut h = vec![0u8; 3 * 3 * 4];
+        for y in 0..3usize {
+            let val = (y as u8) * 100;
+            for x in 0..3usize {
+                let b = (y * 3 + x) * 4;
+                h[b] = val;
+                h[b + 1] = val;
+                h[b + 2] = val;
+                h[b + 3] = 255;
+            }
+        }
+        let n = super::convert_grayscale_bump_to_normal_if_needed(super::DecodedTexture {
+            width: 3,
+            height: 3,
+            rgba: h,
+        });
+        let center_g = n.rgba[(1 * 3 + 1) * 4 + 1];
+        assert!(center_g > 128);
     }
 }

@@ -409,7 +409,7 @@ fn push_sphere(
             let b = base + r * sectors + next_s;
             let c = base + (r + 1) * sectors + next_s;
             let d = base + (r + 1) * sectors + s_idx;
-            indices.extend_from_slice(&[a, d, b, b, d, c]);
+            indices.extend_from_slice(&[a, b, d, b, c, d]);
         }
     }
 }
@@ -734,5 +734,32 @@ mod tests {
                 .count();
             assert_eq!(active_count, 4);
         }
+    }
+
+    #[test]
+    fn gizmo_sphere_triangles_have_outward_ccw_winding() {
+        let mut verts = Vec::new();
+        let mut indices = Vec::new();
+        let center = bbe_core::Vec3::new(1.0, 2.0, 3.0);
+        super::push_sphere(&mut verts, &mut indices, center, 0.5, 6, 12, [1.0, 0.0, 0.0, 1.0], 1.0);
+        assert!(!indices.is_empty());
+        let mut outward = 0usize;
+        let mut total = 0usize;
+        for tri in indices.chunks_exact(3) {
+            let p0 = bbe_core::Vec3::from_array(verts[tri[0] as usize].position);
+            let p1 = bbe_core::Vec3::from_array(verts[tri[1] as usize].position);
+            let p2 = bbe_core::Vec3::from_array(verts[tri[2] as usize].position);
+            let n = (p1 - p0).cross(p2 - p0);
+            if n.length_squared() < 1e-10 {
+                continue;
+            }
+            let centroid = (p0 + p1 + p2) / 3.0;
+            if n.dot(centroid - center) > 0.0 {
+                outward += 1;
+            }
+            total += 1;
+        }
+        assert!(total > 0);
+        assert_eq!(outward, total);
     }
 }
