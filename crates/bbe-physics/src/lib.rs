@@ -1990,83 +1990,161 @@ fn flatten_compound_parts(
     }
 }
 
+fn build_aabb_hull(bmin: Vec3, bmax: Vec3, min_thickness: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let center = (bmin + bmax) * 0.5;
+    let half = ((bmax - bmin) * 0.5).max(Vec3::splat(min_thickness));
+    let mn = center - half;
+    let mx = center + half;
+    let verts = vec![
+        [mn.x, mn.y, mn.z],
+        [mx.x, mn.y, mn.z],
+        [mx.x, mx.y, mn.z],
+        [mn.x, mx.y, mn.z],
+        [mn.x, mn.y, mx.z],
+        [mx.x, mn.y, mx.z],
+        [mx.x, mx.y, mx.z],
+        [mn.x, mx.y, mx.z],
+    ];
+    let tris = vec![
+        [0, 2, 1], [0, 3, 2],
+        [4, 5, 6], [4, 6, 7],
+        [0, 1, 5], [0, 5, 4],
+        [2, 3, 7], [2, 7, 6],
+        [1, 2, 6], [1, 6, 5],
+        [3, 0, 4], [3, 4, 7],
+    ];
+    (verts, tris)
+}
+
+fn is_point_cloud_effectively_coplanar(pts: &[Vec3], max_extent: f32) -> bool {
+    if pts.len() < 4 || max_extent <= 1e-6 {
+        return true;
+    }
+    let eps_dist = max_extent * 2e-3;
+    let eps_dist_sq = eps_dist * eps_dist;
+    let p0 = pts[0];
+    let mut p1 = p0;
+    let mut best_d1 = 0.0f32;
+    for &p in pts.iter().skip(1) {
+        let d2 = (p - p0).length_squared();
+        if d2 > best_d1 {
+            best_d1 = d2;
+            p1 = p;
+        }
+    }
+    if best_d1 <= eps_dist_sq {
+        return true;
+    }
+    let e01 = (p1 - p0).normalize_or_zero();
+    let mut p2 = p0;
+    let mut best_d2 = 0.0f32;
+    for &p in pts {
+        let v = p - p0;
+        let perp = v - e01 * v.dot(e01);
+        let d2 = perp.length_squared();
+        if d2 > best_d2 {
+            best_d2 = d2;
+            p2 = p;
+        }
+    }
+    if best_d2 <= eps_dist_sq {
+        return true;
+    }
+    let plane_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+    if plane_n.length_squared() <= 0.5 {
+        return true;
+    }
+    let mut max_plane_dist = 0.0f32;
+    for &p in pts {
+        let d = (p - p0).dot(plane_n).abs();
+        if d > max_plane_dist {
+            max_plane_dist = d;
+        }
+    }
+    max_plane_dist <= eps_dist
+}
+
 pub fn compute_simplified_hull(
     points: &[[f32; 3]],
     max_sample_pts: usize,
 ) -> Option<(Vec<[f32; 3]>, Vec<[u32; 3]>)> {
-    let finite: Vec<Vec3> = points
-        .iter()
-        .filter_map(|p| {
-            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                Some(Vec3::from_array(*p))
-            } else {
-                None
-            }
-        })
-        .collect();
-    if finite.len() < 4 {
+    if points.len() < 4 {
         return None;
     }
-
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-    for &v in &finite {
-        bmin = bmin.min(v);
-        bmax = bmax.max(v);
+    let mut finite_count = 0usize;
+    for p in points {
+        if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            let v = Vec3::from_array(*p);
+            bmin = bmin.min(v);
+            bmax = bmax.max(v);
+            finite_count += 1;
+        }
+    }
+    if finite_count < 4 {
+        return None;
     }
     let extent = bmax - bmin;
-    if extent.x.max(extent.y).max(extent.z) <= 1e-6 {
+    let max_ext = extent.x.max(extent.y).max(extent.z);
+    if max_ext <= 1e-6 {
         return None;
     }
+    let min_ext = extent.x.min(extent.y).min(extent.z);
+    if min_ext <= max_ext * 2e-3 {
+        return Some(build_aabb_hull(bmin, bmax, (max_ext * 1e-3).max(1e-4)));
+    }
 
-    let cap = max_sample_pts.max(8);
-    let sampled: Vec<Vec3> = if finite.len() <= cap {
-        finite
-    } else {
-        let center = (bmin + bmax) * 0.5;
-        let res = ((cap as f32).cbrt().floor() as u32).max(2);
-        let inv = Vec3::new(
-            if extent.x > 1e-6 { res as f32 / extent.x } else { 0.0 },
-            if extent.y > 1e-6 { res as f32 / extent.y } else { 0.0 },
-            if extent.z > 1e-6 { res as f32 / extent.z } else { 0.0 },
-        );
-        let mut cells: HashMap<(u32, u32, u32), (Vec3, f32)> = HashMap::new();
-        for &v in &finite {
-            let rel = (v - bmin) * inv;
-            let ix = (rel.x.floor() as u32).min(res - 1);
-            let iy = (rel.y.floor() as u32).min(res - 1);
-            let iz = (rel.z.floor() as u32).min(res - 1);
-            let d2 = (v - center).length_squared();
-            cells
-                .entry((ix, iy, iz))
-                .and_modify(|e| {
-                    if d2 > e.1 {
-                        *e = (v, d2);
-                    }
-                })
-                .or_insert((v, d2));
+    let cap = max_sample_pts.clamp(8, 96);
+    let center = (bmin + bmax) * 0.5;
+    let res = ((cap as f32 * 2.0).cbrt().ceil() as u32).clamp(3, 12);
+    let inv = Vec3::new(
+        if extent.x > 1e-6 { res as f32 / extent.x } else { 0.0 },
+        if extent.y > 1e-6 { res as f32 / extent.y } else { 0.0 },
+        if extent.z > 1e-6 { res as f32 / extent.z } else { 0.0 },
+    );
+    let mut cells: HashMap<(u32, u32, u32), (Vec3, f32)> = HashMap::new();
+    for p in points {
+        if !(p[0].is_finite() && p[1].is_finite() && p[2].is_finite()) {
+            continue;
         }
-        let mut entries: Vec<(Vec3, f32)> = cells.into_values().collect();
-        entries.sort_by(|a, b| b.1.total_cmp(&a.1));
-        entries.truncate(cap);
-        let mut out: Vec<Vec3> = entries.into_iter().map(|(v, _)| v).collect();
-        if out.len() < 4 {
-            let stride = (finite.len() / cap).max(1);
-            out = finite.iter().step_by(stride).take(cap).copied().collect();
+        let v = Vec3::from_array(*p);
+        let rel = (v - bmin) * inv;
+        let ix = (rel.x.floor() as u32).min(res - 1);
+        let iy = (rel.y.floor() as u32).min(res - 1);
+        let iz = (rel.z.floor() as u32).min(res - 1);
+        let d2 = (v - center).length_squared();
+        cells
+            .entry((ix, iy, iz))
+            .and_modify(|e| {
+                if d2 > e.1 {
+                    *e = (v, d2);
+                }
+            })
+            .or_insert((v, d2));
+    }
+    let mut entries: Vec<(Vec3, f32)> = cells.into_values().collect();
+    entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let min_sep_sq = (max_ext * 2e-3) * (max_ext * 2e-3);
+    let mut sampled: Vec<Vec3> = Vec::with_capacity(cap);
+    for (v, _) in entries {
+        if sampled.len() >= cap {
+            break;
         }
-        out
-    };
+        if sampled.iter().all(|&existing| (existing - v).length_squared() > min_sep_sq) {
+            sampled.push(v);
+        }
+    }
 
-    if sampled.len() < 4 {
-        return None;
+    if sampled.len() < 4 || is_point_cloud_effectively_coplanar(&sampled, max_ext) {
+        return Some(build_aabb_hull(bmin, bmax, (max_ext * 1e-3).max(1e-4)));
     }
 
     let rapier_pts: Vec<Vector> = sampled.into_iter().map(to_rapier_vec).collect();
-    let (hull_verts, hull_tris) =
-        rapier3d::parry::transformation::try_convex_hull(&rapier_pts).ok()?;
-    if hull_verts.len() < 4 || hull_tris.is_empty() {
-        return None;
-    }
+    let (hull_verts, hull_tris) = match rapier3d::parry::transformation::try_convex_hull(&rapier_pts) {
+        Ok(res) if res.0.len() >= 4 && !res.1.is_empty() => res,
+        _ => return Some(build_aabb_hull(bmin, bmax, (max_ext * 1e-3).max(1e-4))),
+    };
     let out_verts: Vec<[f32; 3]> = hull_verts
         .into_iter()
         .map(|v| from_rapier_vec(v).to_array())
@@ -2219,7 +2297,7 @@ pub fn decimate_trimesh_clustered(
     }
 
     let mut lo = 2u32;
-    let mut hi = 128u32;
+    let mut hi = 64u32;
     let mut best: Option<(Vec<[f32; 3]>, Vec<[u32; 3]>)> = None;
 
     while lo <= hi {
@@ -3347,5 +3425,30 @@ mod tests {
             end_x > start_x + 0.25,
             "character controller must push dynamic box forward: start_x={start_x}, end_x={end_x}"
         );
+    }
+
+    #[test]
+    fn compute_simplified_hull_handles_flat_and_tilted_coplanar_planes_without_hanging() {
+        let mut flat_wall = Vec::new();
+        for ix in 0..40 {
+            for iy in 0..40 {
+                let jitter = ((ix * 31 + iy * 17) % 7) as f32 * 1e-6;
+                flat_wall.push([ix as f32 * 0.25, iy as f32 * 0.25, jitter]);
+            }
+        }
+        let (hv, ht) = compute_simplified_hull(&flat_wall, 256).expect("flat wall hull");
+        assert!(hv.len() >= 4 && !ht.is_empty());
+
+        let mut tilted_roof = Vec::new();
+        for ix in 0..40 {
+            for iy in 0..40 {
+                let x = ix as f32 * 0.25;
+                let y = iy as f32 * 0.25;
+                let jitter = ((ix * 13 + iy * 29) % 5) as f32 * 1e-6;
+                tilted_roof.push([x, y, x + y + jitter]);
+            }
+        }
+        let (rv, rt) = compute_simplified_hull(&tilted_roof, 256).expect("tilted roof hull");
+        assert!(rv.len() >= 4 && !rt.is_empty());
     }
 }

@@ -240,7 +240,8 @@ fn build_cached_model_collider(positions: &[[f32; 3]], indices: &[u32]) -> Cache
         .collect();
     let (dec_v, dec_i) = bbe_physics::decimate_trimesh_clustered(positions, &tris, 2000);
     let static_wireframe_edges = bbe_physics::extract_wireframe_edges(&dec_v, &dec_i, 25.0, 300);
-    let (hull_v, hull_i) = bbe_physics::compute_simplified_hull(positions, 256)
+    let hull_src: &[[f32; 3]] = if dec_v.len() >= 4 { &dec_v } else { positions };
+    let (hull_v, hull_i) = bbe_physics::compute_simplified_hull(hull_src, 96)
         .unwrap_or_else(|| (dec_v.clone(), dec_i.clone()));
     let dynamic_wireframe_edges = bbe_physics::extract_wireframe_edges(&hull_v, &hull_i, 1.0, 180);
     CachedModelCollider {
@@ -1253,7 +1254,7 @@ impl StudioHost {
                         st.detail = detail.to_string();
                     });
                 });
-                let scene = match parse_res {
+                let mut scene = match parse_res {
                     Ok(s) => s,
                     Err(err) => {
                         let _ = tx.send(Err((rel_path, display_name, err)));
@@ -1288,7 +1289,7 @@ impl StudioHost {
 
                 if !scene.textures.is_empty() {
                     let _ = std::fs::create_dir_all(project_root.join(&tex_subdir));
-                    for (idx, tex) in scene.textures.iter().enumerate() {
+                    for (idx, tex) in scene.textures.iter_mut().enumerate() {
                         let chash = if tex.content_hash != 0 {
                             tex.content_hash
                         } else {
@@ -1316,6 +1317,8 @@ impl StudioHost {
                                 extracted_tex_rels.push(String::new());
                             }
                         }
+                        tex.bytes.clear();
+                        tex.bytes.shrink_to_fit();
                         let frac = (idx + 1) as f32 / total_tex.max(1) as f32;
                         super::update_import_progress_bridge(|st| {
                             st.stage = "Extracting textures".to_string();
@@ -1334,21 +1337,21 @@ impl StudioHost {
 
                 let mut submesh_meshes = Vec::with_capacity(total_subs);
                 let mut submesh_colliders = Vec::with_capacity(total_subs);
-                for (idx, sub) in scene.submeshes.iter().enumerate() {
+                for (idx, sub) in scene.submeshes.iter_mut().enumerate() {
                     let cpu_mesh = Arc::new(CpuMesh {
-                        positions: sub.mesh.positions.clone(),
-                        normals: sub.mesh.normals.clone(),
-                        uvs: sub.mesh.uvs.clone(),
-                        colors: sub.mesh.colors.clone(),
-                        indices: sub.mesh.indices.clone(),
-                        skin_joints: sub.mesh.skin_joints.clone(),
-                        skin_weights: sub.mesh.skin_weights.clone(),
-                        bind_positions: sub.mesh.bind_positions.clone(),
-                        bind_normals: sub.mesh.bind_normals.clone(),
+                        positions: std::mem::take(&mut sub.mesh.positions),
+                        normals: std::mem::take(&mut sub.mesh.normals),
+                        uvs: std::mem::take(&mut sub.mesh.uvs),
+                        colors: std::mem::take(&mut sub.mesh.colors),
+                        indices: std::mem::take(&mut sub.mesh.indices),
+                        skin_joints: std::mem::take(&mut sub.mesh.skin_joints),
+                        skin_weights: std::mem::take(&mut sub.mesh.skin_weights),
+                        bind_positions: std::mem::take(&mut sub.mesh.bind_positions),
+                        bind_normals: std::mem::take(&mut sub.mesh.bind_normals),
                         ..CpuMesh::default()
                     });
                     let collider =
-                        Arc::new(build_cached_model_collider(&sub.mesh.positions, &sub.mesh.indices));
+                        Arc::new(build_cached_model_collider(&cpu_mesh.positions, &cpu_mesh.indices));
                     submesh_meshes.push(cpu_mesh);
                     submesh_colliders.push(collider);
                     let frac = (idx + 1) as f32 / total_subs.max(1) as f32;
@@ -1906,8 +1909,12 @@ impl StudioHost {
                     }
                     mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
                     mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
-                    if !sub.mesh.skin_joints.is_empty()
-                        && !sub.mesh.skin_weights.is_empty()
+                    let has_skin = import
+                        .submesh_meshes
+                        .get(sub_idx)
+                        .map(|m| !m.skin_joints.is_empty() && !m.skin_weights.is_empty())
+                        .unwrap_or(false);
+                    if has_skin
                         && !spawned_skeleton_ids.is_empty()
                     {
                         mnode.mesh.skin_index = Some(0);
