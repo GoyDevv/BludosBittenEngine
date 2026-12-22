@@ -16,7 +16,7 @@ pub use compiler::compile_source;
 pub use fmt::format_source;
 pub use span::{Diagnostic, LineIndex, Severity, Span};
 pub use value::Value;
-pub use vm::{HostCommand, Vm, VmError};
+pub use vm::{HostCommand, VerifyError, Vm, VmError, verify_module};
 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
