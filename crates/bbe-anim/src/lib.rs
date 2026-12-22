@@ -304,7 +304,7 @@ impl<T: AnimValue> Track<T> {
         if len == 0 {
             return None;
         }
-        if len == 1 || time <= self.times[0] {
+        if !time.is_finite() || len == 1 || time <= self.times[0] {
             return Some(self.values[0].normalize_value());
         }
         let last = len - 1;
@@ -313,7 +313,7 @@ impl<T: AnimValue> Track<T> {
         }
 
         let upper = self.times.partition_point(|&t| t <= time);
-        let lower = upper - 1;
+        let lower = upper.saturating_sub(1);
         let t0 = self.times[lower];
         let t1 = self.times[upper];
         let dt = t1 - t0;
@@ -391,7 +391,7 @@ impl AnimationClip {
     }
 
     pub fn resolve_time(&self, time: f32) -> f32 {
-        if self.duration <= 0.0 {
+        if !time.is_finite() || self.duration <= 0.0 {
             return 0.0;
         }
         if self.looping {

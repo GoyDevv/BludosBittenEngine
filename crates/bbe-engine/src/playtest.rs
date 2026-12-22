@@ -1385,8 +1385,8 @@ impl PlaytestSession {
                                     diff / dist_to_body,
                                     dist_to_body - 0.15,
                                 ) {
-                                    let is_between = hit.distance > 0.12 && hit.distance < dist_to_body - 0.15;
-                                    let crosses_y = (wpos.y - hit.point.y) * (pos.y - hit.point.y) <= 0.02;
+                                    let is_between = hit.distance > 0.005 && hit.distance < dist_to_body - 0.15;
+                                    let crosses_y = (wpos.y - hit.point.y) * (pos.y - hit.point.y) < -1e-4;
                                     if is_between && (hit.normal.y.abs() < 0.75 || crosses_y) {
                                         continue;
                                     }
@@ -1622,7 +1622,9 @@ impl PlaytestSession {
             let new_cmds = host_commands[frame_cmd_start..].to_vec();
             self.apply_commands_to_state_and_physics(&new_cmds);
         }
-        for (&cb_id, _cb) in &self.character_bodies {
+        let mut cb_ids: Vec<u64> = self.character_bodies.keys().copied().collect();
+        cb_ids.sort_unstable();
+        for cb_id in cb_ids {
             if let Some(&pos) = self.node_positions.get(&cb_id) {
                 let rot_deg = self.node_rotations.get(&cb_id).copied().unwrap_or([0.0; 3]);
                 body_updates.push(BodyTransformUpdate {
@@ -1698,7 +1700,14 @@ impl PlaytestSession {
                     }
                 }
             }
-            for &(zone_id, other_id) in self.active_overlaps.difference(&next_overlaps) {
+            let mut exit_pairs: Vec<(u64, u64)> = self
+                .active_overlaps
+                .difference(&next_overlaps)
+                .copied()
+                .filter(|(zid, _)| !self.fired_one_shots.contains(zid))
+                .collect();
+            exit_pairs.sort_unstable();
+            for (zone_id, other_id) in exit_pairs {
                 let ev = TriggerEvent {
                     zone_node_id: zone_id,
                     entered_node_id: other_id,
@@ -1707,10 +1716,15 @@ impl PlaytestSession {
                     trigger_exit_events.push(ev);
                 }
             }
-            let stay_events: Vec<TriggerEvent> = self
+            let mut stay_pairs: Vec<(u64, u64)> = self
                 .active_overlaps
                 .intersection(&next_overlaps)
-                .map(|&(zone_node_id, entered_node_id)| TriggerEvent {
+                .copied()
+                .collect();
+            stay_pairs.sort_unstable();
+            let stay_events: Vec<TriggerEvent> = stay_pairs
+                .into_iter()
+                .map(|(zone_node_id, entered_node_id)| TriggerEvent {
                     zone_node_id,
                     entered_node_id,
                 })

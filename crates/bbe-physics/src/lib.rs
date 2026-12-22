@@ -544,6 +544,9 @@ impl PhysicsWorld {
         if fixed_dt.is_finite() && fixed_dt > 0.0 {
             self.fixed_dt = fixed_dt;
             self.inner.integration_parameters.dt = fixed_dt;
+            if self.accumulator > 0.0 && self.accumulator < fixed_dt {
+                self.accumulator = fixed_dt;
+            }
         }
     }
 
@@ -852,6 +855,11 @@ impl PhysicsWorld {
                 }
                 keep
             });
+            for (_, rb) in self.inner.bodies.iter_mut() {
+                if rb.is_dynamic() {
+                    rb.wake_up(true);
+                }
+            }
             self.queries_dirty = true;
         }
         removed
@@ -1451,10 +1459,13 @@ impl PhysicsWorld {
         let mut ground_node_id: Option<u64> = None;
         let mut ground_velocity = Vec3::ZERO;
         let cos_slope = slope_rad.cos();
+        let mut best_floor_ny = -1.0f32;
         for col in &collisions {
             let n = from_rapier_vec(col.hit.normal1);
             if n.y >= cos_slope {
-                floor_normal = n;
+                if n.y > best_floor_ny {
+                    best_floor_ny = n.y;
+                    floor_normal = n;
                 if let Some(collider) = self.inner.colliders.get(col.handle) {
                     if let Some(parent_rb) = collider.parent() {
                         let bh = BodyHandle(parent_rb);
@@ -1464,6 +1475,7 @@ impl PhysicsWorld {
                             ground_velocity = from_rapier_vec(rb.linvel());
                         }
                     }
+                }
                 }
             } else if n.y <= -0.5 {
                 on_ceiling = true;

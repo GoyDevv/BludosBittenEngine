@@ -5205,13 +5205,11 @@ impl StudioHost {
                 modifiers,
             });
         }
-        if self.ui.playtest_running && !self.ui.playtest_paused && !self.wants_keyboard {
-            if matches!(android_key_code, 51 | 47 | 29 | 32 | 19 | 20 | 21 | 22 | 62) {
-                if pressed {
-                    self.playtest_keys_held.insert(android_key_code);
-                } else {
-                    self.playtest_keys_held.remove(&android_key_code);
-                }
+        if matches!(android_key_code, 51 | 47 | 29 | 32 | 19 | 20 | 21 | 22 | 62) {
+            if !pressed {
+                self.playtest_keys_held.remove(&android_key_code);
+            } else if self.ui.playtest_running && !self.ui.playtest_paused && !self.wants_keyboard {
+                self.playtest_keys_held.insert(android_key_code);
             }
         }
     }
@@ -5900,7 +5898,13 @@ impl StudioHost {
             } else {
                 None
             };
-            if let Some(src) = resolved_script {
+            if let Some(src_raw) = resolved_script {
+                let prop_pairs: Vec<(String, String)> = node
+                    .custom_properties
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let src = bbe_bb::apply_editable_script_var_overrides(&src_raw, &prop_pairs);
                 if node.kind == NodeKind::Script {
                     if self.ui.scene.is_effectively_visible(node.id) {
                         let target_id = node.parent_id.map(u64::from).unwrap_or(nid);
@@ -6781,9 +6785,14 @@ impl StudioHost {
                         self.ui.playtest_paused = false;
                         continue;
                     }
+                    if let Some(focused_id) = self.egui_ctx.memory(|m| m.focused()) {
+                        self.egui_ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                    }
+                    self.wants_keyboard = false;
+                    self.ui.script_editor_focused = false;
+                    self.ui.shader_editor_focused = false;
                     self.clear_playtest_runtime_state(scene);
                     self.snapshot_playtest_editor_state();
-                    self.ui.sync_to_live_params(&mut scene.params);
                     self.sync_scene_metadata_for_playtest(scene);
                     let script = self.ui.scene.main_script.clone();
                     let msg = scene.set_playtest_mode(true, &script);
@@ -6791,6 +6800,7 @@ impl StudioHost {
                         self.ui.log_error(msg);
                         self.ui.playtest_running = false;
                         self.ui.playtest_paused = false;
+                        self.cached_render_params_valid = false;
                         self.clear_playtest_runtime_state(scene);
                         self.restore_playtest_editor_state();
                     } else {
@@ -8054,6 +8064,8 @@ impl StudioHost {
                     self.egui_ctx.memory_mut(|m| m.surrender_focus(focused_id));
                 }
                 self.ui.script_editor_focused = false;
+                self.ui.shader_editor_focused = false;
+                self.wants_keyboard = false;
             }
             crate::input_queue::QueuedInputEvent::MoveCursor { delta } => {
                 self.apply_move_cursor(delta);
@@ -8686,9 +8698,11 @@ impl StudioHost {
         }
         let mut flags = crate::frame_status::FrameStatusFlags::new();
         flags.set(crate::frame_status::FRAME_STATUS_WANTS_KEYBOARD, wants_kb);
+        let multiline_ime = wants_kb && self.ui.wants_multiline_ime();
+        WANTS_MULTILINE_IME_ATOMIC.store(multiline_ime, Ordering::Release);
         flags.set(
             crate::frame_status::FRAME_STATUS_WANTS_MULTILINE_IME,
-            wants_kb && self.ui.wants_multiline_ime(),
+            multiline_ime,
         );
         flags.set(
             crate::frame_status::FRAME_STATUS_HAS_PENDING_CRASH,
@@ -8724,7 +8738,7 @@ impl StudioHost {
         );
         flags.set(
             crate::frame_status::FRAME_STATUS_WANTS_POINTER_CAPTURE,
-            self.ui.playtest_running || self.pointer_captured,
+            (self.ui.playtest_running && !self.ui.playtest_paused) || self.pointer_captured,
         );
         flags.set(crate::frame_status::FRAME_STATUS_FRAME_RENDERED, frame_rendered);
         flags.bits()

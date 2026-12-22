@@ -76,7 +76,7 @@ const MAX_LOCAL_SHADOW_LIGHTS: usize = 4;
 const PARTICLE_MAX_COUNT: usize = 4096;
 const PARTICLE_MAX_VERTICES: usize = PARTICLE_MAX_COUNT * 4;
 const PARTICLE_MAX_INDICES: usize = PARTICLE_MAX_COUNT * 6;
-const DEBUG_LINE_MAX_VERTICES: usize = 32768;
+const DEBUG_LINE_MAX_VERTICES: usize = 65536;
 const OUTLINE_VISIBLE_COLOR: [f32; 4] = [0.35, 0.90, 2.20, 1.0];
 const OUTLINE_COLLIDER_COLOR: [f32; 4] = [0.25, 1.85, 0.55, 1.0];
 pub const MAX_SKIN_JOINTS_PER_FRAME: usize = 4096;
@@ -1806,6 +1806,9 @@ struct SceneUniform {
     decal_up_hy: [[f32; 4]; MAX_DECALS],
     decal_fwd_hz: [[f32; 4]; MAX_DECALS],
     decal_color_params: [[f32; 4]; MAX_DECALS],
+    gi_grid_origin_inv_x: [f32; 4],
+    gi_grid_cell_size_enabled: [f32; 4],
+    gi_grid_dims_intensity: [f32; 4],
 }
 
 struct BufferAlloc {
@@ -2432,6 +2435,8 @@ pub struct VulkanLiveRenderer {
     texture_cache: GpuTextureCache,
     material_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     bone_palette_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    gi_probe_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    gi_probes_scratch: Vec<crate::gi::GiProbeL1>,
     scene_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     local_shadow_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     atmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
@@ -3497,6 +3502,11 @@ impl VulkanLiveRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(10)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let pbr_ds_layout = unsafe {
             device
@@ -4058,7 +4068,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: (FRAMES_IN_FLIGHT * 2) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 4) as u32,
             },
         ];
         let ds_pool = unsafe {
@@ -4175,6 +4185,23 @@ impl VulkanLiveRenderer {
                 vk::BufferUsageFlags::STORAGE_BUFFER,
             )?,
         ];
+        let init_gi_probes = vec![crate::gi::GiProbeL1::default(); crate::gi::MAX_GI_PROBES];
+        let gi_probe_bufs = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &init_gi_probes,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &init_gi_probes,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+        ];
 
         for i in 0..FRAMES_IN_FLIGHT {
             let scene_info = [vk::DescriptorBufferInfo::default()
@@ -4205,6 +4232,10 @@ impl VulkanLiveRenderer {
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let sky_env_smp_info =
                 [vk::DescriptorImageInfo::default().sampler(sky_env_sampler)];
+            let gi_probe_info = [vk::DescriptorBufferInfo::default()
+                .buffer(gi_probe_bufs[i].buffer)
+                .offset(0)
+                .range((crate::gi::MAX_GI_PROBES * std::mem::size_of::<crate::gi::GiProbeL1>()) as u64)];
             let atmo_info = [vk::DescriptorBufferInfo::default()
                 .buffer(atmo_ubos[i].buffer)
                 .offset(0)
@@ -4264,6 +4295,11 @@ impl VulkanLiveRenderer {
                     .dst_binding(9)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&sky_env_smp_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(pbr_sets[i])
+                    .dst_binding(10)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&gi_probe_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(sky_sets[i])
                     .dst_binding(0)
@@ -5348,6 +5384,8 @@ impl VulkanLiveRenderer {
             texture_cache,
             material_ubos,
             bone_palette_bufs,
+            gi_probe_bufs,
+            gi_probes_scratch: Vec::with_capacity(crate::gi::MAX_GI_PROBES),
             scene_ubos,
             local_shadow_ubos,
             atmo_ubos,
@@ -6834,6 +6872,7 @@ impl VulkanLiveRenderer {
                 &mut self.scratch_local_shadow_jobs,
                 &mut self.scratch_scored_lights,
                 &mut self.scratch_partitioned_lights,
+                Some(&mut self.gi_probes_scratch),
             );
         if !self.scratch_local_shadow_jobs.is_empty() && self.local_shadow_img.is_none() {
             self.ensure_local_shadow_atlas()?;
@@ -6873,6 +6912,14 @@ impl VulkanLiveRenderer {
             &self.scene_ubos[fi],
             std::slice::from_ref(&scene_u),
         )?;
+        if !self.gi_probes_scratch.is_empty() {
+            let count = self.gi_probes_scratch.len().min(crate::gi::MAX_GI_PROBES);
+            write_buffer_data(
+                &self.device,
+                &self.gi_probe_bufs[fi],
+                &self.gi_probes_scratch[..count],
+            )?;
+        }
         write_buffer_data(
             &self.device,
             &self.local_shadow_ubos[fi],
@@ -6954,7 +7001,7 @@ impl VulkanLiveRenderer {
             self.volumetric_ubo_is_disabled[fi] = true;
         }
         let run_dof = self.params.dof_focus_dist > 0.0 && self.params.dof_aperture > 0.001;
-        let run_gi = self.params.gi_intensity > 0.001 || self.params.gi_specular_intensity > 0.001;
+        let run_gi = false;
         let has_active_custom_postfx = self.hdr_b_img.is_some()
             && self.hdr_b_fb.is_some()
             && self.params.custom_postfx.iter().any(|p| {
@@ -9058,7 +9105,9 @@ impl VulkanLiveRenderer {
                                 .get(&obj.id)
                                 .map(|m| m.cull_mode)
                                 .unwrap_or(base_cull);
-                            let ov_eff_cull = if flip_winding {
+                            let ov_eff_cull = if skin_has_neg_det {
+                                MaterialCullMode::Disabled
+                            } else if flip_winding {
                                 ov_base_cull.flipped_for_negative_scale()
                             } else {
                                 ov_base_cull
@@ -10906,6 +10955,9 @@ impl Drop for VulkanLiveRenderer {
             for b in &self.bone_palette_bufs {
                 destroy_buffer(&self.device, b);
             }
+            for b in &self.gi_probe_bufs {
+                destroy_buffer(&self.device, b);
+            }
             for b in &self.material_ubos {
                 destroy_buffer(&self.device, b);
             }
@@ -12633,6 +12685,7 @@ fn build_uniforms_with_local_shadows(
         &mut local_shadow_jobs,
         &mut scored_lights,
         &mut partitioned,
+        None,
     );
     (scene_u, atmo_u, local_shadow_u, local_shadow_jobs)
 }
@@ -12651,6 +12704,7 @@ fn build_uniforms_with_local_shadows_into(
     local_shadow_jobs: &mut Vec<LocalShadowTileJob>,
     scored_lights: &mut Vec<(usize, f32)>,
     partitioned: &mut Vec<usize>,
+    out_gi_probes: Option<&mut Vec<crate::gi::GiProbeL1>>,
 ) -> (
     SceneUniform,
     AtmosphereUniform,
@@ -12693,45 +12747,66 @@ fn build_uniforms_with_local_shadows_into(
 
     let exposure = params.exposure.max(0.05);
     let gi_scale = exposure;
-    let mut scaled_sh = if params.env_gi.enabled {
-        let mut gi_surfs = Vec::with_capacity(params.objects.len().min(64));
-        for obj in params.objects.iter().take(64) {
-            gi_surfs.push(crate::gi::GiSurfaceSample {
-                position: Vec3::from_array(obj.position),
-                half_extents: Vec3::new(
-                    obj.scale[0].abs().max(0.1) * 0.5,
-                    obj.scale[1].abs().max(0.1) * 0.5,
-                    obj.scale[2].abs().max(0.1) * 0.5,
-                ),
-                albedo: Vec3::from_array(obj.base_color),
-                emissive: Vec3::from_array(obj.emissive),
-            });
-        }
-        let mut gi_lights = Vec::with_capacity(params.lights.len().min(16));
-        for l in params.lights.iter().take(16) {
-            if l.intensity > 1e-4 && l.range > 1e-3 {
-                gi_lights.push(crate::gi::GiLightSample {
-                    position: Vec3::from_array(l.position),
-                    color: Vec3::from_array(l.color),
-                    intensity: l.intensity,
-                    range: l.range,
+    let (mut scaled_sh, gi_grid_origin_inv_x, gi_grid_cell_size_enabled, gi_grid_dims_intensity) =
+        if params.env_gi.enabled && params.env_gi.intensity > 1e-4 {
+            let mut gi_surfs = Vec::with_capacity(params.objects.len().min(96));
+            for obj in params.objects.iter().take(96) {
+                gi_surfs.push(crate::gi::GiSurfaceSample {
+                    position: Vec3::from_array(obj.position),
+                    half_extents: Vec3::new(
+                        obj.scale[0].abs().max(0.1) * 0.5,
+                        obj.scale[1].abs().max(0.1) * 0.5,
+                        obj.scale[2].abs().max(0.1) * 0.5,
+                    ),
+                    albedo: Vec3::from_array(obj.base_color),
+                    emissive: Vec3::from_array(obj.emissive),
                 });
             }
-        }
-        crate::gi::solve_world_gi_sh(
-            &params.env_gi,
-            sky_sh,
-            focus_center,
-            light_dir,
-            cel.active_light_color,
-            &gi_surfs,
-            &gi_lights,
-        )
-    } else {
-        *sky_sh
-    };
-    if !cel.is_day {
-        let night_ambient = Vec3::new(0.08, 0.12, 0.24) * gi_scale;
+            let mut gi_lights = Vec::with_capacity(params.lights.len().min(32));
+            for l in params.lights.iter().take(32) {
+                if l.intensity > 1e-4 && l.range > 1e-3 {
+                    gi_lights.push(crate::gi::GiLightSample {
+                        position: Vec3::from_array(l.position),
+                        color: Vec3::from_array(l.color),
+                        intensity: l.intensity,
+                        range: l.range,
+                    });
+                }
+            }
+            let vol = crate::gi::solve_world_gi_volume(
+                &params.env_gi,
+                sky_sh,
+                focus_center,
+                light_dir,
+                cel.active_light_color,
+                &gi_surfs,
+                &gi_lights,
+            );
+            if let Some(dst) = out_gi_probes {
+                dst.clear();
+                dst.extend_from_slice(&vol.probes);
+            }
+            (
+                vol.center_sh,
+                [vol.origin.x, vol.origin.y, vol.origin.z, 1.0 / vol.cell_size.x.max(1e-4)],
+                [vol.cell_size.x, vol.cell_size.y, vol.cell_size.z, 1.0],
+                [vol.dims[0] as f32, vol.dims[1] as f32, vol.dims[2] as f32, vol.intensity],
+            )
+        } else {
+            if let Some(dst) = out_gi_probes {
+                dst.clear();
+            }
+            (
+                *sky_sh,
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 1.0, 1.0, 0.0],
+                [1.0, 1.0, 1.0, 0.0],
+            )
+        };
+    let twilight_t = ((0.08 - light_dir.y) / 0.18).clamp(0.0, 1.0);
+    let night_w = twilight_t * twilight_t * (3.0 - 2.0 * twilight_t);
+    if night_w > 1e-4 {
+        let night_ambient = Vec3::new(0.08, 0.12, 0.24) * (gi_scale * night_w);
         scaled_sh.coeffs[0] += night_ambient;
     }
 
@@ -13204,6 +13279,9 @@ fn build_uniforms_with_local_shadows_into(
         decal_up_hy,
         decal_fwd_hz,
         decal_color_params,
+        gi_grid_origin_inv_x,
+        gi_grid_cell_size_enabled,
+        gi_grid_dims_intensity,
     };
 
     let atmo_params = params.atmosphere_params();
@@ -17592,7 +17670,7 @@ mod tests {
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 7456);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 7504);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -17810,7 +17888,7 @@ mod tests {
 
     #[test]
     fn scene_uniform_alignment_and_sun_fog_spotlight_defaults() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 7456);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 7504);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -18474,7 +18552,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<super::OutlinePushConstants>(), 80);
         assert_eq!(std::mem::size_of::<super::ParticleUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 160);
-        assert_eq!(super::DEBUG_LINE_MAX_VERTICES, 32768);
+        assert_eq!(super::DEBUG_LINE_MAX_VERTICES, 65536);
 
         let mat_default = super::SceneObjectMaterial::default();
         assert!(!mat_default.has_packed_ao);
@@ -19420,6 +19498,7 @@ mod tests {
             &mut jobs,
             &mut scored,
             &mut partitioned,
+            None,
         );
         assert!(scene_low.sun_dir[3].abs() < 1e-6);
 
@@ -19436,6 +19515,7 @@ mod tests {
             &mut jobs,
             &mut scored,
             &mut partitioned,
+            None,
         );
         assert!((scene_low.camera_pos[3] / scene_high.camera_pos[3] - 2.0).abs() < 1e-4);
         assert!(scene_high.sun_dir[3] > 0.0);
@@ -19509,6 +19589,7 @@ mod tests {
             &mut jobs,
             &mut scored,
             &mut partitioned,
+            None,
         );
         let vu = super::build_volumetric_uniform(
             &params,

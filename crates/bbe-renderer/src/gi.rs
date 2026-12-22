@@ -524,6 +524,601 @@ pub struct GiLightSample {
     pub range: f32,
 }
 
+pub const MAX_GI_PROBES: usize = 256;
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct GiProbeL1 {
+    pub sh_r: [f32; 4],
+    pub sh_g: [f32; 4],
+    pub sh_b: [f32; 4],
+    pub meta: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct GiProbeVolume {
+    pub origin: Vec3,
+    pub cell_size: Vec3,
+    pub dims: [u32; 3],
+    pub intensity: f32,
+    pub enabled: bool,
+    pub probes: Vec<GiProbeL1>,
+    pub center_sh: ShL2,
+}
+
+impl Default for GiProbeVolume {
+    fn default() -> Self {
+        Self {
+            origin: Vec3::ZERO,
+            cell_size: Vec3::ONE,
+            dims: [1, 1, 1],
+            intensity: 1.0,
+            enabled: false,
+            probes: vec![GiProbeL1::default()],
+            center_sh: ShL2::zero(),
+        }
+    }
+}
+
+impl GiProbeVolume {
+    #[inline]
+    pub fn probe_index(&self, x: usize, y: usize, z: usize) -> usize {
+        (z * self.dims[1] as usize + y) * self.dims[0] as usize + x
+    }
+
+    pub fn sample_irradiance_unscaled(&self, world_pos: Vec3, normal: Vec3) -> Option<Vec3> {
+        if self.probes.is_empty() || self.dims[0] == 0 || self.dims[1] == 0 || self.dims[2] == 0 {
+            return None;
+        }
+        let n = normal.normalize_or_zero();
+        let cell = Vec3::new(
+            self.cell_size.x.max(1e-4),
+            self.cell_size.y.max(1e-4),
+            self.cell_size.z.max(1e-4),
+        );
+        let max_idx = [
+            (self.dims[0] as i32 - 1).max(0),
+            (self.dims[1] as i32 - 1).max(0),
+            (self.dims[2] as i32 - 1).max(0),
+        ];
+        let min_cell = cell.x.min(cell.y).min(cell.z);
+        let biased_pos = world_pos + n * (min_cell * 0.25);
+        let gx = ((biased_pos.x - self.origin.x) / cell.x).clamp(0.0, max_idx[0] as f32);
+        let gy = ((biased_pos.y - self.origin.y) / cell.y).clamp(0.0, max_idx[1] as f32);
+        let gz = ((biased_pos.z - self.origin.z) / cell.z).clamp(0.0, max_idx[2] as f32);
+        let bx = gx.floor() as i32;
+        let by = gy.floor() as i32;
+        let bz = gz.floor() as i32;
+        let fx = gx - bx as f32;
+        let fy = gy - by as f32;
+        let fz = gz - bz as f32;
+
+        let basis = [1.0f32, n.y, n.z, n.x];
+        let mut acc = Vec3::ZERO;
+        let mut w_sum = 0.0f32;
+
+        for dz in 0..2 {
+            let pz = (bz + dz).min(max_idx[2]) as usize;
+            let wz = if dz == 1 { fz } else { 1.0 - fz };
+            for dy in 0..2 {
+                let py = (by + dy).min(max_idx[1]) as usize;
+                let wy = if dy == 1 { fy } else { 1.0 - fy };
+                for dx in 0..2 {
+                    let px = (bx + dx).min(max_idx[0]) as usize;
+                    let wx = if dx == 1 { fx } else { 1.0 - fx };
+                    let idx = self.probe_index(px, py, pz);
+                    let p = self.probes[idx];
+                    if p.meta[0] < 0.5 {
+                        continue;
+                    }
+                    let p_pos = self.origin
+                        + Vec3::new(px as f32 * cell.x, py as f32 * cell.y, pz as f32 * cell.z);
+                    let to_probe = (p_pos - world_pos + Vec3::new(0.0, 1e-5, 0.0)).normalize_or_zero();
+                    let w_dir = ((to_probe.dot(n) + 1.0) * 0.5).max(0.0);
+                    let w = wx * wy * wz * (w_dir * w_dir + 0.001);
+                    let r = (p.sh_r[0] * basis[0]
+                        + p.sh_r[1] * basis[1]
+                        + p.sh_r[2] * basis[2]
+                        + p.sh_r[3] * basis[3])
+                        .max(0.0);
+                    let g = (p.sh_g[0] * basis[0]
+                        + p.sh_g[1] * basis[1]
+                        + p.sh_g[2] * basis[2]
+                        + p.sh_g[3] * basis[3])
+                        .max(0.0);
+                    let b = (p.sh_b[0] * basis[0]
+                        + p.sh_b[1] * basis[1]
+                        + p.sh_b[2] * basis[2]
+                        + p.sh_b[3] * basis[3])
+                        .max(0.0);
+                    acc += Vec3::new(r, g, b) * w;
+                    w_sum += w;
+                }
+            }
+        }
+        if w_sum <= 1e-5 {
+            None
+        } else {
+            Some(acc / w_sum)
+        }
+    }
+
+    pub fn sample_irradiance(&self, world_pos: Vec3, normal: Vec3) -> Vec3 {
+        if !self.enabled {
+            return Vec3::ZERO;
+        }
+        match self.sample_irradiance_unscaled(world_pos, normal) {
+            Some(v) => v * self.intensity,
+            None => self.center_sh.evaluate_irradiance(normal) * (0.16 * self.intensity),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct RayHitInfo {
+    pos: Vec3,
+    normal: Vec3,
+    albedo: Vec3,
+    emissive: Vec3,
+    is_backface: bool,
+}
+
+#[inline]
+fn intersect_ray_aabb(
+    origin: Vec3,
+    dir: Vec3,
+    center: Vec3,
+    half_extents: Vec3,
+    max_t: f32,
+) -> Option<(f32, Vec3, bool)> {
+    let bmin = center - half_extents;
+    let bmax = center + half_extents;
+
+    let mut tmin = 0.0005f32;
+    let mut tmax = max_t;
+    let mut hit_axis = -1i32;
+    let mut hit_sign = 0.0f32;
+    let mut exit_axis = -1i32;
+    let mut exit_sign = 0.0f32;
+
+    let orig_a = [origin.x, origin.y, origin.z];
+    let dir_a = [dir.x, dir.y, dir.z];
+    let min_a = [bmin.x, bmin.y, bmin.z];
+    let max_a = [bmax.x, bmax.y, bmax.z];
+
+    for axis in 0..3 {
+        let d = dir_a[axis];
+        if d.abs() < 1e-7 {
+            if orig_a[axis] < min_a[axis] || orig_a[axis] > max_a[axis] {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t0 = (min_a[axis] - orig_a[axis]) * inv_d;
+            let mut t1 = (max_a[axis] - orig_a[axis]) * inv_d;
+            let mut n0 = -1.0f32;
+            let mut n1 = 1.0f32;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+                std::mem::swap(&mut n0, &mut n1);
+            }
+            if t0 > tmin {
+                tmin = t0;
+                hit_axis = axis as i32;
+                hit_sign = n0;
+            }
+            if t1 < tmax {
+                tmax = t1;
+                exit_axis = axis as i32;
+                exit_sign = n1;
+            }
+            if tmax < tmin {
+                return None;
+            }
+        }
+    }
+
+    if hit_axis >= 0 && tmin > 0.0005 && tmin < max_t {
+        let mut n = [0.0f32; 3];
+        n[hit_axis as usize] = hit_sign;
+        return Some((tmin, Vec3::from_array(n), false));
+    }
+    if exit_axis >= 0 && tmax > 0.0005 && tmax < max_t {
+        let mut n = [0.0f32; 3];
+        n[exit_axis as usize] = exit_sign;
+        return Some((tmax, Vec3::from_array(n), true));
+    }
+    None
+}
+
+fn trace_scene_ray(
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    surfaces: &[GiSurfaceSample],
+) -> Option<RayHitInfo> {
+    let mut best: Option<RayHitInfo> = None;
+    let mut best_t = max_t;
+    for surf in surfaces {
+        if let Some((t, normal, is_backface)) =
+            intersect_ray_aabb(origin, dir, surf.position, surf.half_extents, best_t)
+        {
+            best_t = t;
+            best = Some(RayHitInfo {
+                pos: origin + dir * t,
+                normal,
+                albedo: surf.albedo,
+                emissive: surf.emissive,
+                is_backface,
+            });
+        }
+    }
+    best
+}
+
+fn is_occluded_shadow_ray(
+    origin: Vec3,
+    dir: Vec3,
+    max_t: f32,
+    surfaces: &[GiSurfaceSample],
+) -> bool {
+    for surf in surfaces {
+        if let Some((t, _, _)) =
+            intersect_ray_aabb(origin, dir, surf.position, surf.half_extents, max_t)
+        {
+            if t > 0.001 && t < max_t {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn fibonacci_sphere_dir(i: usize, n: usize) -> Vec3 {
+    let golden_angle = 2.399_963_2_f32;
+    let y = 1.0 - (2.0 * (i as f32 + 0.5)) / (n as f32);
+    let r = (1.0 - y * y).max(0.0).sqrt();
+    let theta = golden_angle * (i as f32);
+    Vec3::new(theta.cos() * r, y, theta.sin() * r).normalize_or_zero()
+}
+
+#[inline]
+fn point_inside_any_surface(p: Vec3, surfaces: &[GiSurfaceSample]) -> bool {
+    for surf in surfaces {
+        let rel = (p - surf.position).abs();
+        if rel.x < surf.half_extents.x * 0.995
+            && rel.y < surf.half_extents.y * 0.995
+            && rel.z < surf.half_extents.z * 0.995
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn pack_l1_probe(
+    c0: Vec3,
+    c1_y: Vec3,
+    c1_z: Vec3,
+    c1_x: Vec3,
+    valid: f32,
+    sky_vis: f32,
+) -> GiProbeL1 {
+    let k0 = LAMBERT_A0 * SH_C0;
+    let k1 = LAMBERT_A1 * SH_C1;
+    GiProbeL1 {
+        sh_r: [c0.x * k0, c1_y.x * k1, c1_z.x * k1, c1_x.x * k1],
+        sh_g: [c0.y * k0, c1_y.y * k1, c1_z.y * k1, c1_x.y * k1],
+        sh_b: [c0.z * k0, c1_y.z * k1, c1_z.z * k1, c1_x.z * k1],
+        meta: [valid, sky_vis, 0.0, 0.0],
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct CachedProbeRay {
+    dir: Vec3,
+    hit_pos: Vec3,
+    hit_normal: Vec3,
+    albedo: Vec3,
+    direct_rad: Vec3,
+    hit_surface: bool,
+}
+
+pub fn solve_world_gi_volume_with_grid(
+    gi: &LiveGlobalIlluminationParams,
+    sky_sh: &ShL2,
+    origin: Vec3,
+    cell_size: Vec3,
+    dims: [u32; 3],
+    ray_count: usize,
+    sun_dir: Vec3,
+    sun_color: Vec3,
+    surfaces: &[GiSurfaceSample],
+    lights: &[GiLightSample],
+) -> GiProbeVolume {
+    let dx = dims[0].max(1) as usize;
+    let dy = dims[1].max(1) as usize;
+    let dz = dims[2].max(1) as usize;
+    let total = (dx * dy * dz).min(MAX_GI_PROBES);
+    if !gi.enabled || gi.intensity <= 1e-4 {
+        return GiProbeVolume {
+            origin,
+            cell_size,
+            dims,
+            intensity: 0.0,
+            enabled: false,
+            probes: vec![GiProbeL1::default(); total],
+            center_sh: *sky_sh,
+        };
+    }
+
+    let n_rays = ray_count.clamp(16, 256);
+    let d_omega = (4.0 * PI) / (n_rays as f32);
+    let ray_dirs: Vec<Vec3> = (0..n_rays).map(|i| fibonacci_sphere_dir(i, n_rays)).collect();
+
+    let surf_slice = &surfaces[..surfaces.len().min(96)];
+    let light_slice = &lights[..lights.len().min(32)];
+
+    let sun_dir_n = sun_dir.normalize_or_zero();
+    let sun_up = sun_dir_n.y.max(0.0);
+    let sky_w = gi.sky_strength.clamp(0.0, 2.5);
+    let bounce_w = gi.bounce_strength.clamp(0.0, 2.0);
+    let rho = (gi.bounce_albedo.clamp(0.0, 0.95) * bounce_w.min(1.0)).clamp(0.0, 0.92);
+    let sun_bounce_w = gi.sun_bounce.clamp(0.0, 2.5);
+    let amb_col = Vec3::from_array(gi.ambient_color) * gi.ambient.clamp(0.0, 1.5);
+    let max_trace_dist = (gi.probe_range.clamp(4.0, 96.0)) * 2.0;
+
+    let mut probes = vec![GiProbeL1::default(); total];
+    let mut cached_rays: Vec<Vec<CachedProbeRay>> = vec![Vec::new(); total];
+
+    let idx3 = |x: usize, y: usize, z: usize| -> usize { (z * dy + y) * dx + x };
+
+    for z in 0..dz {
+        for y in 0..dy {
+            for x in 0..dx {
+                let id = idx3(x, y, z);
+                if id >= total {
+                    continue;
+                }
+                let p = origin
+                    + Vec3::new(
+                        x as f32 * cell_size.x,
+                        y as f32 * cell_size.y,
+                        z as f32 * cell_size.z,
+                    );
+                if point_inside_any_surface(p, surf_slice) {
+                    probes[id] = GiProbeL1::default();
+                    continue;
+                }
+
+                let mut backfaces = 0usize;
+                let mut sky_hits = 0usize;
+                let mut rays_for_probe = Vec::with_capacity(n_rays);
+
+                let mut c0 = Vec3::ZERO;
+                let mut c1_y = Vec3::ZERO;
+                let mut c1_z = Vec3::ZERO;
+                let mut c1_x = Vec3::ZERO;
+
+                for &dir in &ray_dirs {
+                    if let Some(hit) = trace_scene_ray(p, dir, max_trace_dist, surf_slice) {
+                        if hit.is_backface {
+                            backfaces += 1;
+                            rays_for_probe.push(CachedProbeRay {
+                                dir,
+                                hit_pos: hit.pos,
+                                hit_normal: hit.normal,
+                                albedo: Vec3::ZERO,
+                                direct_rad: Vec3::ZERO,
+                                hit_surface: false,
+                            });
+                            continue;
+                        }
+                        let mut direct_rad = hit.emissive;
+                        let shadow_origin = hit.pos + hit.normal * 0.025;
+
+                        if sun_up > 1e-4 && sun_bounce_w > 1e-4 {
+                            let ndl = hit.normal.dot(sun_dir_n).max(0.0);
+                            if ndl > 1e-4
+                                && !is_occluded_shadow_ray(
+                                    shadow_origin,
+                                    sun_dir_n,
+                                    max_trace_dist,
+                                    surf_slice,
+                                )
+                            {
+                                direct_rad +=
+                                    (hit.albedo / PI) * sun_color * (ndl * sun_bounce_w * bounce_w);
+                            }
+                        }
+
+                        for l in light_slice {
+                            let to_l = l.position - hit.pos;
+                            let dist_sq = to_l.length_squared();
+                            let max_r = l.range.max(0.25);
+                            if dist_sq < 1e-4 || dist_sq > max_r * max_r {
+                                continue;
+                            }
+                            let dist = dist_sq.sqrt();
+                            let l_dir = to_l / dist;
+                            let ndl = hit.normal.dot(l_dir).max(0.0);
+                            if ndl <= 1e-4 {
+                                continue;
+                            }
+                            if !is_occluded_shadow_ray(
+                                shadow_origin,
+                                l_dir,
+                                (dist - 0.03).max(0.005),
+                                surf_slice,
+                            ) {
+                                let range_fade = (1.0 - dist / max_r).max(0.0);
+                                let atten =
+                                    (range_fade * range_fade) / (1.0 + dist_sq * 0.18);
+                                direct_rad += (hit.albedo / PI)
+                                    * l.color
+                                    * (l.intensity * atten * ndl * bounce_w);
+                            }
+                        }
+
+                        let w_rad = direct_rad * d_omega;
+                        c0 += w_rad * SH_C0;
+                        c1_y += w_rad * (SH_C1 * dir.y);
+                        c1_z += w_rad * (SH_C1 * dir.z);
+                        c1_x += w_rad * (SH_C1 * dir.x);
+
+                        rays_for_probe.push(CachedProbeRay {
+                            dir,
+                            hit_pos: hit.pos,
+                            hit_normal: hit.normal,
+                            albedo: hit.albedo,
+                            direct_rad,
+                            hit_surface: true,
+                        });
+                    } else {
+                        sky_hits += 1;
+                        let sky_rad = sky_sh.evaluate_radiance(dir).max(Vec3::ZERO) * sky_w;
+                        let w_rad = sky_rad * d_omega;
+                        c0 += w_rad * SH_C0;
+                        c1_y += w_rad * (SH_C1 * dir.y);
+                        c1_z += w_rad * (SH_C1 * dir.z);
+                        c1_x += w_rad * (SH_C1 * dir.x);
+
+                        rays_for_probe.push(CachedProbeRay {
+                            dir,
+                            hit_pos: Vec3::ZERO,
+                            hit_normal: Vec3::ZERO,
+                            albedo: Vec3::ZERO,
+                            direct_rad: sky_rad,
+                            hit_surface: false,
+                        });
+                    }
+                }
+
+                if (backfaces as f32) / (n_rays as f32) > 0.25 {
+                    probes[id] = GiProbeL1::default();
+                    continue;
+                }
+
+                let sky_vis = (sky_hits as f32) / (n_rays as f32);
+                c0 += amb_col * (1.0 / (LAMBERT_A0 * SH_C0));
+                probes[id] = pack_l1_probe(c0, c1_y, c1_z, c1_x, 1.0, sky_vis);
+                cached_rays[id] = rays_for_probe;
+            }
+        }
+    }
+
+    let mut volume = GiProbeVolume {
+        origin,
+        cell_size,
+        dims,
+        intensity: gi.intensity.clamp(0.0, 3.0),
+        enabled: true,
+        probes,
+        center_sh: *sky_sh,
+    };
+
+    if gi.multi_bounce && rho > 1e-4 {
+        for _bounce_pass in 0..2 {
+            let mut next_probes = volume.probes.clone();
+            for id in 0..total {
+                if volume.probes[id].meta[0] < 0.5 || cached_rays[id].is_empty() {
+                    continue;
+                }
+                let sky_vis = volume.probes[id].meta[1];
+                let mut c0 = Vec3::ZERO;
+                let mut c1_y = Vec3::ZERO;
+                let mut c1_z = Vec3::ZERO;
+                let mut c1_x = Vec3::ZERO;
+
+                for ray in &cached_rays[id] {
+                    let mut rad = ray.direct_rad;
+                    if ray.hit_surface {
+                        if let Some(prev_irr) =
+                            volume.sample_irradiance_unscaled(ray.hit_pos, ray.hit_normal)
+                        {
+                            rad += (ray.albedo * rho / PI) * prev_irr;
+                        }
+                    }
+                    let w_rad = rad * d_omega;
+                    c0 += w_rad * SH_C0;
+                    c1_y += w_rad * (SH_C1 * ray.dir.y);
+                    c1_z += w_rad * (SH_C1 * ray.dir.z);
+                    c1_x += w_rad * (SH_C1 * ray.dir.x);
+                }
+
+                c0 += amb_col * (1.0 / (LAMBERT_A0 * SH_C0));
+                next_probes[id] = pack_l1_probe(c0, c1_y, c1_z, c1_x, 1.0, sky_vis);
+            }
+            volume.probes = next_probes;
+        }
+    }
+
+    let cx = dx / 2;
+    let cy = dy / 2;
+    let cz = dz / 2;
+    let center_id = idx3(cx, cy, cz).min(total.saturating_sub(1));
+    let cp = volume.probes[center_id];
+    if cp.meta[0] >= 0.5 {
+        let mut center_sh = ShL2::zero();
+        let inv_k0 = 1.0 / (LAMBERT_A0 * SH_C0).max(1e-5);
+        let inv_k1 = 1.0 / (LAMBERT_A1 * SH_C1).max(1e-5);
+        center_sh.coeffs[0] = Vec3::new(cp.sh_r[0], cp.sh_g[0], cp.sh_b[0]) * inv_k0;
+        center_sh.coeffs[1] = Vec3::new(cp.sh_r[1], cp.sh_g[1], cp.sh_b[1]) * inv_k1;
+        center_sh.coeffs[2] = Vec3::new(cp.sh_r[2], cp.sh_g[2], cp.sh_b[2]) * inv_k1;
+        center_sh.coeffs[3] = Vec3::new(cp.sh_r[3], cp.sh_g[3], cp.sh_b[3]) * inv_k1;
+        center_sh.scale(volume.intensity);
+        volume.center_sh = center_sh;
+    } else {
+        let mut fallback = *sky_sh;
+        fallback.scale(volume.intensity * sky_w);
+        volume.center_sh = fallback;
+    }
+
+    volume
+}
+
+pub fn solve_world_gi_volume(
+    gi: &LiveGlobalIlluminationParams,
+    sky_sh: &ShL2,
+    focus_center: Vec3,
+    sun_dir: Vec3,
+    sun_color: Vec3,
+    surfaces: &[GiSurfaceSample],
+    lights: &[GiLightSample],
+) -> GiProbeVolume {
+    let dims = [6u32, 4u32, 6u32];
+    let range = gi.probe_range.clamp(6.0, 64.0);
+    let cell_xz = (range / (dims[0] as f32 - 1.0)).max(0.5);
+    let cell_y = ((range * 0.55) / (dims[1] as f32 - 1.0)).max(0.5);
+    let cell_size = Vec3::new(cell_xz, cell_y, cell_xz);
+    let snap = Vec3::new(
+        (focus_center.x / cell_xz).round() * cell_xz,
+        (focus_center.y / cell_y).round() * cell_y,
+        (focus_center.z / cell_xz).round() * cell_xz,
+    );
+    let half_span = Vec3::new(
+        cell_xz * (dims[0] as f32 - 1.0) * 0.5,
+        cell_y * (dims[1] as f32 - 1.0) * 0.35,
+        cell_xz * (dims[2] as f32 - 1.0) * 0.5,
+    );
+    let origin = snap - half_span;
+
+    solve_world_gi_volume_with_grid(
+        gi,
+        sky_sh,
+        origin,
+        cell_size,
+        dims,
+        32,
+        sun_dir,
+        sun_color,
+        surfaces,
+        lights,
+    )
+}
+
 pub fn solve_world_gi_sh(
     gi: &LiveGlobalIlluminationParams,
     sky_sh: &ShL2,
@@ -536,186 +1131,16 @@ pub fn solve_world_gi_sh(
     if !gi.enabled || gi.intensity <= 1e-4 {
         return *sky_sh;
     }
-
-    let range = gi.probe_range.clamp(6.0, 64.0);
-    let dims = [3usize, 3usize, 3usize];
-    let cell = range / 2.0;
-    let snap = Vec3::new(
-        (focus_center.x / cell).round() * cell,
-        (focus_center.y / cell).round() * cell,
-        (focus_center.z / cell).round() * cell,
+    let vol = solve_world_gi_volume(
+        gi,
+        sky_sh,
+        focus_center,
+        sun_dir,
+        sun_color,
+        surfaces,
+        lights,
     );
-    let total = dims[0] * dims[1] * dims[2];
-    let mut probes = vec![ShL2::zero(); total];
-    let mut inside_solid = vec![false; total];
-
-    let idx3 = |x: usize, y: usize, z: usize| -> usize { z * dims[0] * dims[1] + y * dims[0] + x };
-    let sun_up = sun_dir.y.max(0.0);
-    let sun_dir_n = sun_dir.normalize_or_zero();
-    let base_sky_w = gi.sky_strength.clamp(0.0, 2.5);
-    let bounce_w = gi.bounce_strength.clamp(0.0, 2.0) * gi.bounce_albedo.clamp(0.0, 1.0);
-    let sun_bounce_w = gi.sun_bounce.clamp(0.0, 2.5) * sun_up;
-    let ground_w = gi.ground_factor.clamp(0.0, 1.5);
-    let amb_col = Vec3::from_array(gi.ambient_color) * gi.ambient.clamp(0.0, 1.5);
-
-    for z in 0..dims[2] {
-        for y in 0..dims[1] {
-            for x in 0..dims[0] {
-                let p = snap
-                    + Vec3::new(
-                        (x as f32 - 1.0) * cell * 0.65,
-                        (y as f32 - 0.5) * cell * 0.45,
-                        (z as f32 - 1.0) * cell * 0.65,
-                    );
-                let mut occluded = false;
-                for surf in surfaces.iter().take(64) {
-                    let rel = (p - surf.position).abs();
-                    if rel.x < surf.half_extents.x * 0.92
-                        && rel.y < surf.half_extents.y * 0.92
-                        && rel.z < surf.half_extents.z * 0.92
-                    {
-                        occluded = true;
-                        break;
-                    }
-                }
-                let id = idx3(x, y, z);
-                inside_solid[id] = occluded;
-                if occluded {
-                    continue;
-                }
-
-                let mut sh = *sky_sh;
-                sh.scale(base_sky_w);
-                sh.coeffs[0] += amb_col * (1.0 / SH_C0);
-
-                if ground_w > 1e-4 && sun_bounce_w > 1e-4 {
-                    let g_rad = sun_color * (sun_bounce_w * ground_w * 0.22 * gi.bounce_albedo.clamp(0.0, 1.0));
-                    sh.add_sample(Vec3::NEG_Y, g_rad, 1.8);
-                }
-
-                for surf in surfaces.iter().take(48) {
-                    let to_surf = surf.position - p;
-                    let dist_sq = to_surf.length_squared();
-                    if dist_sq < 0.04 || dist_sq > range * range {
-                        continue;
-                    }
-                    let dist = dist_sq.sqrt();
-                    let dir = to_surf / dist;
-                    let surf_radius = surf.half_extents.length().max(0.25);
-                    let solid_angle = ((surf_radius * surf_radius) / (dist_sq + surf_radius * surf_radius)).min(1.5);
-                    let sun_lit = (0.35 + 0.65 * sun_up) * sun_bounce_w;
-                    let bounce_rad = surf.albedo * sun_color * (sun_lit * bounce_w * 0.42) + surf.emissive * bounce_w;
-                    sh.add_sample(dir, bounce_rad, solid_angle);
-                }
-
-                for l in lights.iter().take(16) {
-                    let to_l = l.position - p;
-                    let dist_sq = to_l.length_squared();
-                    let max_r = l.range.max(0.25);
-                    if dist_sq > max_r * max_r || dist_sq < 0.01 {
-                        continue;
-                    }
-                    let dist = dist_sq.sqrt();
-                    let dir = to_l / dist;
-                    let atten = (1.0 - dist / max_r).max(0.0);
-                    let l_rad = l.color * (l.intensity * atten * atten * bounce_w * 0.28);
-                    sh.add_sample(dir, l_rad, 0.85);
-                }
-
-                if sun_bounce_w > 1e-4 {
-                    let sun_fill = sun_color * (sun_bounce_w * 0.08 * bounce_w);
-                    sh.add_sample(-sun_dir_n, sun_fill, 0.65);
-                }
-
-                probes[id] = sh;
-            }
-        }
-    }
-
-    for z in 0..dims[2] {
-        for y in 0..dims[1] {
-            for x in 0..dims[0] {
-                let id = idx3(x, y, z);
-                if !inside_solid[id] {
-                    continue;
-                }
-                let mut sum = ShL2::zero();
-                let mut count = 0.0f32;
-                let neighbors = [
-                    (x.wrapping_sub(1), y, z),
-                    (x + 1, y, z),
-                    (x, y.wrapping_sub(1), z),
-                    (x, y + 1, z),
-                    (x, y, z.wrapping_sub(1)),
-                    (x, y, z + 1),
-                ];
-                for (nx, ny, nz) in neighbors {
-                    if nx < dims[0] && ny < dims[1] && nz < dims[2] {
-                        let nid = idx3(nx, ny, nz);
-                        if !inside_solid[nid] {
-                            for c in 0..9 {
-                                sum.coeffs[c] += probes[nid].coeffs[c];
-                            }
-                            count += 1.0;
-                        }
-                    }
-                }
-                if count > 0.0 {
-                    sum.scale(1.0 / count);
-                    probes[id] = sum;
-                } else {
-                    let mut fallback = *sky_sh;
-                    fallback.scale(base_sky_w * 0.5);
-                    probes[id] = fallback;
-                }
-            }
-        }
-    }
-
-    if gi.multi_bounce && bounce_w > 1e-4 {
-        let mut next = probes.clone();
-        let rho = (bounce_w * 0.32).clamp(0.0, 0.45);
-        for z in 0..dims[2] {
-            for y in 0..dims[1] {
-                for x in 0..dims[0] {
-                    let id = idx3(x, y, z);
-                    let mut n_sum = ShL2::zero();
-                    let mut n_cnt = 0.0f32;
-                    let neighbors = [
-                        (x.wrapping_sub(1), y, z),
-                        (x + 1, y, z),
-                        (x, y.wrapping_sub(1), z),
-                        (x, y + 1, z),
-                        (x, y, z.wrapping_sub(1)),
-                        (x, y, z + 1),
-                    ];
-                    for (nx, ny, nz) in neighbors {
-                        if nx < dims[0] && ny < dims[1] && nz < dims[2] {
-                            let nid = idx3(nx, ny, nz);
-                            if !inside_solid[nid] {
-                                for c in 0..9 {
-                                    n_sum.coeffs[c] += probes[nid].coeffs[c];
-                                }
-                                n_cnt += 1.0;
-                            }
-                        }
-                    }
-                    if n_cnt > 0.0 {
-                        let inv_n = rho / n_cnt;
-                        for c in 0..9 {
-                            next[id].coeffs[c] = probes[id].coeffs[c] * (1.0 - rho * 0.35) + n_sum.coeffs[c] * inv_n;
-                        }
-                    }
-                }
-            }
-        }
-        probes = next;
-    }
-
-    let center_id = idx3(1, 1, 1);
-    let mut out = probes[center_id];
-    out.scale(gi.intensity.clamp(0.0, 3.0));
-    out
+    vol.center_sh
 }
 
 #[cfg(test)]
@@ -849,4 +1274,228 @@ mod tests {
         assert_eq!(f32_to_f16(1.0), 0x3C00);
         assert_eq!(f32_to_f16(0.5), 0x3800);
     }
+
+    fn aces_tonemap_srgb(c: Vec3) -> [u8; 3] {
+        let map = |x: f32| -> u8 {
+            let v = x.max(0.0);
+            let mapped = (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14);
+            let srgb = mapped.clamp(0.0, 1.0).powf(1.0 / 2.2);
+            (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+        };
+        [map(c.x), map(c.y), map(c.z)]
+    }
+
+    fn draw_bitmap_label(img: &mut image::RgbImage, start_x: u32, start_y: u32, text: &str, color: [u8; 3]) {
+        let glyph = |ch: char| -> [u8; 5] {
+            match ch {
+                'G' => [0b01110, 0b10000, 0b10110, 0b10001, 0b01110],
+                'I' => [0b11111, 0b00100, 0b00100, 0b00100, 0b11111],
+                'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b01110],
+                'F' => [0b11111, 0b10000, 0b11110, 0b10000, 0b10000],
+                'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001],
+                ' ' => [0, 0, 0, 0, 0],
+                _ => [0, 0, 0, 0, 0],
+            }
+        };
+        let scale = 3u32;
+        let mut cx = start_x;
+        for ch in text.chars() {
+            let rows = glyph(ch);
+            for (ry, row) in rows.iter().enumerate() {
+                for rx in 0..5u32 {
+                    if (row >> (4 - rx)) & 1 == 1 {
+                        for sy in 0..scale {
+                            for sx in 0..scale {
+                                let px = cx + rx * scale + sx;
+                                let py = start_y + (ry as u32) * scale + sy;
+                                if px < img.width() && py < img.height() {
+                                    img.put_pixel(px, py, image::Rgb(color));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cx += 6 * scale;
+        }
+    }
+
+    #[test]
+    fn cornell_box_gi_volume_proves_real_spatial_color_bleeding_and_zero_leaks() {
+        use super::{
+            GiLightSample, GiSurfaceSample, LiveGlobalIlluminationParams, is_occluded_shadow_ray,
+            solve_world_gi_volume_with_grid, trace_scene_ray,
+        };
+
+        let surfaces = vec![
+            GiSurfaceSample {
+                position: Vec3::new(0.0, -0.25, 0.0),
+                half_extents: Vec3::new(2.75, 0.25, 2.75),
+                albedo: Vec3::new(0.78, 0.78, 0.78),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 5.25, 0.0),
+                half_extents: Vec3::new(2.75, 0.25, 2.75),
+                albedo: Vec3::new(0.78, 0.78, 0.78),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 2.5, -2.75),
+                half_extents: Vec3::new(2.75, 2.75, 0.25),
+                albedo: Vec3::new(0.78, 0.78, 0.78),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 2.5, 2.75),
+                half_extents: Vec3::new(2.75, 2.75, 0.25),
+                albedo: Vec3::new(0.55, 0.55, 0.55),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(-2.75, 2.5, 0.0),
+                half_extents: Vec3::new(0.25, 2.75, 2.75),
+                albedo: Vec3::new(0.88, 0.06, 0.05),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(2.75, 2.5, 0.0),
+                half_extents: Vec3::new(0.25, 2.75, 2.75),
+                albedo: Vec3::new(0.06, 0.88, 0.09),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 4.96, 0.0),
+                half_extents: Vec3::new(0.65, 0.05, 0.65),
+                albedo: Vec3::ONE,
+                emissive: Vec3::new(4.2, 3.9, 3.3),
+            },
+            GiSurfaceSample {
+                position: Vec3::new(-0.85, 1.35, -0.55),
+                half_extents: Vec3::new(0.68, 1.35, 0.68),
+                albedo: Vec3::new(0.82, 0.82, 0.82),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.95, 0.75, 0.55),
+                half_extents: Vec3::new(0.68, 0.75, 0.68),
+                albedo: Vec3::new(0.82, 0.82, 0.82),
+                emissive: Vec3::ZERO,
+            },
+        ];
+
+        let lights = vec![GiLightSample {
+            position: Vec3::new(0.0, 4.65, 0.0),
+            color: Vec3::new(1.0, 0.94, 0.84),
+            intensity: 16.0,
+            range: 14.0,
+        }];
+
+        let bright_blue_sky = ShL2::project_environment(|_| Vec3::new(0.1, 0.35, 2.5), 256);
+        let mut gi = LiveGlobalIlluminationParams::default();
+        gi.enabled = true;
+        gi.intensity = 0.85;
+        gi.bounce_strength = 1.2;
+        gi.bounce_albedo = 0.85;
+        gi.ambient = 0.0;
+        gi.sky_strength = 1.0;
+        gi.multi_bounce = true;
+        gi.probe_range = 10.0;
+
+        let vol = solve_world_gi_volume_with_grid(
+            &gi,
+            &bright_blue_sky,
+            Vec3::new(-2.6, 0.35, -2.6),
+            Vec3::new(1.04, 0.86, 1.04),
+            [6, 6, 6],
+            128,
+            Vec3::Y,
+            Vec3::new(2.0, 2.0, 2.0),
+            &surfaces,
+            &lights,
+        );
+
+        let left_face_irr = vol.sample_irradiance(Vec3::new(-1.54, 1.35, -0.55), Vec3::NEG_X);
+        let right_face_irr = vol.sample_irradiance(Vec3::new(1.64, 0.75, 0.55), Vec3::X);
+        let ceiling_irr = vol.sample_irradiance(Vec3::new(0.0, 4.98, -1.5), Vec3::NEG_Y);
+
+        assert!(
+            left_face_irr.x > left_face_irr.y * 1.4 && left_face_irr.x > 0.05,
+            "expected strong red bounce on left face, got {:?}",
+            left_face_irr
+        );
+        assert!(
+            right_face_irr.y > right_face_irr.x * 1.4 && right_face_irr.y > 0.05,
+            "expected strong green bounce on right face, got {:?}",
+            right_face_irr
+        );
+        assert!(
+            ceiling_irr.x > 0.05 && ceiling_irr.y > 0.05,
+            "expected bounced light on ceiling, got {:?}",
+            ceiling_irr
+        );
+        assert!(
+            vol.probes.iter().any(|p| p.meta[0] < 0.5),
+            "expected inside-wall/box probes to be marked invalid by leak guard"
+        );
+        for p in &vol.probes {
+            for v in p.sh_r.iter().chain(&p.sh_g).chain(&p.sh_b).chain(&p.meta) {
+                assert!(v.is_finite(), "non-finite GI probe value detected");
+            }
+        }
+
+        if let Ok(out_path) = std::env::var("BBE_RENDER_CORNELL_PNG") {
+            let panel_w = 400u32;
+            let panel_h = 400u32;
+            let mut img = image::RgbImage::new(panel_w * 2, panel_h);
+            let cam_pos = Vec3::new(0.0, 2.5, 2.42);
+            let fov_scale = (74.0_f32.to_radians() * 0.5).tan();
+
+            for py in 0..panel_h {
+                for px in 0..panel_w {
+                    let ndc_x = ((px as f32 + 0.5) / panel_w as f32) * 2.0 - 1.0;
+                    let ndc_y = 1.0 - ((py as f32 + 0.5) / panel_h as f32) * 2.0;
+                    let ray_dir = Vec3::new(ndc_x * fov_scale, ndc_y * fov_scale, -1.0).normalize();
+
+                    let (col_off, col_on) = if let Some(hit) = trace_scene_ray(cam_pos, ray_dir, 40.0, &surfaces) {
+                        let mut direct = hit.emissive;
+                        let sh_orig = hit.pos + hit.normal * 0.015;
+                        for l in &lights {
+                            let to_l = l.position - hit.pos;
+                            let dist_sq = to_l.length_squared();
+                            let dist = dist_sq.sqrt();
+                            if dist > 1e-4 && dist < l.range {
+                                let l_dir = to_l / dist;
+                                let ndl = hit.normal.dot(l_dir).max(0.0);
+                                if ndl > 1e-4 && !is_occluded_shadow_ray(sh_orig, l_dir, (dist - 0.03).max(0.005), &surfaces) {
+                                    let rf = (1.0 - dist / l.range).max(0.0);
+                                    let atten = (rf * rf) / (1.0 + dist_sq * 0.18);
+                                    direct += (hit.albedo / PI) * l.color * (l.intensity * atten * ndl);
+                                }
+                            }
+                        }
+                        let gi_irr = vol.sample_irradiance(hit.pos, hit.normal);
+                        let indirect = (hit.albedo / PI) * gi_irr;
+                        (aces_tonemap_srgb(direct), aces_tonemap_srgb(direct + indirect))
+                    } else {
+                        ([10, 10, 14], [10, 10, 14])
+                    };
+
+                    img.put_pixel(px, py, image::Rgb(col_off));
+                    img.put_pixel(px + panel_w, py, image::Rgb(col_on));
+                }
+            }
+            for py in 0..panel_h {
+                img.put_pixel(panel_w - 1, py, image::Rgb([230, 230, 235]));
+                img.put_pixel(panel_w, py, image::Rgb([230, 230, 235]));
+            }
+            draw_bitmap_label(&mut img, 14, 14, "GI OFF", [245, 245, 250]);
+            draw_bitmap_label(&mut img, panel_w + 14, 14, "GI ON", [120, 255, 160]);
+            if let Some(parent) = std::path::Path::new(&out_path).parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            img.save(&out_path).expect("failed to save cornell GI proof png");
+        }
+    }
+
 }

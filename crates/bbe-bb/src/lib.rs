@@ -41,13 +41,17 @@ pub fn extract_editable_script_vars(src: &str) -> Vec<EditableScriptVar> {
         let open_b = trimmed.bytes().filter(|&b| b == b'{').count() as i32;
         let close_b = trimmed.bytes().filter(|&b| b == b'}').count() as i32;
         if brace_depth == 0 && !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with('#') {
-            let rest = if let Some(r) = trimmed.strip_prefix("mut ") {
+            let rest = if let Some(r) = trimmed.strip_prefix("let mut ") {
+                Some(r)
+            } else if let Some(r) = trimmed.strip_prefix("bite mut ") {
+                Some(r)
+            } else if let Some(r) = trimmed.strip_prefix("var mut ") {
+                Some(r)
+            } else if let Some(r) = trimmed.strip_prefix("mut ") {
                 Some(r)
             } else if let Some(r) = trimmed.strip_prefix("bite ") {
                 Some(r)
             } else if let Some(r) = trimmed.strip_prefix("var ") {
-                Some(r)
-            } else if let Some(r) = trimmed.strip_prefix("let mut ") {
                 Some(r)
             } else {
                 None
@@ -59,13 +63,23 @@ pub fn extract_editable_script_vars(src: &str) -> Vec<EditableScriptVar> {
                         .next()
                         .unwrap_or("")
                         .trim();
-                    let val_raw = rhs
-                        .split("//")
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .trim_end_matches(';')
-                        .trim();
+                    let rhs_trimmed = rhs.trim();
+                    let val_raw = if rhs_trimmed.starts_with('"') || rhs_trimmed.starts_with('\'') {
+                        let q = rhs_trimmed.as_bytes()[0] as char;
+                        if let Some(end_q) = rhs_trimmed[1..].find(q) {
+                            &rhs_trimmed[..=end_q + 1]
+                        } else {
+                            rhs_trimmed.trim_end_matches(';').trim()
+                        }
+                    } else {
+                        rhs_trimmed
+                            .split("//")
+                            .next()
+                            .unwrap_or("")
+                            .trim()
+                            .trim_end_matches(';')
+                            .trim()
+                    };
                     let valid_ident = !name.is_empty()
                         && name.bytes().enumerate().all(|(idx, b)| {
                             if idx == 0 {
@@ -100,4 +114,58 @@ pub fn extract_editable_script_vars(src: &str) -> Vec<EditableScriptVar> {
         brace_depth = (brace_depth + open_b - close_b).max(0);
     }
     out
+}
+
+pub fn apply_editable_script_var_overrides(
+    src: &str,
+    overrides: &[(String, String)],
+) -> String {
+    if overrides.is_empty() {
+        return src.to_string();
+    }
+    let mut out_lines = Vec::new();
+    let mut brace_depth: i32 = 0;
+    for raw_line in src.lines() {
+        let trimmed = raw_line.trim();
+        let open_b = trimmed.bytes().filter(|&b| b == b'{').count() as i32;
+        let close_b = trimmed.bytes().filter(|&b| b == b'}').count() as i32;
+        let mut replaced = None;
+        if brace_depth == 0 && !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with('#') {
+            let prefixes = ["let mut ", "bite mut ", "var mut ", "mut ", "bite ", "var "];
+            for pfx in prefixes {
+                if let Some(decl) = trimmed.strip_prefix(pfx) {
+                    if let Some((lhs, rhs)) = decl.split_once('=') {
+                        let name = lhs.split(':').next().unwrap_or("").trim();
+                        if let Some((_, new_val)) = overrides.iter().find(|(k, _)| k == name) {
+                            let indent_len = raw_line.len() - raw_line.trim_start().len();
+                            let indent = &raw_line[..indent_len];
+                            let has_semi = rhs.trim_end().ends_with(';');
+                            let rhs_trim = rhs.trim();
+                            let formatted = if rhs_trim.starts_with('"') {
+                                format!("\"{}\"", new_val.replace('"', "\\\""))
+                            } else if rhs_trim.starts_with('\'') {
+                                format!("'{}'", new_val.replace('\'', "\\'"))
+                            } else {
+                                new_val.trim().to_string()
+                            };
+                            let semi = if has_semi { ";" } else { "" };
+                            replaced = Some(format!("{indent}{pfx}{lhs}= {formatted}{semi}"));
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(line) = replaced {
+            out_lines.push(line);
+        } else {
+            out_lines.push(raw_line.to_string());
+        }
+        brace_depth = (brace_depth + open_b - close_b).max(0);
+    }
+    let mut joined = out_lines.join("\n");
+    if src.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }

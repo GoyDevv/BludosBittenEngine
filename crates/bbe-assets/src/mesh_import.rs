@@ -6081,10 +6081,10 @@ pub(crate) fn apply_gltf_bind_pose_skinning(
         let mut c2 = bbe_core::Vec4::ZERO;
         let mut c3 = bbe_core::Vec4::ZERO;
         for k in 0..4 {
-            let w = wv0[k] * inv_sum;
-            if w == 0.0 {
+            if !wv0[k].is_finite() || wv0[k] <= 0.0 {
                 continue;
             }
+            let w = wv0[k] * inv_sum;
             let jm = joint_matrices
                 .get(usize::from(jv0[k]))
                 .copied()
@@ -6098,10 +6098,10 @@ pub(crate) fn apply_gltf_bind_pose_skinning(
             let jv1 = joints1.unwrap()[v];
             let wv1 = weights1.unwrap()[v];
             for k in 0..4 {
-                let w = wv1[k] * inv_sum;
-                if w == 0.0 {
+                if !wv1[k].is_finite() || wv1[k] <= 0.0 {
                     continue;
                 }
+                let w = wv1[k] * inv_sum;
                 let jm = joint_matrices
                     .get(usize::from(jv1[k]))
                     .copied()
@@ -13302,7 +13302,7 @@ Connections: {
         assert!((pos_u16[0][2] - 1.0).abs() < 1e-5);
     }
     #[test]
-    fn real_sketchfab_unity_fbx_glbs_have_accurate_proportions_and_alignment() {
+    fn real_sketchfab_external_fbx_glbs_have_accurate_proportions_and_alignment() {
         let compute_scene_worlds = |scene: &ImportedScene| -> Vec<Mat4> {
             let n = scene.nodes.len();
             let locals: Vec<Mat4> = scene

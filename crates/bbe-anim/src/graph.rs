@@ -347,7 +347,7 @@ impl BlendTree1D {
             out_pose.reset_to_bind(skeleton);
             return;
         }
-        let phase = normalized_phase.rem_euclid(1.0);
+        let phase = if normalized_phase.is_finite() { normalized_phase.rem_euclid(1.0) } else { 0.0 };
         if self.samples.len() == 1 || param <= self.samples[0].threshold {
             if let Some(clip) = clips.get(self.samples[0].clip_index) {
                 sample_clip_into(skeleton, clip, phase * clip.duration, out_pose);
@@ -485,7 +485,7 @@ impl BlendTree2D {
             return;
         }
         self.compute_weights(point, scratch_weights);
-        let phase = normalized_phase.rem_euclid(1.0);
+        let phase = if normalized_phase.is_finite() { normalized_phase.rem_euclid(1.0) } else { 0.0 };
         let count = skeleton.joint_count();
         out_pose.translations.clear();
         out_pose.translations.resize(count, Vec3::ZERO);
@@ -798,14 +798,10 @@ fn extract_yaw_rad(q: Quat) -> f32 {
 }
 
 fn wrap_angle_rad(angle: f32) -> f32 {
-    let mut a = angle;
-    while a > std::f32::consts::PI {
-        a -= std::f32::consts::TAU;
+    if !angle.is_finite() {
+        return 0.0;
     }
-    while a < -std::f32::consts::PI {
-        a += std::f32::consts::TAU;
-    }
-    a
+    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
 
 pub fn extract_root_motion(

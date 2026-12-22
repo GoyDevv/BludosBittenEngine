@@ -902,7 +902,7 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
                 });
         });
 
-        let top_right_w = 278.0_f32.min(rect.width() - 70.0);
+        let top_right_w = 278.0_f32.min((rect.width() - 70.0).max(120.0));
         let top_right_rect = Rect::from_min_size(
             pos2(rect.right() - top_right_w - 10.0, rect.top() + 12.0),
             vec2(top_right_w, 34.0),
@@ -1145,15 +1145,14 @@ pub fn render_playtest_gui_overlay(
     actions: &mut Vec<StudioAction>,
 ) {
     let (resolved_pt, scale_factor) = resolve_ui_tree_rects(studio, rect);
-    let ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps, Rect)> = resolved_pt
+    let ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps, Rect, Rect)> = resolved_pt
         .into_iter()
-        .map(|item| (item.id, item.kind, item.props, item.rect))
+        .map(|item| (item.id, item.kind, item.props, item.rect, item.clip_rect))
         .collect();
     if ui_nodes.is_empty() {
         studio.playtest_touch_events.clear();
         return;
     }
-    let painter = ui.painter_at(rect);
 
     if !studio.playtest_touch_events.is_empty()
         || !studio.playtest_touches.is_empty()
@@ -1172,17 +1171,17 @@ pub fn render_playtest_gui_overlay(
                     if !rect.contains(pos) {
                         continue;
                     }
-                    let hit = ui_nodes.iter().rev().find(|(_, kind, props, r)| {
+                    let hit = ui_nodes.iter().rev().find(|(_, kind, props, r, clip)| {
                         let interactive = match kind {
-                            NodeKind::UiJoyStick => true,
-                            NodeKind::UiTextButton | NodeKind::UiImageButton | NodeKind::UiFrame => {
-                                props.interactive && !props.pass_through
-                            }
+                            NodeKind::UiJoyStick
+                            | NodeKind::UiTextButton
+                            | NodeKind::UiImageButton
+                            | NodeKind::UiFrame => props.interactive && !props.pass_through,
                             _ => false,
                         };
-                        interactive && r.contains(pos)
+                        interactive && r.intersect(*clip).contains(pos)
                     });
-                    if let Some((nid, kind, props, r)) = hit {
+                    if let Some((nid, kind, props, r, _clip)) = hit {
                         let nid = *nid;
                         let kind = *kind;
                         let r = *r;
@@ -1228,7 +1227,7 @@ pub fn render_playtest_gui_overlay(
                             .unwrap_or(pos_arr);
                         let dx = pos_arr[0] - prev[0];
                         let dy = pos_arr[1] - prev[1];
-                        if let Some((_, kind, props, r)) = ui_nodes.iter().find(|(id, _, _, _)| *id == nid) {
+                        if let Some((_, kind, props, r, _clip)) = ui_nodes.iter().find(|(id, _, _, _, _)| *id == nid) {
                             match kind {
                                 NodeKind::UiJoyStick => {
                                     let axis = compute_joystick_axis(*r, pos, props.joystick_deadzone);
@@ -1260,7 +1259,7 @@ pub fn render_playtest_gui_overlay(
                     studio.playtest_touch_prev_pos.remove(&pid);
                     if let Some(nid) = studio.playtest_touch_captures.remove(&pid) {
                         let still_held = studio.playtest_touch_captures.values().any(|&v| v == nid);
-                        if let Some((_, kind, _, r)) = ui_nodes.iter().find(|(id, _, _, _)| *id == nid) {
+                        if let Some((_, kind, _, r, clip)) = ui_nodes.iter().find(|(id, _, _, _, _)| *id == nid) {
                             match kind {
                                 NodeKind::UiJoyStick => {
                                     if !still_held {
@@ -1274,7 +1273,7 @@ pub fn render_playtest_gui_overlay(
                                 }
                                 NodeKind::UiTextButton | NodeKind::UiImageButton => {
                                     if !still_held {
-                                        let clicked = action == 1 && r.contains(pos);
+                                        let clicked = action == 1 && r.intersect(*clip).contains(pos);
                                         studio.runtime_button_states.insert(nid, false);
                                         actions.push(StudioAction::UiButton {
                                             node_id: nid,
@@ -1302,7 +1301,8 @@ pub fn render_playtest_gui_overlay(
             }
         }
 
-        for (nid, kind, props, r) in &ui_nodes {
+        for (nid, kind, props, r, clip) in &ui_nodes {
+            let item_painter = ui.painter_at(*clip);
             match kind {
                 NodeKind::UiJoyStick => {
                     let live_axis = studio
@@ -1312,7 +1312,7 @@ pub fn render_playtest_gui_overlay(
                         .unwrap_or([0.0, 0.0]);
                     let active = studio.playtest_touch_captures.values().any(|&v| v == *nid);
                     paint_ui_element(
-                        &painter,
+                        &item_painter,
                         *kind,
                         *r,
                         props,
@@ -1323,10 +1323,10 @@ pub fn render_playtest_gui_overlay(
                 }
                 NodeKind::UiTextButton | NodeKind::UiImageButton => {
                     let pressed = studio.runtime_button_states.get(nid).copied().unwrap_or(false);
-                    paint_ui_element(&painter, *kind, *r, props, [0.0, 0.0], pressed, scale_factor);
+                    paint_ui_element(&item_painter, *kind, *r, props, [0.0, 0.0], pressed, scale_factor);
                 }
                 NodeKind::UiFrame | NodeKind::UiTextView | NodeKind::UiImageView => {
-                    paint_ui_element(&painter, *kind, *r, props, [0.0, 0.0], false, scale_factor);
+                    paint_ui_element(&item_painter, *kind, *r, props, [0.0, 0.0], false, scale_factor);
                 }
                 _ => {}
             }
@@ -1334,14 +1334,18 @@ pub fn render_playtest_gui_overlay(
         return;
     }
 
-    for (nid, kind, props, r) in &ui_nodes {
+    for (nid, kind, props, r, clip) in &ui_nodes {
+        let item_painter = ui.painter_at(*clip);
+        let hit_r = r.intersect(*clip);
         let r = *r;
         match kind {
             NodeKind::UiJoyStick => {
-                let resp = ui.interact(r, Id::new(("bbe_pt_joy", *nid)), Sense::drag());
-                if resp.dragged() {
+                let resp = if props.interactive && !props.pass_through && hit_r.width() > 1.0 && hit_r.height() > 1.0 { Some(ui.interact(hit_r, Id::new(("bbe_pt_joy", *nid)), Sense::drag())) } else { None };
+                let joy_dragged = resp.as_ref().is_some_and(|rr| rr.dragged());
+                if joy_dragged {
                     let axis = resp
-                        .interact_pointer_pos()
+                        .as_ref()
+                        .and_then(|rr| rr.interact_pointer_pos())
                         .map(|pos| compute_joystick_axis(r, pos, props.joystick_deadzone))
                         .unwrap_or([0.0, 0.0]);
                     studio.runtime_joystick_axes.insert(*nid, axis);
@@ -1350,7 +1354,7 @@ pub fn render_playtest_gui_overlay(
                         x: axis[0],
                         y: axis[1],
                     });
-                } else if resp.drag_stopped() {
+                } else if resp.as_ref().is_some_and(|rr| rr.drag_stopped()) {
                     studio.runtime_joystick_axes.insert(*nid, [0.0, 0.0]);
                     actions.push(StudioAction::UiJoystick {
                         node_id: *nid,
@@ -1364,18 +1368,18 @@ pub fn render_playtest_gui_overlay(
                     .copied()
                     .unwrap_or([0.0, 0.0]);
                 paint_ui_element(
-                    &painter,
+                    &item_painter,
                     *kind,
                     r,
                     props,
                     [live_axis[0], -live_axis[1]],
-                    resp.dragged(),
+                    joy_dragged,
                     scale_factor,
                 );
             }
             NodeKind::UiTextButton | NodeKind::UiImageButton => {
                 let resp = if props.interactive && !props.pass_through {
-                    Some(ui.interact(r, Id::new(("bbe_pt_btn", *nid)), Sense::click_and_drag()))
+                    if hit_r.width() > 1.0 && hit_r.height() > 1.0 { Some(ui.interact(hit_r, Id::new(("bbe_pt_btn", *nid)), Sense::click_and_drag())) } else { None }
                 } else {
                     None
                 };
@@ -1390,12 +1394,12 @@ pub fn render_playtest_gui_overlay(
                         clicked,
                     });
                 }
-                paint_ui_element(&painter, *kind, r, props, [0.0, 0.0], pressed, scale_factor);
+                paint_ui_element(&item_painter, *kind, r, props, [0.0, 0.0], pressed, scale_factor);
             }
             NodeKind::UiFrame => {
-                paint_ui_element(&painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
-                if props.interactive && !props.pass_through {
-                    let resp = ui.interact(r, Id::new(("bbe_pt_frame", *nid)), Sense::click_and_drag());
+                paint_ui_element(&item_painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
+                if props.interactive && !props.pass_through && hit_r.width() > 1.0 && hit_r.height() > 1.0 {
+                    let resp = ui.interact(hit_r, Id::new(("bbe_pt_frame", *nid)), Sense::click_and_drag());
                     if resp.drag_started() {
                         let p = resp.interact_pointer_pos().unwrap_or(r.center());
                         actions.push(StudioAction::UiTouch {
@@ -1435,7 +1439,7 @@ pub fn render_playtest_gui_overlay(
                 }
             }
             NodeKind::UiTextView | NodeKind::UiImageView => {
-                paint_ui_element(&painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
+                paint_ui_element(&item_painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
             }
             _ => {}
         }

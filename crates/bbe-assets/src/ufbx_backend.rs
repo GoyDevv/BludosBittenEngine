@@ -148,23 +148,19 @@ fn convert_ufbx_scene(
                     continue;
                 }
                 let norm = cand.replace('\\', "/");
-                let rel_p = dir.join(&norm);
-                if let Ok(data) = std::fs::read(&rel_p) {
-                    found = data;
-                    break;
-                }
-                let raw_p = Path::new(&norm);
-                if raw_p.is_absolute() {
-                    if let Ok(data) = std::fs::read(raw_p) {
+                if let Some(rel_p) = crate::import_guard::safe_resolve_companion_path(dir, &norm) {
+                    if let Ok(data) = std::fs::read(&rel_p) {
                         found = data;
                         break;
                     }
                 }
-                if let Some(fname) = raw_p.file_name() {
-                    let p = dir.join(fname);
-                    if let Ok(data) = std::fs::read(&p) {
-                        found = data;
-                        break;
+                let raw_p = Path::new(&norm);
+                if let Some(fname) = raw_p.file_name().and_then(|f| f.to_str()) {
+                    if let Some(p) = crate::import_guard::safe_resolve_companion_path(dir, fname) {
+                        if let Ok(data) = std::fs::read(&p) {
+                            found = data;
+                            break;
+                        }
                     }
                 }
             }

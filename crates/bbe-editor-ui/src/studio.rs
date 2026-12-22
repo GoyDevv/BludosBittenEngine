@@ -3851,14 +3851,14 @@ impl BbeStudioUi {
                                 v.push(([a0.cos() * r, a0.sin() * r, 0.0], [a1.cos() * r, a1.sin() * r, 0.0]));
                                 v.push(([a0.cos() * (r + 0.08), a0.sin() * (r + 0.08), 0.0], [a0.cos() * (r + 0.20), a0.sin() * (r + 0.20), 0.0]));
                             }
-                            v.push(([0.0, 0.0, 0.0], [0.0, 0.0, -0.75]));
-                            v.push(([0.0, 0.0, -0.75], [0.08, 0.0, -0.60]));
-                            v.push(([0.0, 0.0, -0.75], [-0.08, 0.0, -0.60]));
+                            v.push(([0.0, 0.0, 0.0], [0.0, -0.75, 0.0]));
+                            v.push(([0.0, -0.75, 0.0], [0.08, -0.60, 0.0]));
+                            v.push(([0.0, -0.75, 0.0], [-0.08, -0.60, 0.0]));
                             std::sync::Arc::new(v)
                         });
                         Some(([1.0, 0.86, 0.35, alpha], std::sync::Arc::clone(e)))
                     }
-                    NodeKind::PointLight => {
+                    NodeKind::PointLight | NodeKind::PointLightLite => {
                         static POINT_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
                         let e = POINT_ICON.get_or_init(|| {
                             let r = 0.22_f32;
@@ -3876,17 +3876,17 @@ impl BbeStudioUi {
                         });
                         Some(([1.0, 0.88, 0.45, alpha], std::sync::Arc::clone(e)))
                     }
-                    NodeKind::SpotLight => {
+                    NodeKind::SpotLight | NodeKind::SpotLightLite => {
                         static SPOT_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
                         let e = SPOT_ICON.get_or_init(|| {
                             let mut v = Vec::new();
                             let r = 0.28_f32;
-                            let z = -0.62_f32;
+                            let y = -0.62_f32;
                             for i in 0..8 {
                                 let a0 = (i as f32) * std::f32::consts::TAU / 8.0;
                                 let a1 = ((i + 1) as f32) * std::f32::consts::TAU / 8.0;
-                                let q0 = [a0.cos() * r, a0.sin() * r, z];
-                                let q1 = [a1.cos() * r, a1.sin() * r, z];
+                                let q0 = [a0.cos() * r, y, a0.sin() * r];
+                                let q1 = [a1.cos() * r, y, a1.sin() * r];
                                 v.push((q0, q1));
                                 if i % 2 == 0 {
                                     v.push(([0.0, 0.0, 0.0], q0));
@@ -3902,13 +3902,13 @@ impl BbeStudioUi {
                             let w = 0.32_f32;
                             let h = 0.22_f32;
                             std::sync::Arc::new(vec![
-                                ([-w, -h, 0.0], [w, -h, 0.0]),
-                                ([w, -h, 0.0], [w, h, 0.0]),
-                                ([w, h, 0.0], [-w, h, 0.0]),
-                                ([-w, h, 0.0], [-w, -h, 0.0]),
-                                ([0.0, 0.0, 0.0], [0.0, 0.0, -0.55]),
-                                ([0.0, 0.0, -0.55], [0.07, 0.0, -0.42]),
-                                ([0.0, 0.0, -0.55], [-0.07, 0.0, -0.42]),
+                                ([-w, 0.0, -h], [w, 0.0, -h]),
+                                ([w, 0.0, -h], [w, 0.0, h]),
+                                ([w, 0.0, h], [-w, 0.0, h]),
+                                ([-w, 0.0, h], [-w, 0.0, -h]),
+                                ([0.0, 0.0, 0.0], [0.0, -0.55, 0.0]),
+                                ([0.0, -0.55, 0.0], [0.07, -0.42, 0.0]),
+                                ([0.0, -0.55, 0.0], [-0.07, -0.42, 0.0]),
                             ])
                         });
                         Some(([1.0, 0.90, 0.55, alpha], std::sync::Arc::clone(e)))
@@ -3972,6 +3972,51 @@ impl BbeStudioUi {
                             std::sync::Arc::new(v)
                         });
                         Some(([0.78, 0.86, 0.96, alpha * 0.8], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::SpawnPoint => {
+                        static SPAWN_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = SPAWN_ICON.get_or_init(|| {
+                            std::sync::Arc::new(vec![
+                                ([0.0, 0.0, 0.0], [0.0, 0.72, 0.0]),
+                                ([0.0, 0.72, 0.0], [0.0, 0.50, -0.34]),
+                                ([0.0, 0.50, -0.34], [0.0, 0.36, 0.0]),
+                                ([-0.22, 0.0, 0.0], [0.22, 0.0, 0.0]),
+                                ([0.0, 0.0, -0.22], [0.0, 0.0, 0.22]),
+                            ])
+                        });
+                        Some(([0.35, 0.95, 0.55, alpha], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::TriggerZone => {
+                        static TRIG_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = TRIG_ICON.get_or_init(|| {
+                            let r = 0.22_f32;
+                            std::sync::Arc::new(vec![
+                                ([-r, 0.0, 0.0], [0.0, r, 0.0]),
+                                ([0.0, r, 0.0], [r, 0.0, 0.0]),
+                                ([r, 0.0, 0.0], [0.0, -r, 0.0]),
+                                ([0.0, -r, 0.0], [-r, 0.0, 0.0]),
+                                ([0.0, 0.0, -r], [0.0, r, 0.0]),
+                                ([0.0, r, 0.0], [0.0, 0.0, r]),
+                                ([0.0, 0.0, r], [0.0, -r, 0.0]),
+                                ([0.0, -r, 0.0], [0.0, 0.0, -r]),
+                            ])
+                        });
+                        Some(([0.98, 0.55, 0.28, alpha], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::ReflectionProbe if !node.reflection_probe.show_preview => {
+                        static PROBE_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = PROBE_ICON.get_or_init(|| {
+                            let mut v = Vec::new();
+                            let r = 0.22_f32;
+                            for i in 0..8 {
+                                let a0 = (i as f32) * std::f32::consts::TAU / 8.0;
+                                let a1 = ((i + 1) as f32) * std::f32::consts::TAU / 8.0;
+                                v.push(([a0.cos() * r, 0.0, a0.sin() * r], [a1.cos() * r, 0.0, a1.sin() * r]));
+                                v.push(([a0.cos() * r, a0.sin() * r, 0.0], [a1.cos() * r, a1.sin() * r, 0.0]));
+                            }
+                            std::sync::Arc::new(v)
+                        });
+                        Some(([0.62, 0.82, 1.0, alpha], std::sync::Arc::clone(e)))
                     }
                     _ => None,
                 };
@@ -4235,6 +4280,7 @@ impl BbeStudioUi {
             self.theme_applied = true;
         }
         self.script_editor_focused = false;
+        self.shader_editor_focused = false;
 
         let frame_dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         if self.settings.autosave_enabled

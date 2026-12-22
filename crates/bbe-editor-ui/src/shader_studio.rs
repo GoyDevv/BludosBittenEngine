@@ -79,7 +79,7 @@ pub fn parse_wgsl_param_decls(wgsl: &str) -> Vec<ShaderParamDecl> {
 }
 
 fn extract_wgsl_error_line_and_summary(raw: &str, user_code: &str) -> (Option<usize>, String) {
-    let wrapped = !user_code.contains("@fragment");
+    let wrapped = !(user_code.contains("@vertex") && user_code.contains("@fragment"));
     let prelude_lines: usize = if wrapped { 77 } else { 0 };
     let mut found_line: Option<usize> = None;
     for tok in raw.split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')') {
@@ -123,8 +123,8 @@ fn extract_wgsl_error_line_and_summary(raw: &str, user_code: &str) -> (Option<us
             .trim()
             .to_string();
     }
-    if summary.len() > 110 {
-        summary.truncate(107);
+    if summary.chars().count() > 110 {
+        summary = summary.chars().take(107).collect();
         summary.push_str("...");
     }
     (found_line, summary)
@@ -906,11 +906,6 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
             let total = studio.scene.post_process.custom_passes.len();
             for i in 0..total {
                 let is_sel = studio.shader_studio.selected_pass == i;
-                let row_bg = if is_sel {
-                    Palette::BG_ACTIVE
-                } else {
-                    Palette::BG_SURFACE
-                };
                 Frame::new()
                     .fill(if is_sel { Palette::BG_ACTIVE } else { Color32::TRANSPARENT })
                     .stroke(if is_sel {
@@ -1003,8 +998,7 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                             });
                         });
                     });
-                let _ = row_bg;
-                ui.add_space(2.0);
+                    ui.add_space(2.0);
             }
         });
 
@@ -1351,13 +1345,13 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                 .clicked()
             {
                 let char_len = pass.wgsl_code.chars().count();
-                if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), editor_id) {
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0),
-                        egui::text::CCursor::new(char_len),
-                    )));
-                    state.store(ui.ctx(), editor_id);
-                }
+                let mut state = egui::text_edit::TextEditState::load(ui.ctx(), editor_id)
+                    .unwrap_or_default();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(char_len),
+                )));
+                state.store(ui.ctx(), editor_id);
                 ui.ctx().memory_mut(|m| m.request_focus(editor_id));
                 studio.shader_studio.status_toast = "Selected all".to_string();
                 studio.shader_studio.status_toast_ttl = 1.5;
@@ -1575,7 +1569,7 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                     .drag_to_scroll(true)
                     .show(ui, |ui| {
                         let pass = &mut studio.scene.post_process.custom_passes[sel_idx];
-                        let line_count = pass.wgsl_code.lines().count().max(1);
+                        let line_count = pass.wgsl_code.split('\n').count().max(1);
                         let mut gutter_job = egui::text::LayoutJob::default();
                         for ln in 1..=line_count {
                             let is_err_ln = err_line == Some(ln);

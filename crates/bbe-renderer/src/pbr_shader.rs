@@ -73,6 +73,9 @@ struct SceneUniform {
     decal_up_hy: array<vec4<f32>, 8>,
     decal_fwd_hz: array<vec4<f32>, 8>,
     decal_color_params: array<vec4<f32>, 8>,
+    gi_grid_origin_inv_x: vec4<f32>,
+    gi_grid_cell_size_enabled: vec4<f32>,
+    gi_grid_dims_intensity: vec4<f32>,
 };
 
 struct LocalShadowUniform {
@@ -152,6 +155,9 @@ struct SceneUniform {
     decal_up_hy: array<vec4<f32>, 8>,
     decal_fwd_hz: array<vec4<f32>, 8>,
     decal_color_params: array<vec4<f32>, 8>,
+    gi_grid_origin_inv_x: vec4<f32>,
+    gi_grid_cell_size_enabled: vec4<f32>,
+    gi_grid_dims_intensity: vec4<f32>,
 };
 
 struct ObjectPushConstants {
@@ -216,6 +222,9 @@ struct SceneUniform {
     decal_up_hy: array<vec4<f32>, 8>,
     decal_fwd_hz: array<vec4<f32>, 8>,
     decal_color_params: array<vec4<f32>, 8>,
+    gi_grid_origin_inv_x: vec4<f32>,
+    gi_grid_cell_size_enabled: vec4<f32>,
+    gi_grid_dims_intensity: vec4<f32>,
 };
 
 struct LocalShadowUniform {
@@ -367,6 +376,9 @@ struct SceneUniform {
     decal_up_hy: array<vec4<f32>, 8>,
     decal_fwd_hz: array<vec4<f32>, 8>,
     decal_color_params: array<vec4<f32>, 8>,
+    gi_grid_origin_inv_x: vec4<f32>,
+    gi_grid_cell_size_enabled: vec4<f32>,
+    gi_grid_dims_intensity: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -932,7 +944,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    let irradiance = eval_sh_irradiance(n) * 0.16;
+    let irradiance = select(eval_sh_irradiance(n) * 0.16, sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
     let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
     let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
     let gf_x2 = gf_x * gf_x;
@@ -1005,6 +1017,9 @@ struct SceneUniform {
     decal_up_hy: array<vec4<f32>, 8>,
     decal_fwd_hz: array<vec4<f32>, 8>,
     decal_color_params: array<vec4<f32>, 8>,
+    gi_grid_origin_inv_x: vec4<f32>,
+    gi_grid_cell_size_enabled: vec4<f32>,
+    gi_grid_dims_intensity: vec4<f32>,
 };
 
 struct ObjectPushConstants {
@@ -1062,6 +1077,20 @@ var sky_env_tex: texture_2d<f32>;
 
 @group(0) @binding(9)
 var sky_env_sampler: sampler;
+
+struct GiProbeL1 {
+    sh_r: vec4<f32>,
+    sh_g: vec4<f32>,
+    sh_b: vec4<f32>,
+    flags: vec4<f32>,
+};
+
+struct GiProbeVolumeUniform {
+    probes: array<GiProbeL1, 256>,
+};
+
+@group(0) @binding(10)
+var<uniform> gi_volume: GiProbeVolumeUniform;
 
 @group(1) @binding(0)
 var<uniform> material: MaterialUniform;
@@ -1259,6 +1288,57 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
     return max(result, vec3<f32>(0.0));
 }
 
+fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let origin = scene.gi_grid_origin_inv_x.xyz;
+    let cell = max(scene.gi_grid_cell_size_enabled.xyz, vec3<f32>(1e-4));
+    let dims = vec3<u32>(
+        max(u32(scene.gi_grid_dims_intensity.x + 0.5), 1u),
+        max(u32(scene.gi_grid_dims_intensity.y + 0.5), 1u),
+        max(u32(scene.gi_grid_dims_intensity.z + 0.5), 1u),
+    );
+    let max_idx = vec3<i32>(dims) - vec3<i32>(1);
+    let min_cell = min(cell.x, min(cell.y, cell.z));
+    let biased_pos = world_pos + normal * (min_cell * 0.25);
+    let grid_f = clamp((biased_pos - origin) / cell, vec3<f32>(0.0), vec3<f32>(max_idx));
+    let base = vec3<i32>(floor(grid_f));
+    let frac = grid_f - vec3<f32>(base);
+    let basis = vec4<f32>(1.0, normal.y, normal.z, normal.x);
+    var acc = vec3<f32>(0.0);
+    var w_sum = 0.0;
+    for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
+        let pz = min(base.z + dz, max_idx.z);
+        let wz = select(1.0 - frac.z, frac.z, dz == 1);
+        for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
+            let py = min(base.y + dy, max_idx.y);
+            let wy = select(1.0 - frac.y, frac.y, dy == 1);
+            for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
+                let px = min(base.x + dx, max_idx.x);
+                let wx = select(1.0 - frac.x, frac.x, dx == 1);
+                let idx = (u32(pz) * dims.y + u32(py)) * dims.x + u32(px);
+                let p = gi_volume.probes[min(idx, 255u)];
+                if (p.flags.x < 0.5) {
+                    continue;
+                }
+                let p_pos = origin + vec3<f32>(f32(px), f32(py), f32(pz)) * cell;
+                let to_probe = normalize(p_pos - world_pos + vec3<f32>(0.0, 1e-5, 0.0));
+                let w_dir = max(0.0, (dot(to_probe, normal) + 1.0) * 0.5);
+                let w = wx * wy * wz * (w_dir * w_dir + 0.001);
+                let irr = max(vec3<f32>(
+                    dot(p.sh_r, basis),
+                    dot(p.sh_g, basis),
+                    dot(p.sh_b, basis),
+                ), vec3<f32>(0.0));
+                acc = acc + irr * w;
+                w_sum = w_sum + w;
+            }
+        }
+    }
+    if (w_sum <= 1e-5) {
+        return eval_sh_irradiance(normal) * 0.16;
+    }
+    return (acc / w_sum) * scene.gi_grid_dims_intensity.w;
+}
+
 fn dir_to_oct_uv(dir: vec3<f32>) -> vec2<f32> {
     let n = dir / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
     var oct = n.xz;
@@ -1353,7 +1433,7 @@ fn sample_local_shadow(
     let sample_pos = world_pos + n * n_off;
     var tile_idx = base_idx;
     if (kind == 0u) {
-        let face = select_point_shadow_face(sample_pos - light_pos);
+        let face = select_point_shadow_face(world_pos - light_pos);
         tile_idx = min(base_tile + face, 23u);
     }
     let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(sample_pos, 1.0);
@@ -1373,7 +1453,7 @@ fn sample_local_shadow(
     let uv_min = uv_rect.xy + vec2<f32>(half_texel);
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
-    let bias = min(params.x, 0.0005) * (1.0 + 0.8 * (1.0 - ndl));
+    let bias = clamp(params.x, 0.0001, 0.05) * (1.0 + 0.8 * (1.0 - ndl));
     let ref_depth = clamp(depth - bias, 0.0, 1.0);
     let fade = smoothstep(s_range * 0.90, s_range, dist);
     if (scene.sun_dir.w <= 1e-6) {
@@ -1410,7 +1490,7 @@ fn sample_local_shadow_fast(
     let sample_pos = world_pos + n * n_off;
     var tile_idx = base_idx;
     if (kind == 0u) {
-        let face = select_point_shadow_face(sample_pos - light_pos);
+        let face = select_point_shadow_face(world_pos - light_pos);
         tile_idx = min(base_tile + face, 23u);
     }
     let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(sample_pos, 1.0);
@@ -1429,7 +1509,7 @@ fn sample_local_shadow_fast(
     let uv_min = uv_rect.xy + vec2<f32>(half_texel);
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
-    let bias = min(params.x, 0.0005) * (1.0 + 0.8 * (1.0 - ndl));
+    let bias = clamp(params.x, 0.0001, 0.05) * (1.0 + 0.8 * (1.0 - ndl));
     let vis = textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, clamp(depth - bias, 0.0, 1.0));
     let fade = smoothstep(s_range * 0.90, s_range, dist);
     return mix(vis, 1.0, fade);
@@ -1958,7 +2038,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    var irradiance = eval_sh_irradiance(n) * 0.16;
+    var irradiance = select(eval_sh_irradiance(n) * 0.16, sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
+    let base_irradiance = irradiance;
     let probe_count = min(scene.probe_counts.x, 8u);
     if (probe_count > 0u) {
         for (var pi: u32 = 0u; pi < probe_count; pi = pi + 1u) {
@@ -2002,7 +2083,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                     vec3<f32>(0.0),
                 );
                 let p_spec = mix(box_env, local_grad, 0.25) * p_pos_int.w;
-                let p_irr = mix(irradiance, local_diff * 0.85, 0.35) * p_pos_int.w;
+                let p_irr = mix(base_irradiance, local_diff * 0.85, 0.35) * p_pos_int.w;
                 prefiltered = mix(prefiltered, p_spec, w_smooth);
                 irradiance = mix(irradiance, p_irr, w_smooth);
             }
@@ -2060,7 +2141,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         let rd = (in.world_pos - ro) / max(cam_dist, 1e-5);
         let safe_rd = select(rd, vec3<f32>(1e-5), abs(rd) < vec3<f32>(1e-5));
         let inv_rd = vec3<f32>(1.0) / safe_rd;
-        let sun_scatter = scene.sun_color.xyz * 0.45 + vec3<f32>(0.22);
+        let sun_scatter = scene.sun_color.xyz * 0.45 + max(scene.sh_irradiance[0].xyz * 0.2820948, vec3<f32>(0.01));
         for (var fi: u32 = 0u; fi < fog_vol_count; fi = fi + 1u) {
             let fv_pos_d = scene.fog_vol_pos_density[fi];
             let fv_ext_f = scene.fog_vol_extents_fade[fi];
@@ -2403,6 +2484,9 @@ struct SceneUniform {
     decal_up_hy: array<vec4<f32>, 8>,
     decal_fwd_hz: array<vec4<f32>, 8>,
     decal_color_params: array<vec4<f32>, 8>,
+    gi_grid_origin_inv_x: vec4<f32>,
+    gi_grid_cell_size_enabled: vec4<f32>,
+    gi_grid_dims_intensity: vec4<f32>,
 };
 
 struct ObjectPushConstants {
@@ -2514,6 +2598,20 @@ var sky_env_tex: texture_2d<f32>;
 
 @group(0) @binding(9)
 var sky_env_sampler: sampler;
+
+struct GiProbeL1 {
+    sh_r: vec4<f32>,
+    sh_g: vec4<f32>,
+    sh_b: vec4<f32>,
+    flags: vec4<f32>,
+};
+
+struct GiProbeVolumeUniform {
+    probes: array<GiProbeL1, 256>,
+};
+
+@group(0) @binding(10)
+var<uniform> gi_volume: GiProbeVolumeUniform;
 
 @group(1) @binding(0)
 var<uniform> material: MaterialUniform;
@@ -2703,6 +2801,57 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
     return max(result, vec3<f32>(0.0));
 }
 
+fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
+    let origin = scene.gi_grid_origin_inv_x.xyz;
+    let cell = max(scene.gi_grid_cell_size_enabled.xyz, vec3<f32>(1e-4));
+    let dims = vec3<u32>(
+        max(u32(scene.gi_grid_dims_intensity.x + 0.5), 1u),
+        max(u32(scene.gi_grid_dims_intensity.y + 0.5), 1u),
+        max(u32(scene.gi_grid_dims_intensity.z + 0.5), 1u),
+    );
+    let max_idx = vec3<i32>(dims) - vec3<i32>(1);
+    let min_cell = min(cell.x, min(cell.y, cell.z));
+    let biased_pos = world_pos + normal * (min_cell * 0.25);
+    let grid_f = clamp((biased_pos - origin) / cell, vec3<f32>(0.0), vec3<f32>(max_idx));
+    let base = vec3<i32>(floor(grid_f));
+    let frac = grid_f - vec3<f32>(base);
+    let basis = vec4<f32>(1.0, normal.y, normal.z, normal.x);
+    var acc = vec3<f32>(0.0);
+    var w_sum = 0.0;
+    for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
+        let pz = min(base.z + dz, max_idx.z);
+        let wz = select(1.0 - frac.z, frac.z, dz == 1);
+        for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
+            let py = min(base.y + dy, max_idx.y);
+            let wy = select(1.0 - frac.y, frac.y, dy == 1);
+            for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
+                let px = min(base.x + dx, max_idx.x);
+                let wx = select(1.0 - frac.x, frac.x, dx == 1);
+                let idx = (u32(pz) * dims.y + u32(py)) * dims.x + u32(px);
+                let p = gi_volume.probes[min(idx, 255u)];
+                if (p.flags.x < 0.5) {
+                    continue;
+                }
+                let p_pos = origin + vec3<f32>(f32(px), f32(py), f32(pz)) * cell;
+                let to_probe = normalize(p_pos - world_pos + vec3<f32>(0.0, 1e-5, 0.0));
+                let w_dir = max(0.0, (dot(to_probe, normal) + 1.0) * 0.5);
+                let w = wx * wy * wz * (w_dir * w_dir + 0.001);
+                let irr = max(vec3<f32>(
+                    dot(p.sh_r, basis),
+                    dot(p.sh_g, basis),
+                    dot(p.sh_b, basis),
+                ), vec3<f32>(0.0));
+                acc = acc + irr * w;
+                w_sum = w_sum + w;
+            }
+        }
+    }
+    if (w_sum <= 1e-5) {
+        return eval_sh_irradiance(normal) * 0.16;
+    }
+    return (acc / w_sum) * scene.gi_grid_dims_intensity.w;
+}
+
 fn dir_to_oct_uv(dir: vec3<f32>) -> vec2<f32> {
     let n = dir / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
     var oct = n.xz;
@@ -2797,7 +2946,7 @@ fn sample_local_shadow(
     let sample_pos = world_pos + n * n_off;
     var tile_idx = base_idx;
     if (kind == 0u) {
-        let face = select_point_shadow_face(sample_pos - light_pos);
+        let face = select_point_shadow_face(world_pos - light_pos);
         tile_idx = min(base_tile + face, 23u);
     }
     let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(sample_pos, 1.0);
@@ -2817,7 +2966,7 @@ fn sample_local_shadow(
     let uv_min = uv_rect.xy + vec2<f32>(half_texel);
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
-    let bias = min(params.x, 0.0005) * (1.0 + 0.8 * (1.0 - ndl));
+    let bias = clamp(params.x, 0.0001, 0.05) * (1.0 + 0.8 * (1.0 - ndl));
     let ref_depth = clamp(depth - bias, 0.0, 1.0);
     let fade = smoothstep(s_range * 0.90, s_range, dist);
     if (scene.sun_dir.w <= 1e-6) {
@@ -2854,7 +3003,7 @@ fn sample_local_shadow_fast(
     let sample_pos = world_pos + n * n_off;
     var tile_idx = base_idx;
     if (kind == 0u) {
-        let face = select_point_shadow_face(sample_pos - light_pos);
+        let face = select_point_shadow_face(world_pos - light_pos);
         tile_idx = min(base_tile + face, 23u);
     }
     let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(sample_pos, 1.0);
@@ -2873,7 +3022,7 @@ fn sample_local_shadow_fast(
     let uv_min = uv_rect.xy + vec2<f32>(half_texel);
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
-    let bias = min(params.x, 0.0005) * (1.0 + 0.8 * (1.0 - ndl));
+    let bias = clamp(params.x, 0.0001, 0.05) * (1.0 + 0.8 * (1.0 - ndl));
     let vis = textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, clamp(depth - bias, 0.0, 1.0));
     let fade = smoothstep(s_range * 0.90, s_range, dist);
     return mix(vis, 1.0, fade);
@@ -3388,7 +3537,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    var irradiance = eval_sh_irradiance(n) * 0.16;
+    var irradiance = select(eval_sh_irradiance(n) * 0.16, sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
+    let base_irradiance = irradiance;
     let probe_count = min(scene.probe_counts.x, 8u);
     if (probe_count > 0u) {
         for (var pi: u32 = 0u; pi < probe_count; pi = pi + 1u) {
@@ -3432,7 +3582,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                     vec3<f32>(0.0),
                 );
                 let p_spec = mix(box_env, local_grad, 0.25) * p_pos_int.w;
-                let p_irr = mix(irradiance, local_diff * 0.85, 0.35) * p_pos_int.w;
+                let p_irr = mix(base_irradiance, local_diff * 0.85, 0.35) * p_pos_int.w;
                 prefiltered = mix(prefiltered, p_spec, w_smooth);
                 irradiance = mix(irradiance, p_irr, w_smooth);
             }
@@ -3490,7 +3640,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         let rd = (in.world_pos - ro) / max(cam_dist, 1e-5);
         let safe_rd = select(rd, vec3<f32>(1e-5), abs(rd) < vec3<f32>(1e-5));
         let inv_rd = vec3<f32>(1.0) / safe_rd;
-        let sun_scatter = scene.sun_color.xyz * 0.45 + vec3<f32>(0.22);
+        let sun_scatter = scene.sun_color.xyz * 0.45 + max(scene.sh_irradiance[0].xyz * 0.2820948, vec3<f32>(0.01));
         for (var fi: u32 = 0u; fi < fog_vol_count; fi = fi + 1u) {
             let fv_pos_d = scene.fog_vol_pos_density[fi];
             let fv_ext_f = scene.fog_vol_extents_fade[fi];
@@ -3568,6 +3718,9 @@ struct SceneUniform {
     decal_up_hy: array<vec4<f32>, 8>,
     decal_fwd_hz: array<vec4<f32>, 8>,
     decal_color_params: array<vec4<f32>, 8>,
+    gi_grid_origin_inv_x: vec4<f32>,
+    gi_grid_cell_size_enabled: vec4<f32>,
+    gi_grid_dims_intensity: vec4<f32>,
 };
 
 struct ObjectPushConstants {
@@ -3661,6 +3814,9 @@ struct SceneUniform {
     decal_up_hy: array<vec4<f32>, 8>,
     decal_fwd_hz: array<vec4<f32>, 8>,
     decal_color_params: array<vec4<f32>, 8>,
+    gi_grid_origin_inv_x: vec4<f32>,
+    gi_grid_cell_size_enabled: vec4<f32>,
+    gi_grid_dims_intensity: vec4<f32>,
 };
 
 struct LocalShadowUniform {
@@ -3768,6 +3924,9 @@ struct SceneUniform {
     decal_up_hy: array<vec4<f32>, 8>,
     decal_fwd_hz: array<vec4<f32>, 8>,
     decal_color_params: array<vec4<f32>, 8>,
+    gi_grid_origin_inv_x: vec4<f32>,
+    gi_grid_cell_size_enabled: vec4<f32>,
+    gi_grid_dims_intensity: vec4<f32>,
 };
 
 struct LocalShadowUniform {

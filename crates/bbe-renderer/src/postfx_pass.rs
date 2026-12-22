@@ -1228,7 +1228,8 @@ fn sample_placed_volume_density(
     }
     let bottom_taper = smoothstep(0.0, 0.14, lean_h);
     let top_dissipate = 1.0 - smoothstep(0.76, 1.0, lean_h) * 0.55;
-    edge_mask = edge_mask * mix(0.45, 1.0, bottom_taper) * top_dissipate * form_fade;
+    let box_fade = 1.0 - smoothstep(0.84, 0.99, max(abs_l.x, max(abs_l.y, abs_l.z)));
+    edge_mask = edge_mask * box_fade * mix(0.45, 1.0, bottom_taper) * top_dissipate * form_fade;
     if (edge_mask <= 0.002) {
         return 0.0;
     }
@@ -1250,7 +1251,8 @@ fn sample_placed_volume_density(
         rim_boost = rim_band * in_wind * min(w_force * 0.08 * w_carve, 0.95);
     }
 
-    let macro_billow = mix(lut_a.r, lut_a.b, 0.58) * 0.65 + lut_b.r * 0.35;
+    let lut_curl = sample_vol_lut(q_curl * 0.85);
+    let macro_billow = mix(lut_a.r, lut_curl.r, 0.52) * 0.62 + mix(lut_b.r, lut_curl.g, 0.45) * 0.38;
     let base_smoke = clamp((macro_billow * edge_mask - thresh * 0.68) * inv_thresh * 1.18, 0.0, 1.0);
     if (!with_detail) {
         let d_c = base_smoke * (1.0 - hole_cut) * (1.0 + rim_boost);
@@ -1267,7 +1269,7 @@ fn sample_placed_volume_density(
     let erosion_noise = 1.0 - (mid_fbm * 0.62 + fine_wisp * 0.38);
     let edge_erode = mix(0.68, 0.22, edge_mask);
     let eroded = clamp((base_smoke - erosion_noise * edge_erode) / max(1.0 - erosion_noise * edge_erode, 0.12), 0.0, 1.0);
-    var d = pow(eroded, 1.12) * (0.72 + 0.48 * mid_fbm);
+    var d = pow(max(eroded, 1e-4), 1.12) * (0.72 + 0.48 * mid_fbm);
     d = d * (1.0 - hole_cut) * (1.0 + rim_boost);
     if (vol.cloud_color_count.w > 0.5 && vparams.w > 0.001) {
         let max_carve = max(max(half_ext.x, max(half_ext.y, half_ext.z)) * 1.15, 0.85);
@@ -1326,7 +1328,8 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
     let cam_pos = vol.camera_pos_steps.xyz;
     let max_steps = clamp(i32(vol.camera_pos_steps.w + 0.5), 8, 32);
     let base_density = max(vol.sun_dir_density.w, 0.0);
-    let sun_dir = normalize(vol.sun_dir_density.xyz);
+    let sd_len = length(vol.sun_dir_density.xyz);
+    let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), vol.sun_dir_density.xyz / max(sd_len, 1e-5), sd_len > 1e-5);
     let g = clamp(vol.sun_color_g.w, -0.85, 0.92);
     let max_dist = max(vol.fog_color_maxdist.w, 1.0);
     let height_falloff = max(vol.height_params.y, 0.0);
@@ -1336,7 +1339,8 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
     let ndc_xy = vec2<f32>(in.local_uv.x * 2.0 - 1.0, 1.0 - in.local_uv.y * 2.0);
     let sample_z = clamp(raw_depth, 0.0001, 0.9999);
     let world_h = vol.inv_view_proj * vec4<f32>(ndc_xy, sample_z, 1.0);
-    let world_p = world_h.xyz / max(abs(world_h.w), 1e-5);
+    let safe_w = select(max(world_h.w, 1e-5), min(world_h.w, -1e-5), world_h.w < 0.0);
+    let world_p = world_h.xyz / safe_w;
     let ray_vec = world_p - cam_pos;
     let hit_dist = length(ray_vec);
     let rd = ray_vec / max(hit_dist, 1e-4);
@@ -1498,10 +1502,13 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                         p + sun_dir * (light_stride * 1.65),
                         center, half_ext, inv_eff_ext, shape_mode, v_dens, v_scale, vparams, vanim, form_fade, thresh, inv_thresh, wind_active, false
                     );
-                    let ls3 = sample_placed_volume_density(
-                        p + sun_dir * (light_stride * 3.10),
-                        center, half_ext, inv_eff_ext, shape_mode, v_dens, v_scale, vparams, vanim, form_fade, thresh, inv_thresh, wind_active, false
-                    );
+                    var ls3 = 0.0;
+                    if (v_trans >= 0.25) {
+                        ls3 = sample_placed_volume_density(
+                            p + sun_dir * (light_stride * 3.10),
+                            center, half_ext, inv_eff_ext, shape_mode, v_dens, v_scale, vparams, vanim, form_fade, thresh, inv_thresh, wind_active, false
+                        );
+                    }
                     let shadow_od = (rho * 0.22 + ls1 * 0.42 + ls2 * 0.52 + ls3 * 0.64) * light_stride * 1.35;
                     let beer0 = exp(-shadow_od);
                     let beer1 = exp(-shadow_od * 0.36);
