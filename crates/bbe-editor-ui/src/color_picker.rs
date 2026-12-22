@@ -138,6 +138,9 @@ pub fn format_hex_rgb(rgb: [f32; 3]) -> String {
 
 pub fn parse_hex_rgb(input: &str) -> Option<[f32; 3]> {
     let trimmed = input.trim().trim_start_matches('#');
+    if !trimmed.is_ascii() {
+        return None;
+    }
     if trimmed.len() == 6 {
         let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
         let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
@@ -662,5 +665,13 @@ mod tests {
         let state = ColorWheelPickerState::from_rgba([0.2, 0.4, 0.8, 0.5]);
         assert!(state.has_alpha);
         assert!((state.current_rgba()[3] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parse_hex_rgb_rejects_multibyte_utf8_without_panic() {
+        assert_eq!(parse_hex_rgb("ééé"), None);
+        assert_eq!(parse_hex_rgb("🔥a"), None);
+        assert_eq!(parse_hex_rgb("#🔥🔥"), None);
+        assert!(parse_hex_rgb("#FF8800").is_some());
     }
 }

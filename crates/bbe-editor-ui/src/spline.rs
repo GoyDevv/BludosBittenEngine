@@ -321,12 +321,18 @@ pub fn build_spline_cpu_mesh(props: &Spline3DProps) -> (CpuMesh, [f32; 3], [f32;
         };
 
         let world_up = if fwd.y.abs() > 0.94 { Vec3::Z } else { Vec3::Y };
-        let mut right = world_up.cross(fwd).normalize_or_zero();
-        if right.length_squared() < 1e-6 {
-            right = prev_right;
-        } else if i > 0 && right.dot(prev_right) < 0.0 {
-            right = -right;
-        }
+        let right = if i == 0 {
+            let r0 = world_up.cross(fwd).normalize_or_zero();
+            if r0.length_squared() > 1e-6 { r0 } else { Vec3::X }
+        } else {
+            let transported = (prev_right - fwd * prev_right.dot(fwd)).normalize_or_zero();
+            if transported.length_squared() > 1e-6 {
+                transported
+            } else {
+                let r_fb = world_up.cross(fwd).normalize_or_zero();
+                if r_fb.length_squared() > 1e-6 { r_fb } else { prev_right }
+            }
+        };
         prev_right = right;
         let up = fwd.cross(right).normalize_or_zero();
 
@@ -356,6 +362,7 @@ pub fn build_spline_cpu_mesh(props: &Spline3DProps) -> (CpuMesh, [f32; 3], [f32;
         }
     }
 
+    let flip_winding = !matches!(props.profile, SplineProfile::Tube);
     for i in 0..(sample_count - 1) {
         let row0 = (i * ring_len) as u32;
         let row1 = ((i + 1) * ring_len) as u32;
@@ -364,12 +371,21 @@ pub fn build_spline_cpu_mesh(props: &Spline3DProps) -> (CpuMesh, [f32; 3], [f32;
             let b = row0 + (j + 1) as u32;
             let c = row1 + j as u32;
             let d = row1 + (j + 1) as u32;
-            indices.push(a);
-            indices.push(b);
-            indices.push(c);
-            indices.push(b);
-            indices.push(d);
-            indices.push(c);
+            if flip_winding {
+                indices.push(a);
+                indices.push(c);
+                indices.push(b);
+                indices.push(b);
+                indices.push(c);
+                indices.push(d);
+            } else {
+                indices.push(a);
+                indices.push(b);
+                indices.push(c);
+                indices.push(b);
+                indices.push(d);
+                indices.push(c);
+            }
         }
     }
 
@@ -408,6 +424,52 @@ mod tests {
                 assert!(bmax[0] >= bmin[0] && bmax[1] >= bmin[1] && bmax[2] >= bmin[2]);
                 assert!(spline_arc_length(&props) > 1.0);
             }
+        }
+    }
+
+    #[test]
+    fn spline_profiles_align_triangle_winding_with_vertex_normals() {
+        for profile in [
+            SplineProfile::Ribbon,
+            SplineProfile::Road,
+            SplineProfile::Tube,
+            SplineProfile::Wall,
+            SplineProfile::Rail,
+        ] {
+            let mut props = Spline3DProps::default();
+            props.profile = profile;
+            props.width = 1.0;
+            props.points = vec![
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 5.0],
+                [3.0, 1.0, 10.0],
+                [6.0, 0.0, 15.0],
+            ];
+            let (mesh, _, _) = build_spline_cpu_mesh(&props);
+            assert!(!mesh.indices.is_empty());
+            let mut aligned = 0usize;
+            let mut total = 0usize;
+            for tri in mesh.indices.chunks_exact(3) {
+                let i0 = tri[0] as usize;
+                let i1 = tri[1] as usize;
+                let i2 = tri[2] as usize;
+                let p0 = Vec3::from_array(mesh.positions[i0]);
+                let p1 = Vec3::from_array(mesh.positions[i1]);
+                let p2 = Vec3::from_array(mesh.positions[i2]);
+                let geo_n = (p1 - p0).cross(p2 - p0);
+                if geo_n.length_squared() < 1e-10 {
+                    continue;
+                }
+                let avg_vn = Vec3::from_array(mesh.normals[i0])
+                    + Vec3::from_array(mesh.normals[i1])
+                    + Vec3::from_array(mesh.normals[i2]);
+                if geo_n.dot(avg_vn) > 0.0 {
+                    aligned += 1;
+                }
+                total += 1;
+            }
+            assert!(total > 0);
+            assert_eq!(aligned, total, "profile {profile:?} had inverted triangles");
         }
     }
 }
