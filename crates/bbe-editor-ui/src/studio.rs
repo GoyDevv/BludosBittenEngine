@@ -380,6 +380,7 @@ pub struct BbeStudioUi {
     pub using_multitouch_backend: bool,
     pub playtest_touch_prev_pos: HashMap<i32, [f32; 2]>,
     pub script_editor_focused: bool,
+    pub shader_editor_focused: bool,
     pub ime_inset_px: f32,
     pub gizmo_mode: GizmoMode,
     pub gizmo_space_local: bool,
@@ -569,6 +570,7 @@ impl BbeStudioUi {
             using_multitouch_backend: false,
             playtest_touch_prev_pos: HashMap::new(),
             script_editor_focused: false,
+            shader_editor_focused: false,
             ime_inset_px: 0.0,
             gizmo_mode: GizmoMode::Select,
             gizmo_space_local: false,
@@ -942,7 +944,7 @@ impl BbeStudioUi {
     }
 
     pub fn wants_multiline_ime(&self) -> bool {
-        self.script_editor_focused
+        self.script_editor_focused || self.shader_editor_focused
     }
 
     pub fn set_bottom_expanded(&mut self, expanded: bool) {
@@ -3110,16 +3112,22 @@ impl BbeStudioUi {
         } else {
             0.0
         };
-        params.gi_intensity = if pp.gi_enabled { pp.gi_intensity.clamp(0.0, 4.0) } else { 0.0 };
-        params.gi_radius = pp.gi_radius.clamp(0.25, 16.0);
-        params.gi_ray_steps = pp.gi_ray_steps.clamp(4, 16);
-        params.gi_bounce_saturation = pp.gi_bounce_saturation.clamp(0.0, 2.5);
-        params.gi_specular_intensity = if pp.gi_enabled {
-            pp.gi_specular_intensity.clamp(0.0, 2.0)
-        } else {
-            0.0
+        params.gi_intensity = 0.0;
+        params.gi_specular_intensity = 0.0;
+        let egi = &self.scene.environment.global_illumination;
+        params.env_gi = bbe_renderer::LiveGlobalIlluminationParams {
+            enabled: egi.enabled,
+            intensity: egi.intensity.clamp(0.0, 3.0),
+            bounce_strength: egi.bounce_strength.clamp(0.0, 2.0),
+            multi_bounce: egi.multi_bounce,
+            sky_strength: egi.sky_strength.clamp(0.0, 2.5),
+            sun_bounce: egi.sun_bounce.clamp(0.0, 2.5),
+            ground_factor: egi.ground_factor.clamp(0.0, 1.5),
+            bounce_albedo: egi.bounce_albedo.clamp(0.0, 1.0),
+            ambient: egi.ambient.clamp(0.0, 1.5),
+            ambient_color: egi.ambient_color,
+            probe_range: egi.probe_range.clamp(6.0, 64.0),
         };
-        params.gi_sky_fallback = pp.gi_sky_fallback.clamp(0.0, 2.0);
         params.lens_distortion = if pp.lens_distortion_enabled {
             pp.lens_distortion.clamp(-1.0, 1.0)
         } else {
@@ -3825,6 +3833,159 @@ impl BbeStudioUi {
                     color: col,
                     custom_edges: Some(edges),
                 });
+            }
+
+            if !self.playtest_running {
+                let is_sel = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                let alpha = if is_sel { 0.96 } else { 0.62 };
+                let icon_spec: Option<([f32; 4], std::sync::Arc<Vec<([f32; 3], [f32; 3])>>)> = match node.kind {
+                    NodeKind::SunLight | NodeKind::DirectionalLight => {
+                        static SUN_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = SUN_ICON.get_or_init(|| {
+                            let mut v = Vec::new();
+                            let r = 0.24_f32;
+                            for i in 0..8 {
+                                let a0 = (i as f32) * std::f32::consts::TAU / 8.0;
+                                let a1 = ((i + 1) as f32) * std::f32::consts::TAU / 8.0;
+                                v.push(([a0.cos() * r, a0.sin() * r, 0.0], [a1.cos() * r, a1.sin() * r, 0.0]));
+                                v.push(([a0.cos() * (r + 0.08), a0.sin() * (r + 0.08), 0.0], [a0.cos() * (r + 0.20), a0.sin() * (r + 0.20), 0.0]));
+                            }
+                            v.push(([0.0, 0.0, 0.0], [0.0, 0.0, -0.75]));
+                            v.push(([0.0, 0.0, -0.75], [0.08, 0.0, -0.60]));
+                            v.push(([0.0, 0.0, -0.75], [-0.08, 0.0, -0.60]));
+                            std::sync::Arc::new(v)
+                        });
+                        Some(([1.0, 0.86, 0.35, alpha], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::PointLight => {
+                        static POINT_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = POINT_ICON.get_or_init(|| {
+                            let r = 0.22_f32;
+                            let top = [0.0, r, 0.0];
+                            let bot = [0.0, -r, 0.0];
+                            let p0 = [r, 0.0, 0.0];
+                            let p1 = [0.0, 0.0, r];
+                            let p2 = [-r, 0.0, 0.0];
+                            let p3 = [0.0, 0.0, -r];
+                            std::sync::Arc::new(vec![
+                                (top, p0), (top, p1), (top, p2), (top, p3),
+                                (bot, p0), (bot, p1), (bot, p2), (bot, p3),
+                                (p0, p1), (p1, p2), (p2, p3), (p3, p0),
+                            ])
+                        });
+                        Some(([1.0, 0.88, 0.45, alpha], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::SpotLight => {
+                        static SPOT_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = SPOT_ICON.get_or_init(|| {
+                            let mut v = Vec::new();
+                            let r = 0.28_f32;
+                            let z = -0.62_f32;
+                            for i in 0..8 {
+                                let a0 = (i as f32) * std::f32::consts::TAU / 8.0;
+                                let a1 = ((i + 1) as f32) * std::f32::consts::TAU / 8.0;
+                                let q0 = [a0.cos() * r, a0.sin() * r, z];
+                                let q1 = [a1.cos() * r, a1.sin() * r, z];
+                                v.push((q0, q1));
+                                if i % 2 == 0 {
+                                    v.push(([0.0, 0.0, 0.0], q0));
+                                }
+                            }
+                            std::sync::Arc::new(v)
+                        });
+                        Some(([1.0, 0.80, 0.35, alpha], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::AreaLight => {
+                        static AREA_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = AREA_ICON.get_or_init(|| {
+                            let w = 0.32_f32;
+                            let h = 0.22_f32;
+                            std::sync::Arc::new(vec![
+                                ([-w, -h, 0.0], [w, -h, 0.0]),
+                                ([w, -h, 0.0], [w, h, 0.0]),
+                                ([w, h, 0.0], [-w, h, 0.0]),
+                                ([-w, h, 0.0], [-w, -h, 0.0]),
+                                ([0.0, 0.0, 0.0], [0.0, 0.0, -0.55]),
+                                ([0.0, 0.0, -0.55], [0.07, 0.0, -0.42]),
+                                ([0.0, 0.0, -0.55], [-0.07, 0.0, -0.42]),
+                            ])
+                        });
+                        Some(([1.0, 0.90, 0.55, alpha], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::WindZone3D => {
+                        static WIND_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = WIND_ICON.get_or_init(|| {
+                            let mut v = Vec::new();
+                            for &y in &[-0.18_f32, 0.0, 0.18] {
+                                v.push(([-0.36, y, 0.0], [0.36, y, 0.0]));
+                                v.push(([0.36, y, 0.0], [0.22, y + 0.07, 0.0]));
+                                v.push(([0.36, y, 0.0], [0.22, y - 0.07, 0.0]));
+                            }
+                            std::sync::Arc::new(v)
+                        });
+                        Some(([0.45, 0.88, 1.0, alpha], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::AudioSource | NodeKind::AudioListener3D => {
+                        static AUDIO_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = AUDIO_ICON.get_or_init(|| {
+                            std::sync::Arc::new(vec![
+                                ([-0.18, -0.10, 0.0], [-0.04, -0.10, 0.0]),
+                                ([-0.04, -0.10, 0.0], [0.12, -0.22, 0.0]),
+                                ([0.12, -0.22, 0.0], [0.12, 0.22, 0.0]),
+                                ([0.12, 0.22, 0.0], [-0.04, 0.10, 0.0]),
+                                ([-0.04, 0.10, 0.0], [-0.18, 0.10, 0.0]),
+                                ([-0.18, 0.10, 0.0], [-0.18, -0.10, 0.0]),
+                                ([0.22, -0.12, 0.0], [0.28, 0.0, 0.0]),
+                                ([0.28, 0.0, 0.0], [0.22, 0.12, 0.0]),
+                            ])
+                        });
+                        Some(([0.55, 0.92, 0.65, alpha], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::ParticleEmitter => {
+                        static PARTICLE_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = PARTICLE_ICON.get_or_init(|| {
+                            let r = 0.20_f32;
+                            std::sync::Arc::new(vec![
+                                ([-r, 0.0, 0.0], [0.0, r, 0.0]),
+                                ([0.0, r, 0.0], [r, 0.0, 0.0]),
+                                ([r, 0.0, 0.0], [0.0, -r, 0.0]),
+                                ([0.0, -r, 0.0], [-r, 0.0, 0.0]),
+                                ([0.0, r + 0.06, 0.0], [0.0, r + 0.22, 0.0]),
+                                ([0.12, r + 0.04, 0.0], [0.22, r + 0.16, 0.0]),
+                                ([-0.12, r + 0.04, 0.0], [-0.22, r + 0.16, 0.0]),
+                            ])
+                        });
+                        Some(([1.0, 0.65, 0.35, alpha], std::sync::Arc::clone(e)))
+                    }
+                    NodeKind::VolumetricCloud3D => {
+                        static CLOUD_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
+                        let e = CLOUD_ICON.get_or_init(|| {
+                            let mut v = Vec::new();
+                            let r = 0.24_f32;
+                            for i in 0..8 {
+                                let a0 = (i as f32) * std::f32::consts::TAU / 8.0;
+                                let a1 = ((i + 1) as f32) * std::f32::consts::TAU / 8.0;
+                                v.push(([a0.cos() * r, a0.sin() * r * 0.65, 0.0], [a1.cos() * r, a1.sin() * r * 0.65, 0.0]));
+                                v.push(([0.0, a0.sin() * r * 0.65, a0.cos() * r], [0.0, a1.sin() * r * 0.65, a1.cos() * r]));
+                            }
+                            std::sync::Arc::new(v)
+                        });
+                        Some(([0.78, 0.86, 0.96, alpha * 0.8], std::sync::Arc::clone(e)))
+                    }
+                    _ => None,
+                };
+                if let Some((col, edges)) = icon_spec {
+                    let wt = self.scene.world_transform(node.id);
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: wt.rotation_deg,
+                        scale: [1.0, 1.0, 1.0],
+                        shape: 5,
+                        color: col,
+                        custom_edges: Some(edges),
+                    });
+                }
             }
 
             let cb_selected = self.selected_node_id == Some(node.id)

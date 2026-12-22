@@ -373,7 +373,7 @@ pub fn render_3d_viewport_overlay(
 
 
     let vp_border = Color32::from_rgb(0x28, 0x2B, 0x34);
-    draw_3d_scene_node_icons_and_arrows(studio, ui, vp_rect, camera_yaw, camera_pitch);
+    let _ = (draw_3d_scene_node_icons_and_arrows, camera_yaw, camera_pitch);
 
     ui.painter().rect_stroke(
         vp_rect,

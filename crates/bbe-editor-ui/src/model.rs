@@ -2712,11 +2712,19 @@ impl UiAnchor {
     }
 }
 
+fn default_ui_pivot() -> f32 {
+    0.5
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiElementProps {
     pub anchor_x: f32,
     pub anchor_y: f32,
+    #[serde(default = "default_ui_pivot")]
+    pub pivot_x: f32,
+    #[serde(default = "default_ui_pivot")]
+    pub pivot_y: f32,
     pub pos_x: f32,
     pub pos_y: f32,
     pub width: f32,
@@ -2749,6 +2757,8 @@ impl Default for UiElementProps {
         Self {
             anchor_x: 0.5,
             anchor_y: 0.5,
+            pivot_x: 0.5,
+            pivot_y: 0.5,
             pos_x: 0.0,
             pos_y: 0.0,
             width: 180.0,
@@ -3525,6 +3535,40 @@ impl VolumetricCloudsSettings {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct GlobalIlluminationSettings {
+    pub enabled: bool,
+    pub intensity: f32,
+    pub bounce_strength: f32,
+    pub multi_bounce: bool,
+    pub sky_strength: f32,
+    pub sun_bounce: f32,
+    pub ground_factor: f32,
+    pub bounce_albedo: f32,
+    pub ambient: f32,
+    pub ambient_color: [f32; 3],
+    pub probe_range: f32,
+}
+
+impl Default for GlobalIlluminationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity: 1.0,
+            bounce_strength: 0.75,
+            multi_bounce: true,
+            sky_strength: 1.0,
+            sun_bounce: 0.85,
+            ground_factor: 0.45,
+            bounce_albedo: 0.65,
+            ambient: 0.12,
+            ambient_color: [0.55, 0.62, 0.75],
+            probe_range: 24.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EnvironmentSettings {
     pub sky_mode: u32,
     pub time_of_day: f32,
@@ -3542,6 +3586,8 @@ pub struct EnvironmentSettings {
     pub volumetric_fog: VolumetricFogSettings,
     #[serde(default)]
     pub volumetric_clouds: VolumetricCloudsSettings,
+    #[serde(default)]
+    pub global_illumination: GlobalIlluminationSettings,
 }
 
 impl Default for EnvironmentSettings {
@@ -3558,6 +3604,7 @@ impl Default for EnvironmentSettings {
             fog_density: default_fog_density(),
             volumetric_fog: VolumetricFogSettings::default(),
             volumetric_clouds: VolumetricCloudsSettings::default(),
+            global_illumination: GlobalIlluminationSettings::default(),
         }
     }
 }

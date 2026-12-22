@@ -1305,6 +1305,13 @@ impl PlaytestSession {
             let water_volumes = &self.water_volumes;
             let wind_zones = &self.wind_zones;
             let node_scales = &self.node_scales;
+            if self.elapsed_secs < 0.12 {
+                for &(node_id, handle) in physics_bodies {
+                    if !character_bodies.contains_key(&node_id) {
+                        self.physics.wake_body(handle);
+                    }
+                }
+            }
             let mut sim_time = self.elapsed_secs;
             self.physics.step_with_callback(phys_dt, |world, sub_dt| {
                 sim_time += sub_dt;
@@ -1372,12 +1379,17 @@ impl PlaytestSession {
                                 continue;
                             }
                             let dist_to_body = diff.length();
-                            if dist_to_body > 0.15 {
-                                if world
-                                    .raycast_static_only(wpos, diff / dist_to_body, dist_to_body - 0.1)
-                                    .is_some()
-                                {
-                                    continue;
+                            if dist_to_body > 0.35 {
+                                if let Some(hit) = world.raycast_static_only(
+                                    wpos,
+                                    diff / dist_to_body,
+                                    dist_to_body - 0.15,
+                                ) {
+                                    let is_between = hit.distance > 0.12 && hit.distance < dist_to_body - 0.15;
+                                    let crosses_y = (wpos.y - hit.point.y) * (pos.y - hit.point.y) <= 0.02;
+                                    if is_between && (hit.normal.y.abs() < 0.75 || crosses_y) {
+                                        continue;
+                                    }
                                 }
                             }
                             let dir = if wind.is_radial && !wind.box_range {
@@ -1414,9 +1426,10 @@ impl PlaytestSession {
                                 let drag_force = v_rel * (0.5 * air_density * drag_coeff * area * rel_speed);
                                 let along_speed = vel.dot(dir);
                                 let target_speed = wind_speed.abs().max(0.5);
-                                let stream_factor = (1.0 - (along_speed / (target_speed * 1.25))).clamp(0.0, 1.0);
-                                let steady_push = dir * (wind_speed * area * 1.35 * stream_factor);
+                                let stream_factor = (1.0 - (along_speed / (target_speed * 1.35))).clamp(0.18, 1.0);
+                                let steady_push = dir * (wind_speed * area * 1.45 * stream_factor);
                                 let total_force = drag_force + steady_push;
+                                world.wake_body(handle);
                                 world.apply_impulse(handle, total_force * sub_dt);
                             }
                         }

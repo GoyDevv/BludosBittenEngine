@@ -3,7 +3,7 @@ use crate::model::NodeKind;
 use crate::studio::{BbeStudioUi, StudioAction};
 use crate::theme::Palette;
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Pos2, Rect,
+    Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Margin, Pos2, Rect,
     RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
 };
 
@@ -367,22 +367,105 @@ fn paint_device_frame(
     false
 }
 
-fn ui_node_screen_rect(
-    canvas: Rect,
-    anchor_x: f32,
-    anchor_y: f32,
-    pos_x: f32,
-    pos_y: f32,
-    width: f32,
-    height: f32,
-) -> Rect {
-    let sx = canvas.width() / 1280.0;
-    let sy = canvas.height() / 720.0;
-    let cx = canvas.left() + anchor_x.clamp(0.0, 1.0) * canvas.width() + pos_x * sx;
-    let cy = canvas.top() + anchor_y.clamp(0.0, 1.0) * canvas.height() + pos_y * sy;
-    let w = (width.max(16.0)) * sx;
-    let h = (height.max(16.0)) * sy;
-    Rect::from_center_size(pos2(cx, cy), vec2(w, h))
+fn ui_uniform_scale(canvas: Rect) -> f32 {
+    (canvas.width() / 1280.0)
+        .min(canvas.height() / 720.0)
+        .clamp(0.25, 2.0)
+}
+
+fn ui_node_rect_in_parent(
+    parent_rect: Rect,
+    scale: f32,
+    props: &crate::model::UiElementProps,
+) -> (Rect, Pos2) {
+    let ax = parent_rect.left() + props.anchor_x.clamp(0.0, 1.0) * parent_rect.width();
+    let ay = parent_rect.top() + props.anchor_y.clamp(0.0, 1.0) * parent_rect.height();
+    let w = props.width.clamp(16.0, 2560.0) * scale;
+    let h = props.height.clamp(16.0, 2560.0) * scale;
+    let px = props.pivot_x.clamp(0.0, 1.0);
+    let py = props.pivot_y.clamp(0.0, 1.0);
+    let left = ax + props.pos_x * scale - px * w;
+    let top = ay + props.pos_y * scale - py * h;
+    (Rect::from_min_size(pos2(left, top), vec2(w, h)), pos2(ax, ay))
+}
+
+struct ResolvedUiNode {
+    id: u32,
+    kind: NodeKind,
+    props: crate::model::UiElementProps,
+    rect: Rect,
+    anchor_pos: Pos2,
+    clip_rect: Rect,
+}
+
+fn resolve_ui_tree_rects(studio: &BbeStudioUi, root_canvas: Rect) -> (Vec<ResolvedUiNode>, f32) {
+    let scale = ui_uniform_scale(root_canvas);
+    let mut node_rects: std::collections::HashMap<u32, (Rect, Rect)> = std::collections::HashMap::new();
+    let mut out = Vec::new();
+    let visible_ui: Vec<&crate::model::SceneNode> = studio
+        .scene
+        .nodes
+        .iter()
+        .filter(|n| n.kind.is_ui_element() && studio.scene.is_effectively_visible(n.id))
+        .collect();
+
+    fn compute_for(
+        node_id: u32,
+        studio: &BbeStudioUi,
+        root_canvas: Rect,
+        scale: f32,
+        cache: &mut std::collections::HashMap<u32, (Rect, Rect)>,
+        depth: usize,
+    ) -> (Rect, Pos2, Rect) {
+        if depth > 16 {
+            return (root_canvas, root_canvas.center(), root_canvas);
+        }
+        let Some(node) = studio.scene.node_by_id(node_id) else {
+            return (root_canvas, root_canvas.center(), root_canvas);
+        };
+        let (parent_rect, parent_clip) = if let Some(pid) = node.parent_id {
+            if let Some(pnode) = studio.scene.node_by_id(pid) {
+                if pnode.kind.is_ui_element() {
+                    if let Some(&cached) = cache.get(&pid) {
+                        cached
+                    } else {
+                        let (pr, _, pc) = compute_for(pid, studio, root_canvas, scale, cache, depth + 1);
+                        let next_clip = if pnode.ui.clip_children { pc.intersect(pr) } else { pc };
+                        cache.insert(pid, (pr, next_clip));
+                        (pr, next_clip)
+                    }
+                } else {
+                    (root_canvas, root_canvas)
+                }
+            } else {
+                (root_canvas, root_canvas)
+            }
+        } else {
+            (root_canvas, root_canvas)
+        };
+        let (r, anchor_pos) = ui_node_rect_in_parent(parent_rect, scale, &node.ui);
+        let child_clip = if node.ui.clip_children {
+            parent_clip.intersect(r)
+        } else {
+            parent_clip
+        };
+        cache.insert(node_id, (r, child_clip));
+        (r, anchor_pos, parent_clip)
+    }
+
+    for n in visible_ui {
+        let (r, anchor_pos, clip_rect) = compute_for(n.id, studio, root_canvas, scale, &mut node_rects, 0);
+        out.push(ResolvedUiNode {
+            id: n.id,
+            kind: n.kind,
+            props: n.ui.clone(),
+            rect: r,
+            anchor_pos,
+            clip_rect,
+        });
+    }
+    out.sort_by_key(|item| item.props.z_index);
+    (out, scale)
 }
 
 fn paint_ui_element(
@@ -518,253 +601,7 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, Palette::BG_DEEP);
 
-        let toolbar_h = 34.0;
-        let emu_bar_h = 28.0;
-        let toolbar_rect = Rect::from_min_size(rect.min, vec2(rect.width(), toolbar_h));
-        let emu_bar_rect = Rect::from_min_size(pos2(rect.left(), rect.top() + toolbar_h), vec2(rect.width(), emu_bar_h));
-        let canvas_outer = Rect::from_min_max(pos2(rect.left(), rect.top() + toolbar_h + emu_bar_h), rect.max);
-
-        ui.scope_builder(UiBuilder::new().max_rect(toolbar_rect), |ui| {
-            Frame::new()
-                .fill(Palette::BG_PANEL)
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .inner_margin(Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.set_min_size(vec2(toolbar_rect.width() - 16.0, toolbar_h - 8.0));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        ui.label(
-                            RichText::new(format!("{} UI Mode", icons::LAYOUT_GRID))
-                                .size(11.0)
-                                .strong()
-                                .color(Palette::TEXT_PRIMARY),
-                        );
-                        ui.separator();
-
-                        for (mode, lbl) in [
-                            (UiGizmoMode::Select, "Select"),
-                            (UiGizmoMode::Move, "Move"),
-                            (UiGizmoMode::Resize, "Resize"),
-                        ] {
-                            let active = studio.ui_gizmo_mode == mode;
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(lbl).size(10.0).color(if active {
-                                            Color32::WHITE
-                                        } else {
-                                            Palette::TEXT_MUTED
-                                        }),
-                                    )
-                                    .fill(if active {
-                                        Palette::ACCENT
-                                    } else {
-                                        Palette::BG_SURFACE
-                                    })
-                                    .corner_radius(CornerRadius::same(4))
-                                    .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                studio.ui_gizmo_mode = mode;
-                            }
-                        }
-
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(if studio.ui_snap_grid {
-                                        "Snap: ON"
-                                    } else {
-                                        "Snap: OFF"
-                                    })
-                                    .size(9.5)
-                                    .color(if studio.ui_snap_grid {
-                                        Color32::WHITE
-                                    } else {
-                                        Palette::TEXT_MUTED
-                                    }),
-                                )
-                                .fill(if studio.ui_snap_grid {
-                                    Palette::BG_ACTIVE
-                                } else {
-                                    Palette::BG_SURFACE
-                                })
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(vec2(0.0, 22.0)),
-                            )
-                            .clicked()
-                        {
-                            studio.ui_snap_grid = !studio.ui_snap_grid;
-                        }
-
-                        ui.separator();
-
-                        for (kind, lbl) in [
-                            (NodeKind::UiFrame, "+ Frame"),
-                            (NodeKind::UiTextView, "+ Text"),
-                            (NodeKind::UiTextButton, "+ Button"),
-                            (NodeKind::UiJoyStick, "+ JoyStick"),
-                            (NodeKind::UiImageView, "+ Image"),
-                            (NodeKind::UiImageButton, "+ ImgBtn"),
-                        ] {
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(lbl)
-                                            .size(9.5)
-                                            .color(Palette::TEXT_PRIMARY),
-                                    )
-                                    .fill(Palette::BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                studio.add_ui_element_auto_parent(kind);
-                            }
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(icons::X)
-                                            .size(11.0)
-                                            .color(Palette::TEXT_MUTED),
-                                    )
-                                    .fill(Palette::BG_SURFACE)
-                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                    .corner_radius(CornerRadius::same(5))
-                                    .min_size(vec2(22.0, 22.0)),
-                                )
-                                .on_hover_text("Return to 3D Viewport")
-                                .clicked()
-                            {
-                                studio.ui_mode_active = false;
-                                if studio.top_ribbon_tab == 2 {
-                                    studio.top_ribbon_tab = 0;
-                                }
-                            }
-                        });
-                    });
-                });
-        });
-
-        let preset_idx = studio.ui_device_preset_idx.min(DEVICE_PRESETS.len() - 1);
-        let preset = &DEVICE_PRESETS[preset_idx];
-        let (dev_w, dev_h) = match studio.ui_device_orientation {
-            DeviceOrientation::Portrait => (preset.portrait_size[0] as u32, preset.portrait_size[1] as u32),
-            DeviceOrientation::Landscape => (preset.portrait_size[1] as u32, preset.portrait_size[0] as u32),
-        };
-
-        ui.scope_builder(UiBuilder::new().max_rect(emu_bar_rect), |ui| {
-            Frame::new()
-                .fill(Color32::from_rgb(0x13, 0x15, 0x1B))
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .inner_margin(Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.set_min_size(vec2(emu_bar_rect.width() - 16.0, emu_bar_h - 6.0));
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        egui::ComboBox::from_id_salt("bbe_ui_device_preset")
-                            .width(136.0)
-                            .selected_text(RichText::new(preset.label).size(10.0).color(Palette::TEXT_PRIMARY))
-                            .show_ui(ui, |ui| {
-                                for (idx, p) in DEVICE_PRESETS.iter().enumerate() {
-                                    let lbl = format!("{} ({})", p.label, p.aspect_label);
-                                    if ui
-                                        .selectable_label(idx == preset_idx, RichText::new(lbl).size(10.0))
-                                        .clicked()
-                                    {
-                                        studio.ui_device_preset_idx = idx;
-                                        studio.ui_device_orientation = if p.default_landscape {
-                                            DeviceOrientation::Landscape
-                                        } else {
-                                            DeviceOrientation::Portrait
-                                        };
-                                    }
-                                }
-                            });
-
-                        let orient_lbl = match studio.ui_device_orientation {
-                            DeviceOrientation::Portrait => "Portrait",
-                            DeviceOrientation::Landscape => "Landscape",
-                        };
-                        if ui
-                            .add(Button::new(RichText::new(orient_lbl).size(10.0)).min_size(vec2(64.0, 20.0)))
-                            .on_hover_text("Rotate device orientation")
-                            .clicked()
-                        {
-                            studio.ui_device_orientation = match studio.ui_device_orientation {
-                                DeviceOrientation::Portrait => DeviceOrientation::Landscape,
-                                DeviceOrientation::Landscape => DeviceOrientation::Portrait,
-                            };
-                        }
-
-                        let zoom_lbl = if studio.ui_device_fit {
-                            "Fit".to_string()
-                        } else {
-                            format!("{}%", (studio.ui_device_zoom * 100.0).round() as i32)
-                        };
-                        egui::ComboBox::from_id_salt("bbe_ui_device_zoom")
-                            .width(56.0)
-                            .selected_text(RichText::new(zoom_lbl).size(10.0))
-                            .show_ui(ui, |ui| {
-                                if ui.selectable_label(studio.ui_device_fit, "Fit").clicked() {
-                                    studio.ui_device_fit = true;
-                                    studio.ui_device_zoom = 1.0;
-                                }
-                                for &z in &[0.5_f32, 0.75, 1.0, 1.25] {
-                                    let active = !studio.ui_device_fit && (studio.ui_device_zoom - z).abs() < 0.01;
-                                    if ui
-                                        .selectable_label(active, format!("{}%", (z * 100.0).round() as i32))
-                                        .clicked()
-                                    {
-                                        studio.ui_device_fit = false;
-                                        studio.ui_device_zoom = z;
-                                    }
-                                }
-                            });
-
-                        let frame_col = if studio.ui_show_device_frame {
-                            Palette::ACCENT
-                        } else {
-                            Palette::TEXT_MUTED
-                        };
-                        if ui
-                            .add(Button::new(RichText::new("Frame").size(10.0).color(frame_col)).min_size(vec2(46.0, 20.0)))
-                            .on_hover_text("Toggle device bezel frame")
-                            .clicked()
-                        {
-                            studio.ui_show_device_frame = !studio.ui_show_device_frame;
-                        }
-
-                        let safe_col = if studio.ui_show_safe_area {
-                            Palette::ACCENT
-                        } else {
-                            Palette::TEXT_MUTED
-                        };
-                        if ui
-                            .add(Button::new(RichText::new("Safe").size(10.0).color(safe_col)).min_size(vec2(38.0, 20.0)))
-                            .on_hover_text("Toggle safe area & cutout guides")
-                            .clicked()
-                        {
-                            studio.ui_show_safe_area = !studio.ui_show_safe_area;
-                        }
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!("{dev_w}x{dev_h}  {}", preset.aspect_label))
-                                    .font(FontId::monospace(9.5))
-                                    .color(Palette::TEXT_MUTED),
-                            );
-                        });
-                    });
-                });
-        });
-
+        let canvas_outer = rect.shrink2(vec2(8.0, 8.0));
         let preset = &DEVICE_PRESETS[studio.ui_device_preset_idx.min(DEVICE_PRESETS.len() - 1)];
         let (frame_rect, canvas, dev_scale) = compute_device_rects(
             canvas_outer,
@@ -798,80 +635,66 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
             painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(1.0_f32, grid_col));
         }
 
-        let mut ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps)> = studio
-            .scene
-            .nodes
-            .iter()
-            .filter(|n| n.kind.is_ui_element() && studio.scene.is_effectively_visible(n.id))
-            .map(|n| (n.id, n.kind, n.ui.clone()))
-            .collect();
-        ui_nodes.sort_by_key(|(_, _, u)| u.z_index);
-
-        let scale_factor = (canvas.width() / 1280.0).clamp(0.25, 2.0);
-        let sx = canvas.width() / 1280.0;
-        let sy = canvas.height() / 720.0;
+        let (resolved_nodes, scale_factor) = resolve_ui_tree_rects(studio, canvas);
 
         let mut clicked_id: Option<u32> = None;
         let mut move_delta: Option<(u32, f32, f32)> = None;
         let mut resize_delta: Option<(u32, f32, f32, f32, f32)> = None;
         let mut drag_started = false;
 
-        for (nid, kind, props) in &ui_nodes {
-            let r = ui_node_screen_rect(
-                canvas,
-                props.anchor_x,
-                props.anchor_y,
-                props.pos_x,
-                props.pos_y,
-                props.width,
-                props.height,
-            );
-            paint_ui_element(&painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
+        for item in &resolved_nodes {
+            let item_painter = ui.painter_at(item.clip_rect);
+            paint_ui_element(&item_painter, item.kind, item.rect, &item.props, [0.0, 0.0], false, scale_factor);
 
-            let resp = ui.interact(r, Id::new(("bbe_ui_canvas_el", *nid)), Sense::click_and_drag());
-            if resp.clicked() || resp.drag_started() {
-                clicked_id = Some(*nid);
-            }
-            if resp.drag_started() {
-                drag_started = true;
-            }
-            if resp.dragged() && studio.ui_gizmo_mode != UiGizmoMode::Resize {
-                let d = resp.drag_delta();
-                if d.x.abs() > 0.0 || d.y.abs() > 0.0 {
-                    move_delta = Some((*nid, d.x / sx.max(0.01), d.y / sy.max(0.01)));
+            let hit_rect = item.rect.intersect(item.clip_rect);
+            if hit_rect.width() > 1.0 && hit_rect.height() > 1.0 {
+                let resp = ui.interact(hit_rect, Id::new(("bbe_ui_canvas_el", item.id)), Sense::click_and_drag());
+                if resp.clicked() || resp.drag_started() {
+                    clicked_id = Some(item.id);
+                }
+                if resp.drag_started() {
+                    drag_started = true;
+                }
+                if resp.dragged() && studio.ui_gizmo_mode != UiGizmoMode::Resize {
+                    let d = resp.drag_delta();
+                    if d.x.abs() > 0.0 || d.y.abs() > 0.0 {
+                        move_delta = Some((item.id, d.x / scale_factor.max(0.01), d.y / scale_factor.max(0.01)));
+                    }
                 }
             }
         }
 
         if let Some(sel_id) = studio.selected_node_id {
-            if let Some((_, _, props)) = ui_nodes.iter().find(|(id, _, _)| *id == sel_id) {
-                let r = ui_node_screen_rect(
-                    canvas,
-                    props.anchor_x,
-                    props.anchor_y,
-                    props.pos_x,
-                    props.pos_y,
-                    props.width,
-                    props.height,
-                );
+            if let Some(item) = resolved_nodes.iter().find(|n| n.id == sel_id) {
+                let r = item.rect;
                 let gizmo_col = Color32::from_rgb(0x38, 0xBD, 0xF8);
+                let anchor_col = Color32::from_rgb(0xF5, 0x9E, 0x0B);
                 painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.8_f32, gizmo_col), StrokeKind::Outside);
+                let pivot_pt = pos2(
+                    r.left() + item.props.pivot_x.clamp(0.0, 1.0) * r.width(),
+                    r.top() + item.props.pivot_y.clamp(0.0, 1.0) * r.height(),
+                );
+                painter.line_segment([item.anchor_pos, pivot_pt], Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(245, 158, 11, 140)));
+                painter.circle_stroke(item.anchor_pos, 4.5, Stroke::new(1.5_f32, anchor_col));
+                painter.circle_filled(pivot_pt, 3.0, gizmo_col);
                 painter.text(
                     pos2(r.center().x, r.top() - 10.0),
                     Align2::CENTER_BOTTOM,
-                    format!("{:.0} x {:.0}", props.width, props.height),
+                    format!("{:.0} x {:.0}", item.props.width, item.props.height),
                     FontId::monospace(9.5),
                     gizmo_col,
                 );
 
                 let handle_sz = 10.0;
-                let handles: [(Pos2, f32, f32, f32, f32, &str); 4] = [
-                    (r.left_top(), 0.5, 0.5, -1.0, -1.0, "lt"),
-                    (r.right_top(), 0.5, 0.5, 1.0, -1.0, "rt"),
-                    (r.left_bottom(), 0.5, 0.5, -1.0, 1.0, "lb"),
-                    (r.right_bottom(), 0.5, 0.5, 1.0, 1.0, "rb"),
+                let handles: [(Pos2, f32, f32, &str); 4] = [
+                    (r.left_top(), -1.0, -1.0, "lt"),
+                    (r.right_top(), 1.0, -1.0, "rt"),
+                    (r.left_bottom(), -1.0, 1.0, "lb"),
+                    (r.right_bottom(), 1.0, 1.0, "rb"),
                 ];
-                for (hpos, px_mul, py_mul, w_mul, h_mul, tag) in handles {
+                let px = item.props.pivot_x.clamp(0.0, 1.0);
+                let py = item.props.pivot_y.clamp(0.0, 1.0);
+                for (hpos, sx_mul, sy_mul, tag) in handles {
                     let hrect = Rect::from_center_size(hpos, vec2(handle_sz, handle_sz));
                     painter.rect_filled(hrect, CornerRadius::same(2), Color32::WHITE);
                     painter.rect_stroke(hrect, CornerRadius::same(2), Stroke::new(1.5_f32, gizmo_col), StrokeKind::Outside);
@@ -885,15 +708,13 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
                     }
                     if hresp.dragged() {
                         let d = hresp.drag_delta();
-                        let dx = d.x / sx.max(0.01);
-                        let dy = d.y / sy.max(0.01);
-                        resize_delta = Some((
-                            sel_id,
-                            dx * px_mul,
-                            dy * py_mul,
-                            dx * w_mul,
-                            dy * h_mul,
-                        ));
+                        let dx = d.x / scale_factor.max(0.01);
+                        let dy = d.y / scale_factor.max(0.01);
+                        let dw = dx * sx_mul;
+                        let dh = dy * sy_mul;
+                        let dpx = if sx_mul < 0.0 { dx * (1.0 - px) } else { dx * px };
+                        let dpy = if sy_mul < 0.0 { dy * (1.0 - py) } else { dy * py };
+                        resize_delta = Some((sel_id, dpx, dpy, dw, dh));
                     }
                 }
             }
@@ -923,6 +744,342 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
             has_png_frame,
         );
 
+        let pill_bg = Color32::from_rgba_unmultiplied(15, 17, 23, 226);
+        let pill_stroke = Stroke::new(1.0_f32, Color32::from_rgb(56, 62, 76));
+
+        let left_rail_rect = Rect::from_min_size(
+            pos2(rect.left() + 10.0, rect.top() + 12.0),
+            vec2(38.0, 290.0),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(left_rail_rect), |ui| {
+            Frame::new()
+                .fill(pill_bg)
+                .stroke(pill_stroke)
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(Margin::symmetric(4, 6))
+                .show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        for (mode, ico, tip) in [
+                            (UiGizmoMode::Select, icons::MOUSE_POINTER_2, "Select"),
+                            (UiGizmoMode::Move, icons::MOVE, "Move"),
+                            (UiGizmoMode::Resize, icons::MAXIMIZE_2, "Resize"),
+                        ] {
+                            let active = studio.ui_gizmo_mode == mode;
+                            if ui
+                                .add(
+                                    Button::new(RichText::new(ico).size(13.0).color(if active {
+                                        Color32::WHITE
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    }))
+                                    .fill(if active { Palette::ACCENT } else { Color32::TRANSPARENT })
+                                    .corner_radius(CornerRadius::same(14))
+                                    .min_size(vec2(28.0, 28.0)),
+                                )
+                                .on_hover_text(tip)
+                                .clicked()
+                            {
+                                studio.ui_gizmo_mode = mode;
+                            }
+                        }
+
+                        let anchor_popup_id = Id::new("ui_corner_anchor_popup");
+                        let anchor_btn = ui
+                            .add(
+                                Button::new(RichText::new(icons::CROSSHAIR).size(13.0).color(Palette::TEXT_PRIMARY))
+                                    .fill(Color32::TRANSPARENT)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .min_size(vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text("Anchor Presets (3x3)");
+                        if anchor_btn.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(anchor_popup_id));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            anchor_popup_id,
+                            &anchor_btn,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                ui.label(RichText::new("Anchor & Pivot").size(10.0).strong().color(Color32::WHITE));
+                                ui.add_space(4.0);
+                                egui::Grid::new("ui_rail_anchor_grid")
+                                    .spacing(vec2(4.0, 4.0))
+                                    .show(ui, |ui| {
+                                        for (idx, ap) in crate::model::UiAnchor::ALL.iter().enumerate() {
+                                            let [ax, ay] = ap.normalized_origin();
+                                            let active = studio
+                                                .selected_node_id
+                                                .and_then(|id| studio.scene.node_by_id(id))
+                                                .is_some_and(|n| {
+                                                    n.kind.is_ui_element()
+                                                        && (n.ui.anchor_x - ax).abs() < 0.02
+                                                        && (n.ui.anchor_y - ay).abs() < 0.02
+                                                });
+                                            if ui
+                                                .add(
+                                                    Button::new(RichText::new(if active { "●" } else { "·" }).size(11.0))
+                                                        .fill(if active { Palette::ACCENT } else { Palette::BG_SURFACE })
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .min_size(vec2(24.0, 22.0)),
+                                                )
+                                                .on_hover_text(ap.label())
+                                                .clicked()
+                                            {
+                                                if let Some(sid) = studio.selected_node_id {
+                                                    studio.push_undo();
+                                                    if let Some(n) = studio.scene.node_by_id_mut(sid) {
+                                                        if n.kind.is_ui_element() {
+                                                            n.ui.anchor_x = ax;
+                                                            n.ui.anchor_y = ay;
+                                                            n.ui.pivot_x = ax;
+                                                            n.ui.pivot_y = ay;
+                                                            studio.dirty = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if idx % 3 == 2 {
+                                                ui.end_row();
+                                            }
+                                        }
+                                    });
+                            },
+                        );
+
+                        ui.separator();
+
+                        if ui
+                            .add(
+                                Button::new(RichText::new(icons::MAGNET).size(13.0).color(if studio.ui_snap_grid {
+                                    Palette::ACCENT
+                                } else {
+                                    Palette::TEXT_MUTED
+                                }))
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text("Toggle Grid Snap")
+                            .clicked()
+                        {
+                            studio.ui_snap_grid = !studio.ui_snap_grid;
+                        }
+                        if ui
+                            .add(
+                                Button::new(RichText::new(icons::MAXIMIZE).size(13.0).color(if studio.ui_show_safe_area {
+                                    Palette::ACCENT
+                                } else {
+                                    Palette::TEXT_MUTED
+                                }))
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text("Toggle Safe Area")
+                            .clicked()
+                        {
+                            studio.ui_show_safe_area = !studio.ui_show_safe_area;
+                        }
+                        if ui
+                            .add(
+                                Button::new(RichText::new(icons::SMARTPHONE).size(13.0).color(if studio.ui_show_device_frame {
+                                    Palette::ACCENT
+                                } else {
+                                    Palette::TEXT_MUTED
+                                }))
+                                .fill(Color32::TRANSPARENT)
+                                .corner_radius(CornerRadius::same(14))
+                                .min_size(vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text("Toggle Device Frame")
+                            .clicked()
+                        {
+                            studio.ui_show_device_frame = !studio.ui_show_device_frame;
+                        }
+                    });
+                });
+        });
+
+        let top_right_w = 278.0_f32.min(rect.width() - 70.0);
+        let top_right_rect = Rect::from_min_size(
+            pos2(rect.right() - top_right_w - 10.0, rect.top() + 12.0),
+            vec2(top_right_w, 34.0),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(top_right_rect), |ui| {
+            Frame::new()
+                .fill(pill_bg)
+                .stroke(pill_stroke)
+                .corner_radius(CornerRadius::same(17))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let cur_p = &DEVICE_PRESETS[studio.ui_device_preset_idx.min(DEVICE_PRESETS.len() - 1)];
+                        egui::ComboBox::from_id_salt("ui_corner_device_preset")
+                            .width(96.0)
+                            .selected_text(RichText::new(cur_p.label).size(10.0))
+                            .show_ui(ui, |ui| {
+                                for (idx, p) in DEVICE_PRESETS.iter().enumerate() {
+                                    ui.selectable_value(&mut studio.ui_device_preset_idx, idx, p.label);
+                                }
+                            });
+                        if ui
+                            .add(
+                                Button::new(RichText::new(icons::ROTATE_CW).size(11.5).color(Palette::TEXT_PRIMARY))
+                                    .frame(false),
+                            )
+                            .on_hover_text("Toggle Portrait / Landscape")
+                            .clicked()
+                        {
+                            studio.ui_device_orientation = match studio.ui_device_orientation {
+                                DeviceOrientation::Portrait => DeviceOrientation::Landscape,
+                                DeviceOrientation::Landscape => DeviceOrientation::Portrait,
+                            };
+                        }
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(if studio.ui_device_fit {
+                                        "Fit".to_string()
+                                    } else {
+                                        format!("{:.0}%", studio.ui_device_zoom * 100.0)
+                                    })
+                                    .size(10.0)
+                                    .color(Palette::TEXT_PRIMARY),
+                                )
+                                .fill(Palette::BG_SURFACE)
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(38.0, 22.0)),
+                            )
+                            .on_hover_text("Cycle Zoom (Fit / 50% / 75% / 100% / 125%)")
+                            .clicked()
+                        {
+                            if studio.ui_device_fit {
+                                studio.ui_device_fit = false;
+                                studio.ui_device_zoom = 0.75;
+                            } else if studio.ui_device_zoom < 0.9 {
+                                studio.ui_device_zoom = 1.0;
+                            } else if studio.ui_device_zoom < 1.15 {
+                                studio.ui_device_zoom = 1.25;
+                            } else {
+                                studio.ui_device_fit = true;
+                                studio.ui_device_zoom = 1.0;
+                            }
+                        }
+                        if ui
+                            .add(
+                                Button::new(RichText::new(icons::X).size(12.0).color(Palette::TEXT_MUTED))
+                                    .frame(false),
+                            )
+                            .on_hover_text("Exit UI Mode")
+                            .clicked()
+                        {
+                            studio.ui_mode_active = false;
+                            studio.top_ribbon_tab = 0;
+                        }
+                    });
+                });
+        });
+
+        let bot_pill_w = 138.0;
+        let bot_pill_rect = Rect::from_center_size(
+            pos2(rect.center().x, rect.bottom() - 26.0),
+            vec2(bot_pill_w, 36.0),
+        );
+        ui.scope_builder(UiBuilder::new().max_rect(bot_pill_rect), |ui| {
+            Frame::new()
+                .fill(pill_bg)
+                .stroke(pill_stroke)
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let has_sel_ui = studio
+                            .selected_node_id
+                            .and_then(|id| studio.scene.node_by_id(id))
+                            .is_some_and(|n| n.kind.is_ui_element());
+                        if ui
+                            .add_enabled(
+                                has_sel_ui,
+                                Button::new(RichText::new(icons::TRASH_2).size(13.0).color(Color32::from_rgb(245, 115, 115)))
+                                    .frame(false)
+                                    .min_size(vec2(26.0, 26.0)),
+                            )
+                            .on_hover_text("Delete selected UI node")
+                            .clicked()
+                        {
+                            if let Some(sid) = studio.selected_node_id {
+                                studio.push_undo();
+                                studio.scene.remove_node(sid);
+                                studio.selected_node_id = None;
+                                studio.dirty = true;
+                            }
+                        }
+
+                        let add_popup_id = Id::new("ui_corner_add_popup");
+                        let add_btn = ui
+                            .add(
+                                Button::new(RichText::new(icons::PLUS).size(15.0).strong().color(Color32::BLACK))
+                                    .fill(Color32::WHITE)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .min_size(vec2(38.0, 26.0)),
+                            )
+                            .on_hover_text("Add UI Element");
+                        if add_btn.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(add_popup_id));
+                        }
+                        egui::popup_above_or_below_widget(
+                            ui,
+                            add_popup_id,
+                            &add_btn,
+                            egui::AboveOrBelow::Above,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                ui.set_min_width(136.0);
+                                for (kind, ico, lbl) in [
+                                    (NodeKind::UiFrame, icons::SQUARE, "Frame"),
+                                    (NodeKind::UiTextView, icons::TYPE, "Text View"),
+                                    (NodeKind::UiTextButton, icons::MOUSE_POINTER_2, "Text Button"),
+                                    (NodeKind::UiJoyStick, icons::GAMEPAD_2, "JoyStick"),
+                                    (NodeKind::UiImageView, icons::IMAGE, "Image View"),
+                                    (NodeKind::UiImageButton, icons::BADGE_PLUS, "Image Button"),
+                                ] {
+                                    if ui.button(format!("{ico}  {lbl}")).clicked() {
+                                        studio.add_ui_element_auto_parent(kind);
+                                    }
+                                }
+                            },
+                        );
+
+                        if ui
+                            .add_enabled(
+                                has_sel_ui,
+                                Button::new(RichText::new(icons::COPY).size(13.0).color(Palette::TEXT_PRIMARY))
+                                    .frame(false)
+                                    .min_size(vec2(26.0, 26.0)),
+                            )
+                            .on_hover_text("Duplicate selected UI node")
+                            .clicked()
+                        {
+                            if let Some(sid) = studio.selected_node_id {
+                                studio.push_undo();
+                                if let Some(new_id) = studio.scene.duplicate_node(sid) {
+                                    if let Some(n) = studio.scene.node_by_id_mut(new_id) {
+                                        n.ui.pos_x += 16.0;
+                                        n.ui.pos_y += 16.0;
+                                    }
+                                    studio.select_single_node(new_id);
+                                    studio.dirty = true;
+                                }
+                            }
+                        }
+                    });
+                });
+        });
+
         if let Some(cid) = clicked_id {
             studio.select_single_node(cid);
         }
@@ -939,14 +1096,24 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
         }
         if let Some((nid, dpx, dpy, dw, dh)) = resize_delta {
             if let Some(n) = studio.scene.node_by_id_mut(nid) {
-                n.ui.pos_x += dpx;
-                n.ui.pos_y += dpy;
-                n.ui.width = (n.ui.width + dw).clamp(24.0, 1280.0);
-                n.ui.height = (n.ui.height + dh).clamp(20.0, 720.0);
+                let old_w = n.ui.width;
+                let old_h = n.ui.height;
+                let mut new_w = (old_w + dw).clamp(16.0, 2560.0);
+                let mut new_h = (old_h + dh).clamp(16.0, 2560.0);
                 if studio.ui_snap_grid {
-                    n.ui.width = (n.ui.width / 8.0).round() * 8.0;
-                    n.ui.height = (n.ui.height / 8.0).round() * 8.0;
+                    new_w = ((new_w / 8.0).round() * 8.0).clamp(16.0, 2560.0);
+                    new_h = ((new_h / 8.0).round() * 8.0).clamp(16.0, 2560.0);
                 }
+                let actual_dw = new_w - old_w;
+                let actual_dh = new_h - old_h;
+                if dw.abs() > 1e-4 {
+                    n.ui.pos_x += dpx * (actual_dw / dw);
+                }
+                if dh.abs() > 1e-4 {
+                    n.ui.pos_y += dpy * (actual_dh / dh);
+                }
+                n.ui.width = new_w;
+                n.ui.height = new_h;
                 studio.dirty = true;
             }
         }
@@ -977,31 +1144,15 @@ pub fn render_playtest_gui_overlay(
     rect: Rect,
     actions: &mut Vec<StudioAction>,
 ) {
-    let mut ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps, Rect)> = studio
-        .scene
-        .nodes
-        .iter()
-        .filter(|n| n.kind.is_ui_element() && studio.scene.is_effectively_visible(n.id))
-        .map(|n| {
-            let r = ui_node_screen_rect(
-                rect,
-                n.ui.anchor_x,
-                n.ui.anchor_y,
-                n.ui.pos_x,
-                n.ui.pos_y,
-                n.ui.width,
-                n.ui.height,
-            );
-            (n.id, n.kind, n.ui.clone(), r)
-        })
+    let (resolved_pt, scale_factor) = resolve_ui_tree_rects(studio, rect);
+    let ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps, Rect)> = resolved_pt
+        .into_iter()
+        .map(|item| (item.id, item.kind, item.props, item.rect))
         .collect();
     if ui_nodes.is_empty() {
         studio.playtest_touch_events.clear();
         return;
     }
-    ui_nodes.sort_by_key(|(_, _, u, _)| u.z_index);
-
-    let scale_factor = (rect.width() / 1280.0).clamp(0.3, 2.0);
     let painter = ui.painter_at(rect);
 
     if !studio.playtest_touch_events.is_empty()

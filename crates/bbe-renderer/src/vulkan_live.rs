@@ -886,6 +886,7 @@ pub struct LiveSceneParams {
     pub gi_bounce_saturation: f32,
     pub gi_specular_intensity: f32,
     pub gi_sky_fallback: f32,
+    pub env_gi: crate::gi::LiveGlobalIlluminationParams,
     pub lens_distortion: f32,
     pub chroma_start_offset: f32,
     pub vignette_roundness: f32,
@@ -1027,6 +1028,7 @@ impl PartialEq for LiveSceneParams {
             && self.gi_bounce_saturation == other.gi_bounce_saturation
             && self.gi_specular_intensity == other.gi_specular_intensity
             && self.gi_sky_fallback == other.gi_sky_fallback
+            && self.env_gi == other.env_gi
             && self.lens_distortion == other.lens_distortion
             && self.chroma_start_offset == other.chroma_start_offset
             && self.vignette_roundness == other.vignette_roundness
@@ -1172,6 +1174,7 @@ impl Default for LiveSceneParams {
             gi_ray_steps: 8,
             gi_bounce_saturation: 1.15,
             gi_specular_intensity: 0.0,
+            env_gi: crate::gi::LiveGlobalIlluminationParams::default(),
             gi_sky_fallback: 0.25,
             lens_distortion: 0.0,
             chroma_start_offset: 0.0,
@@ -5699,6 +5702,7 @@ impl VulkanLiveRenderer {
             self.params.gi_bounce_saturation = params.gi_bounce_saturation;
             self.params.gi_specular_intensity = params.gi_specular_intensity;
             self.params.gi_sky_fallback = params.gi_sky_fallback;
+            self.params.env_gi = params.env_gi;
             self.params.lens_distortion = params.lens_distortion;
             self.params.chroma_start_offset = params.chroma_start_offset;
             self.params.vignette_roundness = params.vignette_roundness;
@@ -12689,7 +12693,43 @@ fn build_uniforms_with_local_shadows_into(
 
     let exposure = params.exposure.max(0.05);
     let gi_scale = exposure;
-    let mut scaled_sh = *sky_sh;
+    let mut scaled_sh = if params.env_gi.enabled {
+        let mut gi_surfs = Vec::with_capacity(params.objects.len().min(64));
+        for obj in params.objects.iter().take(64) {
+            gi_surfs.push(crate::gi::GiSurfaceSample {
+                position: Vec3::from_array(obj.position),
+                half_extents: Vec3::new(
+                    obj.scale[0].abs().max(0.1) * 0.5,
+                    obj.scale[1].abs().max(0.1) * 0.5,
+                    obj.scale[2].abs().max(0.1) * 0.5,
+                ),
+                albedo: Vec3::from_array(obj.base_color),
+                emissive: Vec3::from_array(obj.emissive),
+            });
+        }
+        let mut gi_lights = Vec::with_capacity(params.lights.len().min(16));
+        for l in params.lights.iter().take(16) {
+            if l.intensity > 1e-4 && l.range > 1e-3 {
+                gi_lights.push(crate::gi::GiLightSample {
+                    position: Vec3::from_array(l.position),
+                    color: Vec3::from_array(l.color),
+                    intensity: l.intensity,
+                    range: l.range,
+                });
+            }
+        }
+        crate::gi::solve_world_gi_sh(
+            &params.env_gi,
+            sky_sh,
+            focus_center,
+            light_dir,
+            cel.active_light_color,
+            &gi_surfs,
+            &gi_lights,
+        )
+    } else {
+        *sky_sh
+    };
     if !cel.is_day {
         let night_ambient = Vec3::new(0.08, 0.12, 0.24) * gi_scale;
         scaled_sh.coeffs[0] += night_ambient;

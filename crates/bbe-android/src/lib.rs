@@ -1374,11 +1374,16 @@ impl SharedEditorScene {
                 })
                 .collect();
             let mesh_ids: HashSet<u64> = snapshots.iter().map(|s| s.id).collect();
-            for (&nid, &(pos, rot, scale)) in &self.non_mesh_physics_transforms {
+            let mut non_mesh_ids: Vec<u64> = self.non_mesh_physics_transforms.keys().copied().collect();
+            non_mesh_ids.sort_unstable();
+            for nid in non_mesh_ids {
                 if mesh_ids.contains(&nid) {
                     continue;
                 }
-                if let Some(phys) = self.physics_configs.get(&nid) {
+                if let (Some(&(pos, rot, scale)), Some(phys)) = (
+                    self.non_mesh_physics_transforms.get(&nid),
+                    self.physics_configs.get(&nid),
+                ) {
                     snapshots.push(TransformSnapshot {
                         id: nid,
                         position: pos,
@@ -1389,26 +1394,34 @@ impl SharedEditorScene {
                 }
             }
             let known_ids: HashSet<u64> = snapshots.iter().map(|s| s.id).collect();
-            for (&nid, cam) in &self.camera_nodes {
-                if cam.enabled && !known_ids.contains(&nid) {
-                    snapshots.push(TransformSnapshot {
-                        id: nid,
-                        position: cam.position,
-                        rotation_deg: cam.rotation_deg,
-                        scale: [1.0, 1.0, 1.0],
-                        physics: PhysicsBodyConfig::default(),
-                    });
+            let mut cam_ids: Vec<u64> = self.camera_nodes.keys().copied().collect();
+            cam_ids.sort_unstable();
+            for nid in cam_ids {
+                if let Some(cam) = self.camera_nodes.get(&nid) {
+                    if cam.enabled && !known_ids.contains(&nid) {
+                        snapshots.push(TransformSnapshot {
+                            id: nid,
+                            position: cam.position,
+                            rotation_deg: cam.rotation_deg,
+                            scale: [1.0, 1.0, 1.0],
+                            physics: PhysicsBodyConfig::default(),
+                        });
+                    }
                 }
             }
-            for (&nid, n2) in &self.nodes_2d {
-                if n2.enabled {
-                    snapshots.push(TransformSnapshot {
-                        id: nid,
-                        position: [n2.pos_x, n2.pos_y, 0.0],
-                        rotation_deg: [0.0, 0.0, n2.rot_deg],
-                        scale: [1.0, 1.0, 1.0],
-                        physics: PhysicsBodyConfig::default(),
-                    });
+            let mut n2_ids: Vec<u64> = self.nodes_2d.keys().copied().collect();
+            n2_ids.sort_unstable();
+            for nid in n2_ids {
+                if let Some(n2) = self.nodes_2d.get(&nid) {
+                    if n2.enabled {
+                        snapshots.push(TransformSnapshot {
+                            id: nid,
+                            position: [n2.pos_x, n2.pos_y, 0.0],
+                            rotation_deg: [0.0, 0.0, n2.rot_deg],
+                            scale: [1.0, 1.0, 1.0],
+                            physics: PhysicsBodyConfig::default(),
+                        });
+                    }
                 }
             }
             match PlaytestSession::start_deferred(script_source, snapshots) {

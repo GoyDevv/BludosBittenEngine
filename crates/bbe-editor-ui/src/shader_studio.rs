@@ -78,7 +78,59 @@ pub fn parse_wgsl_param_decls(wgsl: &str) -> Vec<ShaderParamDecl> {
     decls
 }
 
-fn highlight_wgsl_layout_job(text: &str, wrap_width: f32) -> egui::text::LayoutJob {
+fn extract_wgsl_error_line_and_summary(raw: &str, user_code: &str) -> (Option<usize>, String) {
+    let wrapped = !user_code.contains("@fragment");
+    let prelude_lines: usize = if wrapped { 77 } else { 0 };
+    let mut found_line: Option<usize> = None;
+    for tok in raw.split(|c: char| c.is_whitespace() || c == ',' || c == '(' || c == ')') {
+        if let Some((a, b)) = tok.split_once(':') {
+            if let (Ok(ln), Ok(_col)) = (a.trim_start_matches("wgsl").trim_matches(':').parse::<usize>(), b.trim_matches(':').parse::<usize>()) {
+                if ln > prelude_lines {
+                    found_line = Some(ln - prelude_lines);
+                    break;
+                }
+            }
+        }
+    }
+    if found_line.is_none() {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if let Some(pos) = trimmed.find("│") {
+                if let Ok(ln) = trimmed[..pos].trim().parse::<usize>() {
+                    if ln > prelude_lines {
+                        found_line = Some(ln - prelude_lines);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let mut summary = String::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("error:") {
+            summary = t.trim_start_matches("error:").trim().to_string();
+            break;
+        }
+    }
+    if summary.is_empty() {
+        summary = raw
+            .replace("ShaderError::Parse(", "")
+            .replace("ShaderError::Validate(", "")
+            .lines()
+            .next()
+            .unwrap_or("WGSL compile error")
+            .trim()
+            .to_string();
+    }
+    if summary.len() > 110 {
+        summary.truncate(107);
+        summary.push_str("...");
+    }
+    (found_line, summary)
+}
+
+fn highlight_wgsl_layout_job(text: &str, wrap_width: f32, error_line: Option<usize>) -> egui::text::LayoutJob {
     use egui::text::{LayoutJob, TextFormat};
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
@@ -91,15 +143,27 @@ fn highlight_wgsl_layout_job(text: &str, wrap_width: f32) -> egui::text::LayoutJ
     let col_num = Color32::from_rgb(163, 230, 161);
     let col_comment = Color32::from_rgb(106, 118, 138);
 
-    let fmt = |color: Color32| TextFormat {
+    let fmt_line = |color: Color32, is_err: bool| TextFormat {
         font_id: font.clone(),
         color,
+        underline: if is_err {
+            Stroke::new(1.5_f32, Color32::from_rgb(255, 85, 85))
+        } else {
+            Stroke::NONE
+        },
+        background: if is_err {
+            Color32::from_rgba_unmultiplied(180, 35, 40, 38)
+        } else {
+            Color32::TRANSPARENT
+        },
         ..Default::default()
     };
 
     for (line_idx, line) in text.split('\n').enumerate() {
+        let is_err = error_line == Some(line_idx + 1);
+        let fmt = |c: Color32| fmt_line(c, is_err);
         if line_idx > 0 {
-            job.append("\n", 0.0, fmt(col_plain));
+            job.append("\n", 0.0, fmt_line(col_plain, false));
         }
         let bytes = line.as_bytes();
         let mut i = 0usize;
@@ -266,6 +330,7 @@ pub struct ShaderStudioState {
     pub cached_compile_hash: u64,
     pub cached_compile_ok: bool,
     pub cached_compile_err: String,
+    pub cached_compile_err_line: Option<usize>,
 }
 
 fn node_title(kind: &ShaderNodeKind) -> &'static str {
@@ -847,19 +912,18 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                     Palette::BG_SURFACE
                 };
                 Frame::new()
-                    .fill(row_bg)
-                    .stroke(Stroke::new(
-                        1.0_f32,
-                        if is_sel {
-                            Palette::ACCENT
-                        } else {
-                            Palette::BORDER
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(6, 5))
+                    .fill(if is_sel { Palette::BG_ACTIVE } else { Color32::TRANSPARENT })
+                    .stroke(if is_sel {
+                        Stroke::new(1.0_f32, Palette::ACCENT)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(5, 3))
                     .show(ui, |ui| {
+                        ui.set_height(20.0);
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             let enabled = studio.scene.post_process.custom_passes[i].enabled;
                             let eye_icon = if enabled { icons::EYE } else { icons::EYE_OFF };
                             let eye_col = if enabled {
@@ -869,7 +933,7 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                             };
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new(eye_icon).size(11.0).color(eye_col))
+                                    egui::Button::new(RichText::new(eye_icon).size(10.5).color(eye_col))
                                         .frame(false),
                                 )
                                 .on_hover_text("Toggle pass enabled")
@@ -889,100 +953,58 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                             } else {
                                 Color32::from_rgb(100, 210, 255)
                             };
-                            ui.label(RichText::new(file_icon).size(11.5).color(icon_col));
+                            ui.label(RichText::new(file_icon).size(10.5).color(icon_col));
                             let fname = shader_file_display_name(
                                 &studio.scene.post_process.custom_passes[i],
                             );
-                            if ui
-                                .selectable_label(
-                                    is_sel,
+                            let name_resp = ui.add(
+                                egui::Label::new(
                                     RichText::new(fname)
-                                        .size(11.0)
+                                        .size(10.5)
                                         .color(if enabled {
                                             Color32::WHITE
                                         } else {
                                             Palette::TEXT_MUTED
                                         }),
                                 )
-                                .clicked()
-                            {
+                                .truncate()
+                                .sense(Sense::click()),
+                            );
+                            if name_resp.clicked() {
                                 studio.shader_studio.selected_pass = i;
                                 studio.shader_studio.pending_wire_from = None;
                                 studio.shader_studio.code_undo_stack.clear();
                                 studio.shader_studio.code_redo_stack.clear();
                             }
-                        });
-                        if is_sel {
-                            ui.add_space(3.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                if i > 0
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(icons::CHEVRON_UP)
-                                                    .size(11.0)
-                                                    .color(Palette::TEXT_PRIMARY),
-                                            )
-                                            .fill(Palette::BG_DEEP)
-                                            .corner_radius(CornerRadius::same(3)),
-                                        )
-                                        .on_hover_text("Move pass up")
-                                        .clicked()
-                                {
-                                    move_up_idx = Some(i);
-                                }
-                                if i + 1 < total
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(icons::CHEVRON_DOWN)
-                                                    .size(11.0)
-                                                    .color(Palette::TEXT_PRIMARY),
-                                            )
-                                            .fill(Palette::BG_DEEP)
-                                            .corner_radius(CornerRadius::same(3)),
-                                        )
-                                        .on_hover_text("Move pass down")
-                                        .clicked()
-                                {
-                                    move_down_idx = Some(i);
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(icons::COPY)
-                                                .size(11.0)
-                                                .color(Palette::TEXT_PRIMARY),
-                                        )
-                                        .fill(Palette::BG_DEEP)
-                                        .corner_radius(CornerRadius::same(3)),
-                                    )
-                                    .on_hover_text("Duplicate pass")
-                                    .clicked()
-                                {
-                                    duplicate_idx = Some(i);
-                                }
-                                if total > 1
-                                    && ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(icons::TRASH_2)
-                                                    .size(11.0)
-                                                    .color(Color32::from_rgb(245, 115, 115)),
-                                            )
-                                            .fill(Palette::BG_DEEP)
-                                            .corner_radius(CornerRadius::same(3)),
-                                        )
-                                        .on_hover_text("Delete pass")
-                                        .clicked()
-                                {
-                                    delete_idx = Some(i);
-                                }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.menu_button(
+                                    RichText::new("⋯")
+                                        .size(10.5)
+                                        .color(Palette::TEXT_MUTED),
+                                    |ui| {
+                                        if i > 0 && ui.button(format!("{} Move Up", icons::CHEVRON_UP)).clicked() {
+                                            move_up_idx = Some(i);
+                                            ui.close_menu();
+                                        }
+                                        if i + 1 < total && ui.button(format!("{} Move Down", icons::CHEVRON_DOWN)).clicked() {
+                                            move_down_idx = Some(i);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(format!("{} Duplicate", icons::COPY)).clicked() {
+                                            duplicate_idx = Some(i);
+                                            ui.close_menu();
+                                        }
+                                        if total > 1 && ui.button(format!("{} Delete", icons::TRASH_2)).clicked() {
+                                            delete_idx = Some(i);
+                                            ui.close_menu();
+                                        }
+                                    },
+                                );
                             });
-                        }
+                        });
                     });
-                ui.add_space(4.0);
+                let _ = row_bg;
+                ui.add_space(2.0);
             }
         });
 
@@ -1079,10 +1101,13 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
             Ok(_) => {
                 studio.shader_studio.cached_compile_ok = true;
                 studio.shader_studio.cached_compile_err.clear();
+                studio.shader_studio.cached_compile_err_line = None;
             }
             Err(err) => {
                 studio.shader_studio.cached_compile_ok = false;
-                studio.shader_studio.cached_compile_err = format!("{err}");
+                let (err_ln, short_msg) = extract_wgsl_error_line_and_summary(&err, &spec.wgsl);
+                studio.shader_studio.cached_compile_err_line = err_ln;
+                studio.shader_studio.cached_compile_err = short_msg;
             }
         }
         studio.shader_studio.cached_compile_hash = pass_wgsl_hash;
@@ -1226,19 +1251,28 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
     });
 
     if !studio.shader_studio.cached_compile_ok && !studio.shader_studio.cached_compile_err.is_empty() {
-        main_ui.add_space(3.0);
+        main_ui.add_space(2.0);
+        let prefix = match studio.shader_studio.cached_compile_err_line {
+            Some(ln) => format!("Line {ln}: "),
+            None => String::new(),
+        };
+        let short_diag = format!("{prefix}{}", studio.shader_studio.cached_compile_err);
         Frame::new()
-            .fill(Color32::from_rgb(55, 20, 22))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(190, 65, 65)))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(6, 4))
+            .fill(Color32::from_rgb(42, 16, 18))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(165, 55, 55)))
+            .corner_radius(CornerRadius::same(3))
+            .inner_margin(Margin::symmetric(6, 2))
             .show(&mut main_ui, |ui| {
-                ui.label(
-                    RichText::new(&studio.shader_studio.cached_compile_err)
-                        .size(10.0)
-                        .monospace()
-                        .color(Color32::from_rgb(255, 175, 175)),
-                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&short_diag)
+                            .size(9.5)
+                            .monospace()
+                            .color(Color32::from_rgb(255, 165, 165)),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&short_diag);
             });
     }
 
@@ -1301,7 +1335,33 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
         main_ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let pass = &mut studio.scene.post_process.custom_passes[sel_idx];
+            let editor_id = egui::Id::new(("shader_studio_wgsl_edit", sel_idx));
 
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{} Select All", icons::CHECK_SQUARE))
+                            .size(10.0)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .corner_radius(CornerRadius::same(4)),
+                )
+                .on_hover_text("Select all WGSL code")
+                .clicked()
+            {
+                let char_len = pass.wgsl_code.chars().count();
+                if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), editor_id) {
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(char_len),
+                    )));
+                    state.store(ui.ctx(), editor_id);
+                }
+                ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                studio.shader_studio.status_toast = "Selected all".to_string();
+                studio.shader_studio.status_toast_ttl = 1.5;
+            }
             if ui
                 .add(
                     egui::Button::new(
@@ -1507,39 +1567,51 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
             .corner_radius(CornerRadius::same(6))
             .inner_margin(Margin::symmetric(4, 4))
             .show(&mut main_ui, |ui| {
+                let err_line = studio.shader_studio.cached_compile_err_line;
+                let editor_id = egui::Id::new(("shader_studio_wgsl_edit", sel_idx));
                 ScrollArea::vertical()
                     .id_salt("shader_studio_code_scroll")
+                    .auto_shrink([false, false])
+                    .drag_to_scroll(true)
                     .show(ui, |ui| {
                         let pass = &mut studio.scene.post_process.custom_passes[sel_idx];
                         let line_count = pass.wgsl_code.lines().count().max(1);
-                        let mut gutter = String::with_capacity(line_count * 5);
+                        let mut gutter_job = egui::text::LayoutJob::default();
                         for ln in 1..=line_count {
-                            gutter.push_str(&format!("{ln:>3}\n"));
+                            let is_err_ln = err_line == Some(ln);
+                            gutter_job.append(
+                                &format!("{ln:>3}\n"),
+                                0.0,
+                                egui::text::TextFormat {
+                                    font_id: FontId::monospace(11.5),
+                                    color: if is_err_ln {
+                                        Color32::from_rgb(255, 90, 90)
+                                    } else {
+                                        Color32::from_rgb(84, 94, 112)
+                                    },
+                                    ..Default::default()
+                                },
+                            );
                         }
                         ui.horizontal_top(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(gutter)
-                                        .font(FontId::monospace(11.5))
-                                        .color(Color32::from_rgb(84, 94, 112)),
-                                )
-                                .selectable(false),
-                            );
+                            ui.add(egui::Label::new(gutter_job).selectable(false));
                             let mut layouter =
                                 |ui: &egui::Ui, buf: &str, wrap_width: f32| {
-                                    let job = highlight_wgsl_layout_job(buf, wrap_width);
+                                    let job = highlight_wgsl_layout_job(buf, wrap_width, err_line);
                                     ui.fonts(|f| f.layout_job(job))
                                 };
                             let code_before = pass.wgsl_code.clone();
                             let te_resp = ui.add_sized(
                                 vec2((avail.x - 46.0).max(160.0), (avail.y - 16.0).max(180.0)),
                                 TextEdit::multiline(&mut pass.wgsl_code)
+                                    .id(editor_id)
                                     .code_editor()
                                     .frame(false)
                                     .layouter(&mut layouter)
                                     .desired_width(f32::INFINITY),
                             );
+                            studio.shader_editor_focused = te_resp.has_focus();
                             if te_resp.changed() {
                                 if studio.shader_studio.code_undo_stack.len() > 40 {
                                     studio.shader_studio.code_undo_stack.remove(0);
@@ -1549,6 +1621,21 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                                 changed = true;
                             }
                             te_resp.context_menu(|ui| {
+                                if ui
+                                    .button(format!("{} Select All", icons::CHECK_SQUARE))
+                                    .clicked()
+                                {
+                                    let char_len = pass.wgsl_code.chars().count();
+                                    if let Some(mut state) = egui::text_edit::TextEditState::load(ui.ctx(), editor_id) {
+                                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                            egui::text::CCursor::new(0),
+                                            egui::text::CCursor::new(char_len),
+                                        )));
+                                        state.store(ui.ctx(), editor_id);
+                                    }
+                                    ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                                    ui.close_menu();
+                                }
                                 if ui
                                     .button(format!("{} Copy All", icons::CLIPBOARD_COPY))
                                     .clicked()

@@ -3,6 +3,7 @@
 pub mod csm;
 pub mod egui_pass;
 pub mod gi;
+pub use gi::LiveGlobalIlluminationParams;
 pub mod gizmo_mesh;
 pub mod gles;
 pub mod lod;

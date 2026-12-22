@@ -4683,9 +4683,9 @@ impl StudioHost {
                     direction: world_dir.to_array(),
                     inv_rotation: [inv_rot.x, inv_rot.y, inv_rot.z, inv_rot.w],
                     box_half_extents: [
-                        (wt.scale[0].abs() * 3.0).max(0.25),
-                        (wt.scale[1].abs() * 3.0).max(0.25),
-                        (wt.scale[2].abs() * 3.0).max(0.25),
+                        (wt.scale[0].abs() * node.wind_zone.radius.clamp(3.0, 32.0) * 0.5).max(3.0),
+                        (wt.scale[1].abs() * node.wind_zone.radius.clamp(3.0, 32.0) * 0.5).max(3.0),
+                        (wt.scale[2].abs() * node.wind_zone.radius.clamp(3.0, 32.0) * 0.5).max(3.0),
                     ],
                     box_range: node.wind_zone.box_range,
                     strength: node.wind_zone.strength,
@@ -4801,16 +4801,22 @@ impl StudioHost {
         } else {
             0.0
         };
-        params.gi_intensity = if pp.gi_enabled { pp.gi_intensity.clamp(0.0, 4.0) } else { 0.0 };
-        params.gi_radius = pp.gi_radius.clamp(0.25, 16.0);
-        params.gi_ray_steps = pp.gi_ray_steps.clamp(4, 16);
-        params.gi_bounce_saturation = pp.gi_bounce_saturation.clamp(0.0, 2.5);
-        params.gi_specular_intensity = if pp.gi_enabled {
-            pp.gi_specular_intensity.clamp(0.0, 2.0)
-        } else {
-            0.0
+        params.gi_intensity = 0.0;
+        params.gi_specular_intensity = 0.0;
+        let egi = &self.ui.scene.environment.global_illumination;
+        params.env_gi = bbe_renderer::LiveGlobalIlluminationParams {
+            enabled: egi.enabled,
+            intensity: egi.intensity.clamp(0.0, 3.0),
+            bounce_strength: egi.bounce_strength.clamp(0.0, 2.0),
+            multi_bounce: egi.multi_bounce,
+            sky_strength: egi.sky_strength.clamp(0.0, 2.5),
+            sun_bounce: egi.sun_bounce.clamp(0.0, 2.5),
+            ground_factor: egi.ground_factor.clamp(0.0, 1.5),
+            bounce_albedo: egi.bounce_albedo.clamp(0.0, 1.0),
+            ambient: egi.ambient.clamp(0.0, 1.5),
+            ambient_color: egi.ambient_color,
+            probe_range: egi.probe_range.clamp(6.0, 64.0),
         };
-        params.gi_sky_fallback = pp.gi_sky_fallback.clamp(0.0, 2.0);
         params.lens_distortion = if pp.lens_distortion_enabled {
             pp.lens_distortion.clamp(-1.0, 1.0)
         } else {
@@ -6304,9 +6310,9 @@ impl StudioHost {
                             direction: world_dir.to_array(),
                             inv_rotation: [inv_rot.x, inv_rot.y, inv_rot.z, inv_rot.w],
                             box_half_extents: [
-                                (wt.scale[0].abs() * 3.0).max(0.25),
-                                (wt.scale[1].abs() * 3.0).max(0.25),
-                                (wt.scale[2].abs() * 3.0).max(0.25),
+                                (wt.scale[0].abs() * node.wind_zone.radius.clamp(3.0, 32.0) * 0.5).max(3.0),
+                                (wt.scale[1].abs() * node.wind_zone.radius.clamp(3.0, 32.0) * 0.5).max(3.0),
+                                (wt.scale[2].abs() * node.wind_zone.radius.clamp(3.0, 32.0) * 0.5).max(3.0),
                             ],
                             box_range: node.wind_zone.box_range,
                             strength: node.wind_zone.strength,
@@ -6777,6 +6783,7 @@ impl StudioHost {
                     }
                     self.clear_playtest_runtime_state(scene);
                     self.snapshot_playtest_editor_state();
+                    self.ui.sync_to_live_params(&mut scene.params);
                     self.sync_scene_metadata_for_playtest(scene);
                     let script = self.ui.scene.main_script.clone();
                     let msg = scene.set_playtest_mode(true, &script);
@@ -8670,7 +8677,8 @@ impl StudioHost {
         );
         post_insets.set_playtest_running(self.ui.playtest_running);
 
-        let wants_kb = full_output.platform_output.ime.is_some();
+        let wants_kb = full_output.platform_output.ime.is_some()
+            || (self.wants_keyboard && self.egui_ctx.wants_keyboard_input());
         self.wants_keyboard = wants_kb;
         let active_project_changed = self.ui.active_project != self.last_reported_project_name;
         if active_project_changed {

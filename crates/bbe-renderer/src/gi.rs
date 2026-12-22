@@ -474,6 +474,250 @@ impl DfgLut {
     }
 }
 
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct LiveGlobalIlluminationParams {
+    pub enabled: bool,
+    pub intensity: f32,
+    pub bounce_strength: f32,
+    pub multi_bounce: bool,
+    pub sky_strength: f32,
+    pub sun_bounce: f32,
+    pub ground_factor: f32,
+    pub bounce_albedo: f32,
+    pub ambient: f32,
+    pub ambient_color: [f32; 3],
+    pub probe_range: f32,
+}
+
+impl Default for LiveGlobalIlluminationParams {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity: 1.0,
+            bounce_strength: 0.75,
+            multi_bounce: true,
+            sky_strength: 1.0,
+            sun_bounce: 0.85,
+            ground_factor: 0.45,
+            bounce_albedo: 0.65,
+            ambient: 0.12,
+            ambient_color: [0.55, 0.62, 0.75],
+            probe_range: 24.0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct GiSurfaceSample {
+    pub position: Vec3,
+    pub half_extents: Vec3,
+    pub albedo: Vec3,
+    pub emissive: Vec3,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct GiLightSample {
+    pub position: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+    pub range: f32,
+}
+
+pub fn solve_world_gi_sh(
+    gi: &LiveGlobalIlluminationParams,
+    sky_sh: &ShL2,
+    focus_center: Vec3,
+    sun_dir: Vec3,
+    sun_color: Vec3,
+    surfaces: &[GiSurfaceSample],
+    lights: &[GiLightSample],
+) -> ShL2 {
+    if !gi.enabled || gi.intensity <= 1e-4 {
+        return *sky_sh;
+    }
+
+    let range = gi.probe_range.clamp(6.0, 64.0);
+    let dims = [3usize, 3usize, 3usize];
+    let cell = range / 2.0;
+    let snap = Vec3::new(
+        (focus_center.x / cell).round() * cell,
+        (focus_center.y / cell).round() * cell,
+        (focus_center.z / cell).round() * cell,
+    );
+    let total = dims[0] * dims[1] * dims[2];
+    let mut probes = vec![ShL2::zero(); total];
+    let mut inside_solid = vec![false; total];
+
+    let idx3 = |x: usize, y: usize, z: usize| -> usize { z * dims[0] * dims[1] + y * dims[0] + x };
+    let sun_up = sun_dir.y.max(0.0);
+    let sun_dir_n = sun_dir.normalize_or_zero();
+    let base_sky_w = gi.sky_strength.clamp(0.0, 2.5);
+    let bounce_w = gi.bounce_strength.clamp(0.0, 2.0) * gi.bounce_albedo.clamp(0.0, 1.0);
+    let sun_bounce_w = gi.sun_bounce.clamp(0.0, 2.5) * sun_up;
+    let ground_w = gi.ground_factor.clamp(0.0, 1.5);
+    let amb_col = Vec3::from_array(gi.ambient_color) * gi.ambient.clamp(0.0, 1.5);
+
+    for z in 0..dims[2] {
+        for y in 0..dims[1] {
+            for x in 0..dims[0] {
+                let p = snap
+                    + Vec3::new(
+                        (x as f32 - 1.0) * cell * 0.65,
+                        (y as f32 - 0.5) * cell * 0.45,
+                        (z as f32 - 1.0) * cell * 0.65,
+                    );
+                let mut occluded = false;
+                for surf in surfaces.iter().take(64) {
+                    let rel = (p - surf.position).abs();
+                    if rel.x < surf.half_extents.x * 0.92
+                        && rel.y < surf.half_extents.y * 0.92
+                        && rel.z < surf.half_extents.z * 0.92
+                    {
+                        occluded = true;
+                        break;
+                    }
+                }
+                let id = idx3(x, y, z);
+                inside_solid[id] = occluded;
+                if occluded {
+                    continue;
+                }
+
+                let mut sh = *sky_sh;
+                sh.scale(base_sky_w);
+                sh.coeffs[0] += amb_col * (1.0 / SH_C0);
+
+                if ground_w > 1e-4 && sun_bounce_w > 1e-4 {
+                    let g_rad = sun_color * (sun_bounce_w * ground_w * 0.22 * gi.bounce_albedo.clamp(0.0, 1.0));
+                    sh.add_sample(Vec3::NEG_Y, g_rad, 1.8);
+                }
+
+                for surf in surfaces.iter().take(48) {
+                    let to_surf = surf.position - p;
+                    let dist_sq = to_surf.length_squared();
+                    if dist_sq < 0.04 || dist_sq > range * range {
+                        continue;
+                    }
+                    let dist = dist_sq.sqrt();
+                    let dir = to_surf / dist;
+                    let surf_radius = surf.half_extents.length().max(0.25);
+                    let solid_angle = ((surf_radius * surf_radius) / (dist_sq + surf_radius * surf_radius)).min(1.5);
+                    let sun_lit = (0.35 + 0.65 * sun_up) * sun_bounce_w;
+                    let bounce_rad = surf.albedo * sun_color * (sun_lit * bounce_w * 0.42) + surf.emissive * bounce_w;
+                    sh.add_sample(dir, bounce_rad, solid_angle);
+                }
+
+                for l in lights.iter().take(16) {
+                    let to_l = l.position - p;
+                    let dist_sq = to_l.length_squared();
+                    let max_r = l.range.max(0.25);
+                    if dist_sq > max_r * max_r || dist_sq < 0.01 {
+                        continue;
+                    }
+                    let dist = dist_sq.sqrt();
+                    let dir = to_l / dist;
+                    let atten = (1.0 - dist / max_r).max(0.0);
+                    let l_rad = l.color * (l.intensity * atten * atten * bounce_w * 0.28);
+                    sh.add_sample(dir, l_rad, 0.85);
+                }
+
+                if sun_bounce_w > 1e-4 {
+                    let sun_fill = sun_color * (sun_bounce_w * 0.08 * bounce_w);
+                    sh.add_sample(-sun_dir_n, sun_fill, 0.65);
+                }
+
+                probes[id] = sh;
+            }
+        }
+    }
+
+    for z in 0..dims[2] {
+        for y in 0..dims[1] {
+            for x in 0..dims[0] {
+                let id = idx3(x, y, z);
+                if !inside_solid[id] {
+                    continue;
+                }
+                let mut sum = ShL2::zero();
+                let mut count = 0.0f32;
+                let neighbors = [
+                    (x.wrapping_sub(1), y, z),
+                    (x + 1, y, z),
+                    (x, y.wrapping_sub(1), z),
+                    (x, y + 1, z),
+                    (x, y, z.wrapping_sub(1)),
+                    (x, y, z + 1),
+                ];
+                for (nx, ny, nz) in neighbors {
+                    if nx < dims[0] && ny < dims[1] && nz < dims[2] {
+                        let nid = idx3(nx, ny, nz);
+                        if !inside_solid[nid] {
+                            for c in 0..9 {
+                                sum.coeffs[c] += probes[nid].coeffs[c];
+                            }
+                            count += 1.0;
+                        }
+                    }
+                }
+                if count > 0.0 {
+                    sum.scale(1.0 / count);
+                    probes[id] = sum;
+                } else {
+                    let mut fallback = *sky_sh;
+                    fallback.scale(base_sky_w * 0.5);
+                    probes[id] = fallback;
+                }
+            }
+        }
+    }
+
+    if gi.multi_bounce && bounce_w > 1e-4 {
+        let mut next = probes.clone();
+        let rho = (bounce_w * 0.32).clamp(0.0, 0.45);
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let id = idx3(x, y, z);
+                    let mut n_sum = ShL2::zero();
+                    let mut n_cnt = 0.0f32;
+                    let neighbors = [
+                        (x.wrapping_sub(1), y, z),
+                        (x + 1, y, z),
+                        (x, y.wrapping_sub(1), z),
+                        (x, y + 1, z),
+                        (x, y, z.wrapping_sub(1)),
+                        (x, y, z + 1),
+                    ];
+                    for (nx, ny, nz) in neighbors {
+                        if nx < dims[0] && ny < dims[1] && nz < dims[2] {
+                            let nid = idx3(nx, ny, nz);
+                            if !inside_solid[nid] {
+                                for c in 0..9 {
+                                    n_sum.coeffs[c] += probes[nid].coeffs[c];
+                                }
+                                n_cnt += 1.0;
+                            }
+                        }
+                    }
+                    if n_cnt > 0.0 {
+                        let inv_n = rho / n_cnt;
+                        for c in 0..9 {
+                            next[id].coeffs[c] = probes[id].coeffs[c] * (1.0 - rho * 0.35) + n_sum.coeffs[c] * inv_n;
+                        }
+                    }
+                }
+            }
+        }
+        probes = next;
+    }
+
+    let center_id = idx3(1, 1, 1);
+    let mut out = probes[center_id];
+    out.scale(gi.intensity.clamp(0.0, 3.0));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DFG_LUT_SIZE, DfgLut, IrradianceProbeGrid, ShL2, f32_to_f16, sh_basis_l2};

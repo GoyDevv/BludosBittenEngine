@@ -797,6 +797,50 @@ pub fn render_properties_card_with_all_assets(
                                             {
                                                 open_script = true;
                                             }
+                                            let editable_vars = bbe_bb::extract_editable_script_vars(&node.script_source);
+                                            if !editable_vars.is_empty() {
+                                                ui.add_space(6.0);
+                                                ui.label(
+                                                    RichText::new("Editable Variables (mut)")
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
+                                                for ev in &editable_vars {
+                                                    let cur_str = node
+                                                        .custom_properties
+                                                        .get(&ev.name)
+                                                        .cloned()
+                                                        .unwrap_or_else(|| ev.default_value.clone());
+                                                    match ev.kind {
+                                                        bbe_bb::EditableVarKind::Number => {
+                                                            let mut num = cur_str.parse::<f32>().unwrap_or(0.0);
+                                                            let dr = kv_drag_row(ui, split_x, &ev.name, &mut num, -10000.0..=10000.0, 0.1, 2, "");
+                                                            if dr.changed {
+                                                                node.custom_properties.insert(ev.name.clone(), format!("{num:.3}"));
+                                                            }
+                                                            t.merge(dr);
+                                                        }
+                                                        bbe_bb::EditableVarKind::Bool => {
+                                                            let mut bv = cur_str == "true";
+                                                            if kv_checkbox_row(ui, split_x, &ev.name, &mut bv) {
+                                                                node.custom_properties.insert(ev.name.clone(), if bv { "true".to_string() } else { "false".to_string() });
+                                                                t.mark_discrete();
+                                                            }
+                                                        }
+                                                        bbe_bb::EditableVarKind::Text => {
+                                                            let mut tv = cur_str;
+                                                            kv_row(ui, split_x, &ev.name, |ui| {
+                                                                let r = ui.add(egui::TextEdit::singleline(&mut tv).desired_width(ui.available_width().max(40.0)));
+                                                                if r.changed() {
+                                                                    node.custom_properties.insert(ev.name.clone(), tv.clone());
+                                                                    t.mark_discrete();
+                                                                }
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
                                             t
                                         },
                                     ));
@@ -862,10 +906,46 @@ pub fn render_properties_card_with_all_assets(
                                         true,
                                         |ui| {
                                             let mut t = EditTrack::default();
+                                            kv_row(ui, split_x, "Anchor Preset", |ui| {
+                                                egui::Grid::new(("ui_anchor_grid", sel_id))
+                                                    .spacing(vec2(3.0, 3.0))
+                                                    .show(ui, |ui| {
+                                                        for (idx, preset) in crate::model::UiAnchor::ALL.iter().enumerate() {
+                                                            let [ax, ay] = preset.normalized_origin();
+                                                            let active = (node.ui.anchor_x - ax).abs() < 0.02
+                                                                && (node.ui.anchor_y - ay).abs() < 0.02;
+                                                            let btn = Button::new(
+                                                                RichText::new(if active { "●" } else { "·" })
+                                                                    .size(10.0)
+                                                                    .color(if active { Color32::WHITE } else { Palette::TEXT_MUTED }),
+                                                            )
+                                                            .fill(if active { Palette::ACCENT } else { Palette::BG_SURFACE })
+                                                            .corner_radius(CornerRadius::same(3))
+                                                            .min_size(vec2(20.0, 18.0));
+                                                            if ui.add(btn).on_hover_text(preset.label()).clicked() {
+                                                                node.ui.anchor_x = ax;
+                                                                node.ui.anchor_y = ay;
+                                                                node.ui.pivot_x = ax;
+                                                                node.ui.pivot_y = ay;
+                                                                t.mark_discrete();
+                                                            }
+                                                            if idx % 3 == 2 {
+                                                                ui.end_row();
+                                                            }
+                                                        }
+                                                    });
+                                            });
                                             kv_row(ui, split_x, "Anchor X / Y", |ui| {
                                                 ui.horizontal(|ui| {
                                                     let rx = ui.add(egui::DragValue::new(&mut node.ui.anchor_x).speed(0.01).range(0.0..=1.0).prefix("X: "));
                                                     let ry = ui.add(egui::DragValue::new(&mut node.ui.anchor_y).speed(0.01).range(0.0..=1.0).prefix("Y: "));
+                                                    if rx.changed() || ry.changed() { t.mark_discrete(); }
+                                                });
+                                            });
+                                            kv_row(ui, split_x, "Pivot X / Y", |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let rx = ui.add(egui::DragValue::new(&mut node.ui.pivot_x).speed(0.01).range(0.0..=1.0).prefix("X: "));
+                                                    let ry = ui.add(egui::DragValue::new(&mut node.ui.pivot_y).speed(0.01).range(0.0..=1.0).prefix("Y: "));
                                                     if rx.changed() || ry.changed() { t.mark_discrete(); }
                                                 });
                                             });
@@ -6396,6 +6476,65 @@ fn render_environment_properties(
         ));
     }
 
+    let gi_matches = matches_filter(filter, "Global Illumination")
+        || matches_filter(filter, "GI")
+        || matches_filter(filter, "Bounce")
+        || matches_filter(filter, "Probe")
+        || matches_filter(filter, "Sky Strength")
+        || matches_filter(filter, "Ambient");
+    if gi_matches {
+        let env = &mut studio.scene.environment;
+        track.merge(section_bar(
+            ui,
+            "prop_sec_global_illumination",
+            "Global Illumination",
+            true,
+            |ui| {
+                let mut t = EditTrack::default();
+                let gi = &mut env.global_illumination;
+                let gi_hit = matches_filter(filter, "Global Illumination")
+                    || matches_filter(filter, "GI");
+                if gi_hit || matches_filter(filter, "Enable") {
+                    if kv_checkbox_row(ui, split_x, "Enable GI", &mut gi.enabled) {
+                        t.mark_discrete();
+                    }
+                }
+                if gi.enabled {
+                    if gi_hit || matches_filter(filter, "Intensity") {
+                        t.merge(kv_drag_row(ui, split_x, "Intensity", &mut gi.intensity, 0.0..=3.0, 0.05, 2, ""));
+                    }
+                    if gi_hit || matches_filter(filter, "Bounce Strength") {
+                        t.merge(kv_drag_row(ui, split_x, "Bounce Strength", &mut gi.bounce_strength, 0.0..=2.0, 0.05, 2, ""));
+                    }
+                    if gi_hit || matches_filter(filter, "Multi-Bounce") {
+                        if kv_checkbox_row(ui, split_x, "Multi-Bounce", &mut gi.multi_bounce) {
+                            t.mark_discrete();
+                        }
+                    }
+                    if gi_hit || matches_filter(filter, "Sky Strength") {
+                        t.merge(kv_drag_row(ui, split_x, "Sky Strength", &mut gi.sky_strength, 0.0..=2.5, 0.05, 2, ""));
+                    }
+                    if gi_hit || matches_filter(filter, "Sun Bounce") {
+                        t.merge(kv_drag_row(ui, split_x, "Sun Bounce", &mut gi.sun_bounce, 0.0..=2.5, 0.05, 2, ""));
+                    }
+                    if gi_hit || matches_filter(filter, "Ground Factor") {
+                        t.merge(kv_drag_row(ui, split_x, "Ground Factor", &mut gi.ground_factor, 0.0..=1.5, 0.05, 2, ""));
+                    }
+                    if gi_hit || matches_filter(filter, "Bounce Albedo") {
+                        t.merge(kv_drag_row(ui, split_x, "Bounce Albedo", &mut gi.bounce_albedo, 0.0..=1.0, 0.02, 2, ""));
+                    }
+                    if gi_hit || matches_filter(filter, "Ambient") {
+                        t.merge(kv_drag_row(ui, split_x, "Ambient Fill", &mut gi.ambient, 0.0..=1.5, 0.02, 2, ""));
+                    }
+                    if gi_hit || matches_filter(filter, "Probe Range") {
+                        t.merge(kv_drag_row(ui, split_x, "Probe Range", &mut gi.probe_range, 6.0..=64.0, 0.5, 1, "m"));
+                    }
+                }
+                t
+            },
+        ));
+    }
+
     let mut open_shader_studio: Option<usize> = None;
     {
         let pp = &mut studio.scene.post_process;
@@ -6490,10 +6629,6 @@ fn render_environment_properties(
                     PopupCloseBehavior::CloseOnClick,
                     |ui| {
                         ui.set_min_width(172.0);
-                        if ui.button("Dynamic Global Illumination").clicked() {
-                            pp.gi_enabled = true;
-                            t.mark_discrete();
-                        }
                         if ui.button("Ambient Occlusion (GTAO)").clicked() {
                             pp.ao_enabled = true;
                             t.mark_discrete();
@@ -6570,62 +6705,6 @@ fn render_fx_cards(
     open_shader_studio: &mut Option<usize>,
 ) -> EditTrack {
     let mut track = EditTrack::default();
-    if pp.gi_enabled
-        && (matches_filter(filter, "Dynamic Global Illumination")
-            || matches_filter(filter, "GI")
-            || matches_filter(filter, "Radiance"))
-    {
-        track.merge(fx_card(
-            ui,
-            "Dynamic Global Illumination",
-            &mut pp.gi_enabled,
-            |ui| {
-                let mut t = EditTrack::default();
-                t.merge(fx_slider(
-                    ui,
-                    split_x,
-                    "Diffuse GI",
-                    &mut pp.gi_intensity,
-                    0.0..=4.0,
-                ));
-                t.merge(fx_slider(
-                    ui,
-                    split_x,
-                    "Specular GI",
-                    &mut pp.gi_specular_intensity,
-                    0.0..=2.0,
-                ));
-                t.merge(fx_slider(
-                    ui,
-                    split_x,
-                    "Trace Radius",
-                    &mut pp.gi_radius,
-                    0.25..=16.0,
-                ));
-                let mut steps_f = pp.gi_ray_steps as f32;
-                let step_track = fx_slider(ui, split_x, "Ray Steps", &mut steps_f, 4.0..=16.0);
-                if step_track.changed {
-                    pp.gi_ray_steps = steps_f.round().clamp(4.0, 16.0) as u32;
-                }
-                t.merge(step_track);
-                t.merge(fx_slider(
-                    ui,
-                    split_x,
-                    "Bounce Sat",
-                    &mut pp.gi_bounce_saturation,
-                    0.0..=2.5,
-                ));
-                t.merge(fx_slider(
-                    ui,
-                    split_x,
-                    "Sky Fallback",
-                    &mut pp.gi_sky_fallback,
-                    0.0..=2.0,
-                ));
-                t
-            },
-        ));
-    }
     if matches_filter(filter, "Bloom") {
         track.merge(fx_card(ui, "Bloom", &mut pp.bloom_enabled, |ui| {
             let mut t = EditTrack::default();
@@ -7047,45 +7126,22 @@ fn render_fx_cards(
                                     ));
                                 });
                             }
-                        }
-                        ui.push_id(idx, |ui| {
-                            egui::CollapsingHeader::new(
-                                RichText::new(format!("{} Shader Params (0..15)", icons::SLIDERS_HORIZONTAL))
-                                    .size(10.0)
+                            ui.add_space(2.0);
+                            if ui.small_button(format!("{} Reset", icons::REFRESH_CW)).clicked() {
+                                for d in &decls {
+                                    pass.params[d.slot] = d.default_val;
+                                }
+                                track.changed = true;
+                                track.record_undo = true;
+                            }
+                        } else {
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("No @param variables exposed in this shader.")
+                                    .size(9.5)
                                     .color(Palette::TEXT_MUTED),
-                            )
-                            .default_open(decls.is_empty())
-                            .show(ui, |ui| {
-                                let count = if decls.is_empty() { 8 } else { 16 };
-                                for pi in 0..count {
-                                    let lbl = decls
-                                        .iter()
-                                        .find(|d| d.slot == pi)
-                                        .map(|d| d.label.clone())
-                                        .unwrap_or_else(|| format!("Param {pi}"));
-                                    let range = decls
-                                        .iter()
-                                        .find(|d| d.slot == pi)
-                                        .map(|d| d.min_val..=d.max_val)
-                                        .unwrap_or(-10.0..=10.0);
-                                    track.merge(fx_slider(
-                                        ui,
-                                        split_x,
-                                        &lbl,
-                                        &mut pass.params[pi],
-                                        range,
-                                    ));
-                                }
-                                if ui.small_button(format!("{} Reset Params", icons::REFRESH_CW)).clicked() {
-                                    pass.params = [0.0; 16];
-                                    for d in &decls {
-                                        pass.params[d.slot] = d.default_val;
-                                    }
-                                    track.changed = true;
-                                    track.record_undo = true;
-                                }
-                            });
-                        });
+                            );
+                        }
                     });
             }
             if let Some(ri) = remove_idx {
