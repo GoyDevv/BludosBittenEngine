@@ -27,9 +27,19 @@ struct Parser<'a> {
     diags: Vec<Diagnostic>,
 }
 
+static EMPTY_EOF_TOKEN: Token = Token {
+    kind: TokenKind::Eof,
+    span: Span { start: 0, end: 0 },
+    newline_before: false,
+};
+
 impl<'a> Parser<'a> {
     fn peek(&self) -> &Token {
-        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+        if self.tokens.is_empty() {
+            &EMPTY_EOF_TOKEN
+        } else {
+            &self.tokens[self.pos.min(self.tokens.len() - 1)]
+        }
     }
 
     fn peek_kind(&self) -> TokenKind {
@@ -684,7 +694,8 @@ impl<'a> Parser<'a> {
             }),
             TokenKind::Str => {
                 let raw = self.slice(tok.span);
-                let inner = &raw[1..raw.len().saturating_sub(1)];
+                let after_open = raw.strip_prefix('"').unwrap_or(raw);
+                let inner = after_open.strip_suffix('"').unwrap_or(after_open);
                 Some(Expr {
                     kind: ExprKind::Str(inner.to_string()),
                     span: tok.span,
@@ -788,5 +799,22 @@ fn infix_bp(kind: TokenKind) -> Option<(BinOp, u8, u8)> {
         TokenKind::Slash => Some((BinOp::Div, 11, 12)),
         TokenKind::Percent => Some((BinOp::Mod, 11, 12)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod wave0_parser_tests {
+    use super::*;
+    use crate::lexer::lex;
+
+    #[test]
+    fn parser_handles_empty_tokens_lone_quote_and_multibyte_escape() {
+        let _ = parse("", &[]);
+        let src1 = "act main() { let s = \"";
+        let toks1 = lex(src1);
+        let _ = parse(src1, &toks1);
+        let src2 = "act main() { let s = \"\\é";
+        let toks2 = lex(src2);
+        let _ = parse(src2, &toks2);
     }
 }

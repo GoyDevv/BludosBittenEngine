@@ -104,9 +104,11 @@ pub fn lex(src: &str) -> Vec<Token> {
             i += 1;
             while i < bytes.len() && bytes[i] != b'"' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
+                    let ch_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+                    i += 1 + ch_len;
                 } else {
-                    i += 1;
+                    let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
                 }
             }
             if i < bytes.len() {

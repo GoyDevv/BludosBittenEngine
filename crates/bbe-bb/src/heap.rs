@@ -77,7 +77,28 @@ impl Heap {
     }
 
     pub fn alloc_list(&mut self, items: Vec<Value>) -> ObjHandle {
-        self.alloc_raw(ObjKind::List(items))
+        let phase = self.phase;
+        let children: Vec<ObjHandle> = if phase != GcPhase::Idle {
+            items.iter().filter_map(|v| v.as_handle()).collect()
+        } else {
+            Vec::new()
+        };
+        let h = self.alloc_raw(ObjKind::List(items));
+        if phase == GcPhase::Marking {
+            for ch in children {
+                self.mark_handle(ch);
+            }
+        } else if phase == GcPhase::Sweeping {
+            for ch in children {
+                let idx = ch.index as usize;
+                if let Some(slot) = self.slots.get_mut(idx) {
+                    if slot.alive && slot.generation == ch.generation && slot.color == Color::White {
+                        slot.color = Color::Black;
+                    }
+                }
+            }
+        }
+        h
     }
 
     fn alloc_raw(&mut self, kind: ObjKind) -> ObjHandle {
@@ -274,5 +295,20 @@ mod tests {
         heap.gc_step(&[], Duration::from_secs(1));
         assert_eq!(heap.phase, GcPhase::Idle);
         assert!(matches!(heap.get(h_sweep), Some(ObjKind::String(s)) if s == "interned_sweeping"));
+    }
+}
+
+#[cfg(test)]
+mod wave0_gc_tests {
+    use super::*;
+
+    #[test]
+    fn alloc_list_during_marking_preserves_white_children() {
+        let mut heap = Heap::new();
+        let child = heap.alloc_string("child_value");
+        heap.phase = GcPhase::Marking;
+        let parent = heap.alloc_list(vec![Value::from_handle(child)]);
+        heap.gc_step(&[Value::from_handle(parent)], std::time::Duration::from_secs(1));
+        assert!(matches!(heap.get(child), Some(ObjKind::String(s)) if s == "child_value"));
     }
 }
