@@ -1343,7 +1343,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
     let raw_depth = textureLoad(t_depth, coord, 0).r;
 
     let cam_pos = vol.camera_pos_steps.xyz;
-    let max_steps = clamp(i32(vol.camera_pos_steps.w + 0.5), 8, 32);
+    let max_steps = clamp(i32(vol.camera_pos_steps.w + 0.5), 8, 128);
     let base_density = max(vol.sun_dir_density.w, 0.0);
     let sd_len = length(vol.sun_dir_density.xyz);
     let sun_dir = select(vec3<f32>(0.0, 1.0, 0.0), vol.sun_dir_density.xyz / max(sd_len, 1e-5), sd_len > 1e-5);
@@ -1423,7 +1423,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let cloud_max_dist = clamp(vol.near_far_ortho.y * 0.9, 140.0, 320.0);
+    let cloud_max_dist = clamp(vol.near_far_ortho.y * 0.9, 140.0, 2000.0);
     let scene_limit = select(min(hit_dist, cloud_max_dist), cloud_max_dist, raw_depth >= 0.9998);
 
     if (vol_count > 0 && transmittance > 0.015) {
@@ -1489,7 +1489,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
             let ray_len = t_e - t_s;
             let min_ext = min(half_ext.x, min(half_ext.y, half_ext.z));
             let target_step = max(min_ext * 0.16, 0.14);
-            let v_steps = clamp(i32(ceil(ray_len / target_step)), 8, 24);
+            let v_steps = clamp(i32(ceil(ray_len / target_step)), 8, max(max_steps, 64));
             let v_step = ray_len / f32(v_steps);
             let v_tint = col_scale.rgb;
             let v_scale = col_scale.w;
@@ -1563,14 +1563,14 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
         let top_alt_r = base_alt_r + thick_r;
         let cloud_mid_y_r = base_alt_r + thick_r * 0.45;
         let inv_sy_r = 1.0 / max(sun_dir.y, 0.05);
-        let ray_end = min(scene_limit, 130.0);
+        let ray_end = min(scene_limit, cloud_max_dist);
         let depth_fade = smoothstep(3.0, 18.0, ray_end);
         if (depth_fade > 0.001) {
-            let r_steps = 8;
+            let r_steps = clamp(max_steps / 2, 8, 32);
             let r_step = (ray_end - 3.0) / f32(r_steps);
             var t_r = 3.0 + r_step * jitter;
             var shaft_sum = 0.0;
-            for (var ri = 0; ri < 8; ri = ri + 1) {
+            for (var ri = 0; ri < r_steps; ri = ri + 1) {
                 let p_r = cam_pos + rd * t_r;
                 let below_cloud = 1.0 - smoothstep(base_alt_r, top_alt_r, p_r.y);
                 if (below_cloud > 0.005) {
@@ -1613,9 +1613,9 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
         }
 
         let t_start = max(t0, 0.05);
-        let t_end = min(min(t1, scene_limit), t_start + 130.0);
+        let t_end = min(t1, scene_limit);
         if (t_end > t_start + 0.05) {
-            let cloud_steps = 14;
+            let cloud_steps = clamp(max_steps, 14, 64);
             let c_step = (t_end - t_start) / f32(cloud_steps);
             let silver = max(vol.cloud_params_c.y, 0.0);
             let hg_fwd = hg_phase(cos_theta, 0.78) * (4.0 * 3.14159265) * silver * 0.55;
@@ -2752,7 +2752,8 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
             postfx.far_plane,
             postfx.camera_velocity.w
         );
-        let center_coc = clamp(abs(center_dist - dof_focus) * dof_aperture * 0.25, 0.0, 1.0) * 6.0;
+        let dof_max_blur = clamp(postfx.flare_params.z, 1.0, 16.0);
+        let center_coc = clamp(abs(center_dist - dof_focus) * dof_aperture * 0.25, 0.0, 1.0) * dof_max_blur;
         if (center_coc > 0.05) {
             let ign_rot = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
             var bokeh = center_raw;
@@ -2768,7 +2769,7 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
                     postfx.far_plane,
                     postfx.camera_velocity.w
                 );
-                let s_coc = clamp(abs(s_dist - dof_focus) * dof_aperture * 0.25, 0.0, 1.0) * 6.0;
+                let s_coc = clamp(abs(s_dist - dof_focus) * dof_aperture * 0.25, 0.0, 1.0) * dof_max_blur;
                 var w = 1.0;
                 if (s_dist < center_dist - 0.15) {
                     w = smoothstep(0.05, 0.65, s_coc);

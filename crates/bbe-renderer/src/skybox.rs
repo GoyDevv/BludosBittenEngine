@@ -8,7 +8,7 @@ pub const SKY_ENV_OCT_SIZE: u32 = 64;
 pub const SKY_ENV_OCT_MIPS: u32 = 5;
 pub const TRANSMITTANCE_LUT_WIDTH: u32 = 64;
 pub const TRANSMITTANCE_LUT_HEIGHT: u32 = 32;
-const SKY_RADIANCE_MAX: f32 = 64.0;
+const SKY_RADIANCE_MAX: f32 = 65000.0;
 
 const PLANET_RADIUS_M: f32 = 6_360_000.0;
 const ATMO_RADIUS_M: f32 = 6_460_000.0;
@@ -1288,9 +1288,11 @@ mod tests {
         assert_eq!(pack_r11g11b10f(-5.0, f32::NAN, f32::NEG_INFINITY), 0);
         assert_eq!(pack_r11g11b10f(1.0, 1.0, 1.0), 0x781E_03C0);
 
-        let max_packed = pack_r11g11b10f(64.0, 64.0, 64.0);
-        assert_eq!(max_packed, 0xA82A_0540);
-        assert_eq!(pack_r11g11b10f(1000.0, 1e20, f32::INFINITY), max_packed);
+        let p64 = pack_r11g11b10f(64.0, 64.0, 64.0);
+        assert_eq!(p64, 0xA82A_0540);
+        let max_packed = pack_r11g11b10f(super::SKY_RADIANCE_MAX, super::SKY_RADIANCE_MAX, super::SKY_RADIANCE_MAX);
+        assert_eq!(pack_r11g11b10f(100000.0, 1e20, f32::INFINITY), max_packed);
+        assert_ne!(pack_r11g11b10f(1000.0, 1000.0, 1000.0), p64);
 
         for sample in [
             pack_r11g11b10f(0.0001, 0.5, 3.25),

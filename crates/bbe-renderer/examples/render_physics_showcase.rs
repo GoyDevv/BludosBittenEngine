@@ -1174,7 +1174,8 @@ fn camera_pose(frame: usize) -> (Vec3, Vec3) {
 
 fn main() {
     let t0 = Instant::now();
-    let out_dir = Path::new("/working_dir/c_faf722887b3feb68/artifacts/file_generation/ttl=63d/output");
+    let out_arg = std::env::args().nth(1).unwrap_or_else(|| "showcase_out".to_string());
+    let out_dir = Path::new(&out_arg);
     fs::create_dir_all(out_dir).expect("create output directory");
     let png_path = out_dir.join("bbe_real_physics_frame.png");
     let mp4_path = out_dir.join("bbe_real_physics_demo.mp4");

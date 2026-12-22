@@ -4,7 +4,7 @@ use image::imageops::FilterType;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-pub const MAX_TEXTURE_DIM: u32 = 1024;
+pub const MAX_TEXTURE_DIM: u32 = 8192;
 pub const MAX_CACHED_TEXTURES: usize = 512;
 pub const DEFAULT_TEXTURE_CACHE_BUDGET_BYTES: usize = 192 * 1024 * 1024;
 
@@ -223,19 +223,24 @@ pub fn resize_rgba8_alpha_weighted(
 }
 
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedTexture, String> {
+    decode_image_bytes_with_limit(bytes, MAX_TEXTURE_DIM)
+}
+
+pub fn decode_image_bytes_with_limit(bytes: &[u8], max_dim: u32) -> Result<DecodedTexture, String> {
     if bytes.is_empty() {
         return Err("empty image buffer".to_string());
     }
+    let limit = max_dim.max(1);
     let dyn_img = image::load_from_memory(bytes)
         .map_err(|e| format!("failed to decode image bytes: {}", e))?;
     let (w, h) = (dyn_img.width(), dyn_img.height());
     if w == 0 || h == 0 {
         return Err("decoded image has zero dimension".to_string());
     }
-    if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
-        let scale = (MAX_TEXTURE_DIM as f32 / w as f32).min(MAX_TEXTURE_DIM as f32 / h as f32);
-        let target_w = ((w as f32 * scale).round() as u32).clamp(1, MAX_TEXTURE_DIM);
-        let target_h = ((h as f32 * scale).round() as u32).clamp(1, MAX_TEXTURE_DIM);
+    if w > limit || h > limit {
+        let scale = (limit as f32 / w as f32).min(limit as f32 / h as f32);
+        let target_w = ((w as f32 * scale).round() as u32).clamp(1, limit);
+        let target_h = ((h as f32 * scale).round() as u32).clamp(1, limit);
         if !dyn_img.color().has_alpha() {
             let rgba_img = dyn_img
                 .resize_exact(target_w, target_h, FilterType::Triangle)
@@ -428,6 +433,7 @@ pub struct GpuTextureCache {
     sampler: vk::Sampler,
     samplers: HashMap<SamplerKey, vk::Sampler>,
     max_anisotropy: f32,
+    max_image_dim: u32,
     entries: HashMap<(String, TextureColorSpace), CachedTextureEntry>,
     failed_paths: HashSet<(String, TextureColorSpace)>,
     status_by_key: HashMap<(String, TextureColorSpace), String>,
@@ -448,6 +454,13 @@ impl GpuTextureCache {
         max_anisotropy: f32,
     ) -> Result<Self, RenderError> {
         let clamped_anisotropy = max_anisotropy.max(1.0);
+        // SAFETY: instance and physical_device are valid Vulkan handles provided by caller.
+        let max_image_dim = unsafe {
+            instance.get_physical_device_properties(physical_device)
+        }
+        .limits
+        .max_image_dimension2_d
+        .max(1024);
         let sampler_ci = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)
@@ -565,6 +578,7 @@ impl GpuTextureCache {
             sampler,
             samplers,
             max_anisotropy: clamped_anisotropy,
+            max_image_dim,
             entries: HashMap::new(),
             failed_paths: HashSet::new(),
             status_by_key: HashMap::new(),
@@ -776,7 +790,7 @@ impl GpuTextureCache {
                 return None;
             }
         };
-        let decoded = match decode_image_bytes(&bytes) {
+        let decoded = match decode_image_bytes_with_limit(&bytes, self.max_image_dim) {
             Ok(tex) => {
                 if matches!(color_space, TextureColorSpace::NormalMap) {
                     convert_grayscale_bump_to_normal_if_needed(tex)
@@ -1464,7 +1478,7 @@ fn upload_rgba8_texture(
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_CACHED_TEXTURES, MAX_TEXTURE_DIM, TextureColorSpace, compute_mip_levels,
+        MAX_CACHED_TEXTURES, MAX_TEXTURE_DIM, TextureColorSpace, compute_mip_levels, decode_image_bytes_with_limit,
         decode_image_bytes, decode_image_file,
     };
     use ash::vk;
@@ -1498,9 +1512,13 @@ mod tests {
         let h = 640u32;
         let pixels = vec![180u8; (w * h * 4) as usize];
         let png = encode_test_png(w, h, &pixels);
-        let decoded = decode_image_bytes(&png).unwrap();
-        assert_eq!(decoded.width, MAX_TEXTURE_DIM);
-        assert_eq!(decoded.height, MAX_TEXTURE_DIM / 2);
+        let decoded = decode_image_bytes_with_limit(&png, 1024).unwrap();
+        assert_eq!(decoded.width, 1024);
+        assert_eq!(decoded.height, 512);
+        assert!(MAX_TEXTURE_DIM >= 8192);
+        let full = decode_image_bytes(&png).unwrap();
+        assert_eq!(full.width, 1280);
+        assert_eq!(full.height, 640);
         assert_eq!(
             decoded.rgba.len(),
             (decoded.width * decoded.height * 4) as usize
@@ -1691,8 +1709,8 @@ mod tests {
             }
         }
         let png = encode_test_png(w, h, &pixels);
-        let decoded = decode_image_bytes(&png).unwrap();
-        assert_eq!(decoded.width, MAX_TEXTURE_DIM);
+        let decoded = decode_image_bytes_with_limit(&png, 1024).unwrap();
+        assert_eq!(decoded.width, 1024);
         assert_eq!(decoded.height, 32);
 
         for y in 0..decoded.height {
@@ -1730,9 +1748,9 @@ mod tests {
             }
         }
         let npng = encode_test_png(nw, nh, &npixels);
-        let ndecoded = decode_image_bytes(&npng).unwrap();
-        assert!(ndecoded.width <= MAX_TEXTURE_DIM);
-        assert!(ndecoded.height <= MAX_TEXTURE_DIM);
+        let ndecoded = decode_image_bytes_with_limit(&npng, 1024).unwrap();
+        assert!(ndecoded.width <= 1024);
+        assert!(ndecoded.height <= 1024);
         let mut saw_boundary_partial = false;
         for px in ndecoded.rgba.chunks_exact(4) {
             if px[3] > 0 {

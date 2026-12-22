@@ -57,7 +57,7 @@ const BLOOM_UP_SET_COUNT: usize = BLOOM_UP_COUNT + 1;
 const BLOOM_PASS_SLOTS: usize = BLOOM_MIP_COUNT + BLOOM_UP_SET_COUNT;
 const BLOOM_UBO_STRIDE: usize = 256;
 const HDR_MIN_EXTENT: u32 = 64;
-const MAX_MATERIAL_SLOTS: usize = 512;
+const MAX_MATERIAL_SLOTS: usize = 2048;
 const MATERIAL_UBO_STRIDE: usize = 256;
 const MAX_LIGHTS: usize = 64;
 const MAX_REFLECTION_PROBES: usize = 8;
@@ -1156,9 +1156,9 @@ impl Default for LiveSceneParams {
             vignette_smoothness: 0.45,
             bloom_intensity: 0.08,
             bloom_threshold: 1.05,
-            bloom_quality: 1,
+            bloom_quality: 2,
             bloom_radius: 1.0,
-            auto_exposure_enabled: true,
+            auto_exposure_enabled: false,
             auto_exposure_min_ev: -1.5,
             auto_exposure_max_ev: 2.0,
             auto_exposure_speed: 2.0,
@@ -2457,8 +2457,8 @@ fn compute_gi_job_hash(
         mix_f32(&mut h, c.y);
         mix_f32(&mut h, c.z);
     }
-    mix_u64(&mut h, params.objects.len().min(96) as u64);
-    for obj in params.objects.iter().take(96) {
+    mix_u64(&mut h, params.objects.len() as u64);
+    for obj in &params.objects {
         mix_f32(&mut h, obj.position[0]);
         mix_f32(&mut h, obj.position[1]);
         mix_f32(&mut h, obj.position[2]);
@@ -2472,8 +2472,8 @@ fn compute_gi_job_hash(
         mix_f32(&mut h, obj.emissive[1]);
         mix_f32(&mut h, obj.emissive[2]);
     }
-    mix_u64(&mut h, params.lights.len().min(32) as u64);
-    for l in params.lights.iter().take(32) {
+    mix_u64(&mut h, params.lights.len() as u64);
+    for l in &params.lights {
         if l.intensity > 1e-4 && l.range > 1e-3 {
             mix_f32(&mut h, l.position[0]);
             mix_f32(&mut h, l.position[1]);
@@ -2510,6 +2510,7 @@ pub struct VulkanLiveRenderer {
     timestamp_has_results: [bool; FRAMES_IN_FLIGHT],
     last_timings: FrameTimings,
     surface_format: vk::SurfaceFormatKHR,
+    swapchain_present_mode_dirty: bool,
     hdr_format: vk::Format,
     bloom_format: vk::Format,
     ao_format: vk::Format,
@@ -2579,8 +2580,8 @@ pub struct VulkanLiveRenderer {
     ds_pool: vk::DescriptorPool,
     material_ds_pool: vk::DescriptorPool,
     pbr_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
-    material_sets: [[vk::DescriptorSet; MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT],
-    material_slot_views: [[Option<MaterialSlotViews>; MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT],
+    material_sets: [Vec<vk::DescriptorSet>; FRAMES_IN_FLIGHT],
+    material_slot_views: [Vec<Option<MaterialSlotViews>>; FRAMES_IN_FLIGHT],
     sky_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     gizmo_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     particle_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -3144,6 +3145,7 @@ impl VulkanLiveRenderer {
                 width.max(1),
                 height.max(1),
                 vk::SwapchainKHR::null(),
+                false,
             )?;
             (Some(sc), log_ext, phys_ext, pre_xform, views, fbs, rf, None, None)
         } else {
@@ -3918,9 +3920,9 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
-        let mut material_sets = [[vk::DescriptorSet::null(); MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT];
+        let mut material_sets = std::array::from_fn(|_| vec![vk::DescriptorSet::null(); MAX_MATERIAL_SLOTS]);
         let mut material_slot_views =
-            [[None; MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT];
+            std::array::from_fn(|_| vec![None; MAX_MATERIAL_SLOTS]);
         let default_views = MaterialSlotViews {
             sampler: texture_cache.sampler(),
             albedo: texture_cache.white_view(),
@@ -5539,6 +5541,7 @@ impl VulkanLiveRenderer {
             timestamp_has_results: [false; FRAMES_IN_FLIGHT],
             last_timings: FrameTimings::default(),
             surface_format,
+            swapchain_present_mode_dirty: false,
             hdr_format,
             bloom_format,
             ao_format,
@@ -6142,7 +6145,10 @@ impl VulkanLiveRenderer {
             self.params.max_lights = params.max_lights;
             self.params.max_draw_distance = params.max_draw_distance;
             self.params.global_lod_bias = params.global_lod_bias;
-            self.params.vsync_mailbox = params.vsync_mailbox;
+            if self.params.vsync_mailbox != params.vsync_mailbox {
+                self.params.vsync_mailbox = params.vsync_mailbox;
+                self.swapchain_present_mode_dirty = true;
+            }
             self.params.ui_pixels_per_point = params.ui_pixels_per_point;
         self.params.gpu_profiler_enabled = params.gpu_profiler_enabled;
             self.params.playtest_foreground = params.playtest_foreground;
@@ -6403,6 +6409,7 @@ impl VulkanLiveRenderer {
             width.max(1),
             height.max(1),
             vk::SwapchainKHR::null(),
+            self.params.vsync_mailbox,
         ) {
             Ok(bundle) => bundle,
             Err(e) => {
@@ -6475,6 +6482,7 @@ impl VulkanLiveRenderer {
             width,
             height,
             old_swapchain,
+            self.params.vsync_mailbox,
         )?;
 
         unsafe {
@@ -7240,6 +7248,12 @@ impl VulkanLiveRenderer {
             .upload_primitives(&self.device, fi, primitives)
             .map_err(RenderError::ShaderCompile)?;
 
+        if self.swapchain_present_mode_dirty {
+            self.swapchain_present_mode_dirty = false;
+            if self.swapchain.is_some() {
+                self.recreate_swapchain(self.logical_extent.width, self.logical_extent.height)?;
+            }
+        }
         let (img_idx, acquire_suboptimal) = if let (Some(sw_loader), Some(sw)) =
             (self.swapchain_loader.as_ref(), self.swapchain)
         {
@@ -7487,8 +7501,8 @@ impl VulkanLiveRenderer {
             );
             if gi_hash != self.last_gi_job_hash {
                 self.last_gi_job_hash = gi_hash;
-                let mut surfaces = Vec::with_capacity(self.params.objects.len().min(96));
-                for obj in self.params.objects.iter().take(96) {
+                let mut surfaces = Vec::with_capacity(self.params.objects.len());
+                for obj in &self.params.objects {
                     surfaces.push(crate::gi::GiSurfaceSample {
                         position: Vec3::from_array(obj.position),
                         half_extents: Vec3::new(
@@ -7500,8 +7514,8 @@ impl VulkanLiveRenderer {
                         emissive: Vec3::from_array(obj.emissive),
                     });
                 }
-                let mut lights = Vec::with_capacity(self.params.lights.len().min(32));
-                for l in self.params.lights.iter().take(32) {
+                let mut lights = Vec::with_capacity(self.params.lights.len());
+                for l in &self.params.lights {
                     if l.intensity > 1e-4 && l.range > 1e-3 {
                         lights.push(crate::gi::GiLightSample {
                             position: Vec3::from_array(l.position),
@@ -9854,8 +9868,7 @@ impl VulkanLiveRenderer {
                         .iter()
                         .filter(|&&(am, _, _, _, _, _)| am == 0)
                         .count();
-                    if !self.quirks.use_r11g11b10f_hdr
-                        && opaque_custom_count >= 8
+                    if opaque_custom_count >= 8
                         && !use_hw_wireframe
                     {
                         let mut bound_dp: Option<vk::Pipeline> = None;
@@ -13455,7 +13468,7 @@ fn build_uniforms_with_local_shadows_into(
 
     let cel = params.evaluate_celestial();
     let light_dir = cel.active_light_dir;
-    let shadow_dir = Vec3::new(light_dir.x, light_dir.y.max(0.12), light_dir.z).normalize();
+    let shadow_dir = Vec3::new(light_dir.x, light_dir.y.max(0.01), light_dir.z).normalize_or(Vec3::Y);
     let (camera_view_mat, camera_forward_dir, camera_fov_rad, camera_near_plane) =
         params.camera_view_and_projection_info(aspect);
     let _ = shadow_focus_override;
@@ -13464,7 +13477,7 @@ fn build_uniforms_with_local_shadows_into(
     let csm_config = CsmConfig {
         shadow_map_resolution: shadow_res,
         split_lambda: 0.72,
-        near_plane: camera_near_plane.max(0.1),
+        near_plane: camera_near_plane.max(0.01),
         shadow_distance: shadow_dist,
         z_pullback: (shadow_dist * 0.45).max(25.0),
     };
@@ -13499,8 +13512,8 @@ fn build_uniforms_with_local_shadows_into(
                 )
             }
         } else if params.env_gi.enabled && params.env_gi.intensity > 1e-4 {
-            let mut gi_surfs = Vec::with_capacity(params.objects.len().min(96));
-            for obj in params.objects.iter().take(96) {
+            let mut gi_surfs = Vec::with_capacity(params.objects.len());
+            for obj in &params.objects {
                 gi_surfs.push(crate::gi::GiSurfaceSample {
                     position: Vec3::from_array(obj.position),
                     half_extents: Vec3::new(
@@ -13512,8 +13525,8 @@ fn build_uniforms_with_local_shadows_into(
                     emissive: Vec3::from_array(obj.emissive),
                 });
             }
-            let mut gi_lights = Vec::with_capacity(params.lights.len().min(32));
-            for l in params.lights.iter().take(32) {
+            let mut gi_lights = Vec::with_capacity(params.lights.len());
+            for l in &params.lights {
                 if l.intensity > 1e-4 && l.range > 1e-3 {
                     gi_lights.push(crate::gi::GiLightSample {
                         position: Vec3::from_array(l.position),
@@ -15535,6 +15548,7 @@ fn create_swapchain_bundle(
     width: u32,
     height: u32,
     old_swapchain: vk::SwapchainKHR,
+    vsync_mailbox: bool,
 ) -> Result<
     (
         vk::SwapchainKHR,
@@ -15582,10 +15596,10 @@ fn create_swapchain_bundle(
         surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
     }
     .unwrap_or_default();
-    let present_mode = if cfg!(target_os = "android") {
-        select_present_mode_mobile(&present_modes)
-    } else {
+    let present_mode = if vsync_mailbox {
         select_present_mode(&present_modes)
+    } else {
+        select_present_mode_mobile(&present_modes)
     };
 
     let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
@@ -19918,7 +19932,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            "[MAT_DIAG] slot=3/512 overflow=false albedo_path=assets/wood_albedo.png decode_upload=ok(512x512, mips=10) base_color=[0.800,0.500,0.250] metallic=0.100 roughness=0.650"
+            format!("[MAT_DIAG] slot=3/{} overflow=false albedo_path=assets/wood_albedo.png decode_upload=ok(512x512, mips=10) base_color=[0.800,0.500,0.250] metallic=0.100 roughness=0.650", super::MAX_MATERIAL_SLOTS)
         );
     }
 
@@ -19938,7 +19952,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            "[MAT_DIAG] slot=7/512 overflow=false albedo_path=assets/corrupt.ktx decode_upload=err_decode(failed to decode image bytes: unsupported) base_color=[1.000,1.000,1.000] metallic=0.000 roughness=0.900"
+            format!("[MAT_DIAG] slot=7/{} overflow=false albedo_path=assets/corrupt.ktx decode_upload=err_decode(failed to decode image bytes: unsupported) base_color=[1.000,1.000,1.000] metallic=0.000 roughness=0.900", super::MAX_MATERIAL_SLOTS)
         );
     }
 
@@ -19950,7 +19964,7 @@ mod tests {
         mat.metallic = 0.5;
         mat.roughness = 0.3;
         let line = super::format_material_diag_line(
-            512,
+            super::MAX_MATERIAL_SLOTS,
             super::MAX_MATERIAL_SLOTS,
             true,
             &mat,
@@ -19958,7 +19972,11 @@ mod tests {
         );
         assert_eq!(
             line,
-            "[MAT_DIAG] slot=512/512 overflow=true albedo_path=<none> decode_upload=slot_overflow_fallback_0 base_color=[0.200,0.300,0.400] metallic=0.500 roughness=0.300"
+            format!(
+                "[MAT_DIAG] slot={}/{} overflow=true albedo_path=<none> decode_upload=slot_overflow_fallback_0 base_color=[0.200,0.300,0.400] metallic=0.500 roughness=0.300",
+                super::MAX_MATERIAL_SLOTS,
+                super::MAX_MATERIAL_SLOTS,
+            )
         );
     }
     #[test]
@@ -20364,7 +20382,9 @@ mod tests {
 
     #[test]
     fn compact_bloom_ubo_uses_mip2_source_for_single_upsample_step() {
-        let params = LiveSceneParams::default();
+        let mut params = LiveSceneParams::default();
+        assert_eq!(params.bloom_quality, 2);
+        params.bloom_quality = 1;
         let hdr_ext = vk::Extent2D {
             width: 1280,
             height: 720,

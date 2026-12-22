@@ -26,7 +26,7 @@ impl DeviceQuirks {
             disable_msaa: false,
             disable_extended_dynamic_state: false,
             isolate_compute_cmd_buffers: false,
-            use_r11g11b10f_hdr: true,
+            use_r11g11b10f_hdr: false,
         }
     }
 
@@ -69,6 +69,7 @@ mod tests {
             assert_eq!(q.tier, DeviceTier::Universal);
             assert!(!q.disable_msaa);
             assert!(!q.avoid_subpass_post_process);
+            assert!(!q.use_r11g11b10f_hdr);
             assert_eq!(q.default_render_scale_cap(), 2.0);
             assert!(!q.prefer_16bit_shadows());
             assert!(!q.compact_mobile_bloom());

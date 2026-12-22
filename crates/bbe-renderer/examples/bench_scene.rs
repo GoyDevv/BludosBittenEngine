@@ -31,9 +31,7 @@ struct BenchConfig {
 impl Default for BenchConfig {
     fn default() -> Self {
         Self {
-            glb_path: PathBuf::from(
-                "/working_dir/c_faf722887b3feb68/user_uploaded_files/ttl=63d/user_uploaded/american_backyard_deck.glb",
-            ),
+            glb_path: PathBuf::from("assets/bench_scene.glb"),
             out_dir: PathBuf::from("bench_out"),
             width: 1280,
             height: 720,
