@@ -669,8 +669,10 @@ impl EguiVulkanPass {
             vk::BufferUsageFlags::INDEX_BUFFER,
         )?;
 
-        let vb = self.frames[slot].vb.as_ref().unwrap();
-        let ib = self.frames[slot].ib.as_ref().unwrap();
+        let (Some(vb), Some(ib)) = (self.frames[slot].vb.as_ref(), self.frames[slot].ib.as_ref())
+        else {
+            return Err("egui vertex or index buffer missing after upload".to_string());
+        };
 
         unsafe {
             let vptr = vb.mapped as *mut egui::epaint::Vertex;

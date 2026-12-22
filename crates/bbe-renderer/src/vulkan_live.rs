@@ -11373,7 +11373,9 @@ impl VulkanLiveRenderer {
         if !needs_custom {
             return 0;
         }
-        let mat = mat_opt.unwrap().clone();
+        let Some(mat) = mat_opt.cloned() else {
+            return 0;
+        };
         self.resolve_material_slot_for_mat(fi, &mat, next_slot, dedup_map)
     }
 

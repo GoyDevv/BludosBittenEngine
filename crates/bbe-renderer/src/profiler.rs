@@ -302,11 +302,10 @@ impl ProfilerRing {
     }
 
     pub fn average(&self) -> FrameTimings {
-        if self.samples.is_empty() {
+        let Some(&last) = self.samples.last() else {
             return FrameTimings::default();
-        }
+        };
         let n = self.samples.len() as f32;
-        let last = *self.samples.last().unwrap();
         let mut avg = last;
         avg.gpu_shadow_csm_ms = self.samples.iter().map(|s| s.gpu_shadow_csm_ms).sum::<f32>() / n;
         avg.gpu_shadow_local_ms = self.samples.iter().map(|s| s.gpu_shadow_local_ms).sum::<f32>() / n;

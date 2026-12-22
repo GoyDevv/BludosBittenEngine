@@ -2648,17 +2648,10 @@ impl BbeStudioUi {
     pub fn active_script_mut(&mut self) -> &mut String {
         match self.active_script_tab {
             ScriptTab::Main => &mut self.scene.main_script,
-            ScriptTab::Node(id) => {
-                if self.scene.node_by_id(id).is_some() {
-                    &mut self
-                        .scene
-                        .node_by_id_mut(id)
-                        .expect("node verified above")
-                        .script_source
-                } else {
-                    &mut self.active_script_file_buf
-                }
-            }
+            ScriptTab::Node(id) => match self.scene.node_by_id_mut(id) {
+                Some(node) => &mut node.script_source,
+                None => &mut self.active_script_file_buf,
+            },
             ScriptTab::File | ScriptTab::None => &mut self.active_script_file_buf,
         }
     }

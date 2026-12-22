@@ -1752,8 +1752,9 @@ impl StudioHost {
                     nodes_created += 1;
                     meshes_created += 1;
                 }
-            } else if imp_node.submesh_indices.is_empty() && imp_node.light_index.is_some() {
-                let li = imp_node.light_index.unwrap();
+            } else if imp_node.submesh_indices.is_empty()
+                && let Some(li) = imp_node.light_index
+            {
                 if let Some(light) = import.scene.lights.get(li) {
                     let lkind = match light.kind {
                         ImportedLightKind::Point => NodeKind::PointLight,

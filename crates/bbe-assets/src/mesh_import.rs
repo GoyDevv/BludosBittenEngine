@@ -4941,9 +4941,12 @@ fn used_joints_match_bind_pose(
                 }
             }
         }
-        if has_second {
-            let jv1 = joints1.unwrap()[v];
-            let wv1 = weights1.unwrap()[v];
+        if has_second
+            && let (Some(jv1), Some(wv1)) = (
+                joints1.and_then(|s| s.get(v)),
+                weights1.and_then(|s| s.get(v)),
+            )
+        {
             for k in 0..4 {
                 if wv1[k].is_finite() && wv1[k] > 1e-4 {
                     let ji = usize::from(jv1[k]);
@@ -5054,9 +5057,12 @@ fn fit_anomalous_ibm_joint_midpoints(
                 best_j = Some(usize::from(jv[k]));
             }
         }
-        if has_second {
-            let jv1 = joints1.unwrap()[v];
-            let wv1 = weights1.unwrap()[v];
+        if has_second
+            && let (Some(jv1), Some(wv1)) = (
+                joints1.and_then(|s| s.get(v)),
+                weights1.and_then(|s| s.get(v)),
+            )
+        {
             for k in 0..4 {
                 let w = wv1[k];
                 if w.is_finite() && w > best_w {
@@ -5593,9 +5599,12 @@ pub(crate) fn compute_bind_pose_offset_correction(
                 w_acc += w;
             }
         }
-        if has_second {
-            let jv1 = joints1.unwrap()[v];
-            let wv1 = weights1.unwrap()[v];
+        if has_second
+            && let (Some(jv1), Some(wv1)) = (
+                joints1.and_then(|s| s.get(v)),
+                weights1.and_then(|s| s.get(v)),
+            )
+        {
             for k in 0..4 {
                 let w = wv1[k];
                 if !w.is_finite() || w <= 1e-6 {
@@ -5767,9 +5776,12 @@ pub(crate) fn pack_gltf_skin_influences(
     for v in 0..vert_count {
         let jv0 = joints0[v];
         let wv0 = weights0[v];
-        let mut selected: [(u16, f32); 4] = if has_second {
-            let jv1 = joints1.unwrap()[v];
-            let wv1 = weights1.unwrap()[v];
+        let mut selected: [(u16, f32); 4] = if has_second
+            && let (Some(&jv1), Some(&wv1)) = (
+                joints1.and_then(|s| s.get(v)),
+                weights1.and_then(|s| s.get(v)),
+            )
+        {
             let mut all = [
                 (jv0[0], if wv0[0].is_finite() && wv0[0] > 0.0 { wv0[0] } else { 0.0 }),
                 (jv0[1], if wv0[1].is_finite() && wv0[1] > 0.0 { wv0[1] } else { 0.0 }),
@@ -6064,8 +6076,7 @@ pub(crate) fn apply_gltf_bind_pose_skinning(
                 w_sum += wv0[k];
             }
         }
-        if has_second {
-            let wv1 = weights1.unwrap()[v];
+        if has_second && let Some(wv1) = weights1.and_then(|s| s.get(v)) {
             for k in 0..4 {
                 if wv1[k].is_finite() && wv1[k] > 0.0 {
                     w_sum += wv1[k];
@@ -6094,9 +6105,12 @@ pub(crate) fn apply_gltf_bind_pose_skinning(
             c2 += jm.z_axis * w;
             c3 += jm.w_axis * w;
         }
-        if has_second {
-            let jv1 = joints1.unwrap()[v];
-            let wv1 = weights1.unwrap()[v];
+        if has_second
+            && let (Some(jv1), Some(wv1)) = (
+                joints1.and_then(|s| s.get(v)),
+                weights1.and_then(|s| s.get(v)),
+            )
+        {
             for k in 0..4 {
                 if !wv1[k].is_finite() || wv1[k] <= 0.0 {
                     continue;

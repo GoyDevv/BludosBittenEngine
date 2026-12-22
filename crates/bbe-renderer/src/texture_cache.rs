@@ -1024,6 +1024,11 @@ fn downsample_rgba8_2x2(
     let sh = src_h as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
+    let fallback_lut = if color_space == TextureColorSpace::Srgb && srgb_lut.is_none() {
+        Some(build_srgb_to_linear_lut())
+    } else {
+        None
+    };
 
     for y in 0..dh {
         let sy0 = (y * 2).min(sh - 1);
@@ -1039,7 +1044,10 @@ fn downsample_rgba8_2x2(
 
             match color_space {
                 TextureColorSpace::Srgb => {
-                    let lut = srgb_lut.expect("srgb lut required");
+                    let lut = match srgb_lut.or(fallback_lut.as_ref()) {
+                        Some(l) => l,
+                        None => continue,
+                    };
                     let w00 = src[i00 + 3] as f32 / 255.0;
                     let w10 = src[i10 + 3] as f32 / 255.0;
                     let w01 = src[i01 + 3] as f32 / 255.0;

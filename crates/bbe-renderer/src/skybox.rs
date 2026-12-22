@@ -365,7 +365,9 @@ fn bake_sky_octahedral_f32_mips(params: &SkyParams) -> Vec<Vec<Vec3>> {
     let mut src_size = base_size;
     for _ in 1..SKY_ENV_OCT_MIPS {
         let dst_size = (src_size / 2).max(1);
-        let src = mips.last().unwrap();
+        let Some(src) = mips.last() else {
+            break;
+        };
         let mut dst = Vec::with_capacity(dst_size * dst_size);
         let src_i = src_size as i32;
         for dy in 0..dst_size {

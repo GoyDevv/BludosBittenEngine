@@ -912,7 +912,9 @@ pub fn render_animator_panel(
                                                         }) {
                                                             picked_part = part_candidates.first().map(|(id, _)| *id);
                                                         }
-                                                        let cur_part_id = picked_part.unwrap();
+                                                        let Some(cur_part_id) = picked_part else {
+                                                            return;
+                                                        };
                                                         let cur_part_name = part_candidates
                                                             .iter()
                                                             .find(|(id, _)| *id == cur_part_id)
@@ -957,7 +959,9 @@ pub fn render_animator_panel(
                                                             picked_bone = current_parent_bone
                                                                 .or_else(|| rig_bones.first().map(|(id, _)| *id));
                                                         }
-                                                        let cur_bone_id = picked_bone.unwrap();
+                                                        let Some(cur_bone_id) = picked_bone else {
+                                                            return;
+                                                        };
                                                         let cur_bone_name = rig_bones
                                                             .iter()
                                                             .find(|(id, _)| *id == cur_bone_id)
