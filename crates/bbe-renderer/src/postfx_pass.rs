@@ -702,16 +702,33 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
     let max_c = max(ao_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
     let base_c = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0, 0), max_c);
     let center_z = load_linear_depth_fast(base_c, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
-    let p = view_pos_from_coord_fast(base_c, min(center_z, 500000.0), proj_xy, is_ortho);
-    let dpx = dpdx(p);
-    let dpy = dpdy(p);
     if (center_z > 500000.0) {
         return vec4<f32>(1.0, 1.0, 0.0, 1.0);
     }
+    let p = view_pos_from_coord_fast(base_c, center_z, proj_xy, is_ortho);
+
+    let c_r = min(base_c + vec2<i32>(1, 0), max_c);
+    let c_l = max(base_c - vec2<i32>(1, 0), vec2<i32>(0, 0));
+    let c_u = max(base_c - vec2<i32>(0, 1), vec2<i32>(0, 0));
+    let c_d = min(base_c + vec2<i32>(0, 1), max_c);
+    let z_r = load_linear_depth_fast(c_r, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
+    let z_l = load_linear_depth_fast(c_l, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
+    let z_u = load_linear_depth_fast(c_u, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
+    let z_d = load_linear_depth_fast(c_d, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
+    let use_l = abs(z_l - center_z) < abs(z_r - center_z);
+    let use_d = abs(z_d - center_z) < abs(z_u - center_z);
+    let c_x = select(c_r, c_l, use_l);
+    let z_x = select(z_r, z_l, use_l);
+    let c_y = select(c_u, c_d, use_d);
+    let z_y = select(z_u, z_d, use_d);
+    let p_x = view_pos_from_coord_fast(c_x, min(z_x, 500000.0), proj_xy, is_ortho);
+    let p_y = view_pos_from_coord_fast(c_y, min(z_y, 500000.0), proj_xy, is_ortho);
+    let dx_vec = select(p_x - p, p - p_x, use_l);
+    let dy_vec = select(p_y - p, p - p_y, use_d);
 
     let packed_z = pack_log_depth(center_z, ao.proj_params.x, ao.proj_params.y);
     let view_v = select(normalize(-p), vec3<f32>(0.0, 0.0, 1.0), ao.ao_params.w > 0.5);
-    let raw_n = cross(dpy, dpx);
+    let raw_n = cross(dx_vec, dy_vec);
     let n_len2 = dot(raw_n, raw_n);
     var n = view_v;
     if (n_len2 >= 1e-12) {
@@ -2727,164 +2744,6 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
     let center_raw = textureSampleLevel(t_hdr, s_linear, tex_uv, 0.0).rgb;
     var hdr = center_raw;
 
-    let gi_int = postfx.gi_params_a.x;
-    let gi_spec_int = postfx.gi_params_b.x;
-    if (gi_int > 0.001 || gi_spec_int > 0.001) {
-        let raw_d_gi = sample_depth_raw(tex_uv);
-        if (raw_d_gi < 0.99995) {
-            let is_ortho_gi = postfx.camera_velocity.w;
-            let near_gi = postfx.near_plane;
-            let far_gi = postfx.far_plane;
-            let z_c = linearize_depth(raw_d_gi, near_gi, far_gi, is_ortho_gi);
-            let proj_xy = postfx.gi_params_b.zw;
-            let ndc_c = local_uv * 2.0 - vec2<f32>(1.0, 1.0);
-            let p_c = select(
-                vec3<f32>(ndc_c.x * proj_xy.x * z_c, -ndc_c.y * proj_xy.y * z_c, -z_c),
-                vec3<f32>(ndc_c.x * proj_xy.x, -ndc_c.y * proj_xy.y, -z_c),
-                is_ortho_gi > 0.5
-            );
-            let uv_r = clamp_vp_uv(tex_uv + vec2<f32>(tx.x, 0.0));
-            let uv_l = clamp_vp_uv(tex_uv - vec2<f32>(tx.x, 0.0));
-            let uv_u = clamp_vp_uv(tex_uv - vec2<f32>(0.0, tx.y));
-            let uv_d = clamp_vp_uv(tex_uv + vec2<f32>(0.0, tx.y));
-            let z_r = linearize_depth(sample_depth_raw(uv_r), near_gi, far_gi, is_ortho_gi);
-            let z_l = linearize_depth(sample_depth_raw(uv_l), near_gi, far_gi, is_ortho_gi);
-            let z_u = linearize_depth(sample_depth_raw(uv_u), near_gi, far_gi, is_ortho_gi);
-            let z_d = linearize_depth(sample_depth_raw(uv_d), near_gi, far_gi, is_ortho_gi);
-            let du_x = tx.x / max(vp_span.x, 1e-5);
-            let du_y = tx.y / max(vp_span.y, 1e-5);
-            let ndc_x = select(ndc_c.x + 2.0 * du_x, ndc_c.x - 2.0 * du_x, abs(z_l - z_c) < abs(z_r - z_c));
-            let z_x = select(z_r, z_l, abs(z_l - z_c) < abs(z_r - z_c));
-            let ndc_y = select(ndc_c.y - 2.0 * du_y, ndc_c.y + 2.0 * du_y, abs(z_d - z_c) < abs(z_u - z_c));
-            let z_y = select(z_u, z_d, abs(z_d - z_c) < abs(z_u - z_c));
-            let p_x = select(
-                vec3<f32>(ndc_x * proj_xy.x * z_x, -ndc_c.y * proj_xy.y * z_x, -z_x),
-                vec3<f32>(ndc_x * proj_xy.x, -ndc_c.y * proj_xy.y, -z_x),
-                is_ortho_gi > 0.5
-            );
-            let p_y = select(
-                vec3<f32>(ndc_c.x * proj_xy.x * z_y, -ndc_y * proj_xy.y * z_y, -z_y),
-                vec3<f32>(ndc_c.x * proj_xy.x, -ndc_y * proj_xy.y, -z_y),
-                is_ortho_gi > 0.5
-            );
-            let sx_sign = select(1.0, -1.0, abs(z_l - z_c) < abs(z_r - z_c));
-            let sy_sign = select(1.0, -1.0, abs(z_d - z_c) < abs(z_u - z_c));
-            let raw_n_gi = cross((p_x - p_c) * sx_sign, (p_y - p_c) * sy_sign);
-            let v_dir = select(normalize(-p_c), vec3<f32>(0.0, 0.0, 1.0), is_ortho_gi > 0.5);
-            var n_gi = v_dir;
-            let n_gi_len2 = dot(raw_n_gi, raw_n_gi);
-            if (n_gi_len2 > 1e-10) {
-                n_gi = raw_n_gi * inverseSqrt(n_gi_len2);
-                if (dot(n_gi, v_dir) < 0.0) {
-                    n_gi = -n_gi;
-                }
-            }
-            let ign_gi = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
-            let gi_radius = clamp(postfx.gi_params_a.y, 0.5, 20.0);
-            let gi_steps = i32(clamp(postfx.gi_params_a.z, 4.0, 16.0));
-            let gi_sat = clamp(postfx.gi_params_a.w, 0.0, 2.5);
-            let sky_fb = clamp(postfx.gi_params_b.y, 0.0, 2.0);
-
-            if (gi_int > 0.001) {
-                let max_uv_rad = clamp(gi_radius / max(z_c * proj_xy.y * 2.0, 0.5), 0.03, 0.38);
-                var indirect_accum = vec3<f32>(0.0);
-                var hit_weight = 0.0;
-                for (var d_i = 0; d_i < 6; d_i = d_i + 1) {
-                    let ang = (f32(d_i) + ign_gi) * 1.0471975;
-                    let r_dir = vec2<f32>(cos(ang), sin(ang));
-                    var dir_hit = false;
-                    for (var s_i = 1; s_i <= 12; s_i = s_i + 1) {
-                        if (s_i > gi_steps) {
-                            break;
-                        }
-                        let frac = (f32(s_i) - 0.35 + ign_gi * 0.5) / f32(gi_steps);
-                        let s_local = local_uv + r_dir * (max_uv_rad * frac * frac);
-                        if (s_local.x < 0.005 || s_local.x > 0.995 || s_local.y < 0.005 || s_local.y > 0.995) {
-                            break;
-                        }
-                        let s_uv = clamp_vp_uv(mix(vp_min, vp_max, s_local));
-                        let s_raw_d = sample_depth_raw(s_uv);
-                        if (s_raw_d >= 0.99995) {
-                            continue;
-                        }
-                        let s_z = linearize_depth(s_raw_d, near_gi, far_gi, is_ortho_gi);
-                        let s_ndc = s_local * 2.0 - vec2<f32>(1.0, 1.0);
-                        let s_p = select(
-                            vec3<f32>(s_ndc.x * proj_xy.x * s_z, -s_ndc.y * proj_xy.y * s_z, -s_z),
-                            vec3<f32>(s_ndc.x * proj_xy.x, -s_ndc.y * proj_xy.y, -s_z),
-                            is_ortho_gi > 0.5
-                        );
-                        let delta_p = s_p - p_c;
-                        let dist2 = dot(delta_p, delta_p);
-                        if (dist2 > 0.002 && dist2 < gi_radius * gi_radius) {
-                            let inv_dist = inverseSqrt(dist2);
-                            let l_vec = delta_p * inv_dist;
-                            let ndotl = dot(n_gi, l_vec);
-                            if (ndotl > 0.08) {
-                                let atten = clamp(1.0 - dist2 / (gi_radius * gi_radius), 0.0, 1.0);
-                                let s_col = min(max(textureSampleLevel(t_hdr, s_linear, s_uv, 0.0).rgb, vec3<f32>(0.0)), vec3<f32>(6.0));
-                                let s_luma = dot(s_col, vec3<f32>(0.2126, 0.7152, 0.0722));
-                                let bounce_col = max(mix(vec3<f32>(s_luma), s_col, gi_sat), vec3<f32>(0.0));
-                                indirect_accum = indirect_accum + bounce_col * (ndotl * atten);
-                                hit_weight = hit_weight + 1.0;
-                                dir_hit = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!dir_hit && sky_fb > 0.001) {
-                        let up_w = clamp(n_gi.y * 0.5 + 0.5, 0.0, 1.0);
-                        indirect_accum = indirect_accum + vec3<f32>(0.14, 0.18, 0.26) * (up_w * sky_fb * 0.28);
-                        hit_weight = hit_weight + 1.0;
-                    }
-                }
-                let gi_avg = indirect_accum / max(hit_weight, 6.0);
-                let c_luma = dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
-                let albedo_est = mix(vec3<f32>(0.55), clamp(hdr / max(c_luma, 0.18), vec3<f32>(0.15), vec3<f32>(1.35)), 0.65);
-                hdr = hdr + gi_avg * albedo_est * gi_int * 0.85;
-            }
-
-            if (gi_spec_int > 0.001) {
-                let refl_v = reflect(-v_dir, n_gi);
-                if (refl_v.z < 0.85) {
-                    let step_len = (gi_radius * 0.65) / 14.0;
-                    var ray_p = p_c + n_gi * 0.04;
-                    var ssr_col = vec3<f32>(0.0);
-                    var ssr_w = 0.0;
-                    for (var r_i = 1; r_i <= 14; r_i = r_i + 1) {
-                        ray_p = ray_p + refl_v * (step_len * (0.6 + 0.08 * f32(r_i)));
-                        if (ray_p.z >= -near_gi) {
-                            break;
-                        }
-                        let ray_z = -ray_p.z;
-                        let r_ndc = select(
-                            vec2<f32>(ray_p.x / (proj_xy.x * ray_z), -ray_p.y / (proj_xy.y * ray_z)),
-                            vec2<f32>(ray_p.x / proj_xy.x, -ray_p.y / proj_xy.y),
-                            is_ortho_gi > 0.5
-                        );
-                        let r_local = r_ndc * 0.5 + vec2<f32>(0.5, 0.5);
-                        if (r_local.x < 0.01 || r_local.x > 0.99 || r_local.y < 0.01 || r_local.y > 0.99) {
-                            break;
-                        }
-                        let r_uv = clamp_vp_uv(mix(vp_min, vp_max, r_local));
-                        let scene_z = linearize_depth(sample_depth_raw(r_uv), near_gi, far_gi, is_ortho_gi);
-                        let dz = ray_z - scene_z;
-                        if (dz > 0.02 && dz < 0.65) {
-                            let edge = min(min(r_local.x, 1.0 - r_local.x), min(r_local.y, 1.0 - r_local.y));
-                            let edge_fade = smoothstep(0.01, 0.14, edge);
-                            let ndotv = clamp(dot(n_gi, v_dir), 0.0, 1.0);
-                            let fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);
-                            ssr_col = min(max(textureSampleLevel(t_hdr, s_linear, r_uv, 0.0).rgb, vec3<f32>(0.0)), vec3<f32>(6.0));
-                            ssr_w = edge_fade * fresnel * gi_spec_int * 0.65;
-                            break;
-                        }
-                    }
-                    hdr = hdr + ssr_col * ssr_w;
-                }
-            }
-        }
-    }
-
     if (dof_focus > 0.0 && dof_aperture > 0.001) {
         let raw_depth = sample_depth_raw(tex_uv);
         let center_dist = linearize_depth(
@@ -3097,6 +2956,11 @@ mod tests {
         assert!(!POSTFX_WGSL.contains("sqrt(max(val, vec3<f32>(0.0)))"));
         assert!(GTAO_WGSL.contains("dot(n, view_v) < 0.0"));
         assert!(GTAO_WGSL.contains("weight_sum"));
+        assert!(!GTAO_WGSL.contains("dpdx("));
+        assert!(!GTAO_WGSL.contains("dpdy("));
+        assert!(!POSTFX_WGSL.contains("albedo_est"));
+        assert!(!POSTFX_WGSL.contains("ssr_col"));
+        assert!(!POSTFX_WGSL.contains("0.14, 0.18, 0.26"));
         assert!(!AO_BLUR_WGSL.contains("(base_c.x + base_c.y) & 1"));
         assert!(!POSTFX_FAST_WGSL.contains("t_bloom_up"));
         assert!(!POSTFX_FAST_WGSL.contains("t_ao_depth"));

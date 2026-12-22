@@ -1,8 +1,11 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: Sprint 2 In Progress on `feat/sprint2-real-math-pbr` (`TESTED` Locally — 587/587 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
+## Current Status: Sprint 2 Complete on `feat/sprint2-real-math-pbr` (`TESTED` Locally — 587/587 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
 
-### Sprint 2 — Real Math & Physically Based Rendering Parity (In Progress)
+### Sprint 2 — Real Math & Physically Based Rendering Parity (`LIVE & TESTED` on Host, `UNVERIFIED` on Device)
+- [x] `TESTED` (**RM-11, RM-10, PF-06, SD-06**): Fixed GTAO silhouette normal reconstruction and removed the 86-tap full-res SSGI/SSR composite hack (`postfx_pass.rs`, `vulkan_live.rs`):
+  - Replaced `dpdx(p)`/`dpdy(p)` in `GTAO_WGSL` with 4-neighbor minimum-depth-difference edge-preserving normal reconstruction, moving the `center_z > 500000.0` sky early-exit ahead of neighbor loads.
+  - Deleted the 155-line 86-tap SSGI/SSR block from `POSTFX_WGSL` (removing fake `hdr/luma` albedo, hardcoded blue sky `(0.14, 0.18, 0.26)`, and the silent `s_i <= 12` step cap mismatch) and removed the dead `run_gi` flag in `vulkan_live.rs`; GI routes cleanly through world-space DDGI (`sdfgi_evaluate` / `sample_gi_probe_volume`).
 - [x] `TESTED` (**RM-09**): Replaced lerp-gradient procedural skybox with a physically based **Hillaire 2020** atmospheric scattering model (`skybox.rs`, `vulkan_live.rs`, `pbr.rs`):
   - Implemented Hillaire 2020 Earth atmosphere constants (Rayleigh + turbidity-scaled Mie + Ozone tent absorption) with a `64×32` horizon-parameterized `TransmittanceLut` and 16-step non-linear raymarch with exact analytical step integration, Earth shadow test, multi-scattering term, physical ground bounce, and night airglow/moonlight.
   - Unified skybox rendering, specular octahedral IBL (`sky_env_img`), and diffuse L2 SH IBL (`bake_atmosphere_sh`) onto the exact same physical scattering model.

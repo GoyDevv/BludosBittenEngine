@@ -7300,7 +7300,6 @@ impl VulkanLiveRenderer {
             self.volumetric_ubo_is_disabled[fi] = true;
         }
         let run_dof = self.params.dof_focus_dist > 0.0 && self.params.dof_aperture > 0.001;
-        let run_gi = false;
         let has_active_custom_postfx = self.hdr_b_img.is_some()
             && self.hdr_b_fb.is_some()
             && self.params.custom_postfx.iter().any(|p| {
@@ -7311,10 +7310,9 @@ impl VulkanLiveRenderer {
                         .and_then(|(_, pipe)| *pipe)
                         .is_some()
             });
-        let need_depth_read = run_ao || run_dof || run_volumetric || run_gi || has_active_custom_postfx;
+        let need_depth_read = run_ao || run_dof || run_volumetric || has_active_custom_postfx;
         let run_bloom = self.params.bloom_intensity > 0.005;
         let use_full_postfx = run_dof
-            || run_gi
             || self.params.motion_blur_intensity > 0.001
             || self.params.chromatic_intensity > 0.001
             || self.params.sharpen_strength > 0.001
