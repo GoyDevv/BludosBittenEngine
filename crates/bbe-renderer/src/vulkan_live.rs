@@ -3810,11 +3810,23 @@ impl VulkanLiveRenderer {
             }
         }
 
-        let sky_bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+        let sky_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
         let sky_ds_layout = unsafe {
             device
                 .create_descriptor_set_layout(
@@ -4130,11 +4142,11 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 34)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 36)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + 24)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + 26)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -4381,6 +4393,16 @@ impl VulkanLiveRenderer {
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .buffer_info(&atmo_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sky_sets[i])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&sky_env_img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sky_sets[i])
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&sky_env_smp_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(gizmo_sets[i])
                     .dst_binding(0)

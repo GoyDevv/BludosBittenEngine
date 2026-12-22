@@ -1,7 +1,7 @@
 use crate::gi::DfgLut;
 use crate::mesh::{AttributeVertex, PositionVertex, SplitMesh};
 use crate::pbr_shader::{PBR_WGSL, SHADOW_WGSL};
-use crate::skybox::{AtmosphereParams, AtmosphereUniform, SKYBOX_LUT_WGSL, bake_sky_sh};
+use crate::skybox::{AtmosphereParams, AtmosphereUniform, SKY_ENV_OCT_SIZE, SKYBOX_LUT_WGSL, bake_sky_octahedral_rgba16f_mips, bake_sky_sh};
 use crate::{RenderError, compile_wgsl};
 use ash::vk;
 use bbe_core::{Mat4, Vec3};
@@ -260,6 +260,18 @@ impl VulkanPbrOffscreenRenderer {
 
         let dfg_lut = DfgLut::generate_default();
         let dfg_img = self.upload_dfg_lut_image(&dfg_lut)?;
+        let sky_env_mips = bake_sky_octahedral_rgba16f_mips(&atmo_params);
+        let mut sky_env_bytes = Vec::with_capacity(sky_env_mips[0].len() * 8);
+        for px in &sky_env_mips[0] {
+            for &ch in px {
+                sky_env_bytes.extend_from_slice(&ch.to_le_bytes());
+            }
+        }
+        let sky_env_img = self.upload_rgba16f_image(
+            SKY_ENV_OCT_SIZE,
+            SKY_ENV_OCT_SIZE,
+            &sky_env_bytes,
+        )?;
 
         let readback_size = (width as u64) * (height as u64) * 4;
         let readback_buf = self.create_buffer(
@@ -348,11 +360,23 @@ impl VulkanPbrOffscreenRenderer {
                 .map_err(RenderError::Vulkan)?
         };
 
-        let sky_bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+        let sky_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
         let sky_ds_layout_info =
             vk::DescriptorSetLayoutCreateInfo::default().bindings(&sky_bindings);
         let sky_ds_layout = unsafe {
@@ -368,11 +392,11 @@ impl VulkanPbrOffscreenRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: 2,
+                descriptor_count: 3,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: 2,
+                descriptor_count: 3,
             },
         ];
         let ds_pool_info = vk::DescriptorPoolCreateInfo::default()
@@ -412,6 +436,9 @@ impl VulkanPbrOffscreenRenderer {
             .buffer(atmo_ubo_buf.buffer)
             .offset(0)
             .range(std::mem::size_of::<AtmosphereUniform>() as u64)];
+        let sky_env_img_info = [vk::DescriptorImageInfo::default()
+            .image_view(sky_env_img.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
 
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -444,6 +471,16 @@ impl VulkanPbrOffscreenRenderer {
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(&atmo_buf_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(sky_descriptor_set)
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&sky_env_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(sky_descriptor_set)
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&dfg_smp_info),
         ];
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
 
@@ -697,6 +734,7 @@ impl VulkanPbrOffscreenRenderer {
             self.destroy_image(depth_img);
             self.destroy_image(color_img);
             self.destroy_image(shadow_img);
+            self.destroy_image(sky_env_img);
             self.destroy_image(dfg_img);
             self.destroy_buffer(readback_buf);
             self.destroy_buffer(atmo_ubo_buf);

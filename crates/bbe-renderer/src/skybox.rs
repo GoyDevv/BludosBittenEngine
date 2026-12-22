@@ -6,7 +6,18 @@ pub const SKY_LUT_WIDTH: u32 = 64;
 pub const SKY_LUT_HEIGHT: u32 = 32;
 pub const SKY_ENV_OCT_SIZE: u32 = 64;
 pub const SKY_ENV_OCT_MIPS: u32 = 5;
+pub const TRANSMITTANCE_LUT_WIDTH: u32 = 64;
+pub const TRANSMITTANCE_LUT_HEIGHT: u32 = 32;
 const SKY_RADIANCE_MAX: f32 = 64.0;
+
+const PLANET_RADIUS_M: f32 = 6_360_000.0;
+const ATMO_RADIUS_M: f32 = 6_460_000.0;
+const RAYLEIGH_SCALE_HEIGHT_M: f32 = 8_000.0;
+const MIE_SCALE_HEIGHT_M: f32 = 1_200.0;
+const BETA_RAYLEIGH: Vec3 = Vec3::new(5.802e-6, 13.558e-6, 33.1e-6);
+const BETA_MIE_SCATTER_BASE: f32 = 3.996e-6;
+const BETA_MIE_ABSORB_BASE: f32 = 4.40e-6;
+const BETA_OZONE: Vec3 = Vec3::new(0.650e-6, 1.881e-6, 0.085e-6);
 
 #[derive(Copy, Clone, Debug)]
 pub struct AtmosphereParams {
@@ -97,7 +108,231 @@ fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-pub fn evaluate_sky_radiance(dir: Vec3, params: &AtmosphereParams) -> Vec3 {
+fn mie_scale_from_turbidity(turbidity: f32) -> f32 {
+    0.5 + 0.5 * turbidity.clamp(1.0, 10.0)
+}
+
+fn ozone_density(altitude_m: f32) -> f32 {
+    (1.0 - (altitude_m - 25_000.0).abs() / 15_000.0).max(0.0)
+}
+
+fn ray_sphere_intersect_near_far(r: f32, mu: f32, sphere_r: f32) -> (f32, f32) {
+    let b = r * mu;
+    let c = r * r - sphere_r * sphere_r;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return (-1.0, -1.0);
+    }
+    let s = disc.sqrt();
+    (-b - s, -b + s)
+}
+
+fn rayleigh_phase(cos_theta: f32) -> f32 {
+    (3.0 / (16.0 * PI)) * (1.0 + cos_theta * cos_theta)
+}
+
+fn mie_phase_cornette_shanks(cos_theta: f32, g: f32) -> f32 {
+    let g_c = g.clamp(-0.95, 0.95);
+    let g2 = g_c * g_c;
+    let num = 3.0 * (1.0 - g2) * (1.0 + cos_theta * cos_theta);
+    let base = (1.0 + g2 - 2.0 * g_c * cos_theta).max(1e-4);
+    let denom = 8.0 * PI * (2.0 + g2) * base * base.sqrt();
+    num / denom
+}
+
+#[derive(Clone, Debug)]
+pub struct TransmittanceLut {
+    width: u32,
+    height: u32,
+    data: Vec<Vec3>,
+}
+
+impl TransmittanceLut {
+    pub fn bake(turbidity: f32) -> Self {
+        let width = TRANSMITTANCE_LUT_WIDTH;
+        let height = TRANSMITTANCE_LUT_HEIGHT;
+        let mie_scale = mie_scale_from_turbidity(turbidity);
+        let beta_m_ext = Vec3::splat((BETA_MIE_SCATTER_BASE + BETA_MIE_ABSORB_BASE) * mie_scale);
+        let h_max = (ATMO_RADIUS_M * ATMO_RADIUS_M - PLANET_RADIUS_M * PLANET_RADIUS_M).sqrt();
+        let mut data = Vec::with_capacity((width * height) as usize);
+
+        for y in 0..height {
+            let v = (y as f32 + 0.5) / height as f32;
+            let rho = h_max * v;
+            let r = (rho * rho + PLANET_RADIUS_M * PLANET_RADIUS_M).sqrt();
+            let d_min = ATMO_RADIUS_M - r;
+            let d_max = rho + h_max;
+
+            for x in 0..width {
+                let u = (x as f32 + 0.5) / width as f32;
+                let d = d_min + u * (d_max - d_min);
+                let mu = if d <= 1e-4 {
+                    1.0
+                } else {
+                    ((h_max * h_max - rho * rho - d * d) / (2.0 * r * d)).clamp(-1.0, 1.0)
+                };
+
+                let steps = 24;
+                let dt = d / steps as f32;
+                let mut od_r = 0.0f32;
+                let mut od_m = 0.0f32;
+                let mut od_o = 0.0f32;
+                for s in 0..steps {
+                    let t = (s as f32 + 0.5) * dt;
+                    let sample_r = (r * r + t * t + 2.0 * r * t * mu).max(0.0).sqrt();
+                    let h = (sample_r - PLANET_RADIUS_M).max(0.0);
+                    od_r += (-h / RAYLEIGH_SCALE_HEIGHT_M).exp() * dt;
+                    od_m += (-h / MIE_SCALE_HEIGHT_M).exp() * dt;
+                    od_o += ozone_density(h) * dt;
+                }
+                let tau = BETA_RAYLEIGH * od_r + beta_m_ext * od_m + BETA_OZONE * od_o;
+                data.push(Vec3::new((-tau.x).exp(), (-tau.y).exp(), (-tau.z).exp()));
+            }
+        }
+
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
+    pub fn sample(&self, altitude_m: f32, cos_zenith: f32) -> Vec3 {
+        let r = (PLANET_RADIUS_M + altitude_m.max(0.0)).min(ATMO_RADIUS_M - 1.0);
+        let mu = cos_zenith.clamp(-1.0, 1.0);
+        let h_max = (ATMO_RADIUS_M * ATMO_RADIUS_M - PLANET_RADIUS_M * PLANET_RADIUS_M).sqrt();
+        let rho = (r * r - PLANET_RADIUS_M * PLANET_RADIUS_M).max(0.0).sqrt();
+        let disc = (r * r * (mu * mu - 1.0) + ATMO_RADIUS_M * ATMO_RADIUS_M).max(0.0);
+        let d = (-r * mu + disc.sqrt()).max(0.0);
+        let d_min = ATMO_RADIUS_M - r;
+        let d_max = rho + h_max;
+        let u = ((d - d_min) / (d_max - d_min).max(1e-4)).clamp(0.0, 1.0);
+        let v = (rho / h_max).clamp(0.0, 1.0);
+
+        let fx = u * self.width as f32 - 0.5;
+        let fy = v * self.height as f32 - 0.5;
+        let x0 = fx.floor().clamp(0.0, (self.width - 1) as f32) as u32;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y0 = fy.floor().clamp(0.0, (self.height - 1) as f32) as u32;
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+
+        let c00 = self.data[(y0 * self.width + x0) as usize];
+        let c10 = self.data[(y0 * self.width + x1) as usize];
+        let c01 = self.data[(y1 * self.width + x0) as usize];
+        let c11 = self.data[(y1 * self.width + x1) as usize];
+        let top = c00.lerp(c10, tx);
+        let bot = c01.lerp(c11, tx);
+        top.lerp(bot, ty)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+}
+
+fn integrate_hillaire_sky_upper(
+    view_dir: Vec3,
+    sun_dir: Vec3,
+    params: &AtmosphereParams,
+    trans_lut: &TransmittanceLut,
+) -> Vec3 {
+    let mie_scale = mie_scale_from_turbidity(params.turbidity);
+    let beta_m_scat = Vec3::splat(BETA_MIE_SCATTER_BASE * mie_scale);
+    let beta_m_ext = Vec3::splat((BETA_MIE_SCATTER_BASE + BETA_MIE_ABSORB_BASE) * mie_scale);
+
+    let r0 = PLANET_RADIUS_M + 2.0;
+    let mu_v = view_dir.y.max(0.002);
+    let (_, t_atmo) = ray_sphere_intersect_near_far(r0, mu_v, ATMO_RADIUS_M);
+    if t_atmo <= 0.0 {
+        return Vec3::ZERO;
+    }
+
+    let cos_theta = view_dir.dot(sun_dir).clamp(-1.0, 1.0);
+    let pr = rayleigh_phase(cos_theta);
+    let pm = mie_phase_cornette_shanks(cos_theta, params.mie_g);
+    let origin = Vec3::new(0.0, r0, 0.0);
+
+    let steps = 16usize;
+    let mut throughput = Vec3::ONE;
+    let mut luminance = Vec3::ZERO;
+    let mut prev_t = 0.0f32;
+    let sun_horizon_ms = smoothstep_f32(-0.18, 0.08, sun_dir.y);
+
+    for i in 0..steps {
+        let s1 = (i + 1) as f32 / steps as f32;
+        let t1 = s1 * s1 * t_atmo;
+        let dt = (t1 - prev_t).max(1.0);
+        let t_mid = 0.5 * (prev_t + t1);
+        prev_t = t1;
+
+        let pos = origin + view_dir * t_mid;
+        let r = pos.length();
+        let h = (r - PLANET_RADIUS_M).max(0.0);
+        let up = pos / r.max(1.0);
+        let sun_cos = up.dot(sun_dir);
+
+        let rho_r = (-h / RAYLEIGH_SCALE_HEIGHT_M).exp();
+        let rho_m = (-h / MIE_SCALE_HEIGHT_M).exp();
+        let rho_o = ozone_density(h);
+
+        let scat_r = BETA_RAYLEIGH * rho_r;
+        let scat_m = beta_m_scat * rho_m;
+        let sigma_s = scat_r + scat_m;
+        let sigma_t = (scat_r + beta_m_ext * rho_m + BETA_OZONE * rho_o).max(Vec3::splat(1e-8));
+
+        let (p_near, _) = ray_sphere_intersect_near_far(r, sun_cos, PLANET_RADIUS_M);
+        let earth_shadow = if p_near > 0.0 { 0.0 } else { 1.0 };
+        let t_sun = trans_lut.sample(h, sun_cos) * earth_shadow;
+
+        let single_scatter = (scat_r * pr + scat_m * pm) * t_sun;
+        let t_ms = trans_lut.sample(h, sun_cos.max(0.05));
+        let ms_radiance = t_ms * (0.11 * sun_horizon_ms * (0.65 + 0.35 * params.ground_albedo.x));
+        let multi_scatter = sigma_s * ms_radiance;
+
+        let s_total = single_scatter + multi_scatter;
+        let step_trans = Vec3::new(
+            (-sigma_t.x * dt).exp(),
+            (-sigma_t.y * dt).exp(),
+            (-sigma_t.z * dt).exp(),
+        );
+        let s_int = (s_total - s_total * step_trans) / sigma_t;
+        luminance += throughput * s_int;
+        throughput *= step_trans;
+    }
+
+    let mut sky = luminance * params.sun_intensity;
+
+    let moon_dir = -sun_dir;
+    let night_factor = 1.0 - smoothstep_f32(-0.12, 0.10, sun_dir.y);
+    if night_factor > 1e-4 {
+        let night_airglow = Vec3::new(0.008, 0.014, 0.032) * (0.55 + 0.45 * (1.0 - mu_v));
+        let moon_above = smoothstep_f32(-0.06, 0.08, moon_dir.y);
+        let cos_moon = view_dir.dot(moon_dir).clamp(-1.0, 1.0);
+        let moon_scatter = if moon_above > 1e-4 {
+            let m_pr = rayleigh_phase(cos_moon);
+            let m_pm = mie_phase_cornette_shanks(cos_moon, 0.72);
+            Vec3::new(0.32, 0.44, 0.72) * ((m_pr * 0.45 + m_pm * 0.14) * moon_above)
+        } else {
+            Vec3::ZERO
+        };
+        let scale = (params.sun_intensity / 22.0).max(0.12);
+        sky += (night_airglow + moon_scatter) * (night_factor * scale);
+    }
+
+    sky.max(Vec3::ZERO)
+}
+
+pub fn evaluate_sky_radiance_with_lut(
+    dir: Vec3,
+    params: &AtmosphereParams,
+    trans_lut: &TransmittanceLut,
+) -> Vec3 {
     let view_dir = dir.normalize_or_zero();
     if params.sky_mode == 2 {
         let y = view_dir.y.clamp(-1.0, 1.0);
@@ -113,75 +348,40 @@ pub fn evaluate_sky_radiance(dir: Vec3, params: &AtmosphereParams) -> Vec3 {
 
     let sun_dir = params.sun_direction.normalize_or_zero();
     let y = view_dir.y.clamp(-1.0, 1.0);
-    let sun_y = sun_dir.y;
-    let day_factor = smoothstep_f32(-0.14, 0.28, sun_y);
-    let sunset_factor =
-        smoothstep_f32(-0.16, 0.04, sun_y) * (1.0 - smoothstep_f32(0.08, 0.48, sun_y));
-    let turbidity = params.turbidity.clamp(1.0, 10.0);
-    let haze = ((turbidity - 1.0) / 9.0).clamp(0.0, 1.0);
-    let sun_scale = (params.sun_intensity / 22.0).max(0.12);
+    let upper_dir = Vec3::new(view_dir.x, y.max(0.002), view_dir.z).normalize_or_zero();
+    let sky_col = integrate_hillaire_sky_upper(upper_dir, sun_dir, params, trans_lut);
 
-    let day_zenith = Vec3::new(0.36, 0.96, 2.65).lerp(Vec3::new(0.78, 1.18, 1.88), haze * 0.65);
-    let sunset_zenith = Vec3::new(0.24, 0.36, 0.82);
-    let night_zenith = Vec3::new(0.025, 0.045, 0.11);
-    let zenith_col = night_zenith
-        .lerp(day_zenith.lerp(sunset_zenith, sunset_factor * 0.65), day_factor)
-        * sun_scale;
+    let radiance = if y < 0.06 {
+        let t_sun_ground = trans_lut.sample(2.0, sun_dir.y.max(0.0));
+        let direct_ground = t_sun_ground * (sun_dir.y.max(0.0) * params.sun_intensity / PI);
+        let sky_ambient = trans_lut.sample(2.0, sun_dir.y.max(0.08))
+            * (0.04 * params.sun_intensity * smoothstep_f32(-0.18, 0.12, sun_dir.y))
+            + Vec3::new(0.005, 0.008, 0.016);
+        let ground_lit = params.ground_albedo * (direct_ground + sky_ambient);
+        let horizon_dir = Vec3::new(view_dir.x, 0.002, view_dir.z).normalize_or_zero();
+        let horizon_col = integrate_hillaire_sky_upper(horizon_dir, sun_dir, params, trans_lut);
+        let ground_t = (-y).clamp(0.0, 1.0).powf(0.55);
+        let ground_hemi = (horizon_col * 0.72).lerp(ground_lit, ground_t);
+        ground_hemi.lerp(sky_col, smoothstep_f32(-0.06, 0.06, y))
+    } else {
+        sky_col
+    };
 
-    let day_horizon = Vec3::new(1.55, 1.98, 2.48).lerp(Vec3::new(2.10, 2.05, 1.95), haze * 0.7);
-    let sunset_horizon = Vec3::new(2.85, 1.32, 0.56);
-    let night_horizon = Vec3::new(0.06, 0.09, 0.17);
-    let horizon_col = night_horizon
-        .lerp(day_horizon.lerp(sunset_horizon, sunset_factor * 0.85), day_factor)
-        * sun_scale;
-
-    let y_up = y.max(0.0);
-    let elev_pow = 0.42 + (0.68 - 0.42) * haze;
-    let mut sky_col = horizon_col.lerp(zenith_col, y_up.powf(elev_pow));
-
-    let cos_theta = view_dir.dot(sun_dir).clamp(-1.0, 1.0);
-    let g = params.mie_g.clamp(0.0, 0.90);
-    let g2 = g * g;
-    let mie_denom = (1.0 + g2 - 2.0 * g * cos_theta).max(0.03).powf(1.5);
-    let mie_phase = (1.0 - g2) / (12.5663706 * mie_denom);
-
-    let sun_tint = Vec3::new(1.0, 0.46, 0.18).lerp(
-        Vec3::new(1.0, 0.95, 0.86),
-        smoothstep_f32(-0.02, 0.42, sun_y),
-    );
-    let mie_strength = (0.20 + haze * 0.55) * day_factor * sun_scale;
-    sky_col += sun_tint * (mie_phase * mie_strength);
-
-    let horizon_band = (-y.abs() * 8.0).exp();
-    let sun_glow_horiz = cos_theta.max(0.0).powf(3.0) * sunset_factor * horizon_band;
-    sky_col += Vec3::new(1.45, 0.68, 0.24) * (sun_glow_horiz * sun_scale);
-
-    let moon_dir = -sun_dir;
-    let moon_above = smoothstep_f32(-0.04, 0.05, y) * smoothstep_f32(-0.06, 0.08, moon_dir.y);
-    if moon_above > 0.001 {
-        let cos_moon = view_dir.dot(moon_dir).clamp(-1.0, 1.0);
-        let night_factor = 1.0 - smoothstep_f32(-0.10, 0.14, sun_y);
-        let moon_halo =
-            (cos_moon.max(0.0).powf(96.0) * 0.85 + cos_moon.max(0.0).powf(14.0) * 0.16) * moon_above;
-        let moon_glow_col = Vec3::new(0.48, 0.64, 0.95);
-        let moon_vis_gain = (0.25 + 0.75 * night_factor) * sun_scale;
-        sky_col += moon_glow_col * (moon_halo * 1.45 * moon_vis_gain);
-    }
-
-    let ground_base = params.ground_albedo * (0.25 + (1.35 - 0.25) * day_factor) * sun_scale;
-    let ground_nadir = ground_base * 0.55;
-    let ground_t = (-y).clamp(0.0, 1.0).powf(0.55);
-    let ground_hemisphere = (horizon_col * 0.78).lerp(ground_nadir, ground_t);
-
-    let sky_blend = smoothstep_f32(-0.08, 0.08, y);
-    let mut radiance = ground_hemisphere.lerp(sky_col, sky_blend);
-    radiance += horizon_col * (horizon_band * 0.08 * (1.0 - y.abs()));
     let exposure = params.exposure.max(0.01);
     (radiance * exposure).max(Vec3::ZERO)
 }
 
+pub fn evaluate_sky_radiance(dir: Vec3, params: &AtmosphereParams) -> Vec3 {
+    let lut = TransmittanceLut::bake(params.turbidity);
+    evaluate_sky_radiance_with_lut(dir, params, &lut)
+}
+
 pub fn bake_atmosphere_sh(params: &AtmosphereParams, sample_count: u32) -> ShL2 {
-    ShL2::project_environment(|dir| evaluate_sky_radiance(dir, params), sample_count)
+    let lut = TransmittanceLut::bake(params.turbidity);
+    ShL2::project_environment(
+        |dir| evaluate_sky_radiance_with_lut(dir, params, &lut),
+        sample_count,
+    )
 }
 
 pub fn bake_sky_sh(sun_direction: Vec3, turbidity: f32, sample_count: u32) -> ShL2 {
@@ -331,29 +531,27 @@ fn wrap_oct_coord(mut x: i32, mut y: i32, size: i32) -> (usize, usize) {
 }
 
 fn bake_sky_octahedral_f32_mips(params: &SkyParams) -> Vec<Vec<Vec3>> {
+    let trans_lut = TransmittanceLut::bake(params.turbidity);
     let mut mips: Vec<Vec<Vec3>> = Vec::with_capacity(SKY_ENV_OCT_MIPS as usize);
     let base_size = SKY_ENV_OCT_SIZE as usize;
     let mut mip0 = Vec::with_capacity(base_size * base_size);
     let exposure = params.exposure.max(0.01);
     let sun_dir = params.sun_direction.normalize_or_zero();
-    let sun_y_vis = smoothstep_f32(-0.08, 0.05, sun_dir.y);
-    let sun_tint = Vec3::new(1.0, 0.46, 0.18).lerp(
-        Vec3::new(1.0, 0.95, 0.86),
-        smoothstep_f32(-0.02, 0.42, sun_dir.y),
-    );
+    let sun_y_vis = smoothstep_f32(-0.04, 0.04, sun_dir.y);
+    let sun_trans = trans_lut.sample(2.0, sun_dir.y.max(0.0));
     let sun_spec_gain = params.sun_intensity * exposure * sun_y_vis;
     for y in 0..base_size {
         let v = (y as f32 + 0.5) / base_size as f32;
         for x in 0..base_size {
             let u = (x as f32 + 0.5) / base_size as f32;
             let dir = oct_uv_to_dir(u, v);
-            let mut rad = evaluate_sky_radiance(dir, params);
+            let mut rad = evaluate_sky_radiance_with_lut(dir, params, &trans_lut);
             if params.sky_mode != 2 && sun_y_vis > 0.001 {
-                let dir_above = smoothstep_f32(-0.06, 0.06, dir.y);
+                let dir_above = smoothstep_f32(-0.04, 0.04, dir.y);
                 if dir_above > 0.001 {
                     let cos_theta = dir.dot(sun_dir).clamp(0.0, 1.0);
-                    let lobe = cos_theta.powf(256.0) * 1.8 + cos_theta.powf(32.0) * 0.12;
-                    rad += sun_tint * (sun_spec_gain * dir_above * lobe);
+                    let lobe = cos_theta.powf(256.0) * 1.4 + cos_theta.powf(32.0) * 0.08;
+                    rad += sun_trans * (sun_spec_gain * dir_above * lobe);
                 }
             }
             mip0.push(clamp_sky_radiance(rad));
@@ -428,14 +626,14 @@ pub struct SkyLut {
 
 impl SkyLut {
     pub fn bake(params: &AtmosphereParams, width: u32, height: u32) -> Self {
-        assert!(width > 0 && height > 0);
+        let trans_lut = TransmittanceLut::bake(params.turbidity);
         let mut rgba32f = Vec::with_capacity((width * height) as usize);
         for y in 0..height {
             let v = (y as f32 + 0.5) / height as f32;
             for x in 0..width {
                 let u = (x as f32 + 0.5) / width as f32;
                 let dir = equirect_uv_to_dir(u, v);
-                let radiance = evaluate_sky_radiance(dir, params);
+                let radiance = evaluate_sky_radiance_with_lut(dir, params, &trans_lut);
                 rgba32f.push([radiance.x, radiance.y, radiance.z, 1.0]);
             }
         }
@@ -534,6 +732,12 @@ struct AtmosphereUniform {
 @group(0) @binding(0)
 var<uniform> atmo: AtmosphereUniform;
 
+@group(0) @binding(1)
+var sky_env_tex: texture_2d<f32>;
+
+@group(0) @binding(2)
+var sky_env_sampler: sampler;
+
 struct SkyboxOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) ray_dir: vec3<f32>,
@@ -555,6 +759,20 @@ fn vs_skybox(@builtin(vertex_index) vid: u32) -> SkyboxOut {
     return out;
 }
 
+fn dir_to_oct_uv(dir: vec3<f32>) -> vec2<f32> {
+    let n = dir / max(abs(dir.x) + abs(dir.y) + abs(dir.z), 1e-6);
+    var oct = n.xz;
+    if (n.y < 0.0) {
+        let sign_x = select(-1.0, 1.0, oct.x >= 0.0);
+        let sign_z = select(-1.0, 1.0, oct.y >= 0.0);
+        oct = vec2<f32>(
+            (1.0 - abs(oct.y)) * sign_x,
+            (1.0 - abs(oct.x)) * sign_z,
+        );
+    }
+    return clamp(oct * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+}
+
 fn eval_studio_sky(dir: vec3<f32>, exposure: f32) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
     let zenith = vec3<f32>(0.22, 0.25, 0.30);
@@ -566,59 +784,53 @@ fn eval_studio_sky(dir: vec3<f32>, exposure: f32) -> vec3<f32> {
     return max(studio * max(exposure * 3.2, 0.35), vec3<f32>(0.0));
 }
 
-fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, turbidity: f32, mie_g: f32) -> vec3<f32> {
-    let y = clamp(dir.y, -1.0, 1.0);
-    let sun_y = sun_dir.y;
-    let day_factor = smoothstep(-0.14, 0.28, sun_y);
-    let sunset_factor = smoothstep(-0.16, 0.04, sun_y) * (1.0 - smoothstep(0.08, 0.48, sun_y));
-    let haze = clamp((turbidity - 1.0) / 9.0, 0.0, 1.0);
-    let sun_scale = max(sun_intensity / 22.0, 0.12);
+fn sun_optical_transmittance(cos_zenith: f32, turbidity: f32) -> vec3<f32> {
+    let mu = max(cos_zenith, 0.005);
+    let zen_deg = acos(clamp(mu, 0.0, 1.0)) * 57.29578;
+    let airmass = 1.0 / (mu + 0.50572 * pow(max(96.07995 - zen_deg, 0.5), -1.6364));
+    let mie_scale = 0.5 + 0.5 * clamp(turbidity, 1.0, 10.0);
+    let tau_r = vec3<f32>(5.802e-6, 13.558e-6, 33.1e-6) * (8000.0 * airmass);
+    let tau_m = vec3<f32>((3.996e-6 + 4.40e-6) * mie_scale) * (1200.0 * airmass);
+    let tau_o = vec3<f32>(0.650e-6, 1.881e-6, 0.085e-6) * (15000.0 * airmass);
+    return exp(-(tau_r + tau_m + tau_o));
+}
 
-    let day_zenith = mix(vec3<f32>(0.36, 0.96, 2.65), vec3<f32>(0.78, 1.18, 1.88), haze * 0.65);
-    let sunset_zenith = vec3<f32>(0.24, 0.36, 0.82);
-    let night_zenith = vec3<f32>(0.025, 0.045, 0.11);
-    let zenith_col = mix(night_zenith, mix(day_zenith, sunset_zenith, sunset_factor * 0.65), day_factor) * sun_scale;
+@fragment
+fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
+    let sun_dir = normalize(atmo.sun_dir_intensity.xyz);
+    let sun_intensity = atmo.sun_dir_intensity.w;
+    let turbidity = clamp(atmo.atmosphere_params.x, 1.0, 10.0);
+    let exposure = max(atmo.atmosphere_params.z, 0.01);
+    let sky_mode = atmo.atmosphere_params.w;
 
-    let day_horizon = mix(vec3<f32>(1.55, 1.98, 2.48), vec3<f32>(2.10, 2.05, 1.95), haze * 0.7);
-    let sunset_horizon = vec3<f32>(2.85, 1.32, 0.56);
-    let night_horizon = vec3<f32>(0.06, 0.09, 0.17);
-    let horizon_col = mix(night_horizon, mix(day_horizon, sunset_horizon, sunset_factor * 0.85), day_factor) * sun_scale;
+    let dir = normalize(in.ray_dir);
+    var hdr: vec3<f32>;
+    if (sky_mode > 1.5) {
+        hdr = eval_studio_sky(dir, exposure);
+    } else {
+        hdr = max(
+            textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(dir), 0.0).rgb,
+            vec3<f32>(0.0),
+        );
 
-    let y_up = max(y, 0.0);
-    let elev_pow = mix(0.42, 0.68, haze);
-    var sky_col = mix(horizon_col, zenith_col, pow(y_up, elev_pow));
+        let y = clamp(dir.y, -1.0, 1.0);
+        let sun_y = sun_dir.y;
+        let cos_theta = clamp(dot(dir, sun_dir), -1.0, 1.0);
+        let sun_above = smoothstep(-0.04, 0.04, y) * smoothstep(-0.06, 0.04, sun_y);
+        if (sun_above > 0.001 && cos_theta > 0.995) {
+            let t_sun = sun_optical_transmittance(max(sun_y, 0.0), turbidity);
+            let sun_core = smoothstep(0.99955, 0.99990, cos_theta) * sun_above;
+            hdr = hdr + t_sun * (sun_intensity * exposure * 3.2 * sun_core);
+        }
 
-    let cos_theta = clamp(dot(dir, sun_dir), -1.0, 1.0);
-    let g = clamp(mie_g, 0.0, 0.90);
-    let g2 = g * g;
-    let mie_base = max(1.0 + g2 - 2.0 * g * cos_theta, 0.03);
-    let mie_denom = mie_base * sqrt(mie_base);
-    let mie_phase = (1.0 - g2) / (12.5663706 * mie_denom);
-
-    let sun_tint = mix(vec3<f32>(1.0, 0.46, 0.18), vec3<f32>(1.0, 0.95, 0.86), smoothstep(-0.02, 0.42, sun_y));
-    let mie_strength = (0.20 + haze * 0.55) * day_factor * sun_scale;
-    sky_col = sky_col + sun_tint * (mie_phase * mie_strength);
-
-    let horizon_band = exp(-abs(y) * 8.0);
-    let ct_pos = max(cos_theta, 0.0);
-    let sun_glow_horiz = (ct_pos * ct_pos * ct_pos) * sunset_factor * horizon_band;
-    sky_col = sky_col + vec3<f32>(1.45, 0.68, 0.24) * sun_glow_horiz * sun_scale;
-
-    let sun_above = smoothstep(-0.06, 0.06, y) * smoothstep(-0.08, 0.05, sun_y);
-    if (sun_above > 0.001 && cos_theta > 0.90) {
-        let sun_core = smoothstep(0.99955, 0.99990, cos_theta) * sun_above;
-        let sun_corona = pow(cos_theta, 384.0) * sun_above;
-        sky_col = sky_col + sun_tint * (sun_intensity * (3.2 * sun_core + 0.45 * sun_corona));
-    }
-
-    let moon_dir = -sun_dir;
-    let moon_above = smoothstep(-0.04, 0.05, y) * smoothstep(-0.06, 0.08, moon_dir.y);
-    let cos_moon = clamp(dot(dir, moon_dir), -1.0, 1.0);
-    let moon_disc = smoothstep(0.99855, 0.99918, cos_moon) * moon_above;
-    let night_factor = 1.0 - smoothstep(-0.10, 0.14, sun_y);
-    if (moon_above > 0.001 && cos_moon > 0.0) {
-        let moon_vis_gain = mix(0.25, 1.0, night_factor) * sun_scale;
-        if (cos_moon > 0.99855) {
+        let moon_dir = -sun_dir;
+        let moon_above = smoothstep(-0.04, 0.05, y) * smoothstep(-0.06, 0.08, moon_dir.y);
+        let cos_moon = clamp(dot(dir, moon_dir), -1.0, 1.0);
+        let moon_disc = smoothstep(0.99855, 0.99918, cos_moon) * moon_above;
+        let night_factor = 1.0 - smoothstep(-0.10, 0.14, sun_y);
+        let sun_scale = max(sun_intensity / 22.0, 0.12);
+        if (moon_above > 0.001 && cos_moon > 0.99855) {
+            let moon_vis_gain = mix(0.25, 1.0, night_factor) * sun_scale;
             let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(moon_dir.y) > 0.95);
             let m_right = normalize(cross(up_ref, moon_dir));
             let m_up = cross(moon_dir, m_right);
@@ -629,53 +841,19 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
             let mare_b = sin((m_uv.x - m_uv.y) * 9.5 + 1.3) * cos((m_uv.x + m_uv.y) * 8.1);
             let mare = clamp(0.84 + 0.14 * mare_a + 0.07 * mare_b, 0.56, 1.08);
             let moon_col = vec3<f32>(0.88, 0.92, 1.0) * (limb * mare);
-            sky_col = sky_col + moon_col * (moon_disc * 9.5 * moon_vis_gain);
+            hdr = hdr + moon_col * (moon_disc * 9.5 * moon_vis_gain * exposure);
         }
-        let moon_halo = (pow(cos_moon, 96.0) * 0.85 + pow(cos_moon, 14.0) * 0.16) * moon_above;
-        let moon_glow_col = vec3<f32>(0.48, 0.64, 0.95);
-        sky_col = sky_col + moon_glow_col * (moon_halo * 1.45 * moon_vis_gain);
-    }
-    if (night_factor > 0.01 && y > 0.02) {
-        let star_grid = floor(dir * 190.0);
-        let h1 = fract(sin(dot(star_grid, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
-        let h2 = fract(sin(dot(star_grid, vec3<f32>(39.346, 11.135, 83.155))) * 24634.6345);
-        let star_mask = step(0.9965, h1) * (1.0 - moon_disc);
-        let cell_center = normalize(star_grid + vec3<f32>(0.5));
-        let star_dot = smoothstep(0.99992, 0.999995, dot(dir, cell_center));
-        let star_tint = mix(vec3<f32>(0.78, 0.86, 1.0), vec3<f32>(1.0, 0.92, 0.78), h2);
-        let star_fade = smoothstep(0.02, 0.25, y) * night_factor;
-        sky_col = sky_col + star_tint * (star_mask * star_dot * (1.2 + 2.4 * h2) * star_fade * sun_scale);
-    }
-
-    var radiance = sky_col;
-    if (y < 0.08) {
-        let ground_base = atmo.ground_albedo.xyz * mix(0.25, 1.35, day_factor) * sun_scale;
-        let ground_nadir = ground_base * 0.55;
-        let ground_t = sqrt(clamp(-y, 0.0, 1.0));
-        let ground_hemisphere = mix(horizon_col * 0.78, ground_nadir, ground_t);
-        let sky_blend = smoothstep(-0.08, 0.08, y);
-        radiance = mix(ground_hemisphere, sky_col, sky_blend);
-    }
-    radiance = radiance + horizon_col * (horizon_band * 0.08 * (1.0 - abs(y)));
-    return max(radiance, vec3<f32>(0.0));
-}
-
-@fragment
-fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
-    let sun_dir = normalize(atmo.sun_dir_intensity.xyz);
-    let sun_intensity = atmo.sun_dir_intensity.w;
-    let turbidity = clamp(atmo.atmosphere_params.x, 1.0, 10.0);
-    let mie_g = clamp(atmo.atmosphere_params.y, 0.0, 0.92);
-    let exposure = max(atmo.atmosphere_params.z, 0.01);
-    let sky_mode = atmo.atmosphere_params.w;
-
-    let dir = normalize(in.ray_dir);
-    var hdr: vec3<f32>;
-    if (sky_mode > 1.5) {
-        hdr = eval_studio_sky(dir, exposure);
-    } else {
-        let radiance = eval_procedural_sky(dir, sun_dir, sun_intensity, turbidity, mie_g);
-        hdr = max(radiance * exposure, vec3<f32>(0.0));
+        if (night_factor > 0.01 && y > 0.02) {
+            let star_grid = floor(dir * 190.0);
+            let h1 = fract(sin(dot(star_grid, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+            let h2 = fract(sin(dot(star_grid, vec3<f32>(39.346, 11.135, 83.155))) * 24634.6345);
+            let star_mask = step(0.9965, h1) * (1.0 - moon_disc);
+            let cell_center = normalize(star_grid + vec3<f32>(0.5));
+            let star_dot = smoothstep(0.99992, 0.999995, dot(dir, cell_center));
+            let star_tint = mix(vec3<f32>(0.78, 0.86, 1.0), vec3<f32>(1.0, 0.92, 0.78), h2);
+            let star_fade = smoothstep(0.02, 0.25, y) * night_factor;
+            hdr = hdr + star_tint * (star_mask * star_dot * (1.2 + 2.4 * h2) * star_fade * sun_scale * exposure);
+        }
     }
 
     if (atmo.fog_color_density.w > 0.00001) {
@@ -792,14 +970,16 @@ fn agx_tonemap_srgb(color: vec3<f32>) -> vec3<f32> {
 
 fn integrate_atmosphere(view_dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, turbidity: f32, mie_g: f32) -> vec3<f32> {
     let planet_radius = 6360000.0;
-    let atmo_radius = 6420000.0;
+    let atmo_radius = 6460000.0;
     let hr_scale = 8000.0;
     let hm_scale = 1200.0;
-    let beta_r = vec3<f32>(5.8e-6, 13.5e-6, 33.1e-6);
-    let beta_m = vec3<f32>(2.1e-5 * turbidity);
-    let beta_m_ext = beta_m * 1.11;
+    let mie_scale = 0.5 + 0.5 * clamp(turbidity, 1.0, 10.0);
+    let beta_r = vec3<f32>(5.802e-6, 13.558e-6, 33.1e-6);
+    let beta_m = vec3<f32>(3.996e-6 * mie_scale);
+    let beta_m_ext = vec3<f32>((3.996e-6 + 4.40e-6) * mie_scale);
+    let beta_o = vec3<f32>(0.650e-6, 1.881e-6, 0.085e-6);
 
-    let origin = vec3<f32>(0.0, planet_radius + 1.0, 0.0);
+    let origin = vec3<f32>(0.0, planet_radius + 2.0, 0.0);
     let hit = ray_sphere_intersect(origin, view_dir, atmo_radius);
     if (hit.y <= 0.0) {
         return vec3<f32>(0.0);
@@ -811,6 +991,7 @@ fn integrate_atmosphere(view_dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: 
 
     var od_r = 0.0;
     var od_m = 0.0;
+    var od_o = 0.0;
     var scatter_r = vec3<f32>(0.0);
     var scatter_m = vec3<f32>(0.0);
 
@@ -821,8 +1002,10 @@ fn integrate_atmosphere(view_dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: 
 
         let hr = exp(-height / hr_scale) * step_len;
         let hm = exp(-height / hm_scale) * step_len;
+        let ho = max(1.0 - abs(height - 25000.0) / 15000.0, 0.0) * step_len;
         od_r = od_r + hr;
         od_m = od_m + hm;
+        od_o = od_o + ho;
 
         let sun_hit = ray_sphere_intersect(pos, sun_dir, atmo_radius);
         let planet_hit = ray_sphere_intersect(pos, sun_dir, planet_radius);
@@ -833,14 +1016,16 @@ fn integrate_atmosphere(view_dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: 
         let sun_step = sun_hit.y / f32(sun_steps);
         var sun_od_r = 0.0;
         var sun_od_m = 0.0;
+        var sun_od_o = 0.0;
         for (var j = 0; j < sun_steps; j = j + 1) {
             let sun_pos = pos + sun_dir * ((f32(j) + 0.5) * sun_step);
             let sun_h = max(length(sun_pos) - planet_radius, 0.0);
             sun_od_r = sun_od_r + exp(-sun_h / hr_scale) * sun_step;
             sun_od_m = sun_od_m + exp(-sun_h / hm_scale) * sun_step;
+            sun_od_o = sun_od_o + max(1.0 - abs(sun_h - 25000.0) / 15000.0, 0.0) * sun_step;
         }
 
-        let tau = beta_r * (od_r + sun_od_r) + beta_m_ext * (od_m + sun_od_m);
+        let tau = beta_r * (od_r + sun_od_r) + beta_m_ext * (od_m + sun_od_m) + beta_o * (od_o + sun_od_o);
         let transmittance = exp(-tau);
         scatter_r = scatter_r + transmittance * hr;
         scatter_m = scatter_m + transmittance * hm;
@@ -852,7 +1037,7 @@ fn integrate_atmosphere(view_dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: 
     var radiance = (scatter_r * beta_r * pr + scatter_m * beta_m * pm) * sun_intensity;
 
     let sun_disk = smoothstep(0.9993, 0.99985, cos_theta);
-    let view_tau = beta_r * od_r + beta_m_ext * od_m;
+    let view_tau = beta_r * od_r + beta_m_ext * od_m + beta_o * od_o;
     radiance = radiance + exp(-view_tau) * (sun_intensity * 0.6 * sun_disk);
     return max(radiance, vec3<f32>(0.0));
 }
@@ -883,6 +1068,7 @@ mod tests {
     use super::{
         ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, SKY_ENV_OCT_MIPS,
         SKY_ENV_OCT_SIZE, SKY_LUT_HEIGHT, SKY_LUT_WIDTH, SKYBOX_LUT_WGSL, SkyLut, SkyParams,
+        TRANSMITTANCE_LUT_HEIGHT, TRANSMITTANCE_LUT_WIDTH, TransmittanceLut,
         bake_sky_octahedral_r11g11b10f_mips, bake_sky_octahedral_rgba16f_mips, bake_sky_sh,
         dir_to_equirect_uv, dir_to_oct_uv, equirect_uv_to_dir, evaluate_sky_radiance,
         oct_uv_to_dir, pack_r11g11b10f,
@@ -907,9 +1093,21 @@ mod tests {
         assert!(compiled.glsl_fs.contains("#version 300 es"));
         assert_eq!(std::mem::size_of::<AtmosphereUniform>() % 16, 0);
         assert!(SKYBOX_LUT_WGSL.contains("eval_studio_sky"));
+        assert!(SKYBOX_LUT_WGSL.contains("sky_env_tex"));
         assert!(SKYBOX_LUT_WGSL.contains("fog_color_density"));
         assert!(SKYBOX_LUT_WGSL.contains("vec3<f32>(64.0)"));
         assert!(SKYBOX_LUT_WGSL.contains("hdr == hdr"));
+    }
+
+    #[test]
+    fn transmittance_lut_attenuates_horizon_more_strongly_in_blue_than_red() {
+        let lut = TransmittanceLut::bake(2.0);
+        assert_eq!(lut.width(), TRANSMITTANCE_LUT_WIDTH);
+        assert_eq!(lut.height(), TRANSMITTANCE_LUT_HEIGHT);
+        let t_zenith = lut.sample(2.0, 1.0);
+        let t_horizon = lut.sample(2.0, 0.05);
+        assert!(t_zenith.x > t_horizon.x && t_zenith.z > t_horizon.z);
+        assert!(t_horizon.x > t_horizon.z);
     }
 
     #[test]

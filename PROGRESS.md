@@ -1,8 +1,12 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: Sprint 2 In Progress on `feat/sprint2-real-math-pbr` (`TESTED` Locally — 586/586 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
+## Current Status: Sprint 2 In Progress on `feat/sprint2-real-math-pbr` (`TESTED` Locally — 587/587 Workspace Tests Passing; `UNVERIFIED` on Physical Device)
 
 ### Sprint 2 — Real Math & Physically Based Rendering Parity (In Progress)
+- [x] `TESTED` (**RM-09**): Replaced lerp-gradient procedural skybox with a physically based **Hillaire 2020** atmospheric scattering model (`skybox.rs`, `vulkan_live.rs`, `pbr.rs`):
+  - Implemented Hillaire 2020 Earth atmosphere constants (Rayleigh + turbidity-scaled Mie + Ozone tent absorption) with a `64×32` horizon-parameterized `TransmittanceLut` and 16-step non-linear raymarch with exact analytical step integration, Earth shadow test, multi-scattering term, physical ground bounce, and night airglow/moonlight.
+  - Unified skybox rendering, specular octahedral IBL (`sky_env_img`), and diffuse L2 SH IBL (`bake_atmosphere_sh`) onto the exact same physical scattering model.
+  - Updated `SKYBOX_LUT_WGSL` to sample `sky_env_tex` (`@group(0) @binding(1)`) + `sky_env_sampler` (`@group(0) @binding(2)`) at mip 0 and overlay only the analytical Kasten-Young/Hillaire-transmittance sun disk, moon disk, and starfield; wired descriptors in both `VulkanLiveRenderer` and `VulkanPbrOffscreenRenderer` (verified end-to-end on Lavapipe).
 - [x] `TESTED` (**RM-04, DF-07**): Wired 4-cascade Reverse-Z Cascaded Shadow Maps (`csm.rs` -> `vulkan_live.rs` -> `pbr_shader.rs` -> `postfx_pass.rs`):
   - Expanded `csm.rs` to `CASCADE_COUNT = 4` with practical split scheme, texel/Z snapping, and `CsmGpuUniform`; deleted legacy `compute_camera_following_shadow_matrix`.
   - Upgraded directional shadow map in `vulkan_live.rs` to a 4-layer `vk::ImageViewType::TYPE_2D_ARRAY` (`shadow_img`) with 4 per-layer `TYPE_2D` views/framebuffers, Reverse-Z depth clear `0.0` + `CompareOp::GREATER` + negative depth bias on directional shadow pipelines, dedicated Reverse-Z `csm_compare_sampler` (`GREATER_OR_EQUAL`, `FLOAT_OPAQUE_BLACK`) at `@group(0) @binding(11)` (keeping local point/spot shadow atlas Standard-Z `LESS_OR_EQUAL` intact), per-cascade BVH frustum culling, and cascade 3 bound to volumetric fog marching.
