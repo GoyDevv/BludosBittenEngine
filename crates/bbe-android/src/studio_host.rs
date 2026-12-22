@@ -234,18 +234,28 @@ struct PendingModelImport {
 type ModelImportJobResult = Result<PendingModelImport, (String, String, String)>;
 
 fn build_cached_model_collider(positions: &[[f32; 3]], indices: &[u32]) -> CachedModelCollider {
-    let tris: Vec<[u32; 3]> = indices
+    let vcount = positions.len() as u32;
+    let exact_tris: Vec<[u32; 3]> = indices
         .chunks_exact(3)
         .map(|c| [c[0], c[1], c[2]])
+        .filter(|t| {
+            t[0] < vcount
+                && t[1] < vcount
+                && t[2] < vcount
+                && t[0] != t[1]
+                && t[1] != t[2]
+                && t[0] != t[2]
+        })
         .collect();
-    let (dec_v, dec_i) = bbe_physics::decimate_trimesh_clustered(positions, &tris, 2000);
-    let static_wireframe_edges = bbe_physics::extract_wireframe_edges(&dec_v, &dec_i, 25.0, 300);
-    let hull_src: &[[f32; 3]] = if dec_v.len() >= 4 { &dec_v } else { positions };
-    let (hull_v, hull_i) = bbe_physics::compute_simplified_hull(hull_src, 96)
-        .unwrap_or_else(|| (dec_v.clone(), dec_i.clone()));
-    let dynamic_wireframe_edges = bbe_physics::extract_wireframe_edges(&hull_v, &hull_i, 1.0, 180);
+    let exact_verts: Vec<[f32; 3]> = positions.to_vec();
+    let static_wireframe_edges =
+        bbe_physics::extract_wireframe_edges(&exact_verts, &exact_tris, 25.0, 4096);
+    let (hull_v, hull_i) = bbe_physics::compute_simplified_hull(&exact_verts, 256)
+        .unwrap_or_else(|| (exact_verts.clone(), exact_tris.clone()));
+    let dynamic_wireframe_edges =
+        bbe_physics::extract_wireframe_edges(&hull_v, &hull_i, 1.0, 1024);
     CachedModelCollider {
-        static_trimesh: Arc::new((dec_v, dec_i)),
+        static_trimesh: Arc::new((exact_verts, exact_tris)),
         dynamic_hull: Arc::new(hull_v),
         static_wireframe_edges: Arc::new(static_wireframe_edges),
         dynamic_wireframe_edges: Arc::new(dynamic_wireframe_edges),

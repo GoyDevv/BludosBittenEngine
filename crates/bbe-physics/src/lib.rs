@@ -21,6 +21,27 @@ use std::sync::mpsc;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BodyHandle(RigidBodyHandle);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhysicsError {
+    InvalidTriMesh(String),
+    InvalidConvexHull(String),
+    InvalidHeightfield(String),
+    EmptyCompound,
+}
+
+impl std::fmt::Display for PhysicsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidTriMesh(msg) => write!(f, "invalid trimesh collider: {msg}"),
+            Self::InvalidConvexHull(msg) => write!(f, "invalid convex hull collider: {msg}"),
+            Self::InvalidHeightfield(msg) => write!(f, "invalid heightfield collider: {msg}"),
+            Self::EmptyCompound => write!(f, "empty compound collider"),
+        }
+    }
+}
+
+impl std::error::Error for PhysicsError {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColliderId(ColliderHandle);
 
@@ -653,6 +674,88 @@ impl PhysicsWorld {
         }
         self.queries_dirty = true;
         BodyHandle(handle)
+    }
+
+    pub fn try_add_collider(
+        &mut self,
+        body: BodyHandle,
+        desc: ColliderDesc,
+    ) -> Result<ColliderId, PhysicsError> {
+        match &desc.shape {
+            ColliderShape::TriMesh { vertices, indices } => {
+                if vertices.is_empty() || indices.is_empty() {
+                    return Err(PhysicsError::InvalidTriMesh(
+                        "empty vertices or indices".to_string(),
+                    ));
+                }
+                if !vertices
+                    .iter()
+                    .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite())
+                {
+                    return Err(PhysicsError::InvalidTriMesh(
+                        "non-finite vertex coordinates".to_string(),
+                    ));
+                }
+                let vert_count = vertices.len() as u32;
+                let has_valid_tri = indices.iter().any(|tri| {
+                    tri[0] < vert_count
+                        && tri[1] < vert_count
+                        && tri[2] < vert_count
+                        && tri[0] != tri[1]
+                        && tri[1] != tri[2]
+                        && tri[0] != tri[2]
+                });
+                if !has_valid_tri {
+                    return Err(PhysicsError::InvalidTriMesh(
+                        "no valid non-degenerate triangles".to_string(),
+                    ));
+                }
+            }
+            ColliderShape::ConvexHull { points } => {
+                if points.len() < 4 {
+                    return Err(PhysicsError::InvalidConvexHull(
+                        "fewer than 4 points".to_string(),
+                    ));
+                }
+                if !points
+                    .iter()
+                    .all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+                {
+                    return Err(PhysicsError::InvalidConvexHull(
+                        "non-finite point coordinates".to_string(),
+                    ));
+                }
+            }
+            ColliderShape::Heightfield {
+                nrows,
+                ncols,
+                heights,
+                scale,
+            } => {
+                if *nrows < 2 || *ncols < 2 || heights.len() != nrows.saturating_mul(*ncols) {
+                    return Err(PhysicsError::InvalidHeightfield(
+                        "invalid grid dimensions".to_string(),
+                    ));
+                }
+                if !scale.is_finite() || scale.x.abs() <= 1e-4 || scale.z.abs() <= 1e-4 {
+                    return Err(PhysicsError::InvalidHeightfield(
+                        "non-finite or zero horizontal scale".to_string(),
+                    ));
+                }
+                if !heights.iter().all(|h| h.is_finite()) {
+                    return Err(PhysicsError::InvalidHeightfield(
+                        "non-finite height samples".to_string(),
+                    ));
+                }
+            }
+            ColliderShape::Compound { shapes } => {
+                if shapes.is_empty() {
+                    return Err(PhysicsError::EmptyCompound);
+                }
+            }
+            _ => {}
+        }
+        Ok(self.add_collider(body, desc))
     }
 
     pub fn add_collider(&mut self, body: BodyHandle, desc: ColliderDesc) -> ColliderId {
@@ -1939,10 +2042,10 @@ fn build_heightfield_shape(
     let sx = scale.x.abs();
     let sy = scale.y.abs().max(1e-4);
     let sz = scale.z.abs();
-    let arr = Array2::from_fn(nrows, ncols, |r, c| {
-        let h = heights[r * ncols + c];
-        if h.is_finite() { h } else { 0.0 }
-    });
+    if !heights.iter().all(|h| h.is_finite()) {
+        return None;
+    }
+    let arr = Array2::from_fn(nrows, ncols, |r, c| heights[r * ncols + c]);
     Some(SharedShape::heightfield(arr, Vector::new(sx, sy, sz)))
 }
 
@@ -1952,7 +2055,7 @@ fn flatten_compound_parts(
     out: &mut Vec<(Pose, SharedShape)>,
     depth: usize,
 ) {
-    if depth > 8 {
+    if depth > 32 {
         return;
     }
     for (pos, rot, sub) in shapes {
@@ -1962,21 +2065,39 @@ fn flatten_compound_parts(
             ColliderShape::Compound { shapes: nested } => {
                 flatten_compound_parts(world_pose, nested, out, depth + 1);
             }
-            ColliderShape::TriMesh { vertices, .. } => {
+            ColliderShape::TriMesh { vertices, indices } => {
                 let rapier_pts: Vec<_> = vertices
                     .iter()
                     .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
                     .map(|p| to_rapier_vec(Vec3::from_array(*p)))
                     .collect();
+                if rapier_pts.len() == vertices.len() && !indices.is_empty() {
+                    let vcount = rapier_pts.len() as u32;
+                    let mut pushed_any = false;
+                    for t in indices {
+                        if t[0] < vcount
+                            && t[1] < vcount
+                            && t[2] < vcount
+                            && t[0] != t[1]
+                            && t[1] != t[2]
+                            && t[0] != t[2]
+                        {
+                            let a = rapier_pts[t[0] as usize];
+                            let b = rapier_pts[t[1] as usize];
+                            let c = rapier_pts[t[2] as usize];
+                            out.push((world_pose, SharedShape::triangle(a, b, c)));
+                            pushed_any = true;
+                        }
+                    }
+                    if pushed_any {
+                        continue;
+                    }
+                }
                 if let Some(hull) = (rapier_pts.len() >= 4)
                     .then(|| SharedShape::convex_hull(&rapier_pts))
                     .flatten()
                 {
                     out.push((world_pose, hull));
-                } else if !vertices.is_empty() {
-                    let (center, half) = aabb_bounds_from_points(vertices);
-                    let offset_pose = world_pose * Pose::from_parts(to_rapier_vec(center), to_rapier_rot(Quat::IDENTITY));
-                    out.push((offset_pose, SharedShape::cuboid(half.x, half.y, half.z)));
                 }
             }
             other => {
@@ -2064,6 +2185,64 @@ fn is_point_cloud_effectively_coplanar(pts: &[Vec3], max_extent: f32) -> bool {
     max_plane_dist <= eps_dist
 }
 
+fn build_oriented_slab_hull(
+    pts: &[Vec3],
+    max_extent: f32,
+) -> Option<(Vec<[f32; 3]>, Vec<[u32; 3]>)> {
+    if pts.len() < 3 || max_extent <= 1e-6 {
+        return None;
+    }
+    let eps_sq = (max_extent * 2e-3) * (max_extent * 2e-3);
+    let p0 = pts[0];
+    let mut p1 = p0;
+    let mut best_d1 = 0.0f32;
+    for &p in pts.iter().skip(1) {
+        let d2 = (p - p0).length_squared();
+        if d2 > best_d1 {
+            best_d1 = d2;
+            p1 = p;
+        }
+    }
+    if best_d1 <= eps_sq {
+        return None;
+    }
+    let e01 = (p1 - p0).normalize_or_zero();
+    let mut p2 = p0;
+    let mut best_d2 = 0.0f32;
+    for &p in pts {
+        let v = p - p0;
+        let perp = v - e01 * v.dot(e01);
+        let d2 = perp.length_squared();
+        if d2 > best_d2 {
+            best_d2 = d2;
+            p2 = p;
+        }
+    }
+    if best_d2 <= eps_sq {
+        return None;
+    }
+    let plane_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+    if plane_n.length_squared() <= 0.5 {
+        return None;
+    }
+    let half_t = (max_extent * 1e-3).max(1e-4);
+    let mut slab_pts: Vec<Vector> = Vec::with_capacity(pts.len() * 2);
+    for &p in pts {
+        slab_pts.push(to_rapier_vec(p + plane_n * half_t));
+        slab_pts.push(to_rapier_vec(p - plane_n * half_t));
+    }
+    let (hull_verts, hull_tris) =
+        rapier3d::parry::transformation::try_convex_hull(&slab_pts).ok()?;
+    if hull_verts.len() < 4 || hull_tris.is_empty() {
+        return None;
+    }
+    let out_verts: Vec<[f32; 3]> = hull_verts
+        .into_iter()
+        .map(|v| from_rapier_vec(v).to_array())
+        .collect();
+    Some((out_verts, hull_tris))
+}
+
 pub fn compute_simplified_hull(
     points: &[[f32; 3]],
     max_sample_pts: usize,
@@ -2090,14 +2269,10 @@ pub fn compute_simplified_hull(
     if max_ext <= 1e-6 {
         return None;
     }
-    let min_ext = extent.x.min(extent.y).min(extent.z);
-    if min_ext <= max_ext * 2e-3 {
-        return Some(build_aabb_hull(bmin, bmax, (max_ext * 1e-3).max(1e-4)));
-    }
 
-    let cap = max_sample_pts.clamp(8, 96);
+    let cap = max_sample_pts.clamp(8, 1024);
     let center = (bmin + bmax) * 0.5;
-    let res = ((cap as f32 * 2.0).cbrt().ceil() as u32).clamp(3, 12);
+    let res = ((cap as f32 * 2.0).cbrt().ceil() as u32).clamp(3, 32);
     let inv = Vec3::new(
         if extent.x > 1e-6 { res as f32 / extent.x } else { 0.0 },
         if extent.y > 1e-6 { res as f32 / extent.y } else { 0.0 },
@@ -2137,6 +2312,9 @@ pub fn compute_simplified_hull(
     }
 
     if sampled.len() < 4 || is_point_cloud_effectively_coplanar(&sampled, max_ext) {
+        if let Some(slab) = build_oriented_slab_hull(&sampled, max_ext) {
+            return Some(slab);
+        }
         return Some(build_aabb_hull(bmin, bmax, (max_ext * 1e-3).max(1e-4)));
     }
 
@@ -2323,16 +2501,10 @@ pub fn decimate_trimesh_clustered(
         return res;
     }
 
-    let (fallback_verts, mut fallback_tris) =
+    let (fallback_verts, fallback_tris) =
         cluster_trimesh_at_res(&clean_verts, &clean_tris, bmin, extent, 2);
-    if fallback_tris.len() > max_tris {
-        fallback_tris.truncate(max_tris);
-        return compact_trimesh(&fallback_verts, &fallback_tris);
-    }
     if fallback_tris.is_empty() {
-        let mut capped = clean_tris;
-        capped.truncate(max_tris);
-        return compact_trimesh(&clean_verts, &capped);
+        return compact_trimesh(&clean_verts, &clean_tris);
     }
     (fallback_verts, fallback_tris)
 }
@@ -3450,5 +3622,67 @@ mod tests {
         }
         let (rv, rt) = compute_simplified_hull(&tilted_roof, 256).expect("tilted roof hull");
         assert!(rv.len() >= 4 && !rt.is_empty());
+    }
+
+    #[test]
+    fn wave1_tilted_ramp_hull_preserves_plane_instead_of_aabb() {
+        let mut pts = Vec::new();
+        for ix in 0..=4 {
+            for iz in 0..=4 {
+                let x = ix as f32;
+                let z = iz as f32;
+                pts.push([x, x, z]);
+            }
+        }
+        let (verts, tris) = compute_simplified_hull(&pts, 256).expect("tilted ramp hull");
+        assert!(verts.len() >= 6);
+        assert!(!tris.is_empty());
+        let n = Vec3::new(-1.0, 1.0, 0.0).normalize();
+        for v in &verts {
+            let d = Vec3::from_array(*v).dot(n).abs();
+            assert!(
+                d < 0.05,
+                "tilted ramp hull vertex {:?} deviated {:.3}m from ramp plane",
+                v,
+                d
+            );
+        }
+    }
+
+    #[test]
+    fn wave1_try_add_collider_rejects_invalid_geometry() {
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        let body = world.add_body(RigidBodyDesc::fixed(Vec3::ZERO));
+        assert!(matches!(
+            world.try_add_collider(
+                body,
+                ColliderDesc::new(ColliderShape::TriMesh {
+                    vertices: vec![[f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                    indices: vec![[0, 1, 2]],
+                })
+            ),
+            Err(PhysicsError::InvalidTriMesh(_))
+        ));
+        assert!(matches!(
+            world.try_add_collider(
+                body,
+                ColliderDesc::new(ColliderShape::Heightfield {
+                    nrows: 2,
+                    ncols: 2,
+                    heights: vec![0.0, f32::NAN, 0.0, 0.0],
+                    scale: Vec3::ONE,
+                })
+            ),
+            Err(PhysicsError::InvalidHeightfield(_))
+        ));
+        assert!(matches!(
+            world.try_add_collider(
+                body,
+                ColliderDesc::new(ColliderShape::ConvexHull {
+                    points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                })
+            ),
+            Err(PhysicsError::InvalidConvexHull(_))
+        ));
     }
 }
