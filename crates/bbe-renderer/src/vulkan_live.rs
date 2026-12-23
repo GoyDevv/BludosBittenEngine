@@ -2252,6 +2252,103 @@ struct DeferredCustomMeshDestroy {
     mesh: GpuCachedCustomMesh,
 }
 
+enum DeferredGpuResource {
+    Image(ImageAlloc),
+    Framebuffer(vk::Framebuffer),
+    ImageView(vk::ImageView),
+    #[allow(dead_code)]
+    Pipeline(vk::Pipeline),
+}
+
+struct ScopedBufferAlloc<'a> {
+    device: &'a ash::Device,
+    buf: Option<BufferAlloc>,
+}
+
+impl<'a> ScopedBufferAlloc<'a> {
+    fn new(device: &'a ash::Device, buf: BufferAlloc) -> Self {
+        Self { device, buf: Some(buf) }
+    }
+    fn buffer(&self) -> vk::Buffer {
+        self.buf.as_ref().expect("buffer active").buffer
+    }
+}
+
+impl Drop for ScopedBufferAlloc<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            // SAFETY: `self.device` owns `buf` and it is no longer in flight on the GPU.
+            unsafe { destroy_buffer(self.device, &buf); }
+        }
+    }
+}
+
+struct ScopedImageAlloc<'a> {
+    device: &'a ash::Device,
+    img: Option<ImageAlloc>,
+}
+
+impl<'a> ScopedImageAlloc<'a> {
+    fn new(device: &'a ash::Device, img: ImageAlloc) -> Self {
+        Self { device, img: Some(img) }
+    }
+    fn image(&self) -> vk::Image {
+        self.img.as_ref().expect("image active").image
+    }
+    fn view(&self) -> vk::ImageView {
+        self.img.as_ref().expect("image active").view
+    }
+    fn into_inner(mut self) -> ImageAlloc {
+        self.img.take().expect("image active")
+    }
+}
+
+impl Drop for ScopedImageAlloc<'_> {
+    fn drop(&mut self) {
+        if let Some(img) = self.img.take() {
+            // SAFETY: `self.device` owns `img`; dropped only on early-error path before handoff.
+            unsafe { destroy_image(self.device, &img); }
+        }
+    }
+}
+
+struct ScopedFence<'a> {
+    device: &'a ash::Device,
+    fence: vk::Fence,
+}
+
+impl<'a> ScopedFence<'a> {
+    fn new(device: &'a ash::Device, fence: vk::Fence) -> Self {
+        Self { device, fence }
+    }
+}
+
+impl Drop for ScopedFence<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.fence` was created by `self.device` and is waited/unused at drop.
+        unsafe { self.device.destroy_fence(self.fence, None); }
+    }
+}
+
+struct ScopedOneShotCmd<'a> {
+    device: &'a ash::Device,
+    pool: vk::CommandPool,
+    cmd: vk::CommandBuffer,
+}
+
+impl<'a> ScopedOneShotCmd<'a> {
+    fn new(device: &'a ash::Device, pool: vk::CommandPool, cmd: vk::CommandBuffer) -> Self {
+        Self { device, pool, cmd }
+    }
+}
+
+impl Drop for ScopedOneShotCmd<'_> {
+    fn drop(&mut self) {
+        // SAFETY: `self.cmd` was allocated from `self.pool` on `self.device`.
+        unsafe { self.device.free_command_buffers(self.pool, &[self.cmd]); }
+    }
+}
+
 struct GpuStaticCustomBatch {
     pos_buf: BufferAlloc,
     attr_buf: BufferAlloc,
@@ -2611,6 +2708,7 @@ pub struct VulkanLiveRenderer {
     shadow_fbs: [vk::Framebuffer; CASCADE_COUNT],
     shadow_depth_format: vk::Format,
     shadow_size: u32,
+    local_shadow_atlas_size: u32,
     dummy_depth_img: ImageAlloc,
     local_shadow_img: Option<ImageAlloc>,
     local_shadow_rp: vk::RenderPass,
@@ -2794,6 +2892,7 @@ pub struct VulkanLiveRenderer {
     deferred_custom_mesh_destroy: Vec<DeferredCustomMeshDestroy>,
     static_custom_batches: Vec<GpuStaticCustomBatch>,
     deferred_static_batch_destroy: Vec<DeferredStaticBatchDestroy>,
+    deferred_gpu_retires: Vec<(u64, DeferredGpuResource)>,
     static_batched_obj_mask: Vec<bool>,
     static_batch_key: Option<(u64, u64, usize, u64)>,
     static_batch_stable_frames: u32,
@@ -5675,6 +5774,13 @@ impl VulkanLiveRenderer {
         .map_err(RenderError::ShaderCompile)?;
         egui_pass.set_surface_transform(logical_extent, physical_extent, pre_transform);
 
+        // SAFETY: `physical_device` is valid and owned by `instance`.
+        let local_shadow_atlas_size = LOCAL_SHADOW_ATLAS_SIZE.min(
+            unsafe { instance.get_physical_device_properties(physical_device) }
+                .limits
+                .max_image_dimension2_d
+                .max(256),
+        );
         Ok(Self {
             _entry: entry,
             instance,
@@ -5744,6 +5850,7 @@ impl VulkanLiveRenderer {
             shadow_fbs,
             shadow_depth_format,
             shadow_size,
+            local_shadow_atlas_size,
             dummy_depth_img,
             local_shadow_img,
             local_shadow_rp,
@@ -5941,6 +6048,7 @@ impl VulkanLiveRenderer {
             deferred_custom_mesh_destroy: Vec::new(),
             static_custom_batches: Vec::new(),
             deferred_static_batch_destroy: Vec::new(),
+            deferred_gpu_retires: Vec::new(),
             static_batched_obj_mask: Vec::new(),
             static_batch_key: None,
             static_batch_stable_frames: 0,
@@ -6475,14 +6583,20 @@ impl VulkanLiveRenderer {
         let old_fbs = std::mem::replace(&mut self.shadow_fbs, new_fbs);
         let old_layer_views = std::mem::replace(&mut self.shadow_layer_views, new_layer_views);
         let old_img = std::mem::replace(&mut self.shadow_img, new_img);
+        let retire = self
+            .frame_counter
+            .saturating_add(FRAMES_IN_FLIGHT as u64 + 1);
+        for fb in old_fbs {
+            self.deferred_gpu_retires
+                .push((retire, DeferredGpuResource::Framebuffer(fb)));
+        }
+        for view in old_layer_views {
+            self.deferred_gpu_retires
+                .push((retire, DeferredGpuResource::ImageView(view)));
+        }
+        self.deferred_gpu_retires
+            .push((retire, DeferredGpuResource::Image(old_img)));
         unsafe {
-            for fb in old_fbs {
-                self.device.destroy_framebuffer(fb, None);
-            }
-            for view in old_layer_views {
-                self.device.destroy_image_view(view, None);
-            }
-            destroy_image(&self.device, &old_img);
             let shadow_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(self.shadow_img.view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
@@ -7174,25 +7288,29 @@ impl VulkanLiveRenderer {
         }
         self.wait_all_submitted_fences()
             .map_err(RenderError::Vulkan)?;
-        let img = create_image(
-            &self.instance,
-            self.physical_device,
+        let atlas_sz = self.local_shadow_atlas_size;
+        let img = ScopedImageAlloc::new(
             &self.device,
-            LOCAL_SHADOW_ATLAS_SIZE,
-            LOCAL_SHADOW_ATLAS_SIZE,
-            self.shadow_depth_format,
-            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
-            vk::ImageAspectFlags::DEPTH,
-        )?;
+            create_image(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                atlas_sz,
+                atlas_sz,
+                self.shadow_depth_format,
+                vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                vk::ImageAspectFlags::DEPTH,
+            )?,
+        );
         let fb = create_framebuffer(
             &self.device,
             self.local_shadow_rp,
-            &[img.view],
-            LOCAL_SHADOW_ATLAS_SIZE,
-            LOCAL_SHADOW_ATLAS_SIZE,
+            &[img.view()],
+            atlas_sz,
+            atlas_sz,
         )?;
         let local_shadow_img_info = [vk::DescriptorImageInfo::default()
-            .image_view(img.view)
+            .image_view(img.view())
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
         for i in 0..FRAMES_IN_FLIGHT {
             let writes = [vk::WriteDescriptorSet::default()
@@ -7202,7 +7320,7 @@ impl VulkanLiveRenderer {
                 .image_info(&local_shadow_img_info)];
             unsafe { self.device.update_descriptor_sets(&writes, &[]) };
         }
-        self.local_shadow_img = Some(img);
+        self.local_shadow_img = Some(img.into_inner());
         self.local_shadow_fb = Some(fb);
         self.local_shadow_atlas_initialized = false;
         self.local_shadow_dirty = true;
@@ -9164,8 +9282,8 @@ impl VulkanLiveRenderer {
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
                             extent: vk::Extent2D {
-                                width: LOCAL_SHADOW_ATLAS_SIZE,
-                                height: LOCAL_SHADOW_ATLAS_SIZE,
+                                width: self.local_shadow_atlas_size,
+                                height: self.local_shadow_atlas_size,
                             },
                         })
                         .clear_values(&local_clear);
@@ -11611,7 +11729,7 @@ impl VulkanLiveRenderer {
             csm_rendered: stat_csm_rendered,
             csm_size: self.shadow_size,
             local_shadow_rendered: stat_local_shadow_rendered,
-            local_shadow_atlas_size: LOCAL_SHADOW_ATLAS_SIZE,
+            local_shadow_atlas_size: self.local_shadow_atlas_size,
             ao_rendered: run_ao,
             ao_width: self.ao_extent.width,
             ao_height: self.ao_extent.height,
@@ -11651,6 +11769,20 @@ impl Drop for VulkanLiveRenderer {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            for (_, res) in self.deferred_gpu_retires.drain(..) {
+                match res {
+                    DeferredGpuResource::Image(img) => destroy_image(&self.device, &img),
+                    DeferredGpuResource::Framebuffer(fb) => {
+                        self.device.destroy_framebuffer(fb, None)
+                    }
+                    DeferredGpuResource::ImageView(view) => {
+                        self.device.destroy_image_view(view, None)
+                    }
+                    DeferredGpuResource::Pipeline(pipe) => {
+                        self.device.destroy_pipeline(pipe, None)
+                    }
+                }
+            }
             self.egui_pass.destroy(&self.device);
             for f in self.in_flight {
                 self.device.destroy_fence(f, None);
@@ -11996,6 +12128,29 @@ impl VulkanLiveRenderer {
                 }
             } else {
                 sb_idx += 1;
+            }
+        }
+        let mut r_idx = 0usize;
+        while r_idx < self.deferred_gpu_retires.len() {
+            if self.deferred_gpu_retires[r_idx].0 <= now {
+                let (_, res) = self.deferred_gpu_retires.swap_remove(r_idx);
+                // SAFETY: `retire_frame <= self.frame_counter` guarantees all GPU frames referencing `res` have completed.
+                unsafe {
+                    match res {
+                        DeferredGpuResource::Image(img) => destroy_image(&self.device, &img),
+                        DeferredGpuResource::Framebuffer(fb) => {
+                            self.device.destroy_framebuffer(fb, None)
+                        }
+                        DeferredGpuResource::ImageView(view) => {
+                            self.device.destroy_image_view(view, None)
+                        }
+                        DeferredGpuResource::Pipeline(pipe) => {
+                            self.device.destroy_pipeline(pipe, None)
+                        }
+                    }
+                }
+            } else {
+                r_idx += 1;
             }
         }
     }
@@ -17157,37 +17312,52 @@ fn upload_rg16f_image(
     bytes: &[u8],
 ) -> Result<ImageAlloc, RenderError> {
     assert_eq!(bytes.len(), (width as usize) * (height as usize) * 4);
-    let staging = create_buffer_with_data(
-        instance,
-        physical_device,
+    let staging = ScopedBufferAlloc::new(
         device,
-        bytes,
-        vk::BufferUsageFlags::TRANSFER_SRC,
-    )?;
-    let img = create_image(
-        instance,
-        physical_device,
+        create_buffer_with_data(
+            instance,
+            physical_device,
+            device,
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?,
+    );
+    let img = ScopedImageAlloc::new(
         device,
-        width,
-        height,
-        vk::Format::R16G16_SFLOAT,
-        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
-        vk::ImageAspectFlags::COLOR,
-    )?;
+        create_image(
+            instance,
+            physical_device,
+            device,
+            width,
+            height,
+            vk::Format::R16G16_SFLOAT,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR,
+        )?,
+    );
 
-    // SAFETY: `device` and `command_pool` are valid; single-use primary command buffer + fence are cleaned up before return.
-    let cmd = unsafe {
-        device
-            .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(command_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-            .map_err(RenderError::Vulkan)?[0]
-    };
-    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-        .map_err(RenderError::Vulkan)?;
+    // SAFETY: `device` and `command_pool` are valid; RAII guards free cmd, fence, staging, and img on any early error.
+    let cmd_guard = ScopedOneShotCmd::new(
+        device,
+        command_pool,
+        unsafe {
+            device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(command_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(RenderError::Vulkan)?[0]
+        },
+    );
+    let cmd = cmd_guard.cmd;
+    let fence_guard = ScopedFence::new(
+        device,
+        unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(RenderError::Vulkan)?,
+    );
+    let fence = fence_guard.fence;
     let subresource_range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
@@ -17208,7 +17378,7 @@ fn upload_rg16f_image(
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(img.image)
+            .image(img.image())
             .subresource_range(subresource_range)
             .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
@@ -17235,8 +17405,8 @@ fn upload_rg16f_image(
             });
         device.cmd_copy_buffer_to_image(
             cmd,
-            staging.buffer,
-            img.image,
+            staging.buffer(),
+            img.image(),
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &[region],
         );
@@ -17245,7 +17415,7 @@ fn upload_rg16f_image(
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(img.image)
+            .image(img.image())
             .subresource_range(subresource_range)
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)];
@@ -17267,11 +17437,11 @@ fn upload_rg16f_image(
         device
             .wait_for_fences(&[fence], true, u64::MAX)
             .map_err(RenderError::Vulkan)?;
-        device.destroy_fence(fence, None);
-        device.free_command_buffers(command_pool, &[cmd]);
-        destroy_buffer(device, &staging);
     }
-    Ok(img)
+    drop(fence_guard);
+    drop(cmd_guard);
+    drop(staging);
+    Ok(img.into_inner())
 }
 
 
@@ -21431,5 +21601,33 @@ mod tests {
         let non_black = pixels.chunks_exact(4).filter(|p| p[0] > 5 || p[1] > 5 || p[2] > 5).count();
         assert!(non_black > 5000, "volumetric fog 4-cascade CSM frame must render non-black pixels, got {non_black}");
     }
-}
 
+    #[test]
+    fn wave2d_deferred_gpu_retire_queue_drains_after_shadow_resize_lavapipe() {
+        let params = super::LiveSceneParams::default();
+        let mut renderer = match super::VulkanLiveRenderer::new_headless(128, 128, params, None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
+        assert!(renderer.local_shadow_atlas_size >= 256);
+        let new_shadow = if renderer.shadow_size == 1024 { 512 } else { 1024 };
+        renderer
+            .recreate_shadow_target(new_shadow)
+            .expect("recreate_shadow_target");
+        assert!(
+            !renderer.deferred_gpu_retires.is_empty(),
+            "old shadow targets must be queued into deferred_gpu_retires"
+        );
+        for _ in 0..(super::FRAMES_IN_FLIGHT + 3) {
+            renderer
+                .render_frame_headless()
+                .expect("render_frame_headless after shadow resize");
+        }
+        assert!(
+            renderer.deferred_gpu_retires.is_empty(),
+            "deferred_gpu_retires must drain cleanly after FRAMES_IN_FLIGHT frames, remaining={}",
+            renderer.deferred_gpu_retires.len()
+        );
+    }
+}
