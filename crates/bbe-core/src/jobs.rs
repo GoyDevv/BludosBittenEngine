@@ -169,26 +169,26 @@ impl JobSystem {
         for (idx, worker) in perf_workers.into_iter().enumerate() {
             let s = Arc::clone(&shared);
             let stealers = perf_stealers.clone();
-            if let Ok(handle) = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("bbe-perf-{idx}"))
                 .spawn(move || {
                     worker_loop(worker, &s.perf_injector, &stealers, &s.perf_wake, &s);
-                })
-            {
-                handles.push(handle);
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(e) => eprintln!("bbe-core::jobs: failed to spawn bbe-perf-{idx}: {e}"),
             }
         }
 
         for (idx, worker) in bg_workers.into_iter().enumerate() {
             let s = Arc::clone(&shared);
             let stealers = bg_stealers.clone();
-            if let Ok(handle) = thread::Builder::new()
+            match thread::Builder::new()
                 .name(format!("bbe-bg-{idx}"))
                 .spawn(move || {
                     worker_loop(worker, &s.bg_injector, &stealers, &s.bg_wake, &s);
-                })
-            {
-                handles.push(handle);
+                }) {
+                Ok(handle) => handles.push(handle),
+                Err(e) => eprintln!("bbe-core::jobs: failed to spawn bbe-bg-{idx}: {e}"),
             }
         }
 

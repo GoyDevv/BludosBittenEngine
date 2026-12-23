@@ -22,6 +22,9 @@ jobs:
           python3 - << 'EOF'
           import os, re, sys
 
+          if not os.path.isdir("crates"):
+              print("POLICY VIOLATION: crates/ directory not found", file=sys.stderr)
+              sys.exit(1)
           errors = []
           for root, _, files in os.walk("crates"):
               for fn in sorted(files):
@@ -99,8 +102,9 @@ jobs:
                   if tok == "(":
                       pos += 1
                       val = parse_or()
-                      if pos < len(tokens) and tokens[pos] == ")":
-                          pos += 1
+                      if pos >= len(tokens) or tokens[pos] != ")":
+                          return False
+                      pos += 1
                       return val
                   pos += 1
                   return tok in ALLOWED
@@ -147,7 +151,7 @@ jobs:
         continue-on-error: true
         run: cargo fmt --all -- --check
       - name: Check production library lints with Clippy
-        run: cargo clippy --workspace --lib --locked -- -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::todo -D clippy::unimplemented
+        run: cargo clippy --workspace --lib --locked -- -A clippy::all -D clippy::unwrap_used -D clippy::expect_used -D clippy::panic -D clippy::todo -D clippy::unimplemented
       - name: Check workspace Clippy warnings across all targets (advisory)
         continue-on-error: true
         run: cargo clippy --workspace --all-targets --locked

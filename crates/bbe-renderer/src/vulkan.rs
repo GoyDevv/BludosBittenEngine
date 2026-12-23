@@ -313,6 +313,11 @@ pub struct VulkanTriangleRenderer {
 }
 
 impl VulkanTriangleRenderer {
+    /// Creates a Vulkan triangle renderer bound to an Android `ANativeWindow`.
+    ///
+    /// # Safety
+    /// `native_window` must be a valid, non-null `ANativeWindow` pointer that remains alive
+    /// for the entire lifetime of the created Vulkan surface.
     #[cfg(target_os = "android")]
     pub unsafe fn new_android(
         native_window: *mut std::ffi::c_void,

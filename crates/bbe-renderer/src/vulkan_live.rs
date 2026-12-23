@@ -3003,6 +3003,11 @@ pub struct VulkanLiveRenderer {
 }
 
 impl VulkanLiveRenderer {
+    /// Creates a live Vulkan PBR renderer bound to an Android `ANativeWindow`.
+    ///
+    /// # Safety
+    /// `native_window` must be a valid, non-null `ANativeWindow` pointer that remains alive
+    /// until `detach_surface()` or `Drop` destroys the Vulkan surface.
     #[cfg(target_os = "android")]
     pub unsafe fn new_android(
         native_window: *mut std::ffi::c_void,
@@ -6835,6 +6840,11 @@ impl VulkanLiveRenderer {
         self.surface.is_some() && self.swapchain.is_some()
     }
 
+    /// Attaches a new Android `ANativeWindow` surface and recreates the swapchain.
+    ///
+    /// # Safety
+    /// `native_window` must be a valid, non-null `ANativeWindow` pointer that remains alive
+    /// until `detach_surface()` or `Drop` destroys the Vulkan surface.
     #[cfg(target_os = "android")]
     pub unsafe fn attach_android_surface(
         &mut self,
