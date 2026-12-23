@@ -4759,7 +4759,7 @@ impl VulkanLiveRenderer {
             &ao_ubos,
             &postfx_ubos,
             &volumetric_ubos,
-            shadow_layer_views[CASCADE_COUNT - 1],
+            shadow_img.view,
             csm_compare_sampler,
             vol_noise_img.view,
             vol_noise_sampler,
@@ -6377,7 +6377,7 @@ impl VulkanLiveRenderer {
                 .image_view(self.shadow_img.view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
             let vol_shadow_img_info = [vk::DescriptorImageInfo::default()
-                .image_view(self.shadow_layer_views[CASCADE_COUNT - 1])
+                .image_view(self.shadow_img.view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
             for i in 0..FRAMES_IN_FLIGHT {
                 let writes = [
@@ -6773,7 +6773,7 @@ impl VulkanLiveRenderer {
             &self.ao_ubos,
             &self.postfx_ubos,
             &self.volumetric_ubos,
-            self.shadow_layer_views[CASCADE_COUNT - 1],
+            self.shadow_img.view,
             self.csm_compare_sampler,
             self.vol_noise_img.view,
             self.vol_noise_sampler,
@@ -6847,7 +6847,7 @@ impl VulkanLiveRenderer {
             &self.ao_ubos,
             &self.postfx_ubos,
             &self.volumetric_ubos,
-            self.shadow_layer_views[CASCADE_COUNT - 1],
+            self.shadow_img.view,
             self.csm_compare_sampler,
             self.vol_noise_img.view,
             self.vol_noise_sampler,
@@ -14788,6 +14788,10 @@ fn build_volumetric_uniform(
         wind_jet_box_extents: params.wind_jet_box_extents,
         wind_jet_inv_rot: params.wind_jet_inv_rot,
         cloud_vol_anim,
+        csm_view_proj: scene_u.csm_view_proj,
+        csm_splits: scene_u.csm_splits,
+        csm_texel_sizes: scene_u.csm_texel_sizes,
+        camera_forward: scene_u.camera_forward,
     }
 }
 
@@ -21143,6 +21147,31 @@ mod tests {
             "corner pixel should be skybox behind geometry, got rgba={:?}",
             &pixels[corner_idx..corner_idx + 4]
         );
+    }
+
+    #[test]
+    fn wave2d_volumetric_fog_4cascade_csm_renders_lavapipe() {
+        let mut params = super::LiveSceneParams::default();
+        params.volumetric_fog.enabled = true;
+        params.volumetric_fog.density = 0.08;
+        params.volumetric_fog.shaft_intensity = 1.5;
+        params.objects = vec![crate::mesh::LiveSceneObject {
+            id: 1,
+            shape: crate::mesh::PrimitiveShape::Cube,
+            position: [0.0, 1.0, 0.0],
+            scale: [2.0, 2.0, 2.0],
+            base_color: [0.8, 0.8, 0.8],
+            ..Default::default()
+        }];
+        let mut renderer = match super::VulkanLiveRenderer::new_headless(128, 128, params, None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
+        let pixels = renderer.render_frame_headless().expect("4-cascade volumetric fog render");
+        assert_eq!(pixels.len(), 128 * 128 * 4);
+        let non_black = pixels.chunks_exact(4).filter(|p| p[0] > 5 || p[1] > 5 || p[2] > 5).count();
+        assert!(non_black > 5000, "volumetric fog 4-cascade CSM frame must render non-black pixels, got {non_black}");
     }
 }
 

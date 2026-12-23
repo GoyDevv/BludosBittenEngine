@@ -128,6 +128,10 @@ pub struct VolumetricUniform {
     pub wind_jet_box_extents: [f32; 4],
     pub wind_jet_inv_rot: [f32; 4],
     pub cloud_vol_anim: [[f32; 4]; 8],
+    pub csm_view_proj: [[[f32; 4]; 4]; 4],
+    pub csm_splits: [f32; 4],
+    pub csm_texel_sizes: [f32; 4],
+    pub camera_forward: [f32; 4],
 }
 
 impl Default for VolumetricUniform {
@@ -169,6 +173,15 @@ impl Default for VolumetricUniform {
             wind_jet_box_extents: [4.0, 4.0, 4.0, 1.0],
             wind_jet_inv_rot: [0.0, 0.0, 0.0, 1.0],
             cloud_vol_anim: [[0.0, 1.0, 0.0, 1.0]; 8],
+            csm_view_proj: [[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ]; 4],
+            csm_splits: [12.0, 36.0, 110.0, 320.0],
+            csm_texel_sizes: [0.02, 0.06, 0.18, 0.50],
+            camera_forward: [0.0, 0.0, -1.0, 0.1],
         }
     }
 }
@@ -1005,6 +1018,10 @@ struct VolumetricUniform {
     wind_jet_box_extents: vec4<f32>,
     wind_jet_inv_rot: vec4<f32>,
     cloud_vol_anim: array<vec4<f32>, 8>,
+    csm_view_proj: array<mat4x4<f32>, 4>,
+    csm_splits: vec4<f32>,
+    csm_texel_sizes: vec4<f32>,
+    camera_forward: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -1014,7 +1031,7 @@ var t_depth: texture_2d<f32>;
 var<uniform> vol: VolumetricUniform;
 
 @group(0) @binding(2)
-var t_shadow: texture_depth_2d;
+var t_shadow: texture_depth_2d_array;
 
 @group(0) @binding(3)
 var s_shadow: sampler_comparison;
@@ -1050,7 +1067,20 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     return (1.0 - g2) / (12.5663706 * denom * sqrt(denom));
 }
 
-fn sample_volumetric_shadow_clip(lclip: vec4<f32>) -> f32 {
+fn sample_volumetric_shadow_csm(world_p: vec3<f32>, view_depth: f32) -> f32 {
+    var cidx: i32 = 3;
+    var texel_w: f32 = vol.csm_texel_sizes.w;
+    if (view_depth <= vol.csm_splits.x) {
+        cidx = 0;
+        texel_w = vol.csm_texel_sizes.x;
+    } else if (view_depth <= vol.csm_splits.y) {
+        cidx = 1;
+        texel_w = vol.csm_texel_sizes.y;
+    } else if (view_depth <= vol.csm_splits.z) {
+        cidx = 2;
+        texel_w = vol.csm_texel_sizes.z;
+    }
+    let lclip = vol.csm_view_proj[cidx] * vec4<f32>(world_p, 1.0);
     if (lclip.w <= 1e-4) {
         return 1.0;
     }
@@ -1061,7 +1091,9 @@ fn sample_volumetric_shadow_clip(lclip: vec4<f32>) -> f32 {
     if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || ndc_z <= 0.0 || ndc_z >= 1.0) {
         return 1.0;
     }
-    return textureSampleCompareLevel(t_shadow, s_shadow, suv, clamp(ndc_z + 0.0025, 0.0, 1.0));
+    // Texel-world-size-scaled Reverse-Z bias for GREATER_OR_EQUAL shadow compare.
+    let bias = clamp(max(texel_w, 0.005) * 0.015, 0.0005, 0.008);
+    return textureSampleCompareLevel(t_shadow, s_shadow, suv, cidx, clamp(ndc_z + bias, 0.0, 1.0));
 }
 
 fn sample_vol_lut(p: vec3<f32>) -> vec4<f32> {
@@ -1400,9 +1432,8 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
         if (march_dist > 0.05) {
             let phase_sun = mix(0.0795775, hg_phase(cos_theta, g), 0.85) * 4.0 * 3.14159265;
             let step_len = march_dist / f32(max_steps);
-            let lclip_origin = vol.light_view_proj * vec4<f32>(cam_pos, 1.0);
-            let lclip_step = (vol.light_view_proj * vec4<f32>(rd, 0.0)) * step_len;
-            var lclip = lclip_origin + lclip_step * jitter;
+            let cam_fwd = vol.camera_forward.xyz;
+            let rd_dot_fwd = max(dot(rd, cam_fwd), 0.0);
 
             let y_step = rd.y * step_len;
             let y0 = cam_pos.y + y_step * jitter;
@@ -1424,9 +1455,10 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                 }
                 let rho = base_density * min(h_exp, 1.0);
                 if (rho > 1e-5) {
-                    var vis = sample_volumetric_shadow_clip(lclip);
+                    let p_fog = cam_pos + rd * t_fog;
+                    let view_depth = t_fog * rd_dot_fwd;
+                    var vis = sample_volumetric_shadow_csm(p_fog, view_depth);
                     if (use_cloud_god_rays) {
-                        let p_fog = cam_pos + rd * t_fog;
                         if (p_fog.y < cloud_mid_y) {
                             let t_to_cloud = (cloud_mid_y - p_fog.y) * inv_sun_y;
                             let p_cloud = p_fog + sun_dir * t_to_cloud;
@@ -1442,7 +1474,6 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                     scattered = scattered + transmittance * in_scatter * integ;
                     transmittance = transmittance * step_ext;
                 }
-                lclip = lclip + lclip_step;
                 t_fog = t_fog + step_len;
                 h_exp = clamp(h_exp * h_decay_step, 1e-12, 1e12);
             }
@@ -1558,8 +1589,8 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                     let beer2 = exp(-shadow_od * 0.12);
                     let multi = beer0 * 0.60 + beer1 * 0.28 + beer2 * 0.12;
                     let powder = 1.0 - exp(-shadow_od * 2.1);
-                    let lclip_v = vol.light_view_proj * vec4<f32>(p, 1.0);
-                    let scene_vis = sample_volumetric_shadow_clip(lclip_v);
+                    let view_d_v = max(dot(p - cam_pos, vol.camera_forward.xyz), 0.0);
+                    let scene_vis = sample_volumetric_shadow_csm(p, view_d_v);
                     let direct_e = multi * mix(0.62, 1.18, powder) * mix(0.38, 1.0, scene_vis);
 
                     let smoke_ao = exp(-rho * 1.15);
@@ -1677,8 +1708,8 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                     let powder = 1.0 - beer * beer;
                     var scene_vis = 1.0;
                     if (p.y < 24.0) {
-                        let lclip_c = vol.light_view_proj * vec4<f32>(p, 1.0);
-                        scene_vis = sample_volumetric_shadow_clip(lclip_c);
+                        let view_d_c = max(dot(p - cam_pos, vol.camera_forward.xyz), 0.0);
+                        scene_vis = sample_volumetric_shadow_csm(p, view_d_c);
                     }
                     let direct_e = multi * mix(0.70, 1.0, powder) * mix(0.42, 1.0, scene_vis);
 
@@ -3050,7 +3081,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<BloomPassUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<AoUniform>(), 80);
         assert_eq!(std::mem::size_of::<AoUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<VolumetricUniform>(), 1296);
+        assert_eq!(std::mem::size_of::<VolumetricUniform>(), 1600);
         assert_eq!(std::mem::size_of::<VolumetricUniform>() % 16, 0);
         assert!(is_srgb_format(vk::Format::R8G8B8A8_SRGB));
         assert!(is_srgb_format(vk::Format::B8G8R8A8_SRGB));
