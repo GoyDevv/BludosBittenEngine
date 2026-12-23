@@ -652,11 +652,26 @@ impl Vm {
         Ok(Self::new(module))
     }
 
-    pub fn hot_reload(&mut self, mut new_module: CompiledModule) {
+    /// Atomically verifies `new_module` before swapping bytecode and string roots.
+    /// On verification failure, the previous verified module remains intact and callable.
+    pub fn try_hot_reload(&mut self, mut new_module: CompiledModule) -> Result<(), VerifyError> {
+        verify_module(&new_module)?;
         new_module.version = self.module.version + 1;
-        self.verification = verify_module(&new_module);
         self.string_handles = Self::alloc_module_strings(&mut self.heap, &new_module);
         self.module = new_module;
+        self.verification = Ok(());
+        Ok(())
+    }
+
+    pub fn hot_reload(&mut self, mut new_module: CompiledModule) {
+        if let Err(err) = verify_module(&new_module) {
+            self.verification = Err(err);
+            return;
+        }
+        new_module.version = self.module.version + 1;
+        self.string_handles = Self::alloc_module_strings(&mut self.heap, &new_module);
+        self.module = new_module;
+        self.verification = Ok(());
     }
 
     pub fn module_version(&self) -> u64 {
@@ -2105,7 +2120,14 @@ fn nested_for(a: i32, b: i32) -> i32 {
 
         let v2 = "act tick()\n    give 42\nend\n";
         let m2 = compile_source(v2).unwrap();
-        vm.hot_reload(m2);
+        vm.try_hot_reload(m2).unwrap();
+        assert_eq!(vm.module_version(), 2);
+        assert_eq!(vm.call("tick", &[]).unwrap().as_i32_unchecked(), 42);
+
+        // Adversarial negative test: corrupt module must be rejected without clobbering v2.
+        let mut corrupt = compile_source("act tick()\n    give 99\nend\n").unwrap();
+        corrupt.functions[0].code.push(0xFF);
+        assert!(vm.try_hot_reload(corrupt).is_err());
         assert_eq!(vm.module_version(), 2);
         assert_eq!(vm.call("tick", &[]).unwrap().as_i32_unchecked(), 42);
     }

@@ -116,6 +116,14 @@ impl Column {
         self.changed_ticks.reserve(1);
     }
 
+    /// Pushes a raw type-erased component value by shallow bitwise move.
+    ///
+    /// # Safety
+    /// - `src` must point to a valid, initialized value of this column's component type
+    ///   with size matching `self.item_layout.size()`.
+    /// - Ownership of the value at `src` is transferred to the column; the caller must
+    ///   not drop the original value (e.g. wrap in `ManuallyDrop` / `mem::forget`).
+    /// - `src` must not overlap the column's internal allocation.
     pub unsafe fn push_raw(&mut self, src: *const u8, tick: u32) {
         self.reserve_one();
         let size = self.item_layout.size();
@@ -130,6 +138,12 @@ impl Column {
         self.changed_ticks.push(tick);
     }
 
+    /// Returns a const pointer to the initialized component stored at `row`.
+    ///
+    /// # Safety
+    /// - Caller must only cast and dereference the returned pointer as the column's
+    ///   exact component type `T` (`TypeId::of::<T>() == self.type_id`).
+    /// - The returned pointer is invalidated by any subsequent mutable operation on `self`.
     pub unsafe fn get_ptr(&self, row: usize) -> *const u8 {
         assert!(row < self.len, "column row out of bounds");
         let size = self.item_layout.size();
@@ -140,6 +154,13 @@ impl Column {
         }
     }
 
+    /// Returns a mutable pointer to the initialized component stored at `row` and
+    /// records `tick` as its last changed tick.
+    ///
+    /// # Safety
+    /// - Caller must only cast and mutate the returned pointer as the column's exact
+    ///   component type `T` (`TypeId::of::<T>() == self.type_id`).
+    /// - Caller must preserve type validity and must not alias the returned pointer.
     pub unsafe fn get_ptr_mut(&mut self, row: usize, tick: u32) -> *mut u8 {
         assert!(row < self.len, "column row out of bounds");
         self.changed_ticks[row] = tick;
@@ -151,6 +172,12 @@ impl Column {
         }
     }
 
+    /// Views the initialized elements of this column as a typed slice `&[T]`.
+    ///
+    /// # Safety
+    /// - `T` must be the exact component type stored in this column (runtime `TypeId`,
+    ///   size, and alignment assertions are also enforced).
+    /// - All `self.len` elements must be validly initialized values of `T`.
     pub unsafe fn as_slice<T: 'static>(&self) -> &[T] {
         assert_eq!(self.type_id, TypeId::of::<T>(), "column type mismatch");
         assert_eq!(
@@ -168,6 +195,13 @@ impl Column {
         unsafe { std::slice::from_raw_parts(self.ptr.as_ptr() as *const T, self.len) }
     }
 
+    /// Views the initialized elements of this column as a mutable typed slice `&mut [T]`
+    /// and updates every row's changed tick to `tick`.
+    ///
+    /// # Safety
+    /// - `T` must be the exact component type stored in this column (runtime `TypeId`,
+    ///   size, and alignment assertions are also enforced).
+    /// - All `self.len` elements must be validly initialized values of `T`.
     pub unsafe fn as_slice_mut<T: 'static>(&mut self, tick: u32) -> &mut [T] {
         assert_eq!(self.type_id, TypeId::of::<T>(), "column type mismatch");
         assert_eq!(
@@ -216,6 +250,12 @@ impl Column {
         }
     }
 
+    /// Removes the element at `row` via swap-remove and moves it into `dst`.
+    ///
+    /// # Safety
+    /// - `self` and `dst` must store the exact same component type and layout (enforced
+    ///   by runtime assertions) and must not alias the same backing allocation.
+    /// - `row` must be in bounds (`row < self.len`).
     pub unsafe fn swap_remove_move_to(&mut self, row: usize, dst: &mut Column, tick: u32) {
         assert!(row < self.len, "swap_remove_move_to row out of bounds");
         assert_eq!(self.type_id, dst.type_id, "column type mismatch");
