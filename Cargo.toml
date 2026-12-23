@@ -40,7 +40,6 @@ bbe-physics = { path = "crates/bbe-physics" }
 bbe-audio = { path = "crates/bbe-audio" }
 bbe-assets = { path = "crates/bbe-assets" }
 bbe-anim = { path = "crates/bbe-anim" }
-bbe-input = { path = "crates/bbe-input" }
 bbe-engine = { path = "crates/bbe-engine" }
 bbe-editor-ui = { path = "crates/bbe-editor-ui" }
 

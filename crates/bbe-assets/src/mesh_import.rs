@@ -158,6 +158,109 @@ impl Default for ImportedMaterial {
     }
 }
 
+impl ImportedMesh {
+    /// Welds bit-identical vertices across all populated vertex attributes and remaps `indices`.
+    /// Eliminates unindexed face-corner bloat (such as `ufbx` 3-verts-per-triangle output)
+    /// without altering triangle winding, hard-edge normals, UV seams, or skinning weights.
+    pub fn deduplicate_and_reindex(&mut self) {
+        let vcount = self.positions.len();
+        if vcount == 0 || self.indices.is_empty() {
+            return;
+        }
+        let has_normals = self.normals.len() == vcount;
+        let has_uvs = self.uvs.len() == vcount;
+        let has_colors = self.colors.len() == vcount;
+        let has_skin = self.skin_joints.len() == vcount && self.skin_weights.len() == vcount;
+        let has_bind_pos = self.bind_positions.len() == vcount;
+        let has_bind_nrm = self.bind_normals.len() == vcount;
+
+        #[inline]
+        fn f32_bits(v: f32) -> u32 {
+            if v == 0.0 { 0.0_f32.to_bits() } else { v.to_bits() }
+        }
+
+        #[derive(Hash, PartialEq, Eq)]
+        struct VertKey {
+            pos: [u32; 3],
+            nrm: [u32; 3],
+            uv: [u32; 2],
+            col: [u32; 3],
+            joints: [u16; 4],
+            weights: [u8; 4],
+            bind_pos: [u32; 3],
+            bind_nrm: [u32; 3],
+        }
+
+        let mut map: std::collections::HashMap<VertKey, u32> =
+            std::collections::HashMap::with_capacity(vcount);
+        let mut new_positions = Vec::with_capacity(vcount);
+        let mut new_normals = if has_normals { Vec::with_capacity(vcount) } else { Vec::new() };
+        let mut new_uvs = if has_uvs { Vec::with_capacity(vcount) } else { Vec::new() };
+        let mut new_colors = if has_colors { Vec::with_capacity(vcount) } else { Vec::new() };
+        let mut new_skin_joints = if has_skin { Vec::with_capacity(vcount) } else { Vec::new() };
+        let mut new_skin_weights = if has_skin { Vec::with_capacity(vcount) } else { Vec::new() };
+        let mut new_bind_pos = if has_bind_pos { Vec::with_capacity(vcount) } else { Vec::new() };
+        let mut new_bind_nrm = if has_bind_nrm { Vec::with_capacity(vcount) } else { Vec::new() };
+        let mut new_indices = Vec::with_capacity(self.indices.len());
+
+        for &raw_idx in &self.indices {
+            let idx = raw_idx as usize;
+            if idx >= vcount {
+                continue;
+            }
+            let p = self.positions[idx];
+            let n = if has_normals { self.normals[idx] } else { [0.0; 3] };
+            let uv = if has_uvs { self.uvs[idx] } else { [0.0; 2] };
+            let c = if has_colors { self.colors[idx] } else { [0.0; 3] };
+            let j = if has_skin { self.skin_joints[idx] } else { [0; 4] };
+            let w = if has_skin { self.skin_weights[idx] } else { [0; 4] };
+            let bp = if has_bind_pos { self.bind_positions[idx] } else { [0.0; 3] };
+            let bn = if has_bind_nrm { self.bind_normals[idx] } else { [0.0; 3] };
+
+            let key = VertKey {
+                pos: [f32_bits(p[0]), f32_bits(p[1]), f32_bits(p[2])],
+                nrm: [f32_bits(n[0]), f32_bits(n[1]), f32_bits(n[2])],
+                uv: [f32_bits(uv[0]), f32_bits(uv[1])],
+                col: [f32_bits(c[0]), f32_bits(c[1]), f32_bits(c[2])],
+                joints: j,
+                weights: w,
+                bind_pos: [f32_bits(bp[0]), f32_bits(bp[1]), f32_bits(bp[2])],
+                bind_nrm: [f32_bits(bn[0]), f32_bits(bn[1]), f32_bits(bn[2])],
+            };
+
+            let out_idx = *map.entry(key).or_insert_with(|| {
+                let next = new_positions.len() as u32;
+                new_positions.push(p);
+                if has_normals { new_normals.push(n); }
+                if has_uvs { new_uvs.push(uv); }
+                if has_colors { new_colors.push(c); }
+                if has_skin {
+                    new_skin_joints.push(j);
+                    new_skin_weights.push(w);
+                }
+                if has_bind_pos { new_bind_pos.push(bp); }
+                if has_bind_nrm { new_bind_nrm.push(bn); }
+                next
+            });
+            new_indices.push(out_idx);
+        }
+
+        if new_positions.len() < vcount {
+            self.positions = new_positions;
+            if has_normals { self.normals = new_normals; }
+            if has_uvs { self.uvs = new_uvs; }
+            if has_colors { self.colors = new_colors; }
+            if has_skin {
+                self.skin_joints = new_skin_joints;
+                self.skin_weights = new_skin_weights;
+            }
+            if has_bind_pos { self.bind_positions = new_bind_pos; }
+            if has_bind_nrm { self.bind_normals = new_bind_nrm; }
+            self.indices = new_indices;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedSubMesh {
     pub name: String,
@@ -14369,5 +14472,57 @@ Connections: {
         png.extend_from_slice(b"IEND");
         png.extend_from_slice(&0u32.to_be_bytes());
         assert!(!super::is_binary_cutout_alpha_texture(&png));
+    }
+
+    #[test]
+    fn wave3_deduplicate_and_reindex_eliminates_unindexed_face_corner_bloat() {
+        // Two triangles forming a quad stored as 6 unindexed face-corner vertices (2 shared corners)
+        let mut mesh = ImportedMesh {
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.0, 1.0, 0.0],
+                [-0.0, 0.0, 0.0], // -0.0 must weld with +0.0
+                [1.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 6],
+            uvs: vec![
+                [0.0, 0.0],
+                [1.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                [0.0, 1.0],
+            ],
+            colors: Vec::new(),
+            indices: vec![0, 1, 2, 3, 4, 5],
+            bounds_min: [0.0, 0.0, 0.0],
+            bounds_max: [1.0, 1.0, 0.0],
+            material: None,
+            embedded_textures: Vec::new(),
+            skin_joints: vec![[1, 0, 0, 0]; 6],
+            skin_weights: vec![[255, 0, 0, 0]; 6],
+            bind_positions: Vec::new(),
+            bind_normals: Vec::new(),
+        };
+        let orig_tris: Vec<[f32; 3]> = mesh
+            .indices
+            .iter()
+            .map(|&i| mesh.positions[i as usize])
+            .collect();
+
+        mesh.deduplicate_and_reindex();
+        assert_eq!(mesh.positions.len(), 4, "6 unindexed quad corners must collapse to 4");
+        assert_eq!(mesh.normals.len(), 4);
+        assert_eq!(mesh.uvs.len(), 4);
+        assert_eq!(mesh.skin_joints.len(), 4);
+        assert_eq!(mesh.indices.len(), 6);
+        let new_tris: Vec<[f32; 3]> = mesh
+            .indices
+            .iter()
+            .map(|&i| mesh.positions[i as usize])
+            .collect();
+        assert_eq!(orig_tris, new_tris, "triangle geometry must be bit-identical");
     }
 }

@@ -222,8 +222,6 @@ dependencies = [
  "bbe-audio",
  "bbe-bb",
  "bbe-core",
- "bbe-ecs",
- "bbe-input",
  "bbe-physics",
  "bbe-renderer",
  "serde_json",
