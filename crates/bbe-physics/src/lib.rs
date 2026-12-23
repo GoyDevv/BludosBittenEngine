@@ -855,8 +855,43 @@ impl PhysicsWorld {
             }
             ColliderShape::Compound { shapes } => {
                 let mut parts: Vec<(Pose, SharedShape)> = Vec::with_capacity(shapes.len());
-                flatten_compound_parts(Pose::IDENTITY, &shapes, &mut parts, 0);
-                if !parts.is_empty() {
+                let mut extra_trimeshes: Vec<(Pose, SharedShape)> = Vec::new();
+                flatten_compound_parts(Pose::IDENTITY, &shapes, &mut parts, &mut extra_trimeshes, 0);
+                if !extra_trimeshes.is_empty() {
+                    let groups = InteractionGroups::new(
+                        Group::from_bits_truncate(desc.collision_layer),
+                        Group::from_bits_truncate(desc.collision_mask),
+                        InteractionTestMode::And,
+                    );
+                    let extra_start = if parts.is_empty() { 1 } else { 0 };
+                    for (pose, tm_shape) in extra_trimeshes.iter().skip(extra_start) {
+                        let extra_col = ColliderBuilder::new(tm_shape.clone())
+                            .position(*pose)
+                            .friction(desc.friction)
+                            .restitution(desc.restitution)
+                            .density(desc.density)
+                            .sensor(desc.is_sensor)
+                            .collision_groups(groups)
+                            .active_events(if desc.is_sensor {
+                                ActiveEvents::COLLISION_EVENTS
+                            } else {
+                                ActiveEvents::empty()
+                            })
+                            .build();
+                        self.inner.colliders.insert_with_parent(
+                            extra_col,
+                            body.0,
+                            &mut self.inner.bodies,
+                        );
+                    }
+                    if parts.is_empty() {
+                        let (pose, tm_shape) = extra_trimeshes.remove(0);
+                        fallback_offset = from_rapier_vec(pose.translation);
+                        ColliderBuilder::new(tm_shape)
+                    } else {
+                        ColliderBuilder::compound(parts)
+                    }
+                } else if !parts.is_empty() {
                     ColliderBuilder::compound(parts)
                 } else {
                     ColliderBuilder::cuboid(0.5, 0.5, 0.5)
@@ -933,6 +968,21 @@ impl PhysicsWorld {
         }
         self.queries_dirty = true;
         ColliderId(handle)
+    }
+
+    pub fn try_add_body_with_collider(
+        &mut self,
+        body_desc: RigidBodyDesc,
+        collider_desc: ColliderDesc,
+    ) -> Result<(BodyHandle, ColliderId), PhysicsError> {
+        let body = self.add_body(body_desc);
+        match self.try_add_collider(body, collider_desc) {
+            Ok(cid) => Ok((body, cid)),
+            Err(err) => {
+                self.remove_body(body);
+                Err(err)
+            }
+        }
     }
 
     pub fn add_body_with_collider(
@@ -2006,9 +2056,10 @@ fn build_shared_shape(shape: &ColliderShape) -> Option<SharedShape> {
         }
         ColliderShape::Compound { shapes } => {
             let mut parts: Vec<(Pose, SharedShape)> = Vec::with_capacity(shapes.len());
-            flatten_compound_parts(Pose::IDENTITY, shapes, &mut parts, 0);
+            let mut extra_trimeshes: Vec<(Pose, SharedShape)> = Vec::new();
+            flatten_compound_parts(Pose::IDENTITY, shapes, &mut parts, &mut extra_trimeshes, 0);
             if parts.is_empty() {
-                None
+                extra_trimeshes.into_iter().next().map(|(_, shape)| shape)
             } else {
                 Some(SharedShape::compound(parts))
             }
@@ -2053,6 +2104,7 @@ fn flatten_compound_parts(
     parent_pose: Pose,
     shapes: &[(Vec3, Quat, ColliderShape)],
     out: &mut Vec<(Pose, SharedShape)>,
+    extra_trimeshes: &mut Vec<(Pose, SharedShape)>,
     depth: usize,
 ) {
     if depth > 32 {
@@ -2063,7 +2115,7 @@ fn flatten_compound_parts(
         let world_pose = parent_pose * local_pose;
         match sub {
             ColliderShape::Compound { shapes: nested } => {
-                flatten_compound_parts(world_pose, nested, out, depth + 1);
+                flatten_compound_parts(world_pose, nested, out, extra_trimeshes, depth + 1);
             }
             ColliderShape::TriMesh { vertices, indices } => {
                 let rapier_pts: Vec<_> = vertices
@@ -2073,23 +2125,33 @@ fn flatten_compound_parts(
                     .collect();
                 if rapier_pts.len() == vertices.len() && !indices.is_empty() {
                     let vcount = rapier_pts.len() as u32;
-                    let mut pushed_any = false;
-                    for t in indices {
-                        if t[0] < vcount
-                            && t[1] < vcount
-                            && t[2] < vcount
-                            && t[0] != t[1]
-                            && t[1] != t[2]
-                            && t[0] != t[2]
-                        {
-                            let a = rapier_pts[t[0] as usize];
-                            let b = rapier_pts[t[1] as usize];
-                            let c = rapier_pts[t[2] as usize];
-                            out.push((world_pose, SharedShape::triangle(a, b, c)));
-                            pushed_any = true;
+                    let valid_idx: Vec<[u32; 3]> = indices
+                        .iter()
+                        .copied()
+                        .filter(|t| {
+                            t[0] < vcount
+                                && t[1] < vcount
+                                && t[2] < vcount
+                                && t[0] != t[1]
+                                && t[1] != t[2]
+                                && t[0] != t[2]
+                        })
+                        .collect();
+                    if !valid_idx.is_empty() {
+                        if let Ok(tm) = SharedShape::trimesh(rapier_pts.clone(), valid_idx.clone()) {
+                            extra_trimeshes.push((world_pose, tm));
+                            continue;
                         }
-                    }
-                    if pushed_any {
+                        for t in &valid_idx {
+                            out.push((
+                                world_pose,
+                                SharedShape::triangle(
+                                    rapier_pts[t[0] as usize],
+                                    rapier_pts[t[1] as usize],
+                                    rapier_pts[t[2] as usize],
+                                ),
+                            ));
+                        }
                         continue;
                     }
                 }
@@ -3684,5 +3746,37 @@ mod tests {
             ),
             Err(PhysicsError::InvalidConvexHull(_))
         ));
+    }
+
+    #[test]
+    fn wave15_compound_nested_trimesh_uses_single_bvh_trimesh_collider() {
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        let verts = vec![
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0],
+            [1.0, 1.0, 1.0],
+        ];
+        let tris = vec![[0, 1, 2], [0, 2, 3], [0, 1, 4], [1, 2, 4]];
+        let (body, cid) = world
+            .try_add_body_with_collider(
+                RigidBodyDesc::fixed(Vec3::ZERO),
+                ColliderDesc::new(ColliderShape::Compound {
+                    shapes: vec![(
+                        Vec3::ZERO,
+                        Quat::IDENTITY,
+                        ColliderShape::TriMesh {
+                            vertices: verts,
+                            indices: tris,
+                        },
+                    )],
+                }),
+            )
+            .expect("compound with nested trimesh");
+        let rb = world.inner.bodies.get(body.0).expect("body exists");
+        assert_eq!(rb.colliders().len(), 1, "nested multi-triangle mesh must be 1 BVH trimesh collider");
+        let col = world.inner.colliders.get(cid.0).expect("collider exists");
+        assert!(col.shape().as_trimesh().is_some(), "collider shape must be a BVH TriMesh");
     }
 }

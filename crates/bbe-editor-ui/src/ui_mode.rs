@@ -576,10 +576,22 @@ fn paint_ui_element(
                 } else {
                     "ImageView (no image)".to_string()
                 }
-            } else if std::path::Path::new(raw_path).is_file() {
-                file_name.to_string()
             } else {
-                format!("{file_name} (missing)")
+                let cache_id = egui::Id::new(("bbe_ui_img_exists", raw_path));
+                let exists = painter.ctx().data_mut(|d| {
+                    if let Some(cached) = d.get_temp::<bool>(cache_id) {
+                        cached
+                    } else {
+                        let found = std::path::Path::new(raw_path).is_file();
+                        d.insert_temp(cache_id, found);
+                        found
+                    }
+                });
+                if exists {
+                    file_name.to_string()
+                } else {
+                    format!("{file_name} (missing)")
+                }
             };
             let text_col = rgba_to_color32(ui_props.text_color, op);
             let fsize = (12.0 * scale_factor).clamp(8.0, 22.0);

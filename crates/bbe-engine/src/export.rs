@@ -168,11 +168,16 @@ pub fn export_project_bbpak_with_options(
     options: &ExportManifestOptions,
 ) -> Result<(Vec<u8>, ExportReport), ExportError> {
     validate_config(config)?;
-    let trimmed_scene = scene_json.trim();
-    if trimmed_scene.is_empty() || !trimmed_scene.starts_with('{') || !trimmed_scene.ends_with('}') {
-        return Err(ExportError::InvalidSceneJson(
-            "scene payload must be a JSON object".to_string(),
-        ));
+    match serde_json::from_str::<serde_json::Value>(scene_json) {
+        Ok(serde_json::Value::Object(_)) => {}
+        Ok(_) => {
+            return Err(ExportError::InvalidSceneJson(
+                "scene payload must be a JSON object".to_string(),
+            ));
+        }
+        Err(err) => {
+            return Err(ExportError::InvalidSceneJson(err.to_string()));
+        }
     }
     compile_source(script_source)
         .map_err(|diags| ExportError::InvalidScript(format_diagnostics(script_source, &diags)))?;
@@ -601,5 +606,27 @@ mod tests {
             }
             other => panic!("expected InvalidScript, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wave15_export_rejects_malformed_json_and_path_traversal() {
+        let cfg = sample_config();
+        assert!(matches!(
+            export_project_bbpak(&cfg, "{not json}", ""),
+            Err(ExportError::InvalidSceneJson(_))
+        ));
+        assert!(matches!(
+            export_project_bbpak(&cfg, "[1, 2, 3]", ""),
+            Err(ExportError::InvalidSceneJson(_))
+        ));
+        let bad_extra = [ExtraPakAsset {
+            path: "../escape.txt".to_string(),
+            kind: AssetKind::Raw,
+            bytes: b"nope".to_vec(),
+        }];
+        assert!(matches!(
+            export_project_bbpak_with_assets(&cfg, "{}", "", &bad_extra),
+            Err(ExportError::InvalidAssetPath(_))
+        ));
     }
 }

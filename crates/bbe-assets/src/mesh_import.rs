@@ -1250,7 +1250,6 @@ pub(crate) fn compute_scene_root_normalization(
     if !has_bounds {
         return (1.0, [0.0, 0.0, 0.0]);
     }
-    let _ = (bounds_max[0] - bounds_min[0], bounds_max[1] - bounds_min[1], bounds_max[2] - bounds_min[2]);
     let root_scale = 1.0f32;
     let center_x = (bounds_min[0] + bounds_max[0]) * 0.5;
     let center_z = (bounds_min[2] + bounds_max[2]) * 0.5;
@@ -5796,6 +5795,11 @@ pub(crate) fn pack_gltf_skin_influences(
                 }
             }
             merged[..merged_len].sort_by(|a, b| b.1.total_cmp(&a.1));
+            if merged_len > 4 && v == 0 {
+                eprintln!(
+                    "[bbe-assets] mesh vertex has {merged_len} bone influences; truncating to top 4 renormalized weights for 4-bone GPU skinning"
+                );
+            }
             [merged[0], merged[1], merged[2], merged[3]]
         } else {
             [

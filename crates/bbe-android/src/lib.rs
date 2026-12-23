@@ -1740,6 +1740,10 @@ impl SharedEditorScene {
         }
     }
 
+    pub(crate) fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+        std::mem::take(&mut self.pending_host_commands)
+    }
+
     fn step_2d_physics(&mut self, dt: f32) -> Vec<TriggerEvent> {
         if !dt.is_finite() || dt <= 0.0 || self.nodes_2d.is_empty() {
             return Vec::new();
@@ -3090,5 +3094,25 @@ mod parent_compose_tests {
         assert!(wp.iter().all(|v| v.is_finite()));
         assert!(wr.iter().all(|v| v.is_finite()));
         assert!(ws.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn wave15_host_commands_are_queued_and_drained_cleanly() {
+        let mut scene = SharedEditorScene::default();
+        scene.apply_host_commands(&[
+            HostCommand::PlayAnim {
+                node_id: 7,
+                clip_name: "Run".to_string(),
+                looping: true,
+            },
+            HostCommand::ApplyForce {
+                node_id: 7,
+                fx: 1.0, fy: 2.0, fz: 3.0,
+            },
+            HostCommand::NavStop { node_id: 7 },
+        ]);
+        let drained = scene.drain_host_commands();
+        assert_eq!(drained.len(), 3);
+        assert!(scene.drain_host_commands().is_empty());
     }
 }

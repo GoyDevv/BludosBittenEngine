@@ -48,12 +48,22 @@ impl RigRuntimeCache {
             return false;
         }
 
-        let max_idx = bones
+        let raw_max_idx = bones
             .iter()
             .map(|b| b.bone_index as usize)
             .max()
-            .unwrap_or(0)
-            .min(u16::MAX as usize);
+            .unwrap_or(0);
+        let sparse_limit = bones.len().saturating_mul(4).max(1024).min(u16::MAX as usize);
+        if raw_max_idx > sparse_limit {
+            eprintln!(
+                "rig_cache: rejecting malformed sparse bone index {} for {}-bone skeleton {}",
+                raw_max_idx,
+                bones.len(),
+                skeleton_id
+            );
+            return false;
+        }
+        let max_idx = raw_max_idx;
 
         self.scratch_globals.clear();
         self.scratch_globals.resize(max_idx + 1, Mat4::IDENTITY);

@@ -1308,15 +1308,12 @@ impl BbeStudioUi {
 
             update_stage(
                 ProjectLoadStage::LoadingModels,
-                format!("Indexing {} model asset(s)", model_paths.len()),
+                format!("Indexed {} model asset(s)", model_paths.len()),
             );
-            let _models_present = model_paths.iter().filter(|mp| proj_dir.join(mp).is_file()).count();
-
             update_stage(
                 ProjectLoadStage::ExtractingTextures,
-                format!("Indexing {} texture asset(s)", texture_paths.len()),
+                format!("Indexed {} texture asset(s)", texture_paths.len()),
             );
-            let _textures_present = texture_paths.iter().filter(|tp| proj_dir.join(tp).is_file()).count();
 
 
             let payload = ProjectLoadPayload {

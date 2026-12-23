@@ -224,6 +224,7 @@ dependencies = [
  "bbe-input",
  "bbe-physics",
  "bbe-renderer",
+ "serde_json",
 ]
 
 [[package]]

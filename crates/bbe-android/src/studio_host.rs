@@ -911,8 +911,6 @@ struct StudioHost {
     last_reported_project_name: Option<String>,
     mouse_cursor_px: Option<[f32; 2]>,
     pointer_captured: bool,
-    last_stylus_pressure: f32,
-    last_stylus_tilt: f32,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -1000,8 +998,6 @@ impl StudioHost {
             last_reported_project_name: None,
             mouse_cursor_px: None,
             pointer_captured: false,
-            last_stylus_pressure: 0.0,
-            last_stylus_tilt: 0.0,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -7233,8 +7229,50 @@ impl StudioHost {
                             }
                         }
                         scene.apply_host_commands(&tick.host_commands);
+                        let drained_host_cmds = scene.drain_host_commands();
                         let triggers_2d = scene.step_2d_physics(dt);
                         let mut extra_anim_requests: Vec<PlaytestAnimRequest> = Vec::new();
+                        for cmd in drained_host_cmds {
+                            match cmd {
+                                bbe_bb::HostCommand::PlayAnim {
+                                    node_id,
+                                    clip_name,
+                                    looping,
+                                } => {
+                                    extra_anim_requests.push(PlaytestAnimRequest::Play {
+                                        node_id,
+                                        clip_name,
+                                        looping,
+                                    });
+                                }
+                                bbe_bb::HostCommand::StopAnim { node_id } => {
+                                    extra_anim_requests.push(PlaytestAnimRequest::Stop { node_id });
+                                }
+                                bbe_bb::HostCommand::SetAnimSpeed { node_id, speed } => {
+                                    extra_anim_requests.push(PlaytestAnimRequest::SetSpeed {
+                                        node_id,
+                                        speed,
+                                    });
+                                }
+                                bbe_bb::HostCommand::MoveAndSlide { .. }
+                                | bbe_bb::HostCommand::ApplyForce { .. }
+                                | bbe_bb::HostCommand::ApplyTorque { .. }
+                                | bbe_bb::HostCommand::SetAngularVelocity { .. }
+                                | bbe_bb::HostCommand::SetVar { .. }
+                                | bbe_bb::HostCommand::NavMoveTo { .. }
+                                | bbe_bb::HostCommand::NavStop { .. }
+                                | bbe_bb::HostCommand::PhysicsExplosion { .. }
+                                | bbe_bb::HostCommand::JointSetMotor { .. } => {
+                                    // Already applied inside PlaytestSession::tick before host_commands return.
+                                }
+                                other => {
+                                    scene.pending_console_logs.push(format!(
+                                        "[HostCommand] unsupported runtime op {:?}",
+                                        std::mem::discriminant(&other)
+                                    ));
+                                }
+                            }
+                        }
                         if let Some(session) = scene.playtest.as_mut() {
                             for (&nid, n2) in &scene.nodes_2d {
                                 if n2.enabled {
@@ -7781,8 +7819,9 @@ impl StudioHost {
 
         for (&_pid, &(lx, ly)) in &self.playtest_pointers {
             let mut hit_widget = false;
+            let mut button_slot = 0u32;
             for n in &self.ui.scene.nodes {
-                if !n.visible {
+                if !self.ui.scene.is_effectively_visible(n.id) {
                     continue;
                 }
                 if let bbe_editor_ui::model::NodeKind::UiTextButton
@@ -7794,9 +7833,11 @@ impl StudioHost {
                     let ry = n.ui.anchor_y * screen_h + n.ui.pos_y - n.ui.pivot_y * rh;
                     if lx >= rx && lx <= rx + rw && ly >= ry && ly <= ry + rh {
                         self.ui.pressed_ui_buttons.insert(n.id);
-                        mask |= 1u64 << 4;
+                        let bit = 4u32.saturating_add(button_slot).min(63);
+                        mask |= 1u64 << bit;
                         hit_widget = true;
                     }
+                    button_slot = button_slot.saturating_add(1);
                 }
             }
             if !hit_widget && lx < screen_w * 0.45 && ly > screen_h * 0.45 {
@@ -7874,8 +7915,8 @@ impl StudioHost {
             4 => Some(egui::PointerButton::Middle),
             8 => Some(egui::PointerButton::Extra1),
             16 => Some(egui::PointerButton::Extra2),
+            // Android MotionEvent.BUTTON_STYLUS_PRIMARY (32) maps to right-click/context menu.
             32 => Some(egui::PointerButton::Secondary),
-            64 => Some(egui::PointerButton::Middle),
             _ => None,
         }
     }
@@ -8029,16 +8070,10 @@ impl StudioHost {
         if !x_px.is_finite() || !y_px.is_finite() {
             return;
         }
-        self.last_stylus_pressure = if pressure.is_finite() {
-            pressure.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        self.last_stylus_tilt = if tilt.is_finite() {
-            tilt.clamp(-1.5708, 1.5708)
-        } else {
-            0.0
-        };
+        if !pressure.is_finite() || !tilt.is_finite() {
+            return;
+        }
+        let _clamped_tilt = tilt.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
         match action {
             0 | 1 | 2 | 3 => {
                 self.push_pointer_event(action, x_px, y_px);
@@ -8679,7 +8714,10 @@ impl StudioHost {
                         }
                         self.ui.frame_timings = v.last_frame_timings();
                         mat_diag_logs = v.take_material_diag_logs();
-                        self.ui.custom_postfx_errors = v.custom_postfx_errors().clone();
+                        let gpu_errs = v.custom_postfx_errors();
+                        if self.ui.custom_postfx_errors != *gpu_errs {
+                            self.ui.custom_postfx_errors = gpu_errs.clone();
+                        }
                     }
                 }
             }

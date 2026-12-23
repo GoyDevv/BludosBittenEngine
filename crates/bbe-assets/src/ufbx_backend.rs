@@ -1042,7 +1042,7 @@ fn convert_ufbx_scene(
     for (ai, stack) in scene.anim_stacks.iter().enumerate() {
         let mut bake_opts = ufbx::BakeOpts::default();
         bake_opts.trim_start_time = true;
-        bake_opts.resample_rate = 30.0;
+        bake_opts.resample_rate = 0.0;
         let Ok(baked) = ufbx::bake_anim(scene, &stack.anim, bake_opts) else {
             warnings.push(format!("Failed to bake FBX animation stack {ai}"));
             continue;

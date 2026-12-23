@@ -457,10 +457,12 @@ impl PlaytestSession {
             let mut ground_col = ColliderDesc::cuboid(Vec3::new(500.0, 0.5, 500.0));
             ground_col.friction = 0.72;
             ground_col.restitution = 0.0;
-            physics.add_body_with_collider(
+            if let Err(err) = physics.try_add_body_with_collider(
                 RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
                 ground_col,
-            );
+            ) {
+                eprintln!("playtest: default ground collider rejected: {err}");
+            }
         }
 
         let mut physics_bodies = Vec::new();
@@ -489,7 +491,13 @@ impl PlaytestSession {
                 col_desc.local_offset = Vec3::from_array(snap.physics.character_offset);
                 col_desc.collision_layer = layer_mask;
                 col_desc.collision_mask = snap.physics.collision_mask;
-                let handle = physics.add_body_with_collider(body_desc, col_desc).0;
+                let handle = match physics.try_add_body_with_collider(body_desc, col_desc) {
+                    Ok((h, _)) => h,
+                    Err(err) => {
+                        eprintln!("playtest: character collider rejected for node {}: {err}", snap.id);
+                        physics.add_body(body_desc)
+                    }
+                };
                 physics.bind_node_id(snap.id, handle);
                 physics_bodies.push((snap.id, handle));
                 character_bodies.insert(
@@ -549,7 +557,13 @@ impl PlaytestSession {
 
             let handle = if !skip_collider {
                 let collider = build_collider_desc(snap);
-                physics.add_body_with_collider(body_desc, collider).0
+                match physics.try_add_body_with_collider(body_desc, collider) {
+                    Ok((h, _)) => h,
+                    Err(err) => {
+                        eprintln!("playtest: collider rejected for node {}: {err}", snap.id);
+                        physics.add_body(body_desc)
+                    }
+                }
             } else {
                 physics.add_body(body_desc)
             };
