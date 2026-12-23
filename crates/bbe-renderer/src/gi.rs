@@ -750,12 +750,12 @@ impl GiProbeVolume {
 }
 
 #[derive(Copy, Clone, Debug)]
-struct RayHitInfo {
-    pos: Vec3,
-    normal: Vec3,
-    albedo: Vec3,
-    emissive: Vec3,
-    is_backface: bool,
+pub(crate) struct RayHitInfo {
+    pub(crate) pos: Vec3,
+    pub(crate) normal: Vec3,
+    pub(crate) albedo: Vec3,
+    pub(crate) emissive: Vec3,
+    pub(crate) is_backface: bool,
 }
 
 #[inline]
@@ -864,14 +864,14 @@ struct GiBvhNode {
     count: u32,
 }
 
-struct GiSurfaceBvh<'a> {
+pub(crate) struct GiSurfaceBvh<'a> {
     surfaces: &'a [GiSurfaceSample],
     nodes: Vec<GiBvhNode>,
     indices: Vec<usize>,
 }
 
 impl<'a> GiSurfaceBvh<'a> {
-    fn build(surfaces: &'a [GiSurfaceSample]) -> Self {
+    pub(crate) fn build(surfaces: &'a [GiSurfaceSample]) -> Self {
         let count = surfaces.len();
         if count == 0 {
             return Self {
@@ -1040,7 +1040,7 @@ impl<'a> GiSurfaceBvh<'a> {
         false
     }
 
-    fn trace_ray(&self, origin: Vec3, dir: Vec3, max_t: f32) -> Option<RayHitInfo> {
+    pub(crate) fn trace_ray(&self, origin: Vec3, dir: Vec3, max_t: f32) -> Option<RayHitInfo> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -1082,7 +1082,7 @@ impl<'a> GiSurfaceBvh<'a> {
         best_hit
     }
 
-    fn is_occluded(&self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
+    pub(crate) fn is_occluded(&self, origin: Vec3, dir: Vec3, max_t: f32) -> bool {
         if self.nodes.is_empty() {
             return false;
         }

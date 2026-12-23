@@ -30,9 +30,11 @@ use crate::profiler::{BandwidthEstimateInput, FrameTimings, estimate_frame_bandw
 use crate::quirks::DeviceQuirks;
 use crate::spatial_bvh::{AsyncSceneBvhBuilder, BvhEntry, CoarseOccluderGrid, SceneSpatialBvh};
 use crate::skybox::{
-    AtmosphereParams, AtmosphereUniform, SKY_ENV_OCT_MIPS, SKY_ENV_OCT_SIZE, SKYBOX_LUT_WGSL,
-    TRANSMITTANCE_LUT_HEIGHT, TRANSMITTANCE_LUT_WIDTH, TransmittanceLut, bake_atmosphere_sh,
-    bake_sky_octahedral_r11g11b10f_mips, bake_sky_octahedral_rgba16f_mips,
+    AtmosphereParams, AtmosphereUniform, MAX_REFL_PROBES, REFL_PROBE_OCT_MIPS, REFL_PROBE_OCT_SIZE,
+    SKY_ENV_OCT_MIPS, SKY_ENV_OCT_SIZE, SKYBOX_LUT_WGSL, TRANSMITTANCE_LUT_HEIGHT,
+    TRANSMITTANCE_LUT_WIDTH, TransmittanceLut, bake_atmosphere_sh,
+    bake_reflection_probes_rgba16f_mips, bake_sky_octahedral_r11g11b10f_mips,
+    bake_sky_octahedral_rgba16f_mips,
 };
 use crate::vulkan::{
     load_pipeline_cache, pick_pre_transform_for_live, pre_transform_physical_extent,
@@ -2884,6 +2886,9 @@ pub struct VulkanLiveRenderer {
     custom_postfx_errors: HashMap<String, String>,
     dfg_img: ImageAlloc,
     sky_env_img: ImageAlloc,
+    refl_probe_env_img: ImageAlloc,
+    last_refl_probe_hash: u64,
+    refl_probe_capture_count: u64,
     sky_trans_img: ImageAlloc,
     shadow_sampler: vk::Sampler,
     shadow_compare_sampler: vk::Sampler,
@@ -3920,6 +3925,21 @@ impl VulkanLiveRenderer {
             sky_env_format,
             &atmo_params,
         )?;
+        let refl_probe_env_img = create_refl_probe_env_image(
+            &instance,
+            physical_device,
+            &device,
+        )?;
+        upload_refl_probe_env_mips(
+            &instance,
+            physical_device,
+            &device,
+            graphics_queue,
+            command_pool,
+            refl_probe_env_img.image,
+            &[],
+            true,
+        )?;
         let sky_trans_img = create_image(
             &instance,
             physical_device,
@@ -4007,6 +4027,11 @@ impl VulkanLiveRenderer {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(11)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(12)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
@@ -4582,7 +4607,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 38)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 40)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -4753,6 +4778,9 @@ impl VulkanLiveRenderer {
             let sky_env_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(sky_env_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let refl_probe_img_info = [vk::DescriptorImageInfo::default()
+                .image_view(refl_probe_env_img.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let sky_trans_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(sky_trans_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -4831,6 +4859,11 @@ impl VulkanLiveRenderer {
                     .dst_binding(11)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&csm_smp_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(pbr_sets[i])
+                    .dst_binding(12)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&refl_probe_img_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(sky_sets[i])
                     .dst_binding(0)
@@ -6165,6 +6198,9 @@ impl VulkanLiveRenderer {
             custom_postfx_errors: HashMap::new(),
             dfg_img,
             sky_env_img,
+            refl_probe_env_img,
+            last_refl_probe_hash: 0,
+            refl_probe_capture_count: 0,
             sky_trans_img,
             shadow_sampler,
             shadow_compare_sampler,
@@ -8095,6 +8131,65 @@ impl VulkanLiveRenderer {
             self.gi_probes_scratch.clear();
             self.gi_probes_dirty_mask = 0;
             self.last_gi_job_hash = 0;
+        }
+        if !self.params.reflection_probes.is_empty() {
+            let cel_rp = self.params.evaluate_celestial();
+            let rp_hash = compute_refl_probe_hash(
+                &self.params,
+                cel_rp.active_light_dir,
+                cel_rp.active_light_color,
+            );
+            if rp_hash != self.last_refl_probe_hash {
+                let mut surfaces = Vec::with_capacity(self.params.objects.len());
+                for obj in &self.params.objects {
+                    surfaces.push(crate::gi::GiSurfaceSample {
+                        position: Vec3::from_array(obj.position),
+                        half_extents: Vec3::new(
+                            obj.scale[0].abs().max(0.1) * 0.5,
+                            obj.scale[1].abs().max(0.1) * 0.5,
+                            obj.scale[2].abs().max(0.1) * 0.5,
+                        ),
+                        albedo: Vec3::from_array(obj.base_color),
+                        emissive: Vec3::from_array(obj.emissive),
+                    });
+                }
+                let mut lights = Vec::with_capacity(self.params.lights.len());
+                for l in &self.params.lights {
+                    if l.intensity > 1e-4 && l.range > 1e-3 {
+                        lights.push(crate::gi::GiLightSample {
+                            position: Vec3::from_array(l.position),
+                            color: Vec3::from_array(l.color),
+                            intensity: l.intensity,
+                            range: l.range,
+                        });
+                    }
+                }
+                let atmo_rp = self.params.atmosphere_params();
+                let baked_layers = bake_reflection_probes_rgba16f_mips(
+                    &self.params.reflection_probes,
+                    &surfaces,
+                    &lights,
+                    cel_rp.active_light_dir,
+                    cel_rp.active_light_color,
+                    &atmo_rp,
+                );
+                self.wait_all_submitted_fences()
+                    .map_err(RenderError::Vulkan)?;
+                upload_refl_probe_env_mips(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    self.graphics_queue,
+                    self.command_pool,
+                    self.refl_probe_env_img.image,
+                    &baked_layers,
+                    false,
+                )?;
+                self.last_refl_probe_hash = rp_hash;
+                self.refl_probe_capture_count = self.refl_probe_capture_count.wrapping_add(1);
+            }
+        } else {
+            self.last_refl_probe_hash = 0;
         }
         let desired_local_atlas = compute_required_local_shadow_atlas_size(
             &self.params.lights,
@@ -12330,6 +12425,7 @@ impl Drop for VulkanLiveRenderer {
             destroy_image(&self.device, &self.dummy_depth_img);
             destroy_image(&self.device, &self.shadow_img);
             destroy_image(&self.device, &self.sky_trans_img);
+            destroy_image(&self.device, &self.refl_probe_env_img);
             destroy_image(&self.device, &self.sky_env_img);
             destroy_image(&self.device, &self.dfg_img);
             self.texture_cache.destroy(&self.device);
@@ -17247,6 +17343,350 @@ fn create_volumetric_noise_lut_3d(
     let sampler = unsafe { device.create_sampler(&sampler_info, None) }.map_err(RenderError::Vulkan)?;
 
     Ok((ImageAlloc { image, memory, view, suballoc: None }, sampler))
+}
+
+fn compute_refl_probe_hash(
+    params: &LiveSceneParams,
+    sun_dir: Vec3,
+    sun_color: Vec3,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let count = params.reflection_probes.len().min(MAX_REFL_PROBES as usize);
+    count.hash(&mut h);
+    for p in &params.reflection_probes[..count] {
+        for v in p.position {
+            ((v * 100.0).round() as i32).hash(&mut h);
+        }
+        for v in p.box_size {
+            ((v * 100.0).round() as i32).hash(&mut h);
+        }
+        ((p.intensity * 100.0).round() as i32).hash(&mut h);
+        p.box_projection.hash(&mut h);
+        p.interior.hash(&mut h);
+        for v in p.sky_color {
+            ((v * 100.0).round() as i32).hash(&mut h);
+        }
+        for v in p.ground_color {
+            ((v * 100.0).round() as i32).hash(&mut h);
+        }
+    }
+    params.objects.len().hash(&mut h);
+    for o in &params.objects {
+        for v in o.position {
+            ((v * 50.0).round() as i32).hash(&mut h);
+        }
+        for v in o.scale {
+            ((v * 50.0).round() as i32).hash(&mut h);
+        }
+        for v in o.base_color {
+            ((v * 50.0).round() as i32).hash(&mut h);
+        }
+        for v in o.emissive {
+            ((v * 50.0).round() as i32).hash(&mut h);
+        }
+    }
+    params.lights.len().hash(&mut h);
+    for l in &params.lights {
+        for v in l.position {
+            ((v * 50.0).round() as i32).hash(&mut h);
+        }
+        for v in l.color {
+            ((v * 50.0).round() as i32).hash(&mut h);
+        }
+        ((l.intensity * 50.0).round() as i32).hash(&mut h);
+        ((l.range * 50.0).round() as i32).hash(&mut h);
+    }
+    for v in sun_dir.to_array() {
+        ((v * 100.0).round() as i32).hash(&mut h);
+    }
+    for v in sun_color.to_array() {
+        ((v * 100.0).round() as i32).hash(&mut h);
+    }
+    ((params.time_of_day_hours * 100.0).round() as i32).hash(&mut h);
+    ((params.turbidity * 100.0).round() as i32).hash(&mut h);
+    let out = h.finish();
+    if out == 0 { 1 } else { out }
+}
+
+fn create_refl_probe_env_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+) -> Result<ImageAlloc, RenderError> {
+    let format = vk::Format::R16G16B16A16_SFLOAT;
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_2D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width: REFL_PROBE_OCT_SIZE,
+            height: REFL_PROBE_OCT_SIZE,
+            depth: 1,
+        })
+        .mip_levels(REFL_PROBE_OCT_MIPS)
+        .array_layers(MAX_REFL_PROBES)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    // SAFETY: `device` is a valid Vulkan logical device and `info` has valid extent/mip/layer counts.
+    let image = unsafe { device.create_image(&info, None) }.map_err(RenderError::Vulkan)?;
+    // SAFETY: `image` was just created on `device`.
+    let req = unsafe { device.get_image_memory_requirements(image) };
+    let mem_type = match find_memory_type(
+        instance,
+        physical_device,
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    ) {
+        Ok(mt) => mt,
+        Err(e) => {
+            // SAFETY: `image` is unbound and owned exclusively here.
+            unsafe { device.destroy_image(image, None) };
+            return Err(e);
+        }
+    };
+    let alloc_res = match crate::vk_allocator::allocate_for_device(
+        device,
+        req,
+        mem_type,
+        crate::vk_allocator::SlabKind::Image,
+        false,
+    ) {
+        Ok(res) => res,
+        Err(e) => {
+            // SAFETY: `image` is unbound and owned exclusively here.
+            unsafe { device.destroy_image(image, None) };
+            return Err(RenderError::Vulkan(e));
+        }
+    };
+    let (memory, offset, suballoc) = (alloc_res.memory, alloc_res.offset, alloc_res.token);
+    // SAFETY: `memory` and `offset` satisfy `req` size/alignment for `image`.
+    if let Err(e) = unsafe { device.bind_image_memory(image, memory, offset) } {
+        // SAFETY: `image` and its backing memory are owned exclusively here on error.
+        unsafe {
+            device.destroy_image(image, None);
+            if let Some(sub) = suballoc {
+                crate::vk_allocator::free_for_device(device, sub);
+            } else {
+                device.free_memory(memory, None);
+            }
+        }
+        return Err(RenderError::Vulkan(e));
+    }
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_2D_ARRAY)
+        .format(format)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: REFL_PROBE_OCT_MIPS,
+            base_array_layer: 0,
+            layer_count: MAX_REFL_PROBES,
+        });
+    // SAFETY: `image` is bound to valid device memory and `view_info` matches its format/subresources.
+    let view = match unsafe { device.create_image_view(&view_info, None) } {
+        Ok(v) => v,
+        Err(e) => {
+            // SAFETY: `image` and its backing memory are owned exclusively here on error.
+            unsafe {
+                device.destroy_image(image, None);
+                if let Some(sub) = suballoc {
+                    crate::vk_allocator::free_for_device(device, sub);
+                } else {
+                    device.free_memory(memory, None);
+                }
+            }
+            return Err(RenderError::Vulkan(e));
+        }
+    };
+    Ok(ImageAlloc {
+        image,
+        memory,
+        view,
+        suballoc,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_refl_probe_env_mips(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    image: vk::Image,
+    layer_mips: &[Vec<Vec<[u16; 4]>>],
+    init_all_layers: bool,
+) -> Result<(), RenderError> {
+    let mut packed_bytes: Vec<u8> = Vec::new();
+    let mut regions: Vec<vk::BufferImageCopy> = Vec::new();
+    let layer_count = if init_all_layers {
+        MAX_REFL_PROBES
+    } else {
+        (layer_mips.len() as u32).min(MAX_REFL_PROBES)
+    };
+    if layer_count == 0 {
+        return Ok(());
+    }
+    for (layer_idx, mips) in layer_mips.iter().take(MAX_REFL_PROBES as usize).enumerate() {
+        for (mip_level, mip_data) in mips.iter().take(REFL_PROBE_OCT_MIPS as usize).enumerate() {
+            let offset = packed_bytes.len() as u64;
+            let mip_size = (REFL_PROBE_OCT_SIZE >> (mip_level as u32)).max(1);
+            // SAFETY: `[u16; 4]` is plain-old-data with no padding; byte length matches `mip_data`.
+            let byte_slice = unsafe {
+                std::slice::from_raw_parts(
+                    mip_data.as_ptr() as *const u8,
+                    mip_data.len() * std::mem::size_of::<[u16; 4]>(),
+                )
+            };
+            packed_bytes.extend_from_slice(byte_slice);
+            regions.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(offset)
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: mip_level as u32,
+                        base_array_layer: layer_idx as u32,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: mip_size,
+                        height: mip_size,
+                        depth: 1,
+                    }),
+            );
+        }
+    }
+    let staging = if !packed_bytes.is_empty() {
+        Some(ScopedBufferAlloc::new(
+            device,
+            create_buffer_with_data(
+                instance,
+                physical_device,
+                device,
+                &packed_bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?,
+        ))
+    } else {
+        None
+    };
+    // SAFETY: `command_pool` is valid on `device`; allocated command buffer is freed before return.
+    let cmd = unsafe {
+        device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .map_err(RenderError::Vulkan)?[0]
+    };
+    // SAFETY: `device` is valid; `fence` is destroyed before return.
+    let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+        Ok(f) => f,
+        Err(e) => {
+            // SAFETY: `cmd` was allocated from `command_pool` and never submitted.
+            unsafe { device.free_command_buffers(command_pool, &[cmd]) };
+            return Err(RenderError::Vulkan(e));
+        }
+    };
+    let subresource = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: REFL_PROBE_OCT_MIPS,
+        base_array_layer: 0,
+        layer_count,
+    };
+    let to_dst = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+    let to_read = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+    let res: Result<(), RenderError> = (|| {
+        // SAFETY: `cmd` is freshly allocated and exclusively used for this one-time transfer.
+        unsafe {
+            device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(RenderError::Vulkan)?;
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_dst,
+            );
+            if let Some(ref stg) = staging {
+                device.cmd_copy_buffer_to_image(
+                    cmd,
+                    stg.buffer(),
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &regions,
+                );
+            } else {
+                device.cmd_clear_color_image(
+                    cmd,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 1.0],
+                    },
+                    &[subresource],
+                );
+            }
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_read,
+            );
+            device
+                .end_command_buffer(cmd)
+                .map_err(RenderError::Vulkan)?;
+            let cmds = [cmd];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            device
+                .queue_submit(queue, &submit, fence)
+                .map_err(RenderError::Vulkan)?;
+            device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(RenderError::Vulkan)?;
+        }
+        Ok(())
+    })();
+    // SAFETY: Either submit did not occur or `wait_for_fences` completed, so `cmd`/`fence` are idle.
+    unsafe {
+        device.destroy_fence(fence, None);
+        device.free_command_buffers(command_pool, &[cmd]);
+    }
+    drop(staging);
+    res
 }
 
 fn create_sky_env_image(
@@ -22208,6 +22648,109 @@ mod tests {
             dark_r.adapted_ev.abs() < 1e-4,
             "auto_exposure_reset_seq must reset adapted_ev to 0.0, got {}",
             dark_r.adapted_ev
+        );
+    }
+
+    #[test]
+    fn wave2d_b4_reflection_probe_captures_scene_geometry_and_renders_lavapipe() {
+        use bbe_core::Vec3;
+        use crate::gi::{GiLightSample, GiSurfaceBvh, GiSurfaceSample};
+        use crate::mesh::{LiveReflectionProbe, LiveSceneObject, PrimitiveShape};
+        use crate::skybox::{
+            MultiScatteringLut, REFL_PROBE_OCT_MIPS, REFL_PROBE_OCT_SIZE, TransmittanceLut,
+            bake_reflection_probe_octahedral_f32_mips, dir_to_oct_uv,
+        };
+
+        // 1. CPU capture proof: bright red emissive wall on +X, open daylight sky on -X.
+        let probe = LiveReflectionProbe {
+            id: 1,
+            position: [0.0, 1.5, 0.0],
+            box_size: [10.0, 6.0, 10.0],
+            intensity: 1.0,
+            box_projection: true,
+            interior: false,
+            blend_distance: 1.0,
+            sky_color: [0.2, 0.3, 0.5],
+            ground_color: [0.1, 0.1, 0.1],
+        };
+        let red_wall = GiSurfaceSample {
+            position: Vec3::new(3.0, 1.5, 0.0),
+            half_extents: Vec3::new(0.25, 3.0, 3.0),
+            albedo: Vec3::new(0.8, 0.05, 0.05),
+            emissive: Vec3::new(6.0, 0.1, 0.05),
+        };
+        let surfaces = [red_wall];
+        let bvh = GiSurfaceBvh::build(&surfaces);
+        let lights: [GiLightSample; 0] = [];
+        let mut params = LiveSceneParams::default();
+        params.time_of_day_hours = 12.0;
+        params.sun_intensity = 4.0;
+        let atmo = params.atmosphere_params();
+        let trans = TransmittanceLut::bake(atmo.turbidity);
+        let ms = MultiScatteringLut::bake(atmo.turbidity, atmo.ground_albedo, &trans);
+        let mips = bake_reflection_probe_octahedral_f32_mips(
+            &probe,
+            &bvh,
+            &lights,
+            Vec3::new(0.2, 0.95, 0.2).normalize(),
+            Vec3::splat(3.0),
+            &atmo,
+            &trans,
+            &ms,
+        );
+        assert_eq!(mips.len(), REFL_PROBE_OCT_MIPS as usize);
+        let size = REFL_PROBE_OCT_SIZE as usize;
+        let sample_mip0 = |dir: Vec3| -> Vec3 {
+            let (u, v) = dir_to_oct_uv(dir.normalize());
+            let x = ((u * size as f32).floor() as usize).min(size - 1);
+            let y = ((v * size as f32).floor() as usize).min(size - 1);
+            mips[0][y * size + x]
+        };
+        let toward_wall = sample_mip0(Vec3::X);
+        let toward_sky = sample_mip0(Vec3::new(-1.0, 0.35, 0.0));
+        assert!(
+            toward_wall.x > 4.0 && toward_wall.x > toward_wall.z * 5.0,
+            "Reflection probe +X must capture bright red emissive wall, got {toward_wall:?}"
+        );
+        assert!(
+            toward_sky.z > toward_sky.x * 0.8 && toward_sky.x < toward_wall.x * 0.5,
+            "Reflection probe -X sky must differ sharply from +X red wall (sky={toward_sky:?}, wall={toward_wall:?})"
+        );
+        // Prefiltered rough mip 4 must be finite and non-negative.
+        for c in &mips[4] {
+            assert!(c.is_finite() && c.x >= 0.0 && c.y >= 0.0 && c.z >= 0.0);
+        }
+
+        // 2. Live Lavapipe proof: renderer captures probe into R16G16B16A16_SFLOAT 2D array
+        //    bound at @group(0) @binding(12) and renders cleanly without validation/shader failure.
+        let mut wall_obj = LiveSceneObject::default();
+        wall_obj.id = 42;
+        wall_obj.shape = PrimitiveShape::Cube;
+        wall_obj.position = [3.0, 1.5, 0.0];
+        wall_obj.scale = [0.5, 6.0, 6.0];
+        wall_obj.base_color = [0.8, 0.05, 0.05];
+        wall_obj.emissive = [6.0, 0.1, 0.05];
+        let mut chrome_ball = LiveSceneObject::default();
+        chrome_ball.id = 43;
+        chrome_ball.shape = PrimitiveShape::Sphere;
+        chrome_ball.position = [0.0, 1.5, 0.0];
+        chrome_ball.scale = [1.5, 1.5, 1.5];
+        chrome_ball.base_color = [0.95, 0.95, 0.95];
+        chrome_ball.metallic = 1.0;
+        chrome_ball.roughness = 0.08;
+        params.objects = vec![wall_obj, chrome_ball];
+        params.reflection_probes = vec![probe];
+        let mut renderer = super::VulkanLiveRenderer::new_headless(128, 128, params, None)
+            .expect("Lavapipe reflection probe renderer");
+        let _ = renderer.render_frame_headless().expect("frame 1");
+        assert_eq!(
+            renderer.refl_probe_capture_count, 1,
+            "First frame with reflection probes must trigger octahedral capture & upload"
+        );
+        let _ = renderer.render_frame_headless().expect("frame 2");
+        assert_eq!(
+            renderer.refl_probe_capture_count, 1,
+            "Unchanged scene must reuse cached reflection probe array without re-capturing"
         );
     }
 }

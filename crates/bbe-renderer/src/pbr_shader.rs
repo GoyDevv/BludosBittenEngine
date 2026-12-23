@@ -1015,6 +1015,9 @@ var<uniform> gi_volume: GiProbeVolumeUniform;
 @group(0) @binding(11)
 var csm_sampler: sampler_comparison;
 
+@group(0) @binding(12)
+var refl_probe_env_tex: texture_2d_array<f32>;
+
 @group(1) @binding(0)
 var<uniform> material: MaterialUniform;
 
@@ -2285,23 +2288,33 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                 let hit_w = in.world_pos + r_dir * max(t_hit, 0.0);
                 probe_r = normalize(hit_w - p_pos_int.xyz);
             }
-            let up_f = clamp(probe_r.y * 0.5 + 0.5, 0.0, 1.0);
-            let local_grad = mix(p_gnd, p_sky_f.xyz, up_f);
-            let local_diff = mix(p_gnd, p_sky_f.xyz, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+            let probe_spec = max(
+                textureSampleLevel(
+                    refl_probe_env_tex,
+                    sky_env_sampler,
+                    dir_to_oct_uv(probe_r),
+                    i32(pi),
+                    rough * 4.0,
+                ).rgb,
+                vec3<f32>(0.0),
+            ) * p_pos_int.w;
+            // Mip 4 (roughness = 1.0) approximates hemisphere-averaged radiance; * PI yields Lambertian irradiance.
+            let probe_irr = max(
+                textureSampleLevel(
+                    refl_probe_env_tex,
+                    sky_env_sampler,
+                    dir_to_oct_uv(n),
+                    i32(pi),
+                    4.0,
+                ).rgb,
+                vec3<f32>(0.0),
+            ) * (p_pos_int.w * 3.14159265);
             if (is_interior) {
-                let p_spec = local_grad * p_pos_int.w;
-                let p_irr = local_diff * (p_pos_int.w * 0.85);
-                prefiltered = mix(prefiltered, p_spec, w_smooth);
-                irradiance = mix(irradiance, p_irr, w_smooth);
+                prefiltered = mix(prefiltered, probe_spec, w_smooth);
+                irradiance = mix(irradiance, probe_irr, w_smooth);
             } else {
-                let box_env = max(
-                    textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(probe_r), rough * 4.0).rgb,
-                    vec3<f32>(0.0),
-                );
-                let p_spec = mix(box_env, local_grad, 0.25) * p_pos_int.w;
-                let p_irr = mix(base_irradiance, local_diff * 0.85, 0.35) * p_pos_int.w;
-                prefiltered = mix(prefiltered, p_spec, w_smooth);
-                irradiance = mix(irradiance, p_irr, w_smooth);
+                prefiltered = mix(prefiltered, probe_spec, w_smooth);
+                irradiance = mix(irradiance, mix(base_irradiance, probe_irr, 0.5), w_smooth);
             }
         }
     }

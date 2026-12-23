@@ -807,6 +807,189 @@ pub fn bake_sky_octahedral_r11g11b10f_mips(params: &SkyParams) -> Vec<Vec<u32>> 
         .collect()
 }
 
+pub const REFL_PROBE_OCT_SIZE: u32 = 32;
+pub const REFL_PROBE_OCT_MIPS: u32 = 5;
+pub const MAX_REFL_PROBES: u32 = 8;
+
+/// Prefilter an octahedral `mip0` radiance buffer into `mip_count` GGX specular mips
+/// using Karis (2013) importance sampling and octahedral fold-edge wrapping.
+fn prefilter_octahedral_ggx_mips(
+    mip0: Vec<Vec3>,
+    base_size: usize,
+    mip_count: u32,
+    sample_count: u32,
+) -> Vec<Vec<Vec3>> {
+    let mut mips: Vec<Vec<Vec3>> = Vec::with_capacity(mip_count as usize);
+    let mut sub_mips: Vec<Vec<Vec3>> = Vec::with_capacity((mip_count as usize).saturating_sub(1));
+    let mut dst_size = base_size;
+    for mip_idx in 1..mip_count {
+        dst_size = (dst_size / 2).max(1);
+        let roughness = (mip_idx as f32 / (mip_count - 1).max(1) as f32).clamp(0.05, 1.0);
+        let alpha = roughness * roughness;
+        let a2 = alpha * alpha;
+        let mut dst = Vec::with_capacity(dst_size * dst_size);
+        for dy in 0..dst_size {
+            let v = (dy as f32 + 0.5) / dst_size as f32;
+            for dx in 0..dst_size {
+                let u = (dx as f32 + 0.5) / dst_size as f32;
+                let n = oct_uv_to_dir(u, v);
+                let up = if n.y.abs() < 0.999 { Vec3::Y } else { Vec3::X };
+                let tangent = up.cross(n).normalize_or_zero();
+                let bitangent = n.cross(tangent);
+                let mut acc = Vec3::ZERO;
+                let mut w_sum = 0.0_f32;
+                for s in 0..sample_count {
+                    let xi1 = (s as f32 + 0.5) / sample_count as f32;
+                    let xi2 = radical_inverse_vdc_sky(s);
+                    let phi = 2.0 * PI * xi1;
+                    let cos_theta = ((1.0 - xi2) / (1.0 + (a2 - 1.0) * xi2).max(1e-6))
+                        .clamp(0.0, 1.0)
+                        .sqrt();
+                    let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+                    let h = (tangent * (phi.cos() * sin_theta)
+                        + bitangent * (phi.sin() * sin_theta)
+                        + n * cos_theta)
+                        .normalize_or_zero();
+                    let l = (2.0 * n.dot(h) * h - n).normalize_or_zero();
+                    let ndl = n.dot(l).max(0.0);
+                    if ndl > 1e-4 {
+                        acc += sample_oct_bilinear(&mip0, base_size, l) * ndl;
+                        w_sum += ndl;
+                    }
+                }
+                let out = if w_sum > 1e-5 {
+                    acc / w_sum
+                } else {
+                    sample_oct_bilinear(&mip0, base_size, n)
+                };
+                dst.push(clamp_sky_radiance(out));
+            }
+        }
+        sub_mips.push(dst);
+    }
+    mips.push(mip0);
+    mips.extend(sub_mips);
+    mips
+}
+
+/// Capture a single reflection probe's local scene radiance via BVH raytracing from
+/// `probe.position` into an octahedral environment map and prefilter GGX specular mips.
+pub(crate) fn bake_reflection_probe_octahedral_f32_mips(
+    probe: &crate::mesh::LiveReflectionProbe,
+    bvh: &crate::gi::GiSurfaceBvh<'_>,
+    lights: &[crate::gi::GiLightSample],
+    sun_dir: Vec3,
+    sun_color: Vec3,
+    atmo: &AtmosphereParams,
+    trans_lut: &TransmittanceLut,
+    ms_lut: &MultiScatteringLut,
+) -> Vec<Vec<Vec3>> {
+    let base_size = REFL_PROBE_OCT_SIZE as usize;
+    let origin = Vec3::from_array(probe.position);
+    let p_sky = Vec3::from_array(probe.sky_color).max(Vec3::ZERO);
+    let p_gnd = Vec3::from_array(probe.ground_color).max(Vec3::ZERO);
+    let sun_dir_n = sun_dir.normalize_or_zero();
+    let sun_col = sun_color.max(Vec3::ZERO);
+    let has_sun = sun_dir_n.length_squared() > 0.5 && sun_col.length_squared() > 1e-6;
+    let inv_pi = 1.0 / PI;
+    let mut mip0 = Vec::with_capacity(base_size * base_size);
+
+    for y in 0..base_size {
+        let v = (y as f32 + 0.5) / base_size as f32;
+        for x in 0..base_size {
+            let u = (x as f32 + 0.5) / base_size as f32;
+            let dir = oct_uv_to_dir(u, v);
+            let rad = if let Some(hit) = bvh.trace_ray(origin, dir, 256.0) {
+                let mut l_out = hit.emissive;
+                let shadow_origin = hit.pos + hit.normal * 0.02;
+                if has_sun {
+                    let ndl = hit.normal.dot(sun_dir_n).max(0.0);
+                    if ndl > 1e-4 && !bvh.is_occluded(shadow_origin, sun_dir_n, 128.0) {
+                        l_out += hit.albedo * inv_pi * sun_col * ndl;
+                    }
+                }
+                for l in lights {
+                    let to_l = l.position - hit.pos;
+                    let dist2 = to_l.length_squared();
+                    if dist2 <= 1e-6 || dist2 >= l.range * l.range {
+                        continue;
+                    }
+                    let dist = dist2.sqrt();
+                    let l_dir = to_l / dist;
+                    let ndl = hit.normal.dot(l_dir).max(0.0);
+                    if ndl <= 1e-4 {
+                        continue;
+                    }
+                    if !bvh.is_occluded(shadow_origin, l_dir, (dist - 0.04).max(0.01)) {
+                        let ratio = (dist / l.range.max(1e-3)).clamp(0.0, 1.0);
+                        let win = (1.0 - ratio * ratio * ratio * ratio).max(0.0);
+                        let atten = (win * win) / (1.0 + dist2);
+                        l_out += hit.albedo * inv_pi * l.color.max(Vec3::ZERO) * (l.intensity.max(0.0) * atten * ndl);
+                    }
+                }
+                // Secondary ambient fill on hit surfaces so shadowed geometry is not pure black.
+                let amb = if probe.interior {
+                    p_gnd.lerp(p_sky, (hit.normal.y * 0.5 + 0.5).clamp(0.0, 1.0)) * 0.35
+                } else {
+                    evaluate_sky_radiance_with_luts(hit.normal, atmo, trans_lut, ms_lut) * 0.25
+                };
+                l_out += hit.albedo * inv_pi * amb;
+                l_out
+            } else if probe.interior {
+                p_gnd.lerp(p_sky, (dir.y * 0.5 + 0.5).clamp(0.0, 1.0))
+            } else {
+                evaluate_sky_radiance_with_luts(dir, atmo, trans_lut, ms_lut)
+            };
+            mip0.push(clamp_sky_radiance(rad));
+        }
+    }
+
+    prefilter_octahedral_ggx_mips(mip0, base_size, REFL_PROBE_OCT_MIPS, 24)
+}
+
+/// Capture and GGX-prefilter up to `MAX_REFL_PROBES` reflection probes sharing a single
+/// scene BVH and atmosphere LUT bake, packed as `R16G16B16A16_SFLOAT` texels per layer/mip.
+pub fn bake_reflection_probes_rgba16f_mips(
+    probes: &[crate::mesh::LiveReflectionProbe],
+    surfaces: &[crate::gi::GiSurfaceSample],
+    lights: &[crate::gi::GiLightSample],
+    sun_dir: Vec3,
+    sun_color: Vec3,
+    atmo: &AtmosphereParams,
+) -> Vec<Vec<Vec<[u16; 4]>>> {
+    let count = probes.len().min(MAX_REFL_PROBES as usize);
+    if count == 0 {
+        return Vec::new();
+    }
+    let bvh = crate::gi::GiSurfaceBvh::build(surfaces);
+    let trans_lut = TransmittanceLut::bake(atmo.turbidity);
+    let ms_lut = MultiScatteringLut::bake(atmo.turbidity, atmo.ground_albedo, &trans_lut);
+    let one_f16 = f32_to_f16(1.0);
+    let mut layers = Vec::with_capacity(count);
+    for probe in &probes[..count] {
+        let f32_mips = bake_reflection_probe_octahedral_f32_mips(
+            probe,
+            &bvh,
+            lights,
+            sun_dir,
+            sun_color,
+            atmo,
+            &trans_lut,
+            &ms_lut,
+        );
+        let packed_mips = f32_mips
+            .into_iter()
+            .map(|mip| {
+                mip.into_iter()
+                    .map(|c| [f32_to_f16(c.x), f32_to_f16(c.y), f32_to_f16(c.z), one_f16])
+                    .collect()
+            })
+            .collect();
+        layers.push(packed_mips);
+    }
+    layers
+}
+
 #[derive(Clone, Debug)]
 pub struct SkyLut {
     width: u32,
