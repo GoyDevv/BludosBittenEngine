@@ -508,6 +508,8 @@ pub struct GpuTextureCache {
     deferred_destroy: Vec<DeferredDestroyItem>,
     access_counter: u64,
     current_frame: u64,
+    frame_stamp: u64,
+    in_use_stamp: Option<u64>,
     total_vram_bytes: usize,
     max_vram_bytes: usize,
 }
@@ -652,6 +654,8 @@ impl GpuTextureCache {
             deferred_destroy: Vec::new(),
             access_counter: 0,
             current_frame: 0,
+            frame_stamp: 0,
+            in_use_stamp: None,
             total_vram_bytes: 0,
             max_vram_bytes: DEFAULT_TEXTURE_CACHE_BUDGET_BYTES,
         })
@@ -723,6 +727,8 @@ impl GpuTextureCache {
 
     pub fn begin_frame(&mut self, device: &ash::Device, frame_index: u64) {
         self.current_frame = frame_index;
+        self.in_use_stamp = Some(self.frame_stamp);
+        self.frame_stamp = self.access_counter;
         let mut idx = 0;
         while idx < self.deferred_destroy.len() {
             if self.deferred_destroy[idx].retire_frame <= frame_index {
@@ -761,6 +767,7 @@ impl GpuTextureCache {
             let lru_key = self
                 .entries
                 .iter()
+                .filter(|(_, entry)| self.in_use_stamp.is_none_or(|stamp| entry.last_used <= stamp))
                 .min_by_key(|(_, entry)| entry.last_used)
                 .map(|(k, _)| k.clone());
             if let Some(key) = lru_key {

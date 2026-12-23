@@ -135,7 +135,9 @@ pub struct StudioSettings {
     pub focus_lerp_speed: f32,
 
     pub render_scale: f32,
+    #[serde(rename = "ao_resolution_scale_v2")]
     pub ao_resolution_scale: f32,
+    #[serde(rename = "volumetric_resolution_scale_v2")]
     pub volumetric_resolution_scale: f32,
     pub shadow_enabled: bool,
     pub shadow_bias: f32,
@@ -193,8 +195,8 @@ impl Default for StudioSettings {
             focus_lerp_speed: 10.0,
 
             render_scale: 1.0,
-            ao_resolution_scale: 1.0,
-            volumetric_resolution_scale: 1.0,
+            ao_resolution_scale: 0.5,
+            volumetric_resolution_scale: 0.5,
             shadow_enabled: true,
             shadow_bias: 0.0001,
             bloom_enabled: true,
