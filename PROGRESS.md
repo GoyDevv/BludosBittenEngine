@@ -230,3 +230,11 @@
 - Unmerged PR Commit Audit (`31bcfac`, `356d795`, `7739879`, `8dabe45`): `8dabe45`, `7739879`, and `31bcfac` confirmed already merged/superseded on HEAD; `356d795` skipped (Mali-G52 local shadow downgrade violates zero-downgrade rules; superseded by `cb37306`).
 - Verification: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test --workspace --all-targets` -> **641 passed, 0 failed, 0 ignored, 0 compiler warnings** (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE`).
 - Environment Blockers: `clippy`, `miri`, `VK_LAYER_KHRONOS_validation`, Android NDK/APK/`kotlinc`, physical Android hardware (`libaaudio.so` live stream & Mali-G52/Adreno) — `UNVERIFIED(missing in VM environment)`.
+
+### Wave 3A-Fix & Wave 3B (2026-12-23)
+- Commits:
+  - `8d1b8fa` (`fix(wave3a-fix)`): Moved `compute_surface_tangent` before `discard;` in `PBR_FS_SURFACE_MATERIAL_WGSL` (validated `RIGID_OPAQUE`, `RIGID_ALPHA`, `SKINNED_ALPHA`), added `AAudioApi::drop` (`dlclose`), zero-alloc `mix_into_channels` (mono/stereo/multichannel), removed `unreachable!()`, fixed `audio_init` second-call return, removed per-cue `audioInit` retry and gated `resumeAll` on `AudioFocus`.
+  - `e6f33c5` (`feat(wave3b-1)`): `ImportedMesh::deduplicate_and_reindex` wired into `ufbx_backend.rs` + trimmed unused `bbe-ecs`/`bbe-input` deps from `bbe-engine/Cargo.toml`.
+  - `8a55473` (`fix(wave3b-2)`): `AndroidManifest.xml` Vulkan 1.1 `uses-feature` + API 37 `resizeableActivity="true"`/`density`, `proguard-rules.pro` `SourceFile,LineNumberTable`.
+- Explicitly Triaged / Deferred Wave 3 Items: `DF-03`/`DF-05` full ECS/input migration, `SC-05` Rust `!Send` Vulkan confinement, `SC-06` SAF `DocumentFile` migration, `BBE-E08`/`E10` device verification, `bbe-assets` `meshopt`/MikkTSpace/KTX2/`memmap2`/8-bone GPU skinning, `bbe-bb` `shape`/register-reclaim/`u16`/`f64` parity (documented in `BUGS.md` with exact reasons; `luajit-src` already absent from `bbe-bb-bench`).
+- Verification: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test --workspace --all-targets` -> **643 passed, 0 failed, 0 ignored, 0 compiler warnings** (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE`).
