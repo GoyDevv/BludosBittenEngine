@@ -17,6 +17,7 @@ pub mod shader;
 pub mod skybox;
 pub mod texture_cache;
 pub mod vulkan;
+pub mod vk_allocator;
 pub mod vulkan_live;
 
 pub use csm::{CASCADE_COUNT, CsmConfig, CsmData, CsmGpuUniform};

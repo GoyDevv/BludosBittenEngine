@@ -1881,6 +1881,7 @@ struct BufferAlloc {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     mapped: *mut u8,
+    suballoc: Option<crate::vk_allocator::SubAllocToken>,
 }
 
 #[repr(C)]
@@ -2425,6 +2426,7 @@ struct ImageAlloc {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+    suballoc: Option<crate::vk_allocator::SubAllocToken>,
 }
 
 struct GiSolveJob {
@@ -2723,6 +2725,7 @@ pub struct VulkanLiveRenderer {
     max_image_dim_2d: u32,
     local_shadow_atlas_size: u32,
     local_shadow_desc_dirty_mask: u8,
+    shadow_desc_dirty_mask: u8,
     dummy_depth_img: ImageAlloc,
     local_shadow_img: Option<ImageAlloc>,
     local_shadow_rp: vk::RenderPass,
@@ -3197,6 +3200,7 @@ impl VulkanLiveRenderer {
 
         let device = unsafe { instance.create_device(physical_device, &dev_ci, None) }
             .map_err(RenderError::Vulkan)?;
+        crate::vk_allocator::register_device(&device);
         let pipeline_cache_dir =
             std::env::var_os("BBE_PIPELINE_CACHE_DIR").map(std::path::PathBuf::from);
         let pipeline_cache = load_pipeline_cache(
@@ -5870,6 +5874,7 @@ impl VulkanLiveRenderer {
             max_image_dim_2d,
             local_shadow_atlas_size,
             local_shadow_desc_dirty_mask: 0,
+            shadow_desc_dirty_mask: 0,
             dummy_depth_img,
             local_shadow_img,
             local_shadow_rp,
@@ -6586,8 +6591,6 @@ impl VulkanLiveRenderer {
         if size == self.shadow_size {
             return Ok(());
         }
-        self.wait_all_submitted_fences()
-            .map_err(RenderError::Vulkan)?;
         let (new_img, new_layer_views) = create_csm_shadow_image(
             &self.instance,
             self.physical_device,
@@ -6617,29 +6620,9 @@ impl VulkanLiveRenderer {
         }
         self.deferred_gpu_retires
             .push((retire, DeferredGpuResource::Image(old_img)));
-        unsafe {
-            let shadow_img_info = [vk::DescriptorImageInfo::default()
-                .image_view(self.shadow_img.view)
-                .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
-            let vol_shadow_img_info = [vk::DescriptorImageInfo::default()
-                .image_view(self.shadow_img.view)
-                .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
-            for i in 0..FRAMES_IN_FLIGHT {
-                let writes = [
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(self.pbr_sets[i])
-                        .dst_binding(1)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&shadow_img_info),
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(self.vol_march_sets[i])
-                        .dst_binding(2)
-                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                        .image_info(&vol_shadow_img_info),
-                ];
-                self.device.update_descriptor_sets(&writes, &[]);
-            }
-        }
+        self.shadow_desc_dirty_mask = (1u8 << FRAMES_IN_FLIGHT) - 1;
+        let cur_fi = self.frame_index % FRAMES_IN_FLIGHT;
+        self.sync_shadow_descriptor_for_slot(cur_fi);
         self.shadow_size = size;
         self.shadow_dirty = true;
         self.last_shadow_key = None;
@@ -7303,6 +7286,34 @@ impl VulkanLiveRenderer {
         self.material_slots_cached_rev = [None; FRAMES_IN_FLIGHT];
     }
 
+    fn sync_shadow_descriptor_for_slot(&mut self, fi: usize) {
+        let bit = 1u8 << fi;
+        if (self.shadow_desc_dirty_mask & bit) == 0 {
+            return;
+        }
+        let shadow_img_info = [vk::DescriptorImageInfo::default()
+            .image_view(self.shadow_img.view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+        let vol_shadow_img_info = [vk::DescriptorImageInfo::default()
+            .image_view(self.shadow_img.view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.pbr_sets[fi])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&shadow_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.vol_march_sets[fi])
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&vol_shadow_img_info),
+        ];
+        // SAFETY: `pbr_sets[fi]` and `vol_march_sets[fi]` belong to the fence-waited frame slot `fi`.
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        self.shadow_desc_dirty_mask &= !bit;
+    }
+
     fn sync_local_shadow_descriptor_for_slot(&mut self, fi: usize) {
         let bit = 1u8 << fi;
         if (self.local_shadow_desc_dirty_mask & bit) == 0 {
@@ -7327,6 +7338,7 @@ impl VulkanLiveRenderer {
         let clamped_sz = required_size.clamp(256, self.max_image_dim_2d.min(8192));
         if self.local_shadow_img.is_some() && self.local_shadow_atlas_size == clamped_sz {
             self.sync_local_shadow_descriptor_for_slot(fi);
+            self.sync_shadow_descriptor_for_slot(fi);
             return Ok(());
         }
         let img = ScopedImageAlloc::new(
@@ -12154,6 +12166,7 @@ impl Drop for VulkanLiveRenderer {
             {
                 sw_loader.destroy_swapchain(sw, None);
             }
+            crate::vk_allocator::unregister_and_destroy_device(&self.device);
             self.device.destroy_device(None);
             if let (Some(sl), Some(surf)) = (self.surface_loader.as_ref(), self.surface) {
                 sl.destroy_surface(surf, None);
@@ -16411,23 +16424,47 @@ fn create_buffer(
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
     let buffer = unsafe { device.create_buffer(&info, None) }.map_err(RenderError::Vulkan)?;
     let req = unsafe { device.get_buffer_memory_requirements(buffer) };
-    let mem_type = find_memory_type(instance, physical_device, req.memory_type_bits, props)?;
-    let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(req.size)
-        .memory_type_index(mem_type);
-    let memory = unsafe { device.allocate_memory(&alloc_info, None) }
-        .map_err(RenderError::Vulkan)?;
-    unsafe { device.bind_buffer_memory(buffer, memory, 0) }.map_err(RenderError::Vulkan)?;
-    let mapped = if props.contains(vk::MemoryPropertyFlags::HOST_VISIBLE) {
-        unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
-            .map_err(RenderError::Vulkan)? as *mut u8
-    } else {
-        std::ptr::null_mut()
+    let mem_type = match find_memory_type(instance, physical_device, req.memory_type_bits, props) {
+        Ok(mt) => mt,
+        Err(e) => {
+            // SAFETY: `buffer` was just created and is unbound on error.
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(e);
+        }
     };
+    let host_visible = props.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+    let sub = match crate::vk_allocator::allocate_for_device(
+        device,
+        req,
+        mem_type,
+        crate::vk_allocator::SlabKind::Buffer,
+        host_visible,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            // SAFETY: `buffer` was just created and is unbound on error.
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(RenderError::Vulkan(e));
+        }
+    };
+    // SAFETY: `buffer` and `sub.memory` at `sub.offset` satisfy `req` alignment and size.
+    if let Err(e) = unsafe { device.bind_buffer_memory(buffer, sub.memory, sub.offset) } {
+        unsafe { device.destroy_buffer(buffer, None) };
+        if let Some(tok) = sub.token {
+            crate::vk_allocator::free_for_device(device, tok);
+        } else {
+            if !sub.mapped.is_null() {
+                unsafe { device.unmap_memory(sub.memory) };
+            }
+            unsafe { device.free_memory(sub.memory, None) };
+        }
+        return Err(RenderError::Vulkan(e));
+    }
     Ok(BufferAlloc {
         buffer,
-        memory,
-        mapped,
+        memory: sub.memory,
+        mapped: sub.mapped,
+        suballoc: sub.token,
     })
 }
 
@@ -16503,13 +16540,37 @@ fn create_image_with_memory_props(
         .initial_layout(vk::ImageLayout::UNDEFINED);
     let image = unsafe { device.create_image(&info, None) }.map_err(RenderError::Vulkan)?;
     let req = unsafe { device.get_image_memory_requirements(image) };
-    let mem_type = find_memory_type(instance, physical_device, req.memory_type_bits, mem_props)?;
-    let alloc_info = vk::MemoryAllocateInfo::default()
-        .allocation_size(req.size)
-        .memory_type_index(mem_type);
-    let memory = unsafe { device.allocate_memory(&alloc_info, None) }
-        .map_err(RenderError::Vulkan)?;
-    unsafe { device.bind_image_memory(image, memory, 0) }.map_err(RenderError::Vulkan)?;
+    let mem_type = match find_memory_type(instance, physical_device, req.memory_type_bits, mem_props) {
+        Ok(mt) => mt,
+        Err(e) => {
+            // SAFETY: `image` was just created and is unbound on error.
+            unsafe { device.destroy_image(image, None) };
+            return Err(e);
+        }
+    };
+    let sub = match crate::vk_allocator::allocate_for_device(
+        device,
+        req,
+        mem_type,
+        crate::vk_allocator::SlabKind::Image,
+        false,
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            unsafe { device.destroy_image(image, None) };
+            return Err(RenderError::Vulkan(e));
+        }
+    };
+    // SAFETY: `image` and `sub.memory` at `sub.offset` satisfy `req` alignment and size.
+    if let Err(e) = unsafe { device.bind_image_memory(image, sub.memory, sub.offset) } {
+        unsafe { device.destroy_image(image, None) };
+        if let Some(tok) = sub.token {
+            crate::vk_allocator::free_for_device(device, tok);
+        } else {
+            unsafe { device.free_memory(sub.memory, None) };
+        }
+        return Err(RenderError::Vulkan(e));
+    }
     let view_info = vk::ImageViewCreateInfo::default()
         .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
@@ -16521,12 +16582,23 @@ fn create_image_with_memory_props(
             base_array_layer: 0,
             layer_count: 1,
         });
-    let view = unsafe { device.create_image_view(&view_info, None) }
-        .map_err(RenderError::Vulkan)?;
+    let view = match unsafe { device.create_image_view(&view_info, None) } {
+        Ok(v) => v,
+        Err(e) => {
+            unsafe { device.destroy_image(image, None) };
+            if let Some(tok) = sub.token {
+                crate::vk_allocator::free_for_device(device, tok);
+            } else {
+                unsafe { device.free_memory(sub.memory, None) };
+            }
+            return Err(RenderError::Vulkan(e));
+        }
+    };
     Ok(ImageAlloc {
         image,
-        memory,
+        memory: sub.memory,
         view,
+        suballoc: sub.token,
     })
 }
 
@@ -16623,8 +16695,7 @@ fn create_csm_shadow_image(
         ImageAlloc {
             image,
             memory,
-            view: array_view,
-        },
+            view: array_view, suballoc: None },
         layer_views,
     ))
 }
@@ -16931,7 +17002,7 @@ fn create_volumetric_noise_lut_3d(
         .max_lod(1.0);
     let sampler = unsafe { device.create_sampler(&sampler_info, None) }.map_err(RenderError::Vulkan)?;
 
-    Ok((ImageAlloc { image, memory, view }, sampler))
+    Ok((ImageAlloc { image, memory, view, suballoc: None }, sampler))
 }
 
 fn create_sky_env_image(
@@ -16985,8 +17056,7 @@ fn create_sky_env_image(
     Ok(ImageAlloc {
         image,
         memory,
-        view,
-    })
+        view, suballoc: None })
 }
 
 fn create_sky_env_sampler(
@@ -17558,11 +17628,15 @@ fn upload_rg16f_image(
 
 unsafe fn destroy_buffer(device: &ash::Device, b: &BufferAlloc) {
     unsafe {
-        if !b.mapped.is_null() {
-            device.unmap_memory(b.memory);
-        }
         device.destroy_buffer(b.buffer, None);
-        device.free_memory(b.memory, None);
+        if let Some(tok) = b.suballoc {
+            crate::vk_allocator::free_for_device(device, tok);
+        } else {
+            if !b.mapped.is_null() {
+                device.unmap_memory(b.memory);
+            }
+            device.free_memory(b.memory, None);
+        }
     }
 }
 
@@ -17570,7 +17644,11 @@ unsafe fn destroy_image(device: &ash::Device, img: &ImageAlloc) {
     unsafe {
         device.destroy_image_view(img.view, None);
         device.destroy_image(img.image, None);
-        device.free_memory(img.memory, None);
+        if let Some(tok) = img.suballoc {
+            crate::vk_allocator::free_for_device(device, tok);
+        } else {
+            device.free_memory(img.memory, None);
+        }
     }
 }
 
@@ -21819,5 +21897,26 @@ mod tests {
             let _ = renderer.render_frame_headless().expect("drain frame");
         }
         assert!(renderer.deferred_gpu_retires.is_empty());
+    }
+
+    #[test]
+    fn wave2d_b2_vk_suballocator_coalesces_allocations_lavapipe() {
+        let renderer = super::VulkanLiveRenderer::new_headless(
+            256,
+            256,
+            LiveSceneParams::default(),
+            None,
+        )
+        .expect("Lavapipe headless renderer");
+        let stats = crate::vk_allocator::stats_for_device(&renderer.device)
+            .expect("allocator registered for device");
+        assert!(
+            stats.suballoc_hits > stats.vk_allocate_calls * 3,
+            "sub-allocator must serve >3x more sub-allocations than vkAllocateMemory calls (hits={}, vk_allocs={})",
+            stats.suballoc_hits,
+            stats.vk_allocate_calls
+        );
+        assert!(stats.active_slab_count >= 1);
+        drop(renderer);
     }
 }
