@@ -29,7 +29,8 @@ use crate::quirks::DeviceQuirks;
 use crate::spatial_bvh::{AsyncSceneBvhBuilder, BvhEntry, CoarseOccluderGrid, SceneSpatialBvh};
 use crate::skybox::{
     AtmosphereParams, AtmosphereUniform, SKY_ENV_OCT_MIPS, SKY_ENV_OCT_SIZE, SKYBOX_LUT_WGSL,
-    bake_atmosphere_sh, bake_sky_octahedral_r11g11b10f_mips, bake_sky_octahedral_rgba16f_mips,
+    TRANSMITTANCE_LUT_HEIGHT, TRANSMITTANCE_LUT_WIDTH, TransmittanceLut, bake_atmosphere_sh,
+    bake_sky_octahedral_r11g11b10f_mips, bake_sky_octahedral_rgba16f_mips,
 };
 use crate::vulkan::{
     load_pipeline_cache, pick_pre_transform_for_live, pre_transform_physical_extent,
@@ -2766,6 +2767,7 @@ pub struct VulkanLiveRenderer {
     custom_postfx_errors: HashMap<String, String>,
     dfg_img: ImageAlloc,
     sky_env_img: ImageAlloc,
+    sky_trans_img: ImageAlloc,
     shadow_sampler: vk::Sampler,
     shadow_compare_sampler: vk::Sampler,
     csm_compare_sampler: vk::Sampler,
@@ -3788,6 +3790,27 @@ impl VulkanLiveRenderer {
             sky_env_format,
             &atmo_params,
         )?;
+        let sky_trans_img = create_image(
+            &instance,
+            physical_device,
+            &device,
+            TRANSMITTANCE_LUT_WIDTH,
+            TRANSMITTANCE_LUT_HEIGHT,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+        upload_rgba16f_to_existing_image(
+            &instance,
+            physical_device,
+            &device,
+            graphics_queue,
+            command_pool,
+            sky_trans_img.image,
+            TRANSMITTANCE_LUT_WIDTH,
+            TRANSMITTANCE_LUT_HEIGHT,
+            &TransmittanceLut::bake(atmo_params.turbidity).to_rgba16f_bytes(),
+        )?;
         let shadow_sampler = create_shadow_sampler(&device)?;
         let shadow_compare_sampler = create_shadow_compare_sampler(&device)?;
         let csm_compare_sampler = create_csm_compare_sampler(&device)?;
@@ -4108,6 +4131,11 @@ impl VulkanLiveRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let sky_ds_layout = unsafe {
             device
@@ -4424,7 +4452,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 36)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 38)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -4595,6 +4623,9 @@ impl VulkanLiveRenderer {
             let sky_env_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(sky_env_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let sky_trans_img_info = [vk::DescriptorImageInfo::default()
+                .image_view(sky_trans_img.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let sky_env_smp_info =
                 [vk::DescriptorImageInfo::default().sampler(sky_env_sampler)];
             let gi_probe_info = [vk::DescriptorBufferInfo::default()
@@ -4685,6 +4716,11 @@ impl VulkanLiveRenderer {
                     .dst_binding(2)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&sky_env_smp_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(sky_sets[i])
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&sky_trans_img_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(gizmo_sets[i])
                     .dst_binding(0)
@@ -5864,6 +5900,7 @@ impl VulkanLiveRenderer {
             custom_postfx_errors: HashMap::new(),
             dfg_img,
             sky_env_img,
+            sky_trans_img,
             shadow_sampler,
             shadow_compare_sampler,
             csm_compare_sampler,
@@ -7268,6 +7305,17 @@ impl VulkanLiveRenderer {
                 self.sky_env_img.image,
                 self.sky_env_format,
                 &atmo_params,
+            )?;
+            upload_rgba16f_to_existing_image(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.graphics_queue,
+                self.command_pool,
+                self.sky_trans_img.image,
+                TRANSMITTANCE_LUT_WIDTH,
+                TRANSMITTANCE_LUT_HEIGHT,
+                &TransmittanceLut::bake(atmo_params.turbidity).to_rgba16f_bytes(),
             )?;
             self.baked_sky_params = self.params.clone();
             self.sky_sh_dirty = false;
@@ -11824,6 +11872,7 @@ impl Drop for VulkanLiveRenderer {
             }
             destroy_image(&self.device, &self.dummy_depth_img);
             destroy_image(&self.device, &self.shadow_img);
+            destroy_image(&self.device, &self.sky_trans_img);
             destroy_image(&self.device, &self.sky_env_img);
             destroy_image(&self.device, &self.dfg_img);
             self.texture_cache.destroy(&self.device);
@@ -16975,6 +17024,125 @@ fn create_dummy_depth_image(
         device.free_command_buffers(command_pool, &[cmd]);
     }
     Ok(img)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_rgba16f_to_existing_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    image: vk::Image,
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+) -> Result<(), RenderError> {
+    assert_eq!(bytes.len(), (width as usize) * (height as usize) * 8);
+    let staging = create_buffer_with_data(
+        instance,
+        physical_device,
+        device,
+        bytes,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+    // SAFETY: `device` and `command_pool` are valid; single-use primary command buffer and fence are freed before returning.
+    let cmd = unsafe {
+        device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .map_err(RenderError::Vulkan)?[0]
+    };
+    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+        .map_err(RenderError::Vulkan)?;
+    let subresource_range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    unsafe {
+        device
+            .begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(RenderError::Vulkan)?;
+        let to_transfer = [vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(subresource_range)
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_transfer,
+        );
+        let region = vk::BufferImageCopy::default()
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            });
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging.buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[region],
+        );
+        let to_read = [vk::ImageMemoryBarrier::default()
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image)
+            .subresource_range(subresource_range)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+        device.end_command_buffer(cmd).map_err(RenderError::Vulkan)?;
+        let cmds = [cmd];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        device
+            .queue_submit(queue, &submit, fence)
+            .map_err(RenderError::Vulkan)?;
+        device
+            .wait_for_fences(&[fence], true, u64::MAX)
+            .map_err(RenderError::Vulkan)?;
+        device.destroy_fence(fence, None);
+        device.free_command_buffers(command_pool, &[cmd]);
+        destroy_buffer(device, &staging);
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

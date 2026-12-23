@@ -1380,9 +1380,20 @@ fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> 
                     continue;
                 }
                 let p_pos = origin + vec3<f32>(f32(px), f32(py), f32(pz)) * cell;
-                let to_probe = normalize(p_pos - world_pos + vec3<f32>(0.0, 1e-5, 0.0));
+                let to_probe_v = p_pos - world_pos;
+                let dist = length(to_probe_v);
+                let to_probe = normalize(to_probe_v + vec3<f32>(0.0, 1e-5, 0.0));
                 let w_dir = max(0.0, (dot(to_probe, normal) + 1.0) * 0.5);
-                let w = wx * wy * wz * (w_dir * w_dir + 0.001);
+                let mean_d = p.flags.z;
+                let mean_d2 = p.flags.w;
+                var w_vis = 1.0;
+                if (mean_d > 1e-4 && dist > mean_d) {
+                    let variance = max(mean_d2 - mean_d * mean_d, 1e-4);
+                    let delta = dist - mean_d;
+                    let cheb = variance / (variance + delta * delta);
+                    w_vis = max(cheb * cheb * cheb, 0.05);
+                }
+                let w = wx * wy * wz * (w_dir * w_dir + 0.001) * w_vis;
                 let irr = max(vec3<f32>(
                     dot(p.sh_r, basis),
                     dot(p.sh_g, basis),
@@ -1468,15 +1479,19 @@ fn sample_shadow_cascade(
         return 1.0;
     }
 
+    let c0_texel = max(csm_texel_at(0), 0.001);
+    let cascade_ratio = clamp(texel_world / c0_texel, 1.0, 8.0);
     let base_bias = select(0.0005, scene.sun_color.w, scene.sun_color.w > 1e-6);
     let slope = clamp(1.0 - ndl, 0.0, 1.0);
-    let bias = base_bias * (0.18 + slope * 0.35);
+    let bias = base_bias * (0.18 + slope * 0.35) * sqrt(cascade_ratio);
     let ref_depth = clamp(depth + bias, 0.0, 1.0);
+    let edge_fade = 1.0 - smoothstep(0.92, 1.0, edge_dist);
     if (scene.sun_dir.w <= 1e-6) {
-        return textureSampleCompareLevel(shadow_tex, csm_sampler, uv, cidx, ref_depth);
+        let raw_vis = textureSampleCompareLevel(shadow_tex, csm_sampler, uv, cidx, ref_depth);
+        return mix(1.0, raw_vis, edge_fade);
     }
 
-    let filter_radius = scene.sun_dir.w * 1.5;
+    let filter_radius = scene.sun_dir.w * 1.5 * clamp(c0_texel / texel_world, 0.25, 1.0);
     let ign = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
     let base_angle = ign * 6.2831853;
     var vis = 0.0;
@@ -1486,7 +1501,7 @@ fn sample_shadow_cascade(
         let off = vec2<f32>(cos(theta), sin(theta)) * r;
         vis = vis + textureSampleCompareLevel(shadow_tex, csm_sampler, uv + off, cidx, ref_depth);
     }
-    return vis * 0.125;
+    return mix(1.0, vis * 0.125, edge_fade);
 }
 
 fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
@@ -1912,7 +1927,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                 }
                 let f = f_schlick(v_dot_h, f0);
                 let spec_direct = (d * vis) * f * energy_comp;
-                let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
+                let diff_direct = max(vec3<f32>(1.0) - f * energy_comp, vec3<f32>(0.0)) * diff_base;
                 var brdf_sun = diff_direct + spec_direct;
                 if (clearcoat > 0.001) {
                     let cc_a = cc_rough * cc_rough;
@@ -1932,7 +1947,7 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
             let back_v = pow(clamp(dot(v, -back_l), 0.0, 1.0), 3.0);
             let sss_tint = mix(albedo, albedo * vec3<f32>(1.15, 0.72, 0.55), 0.35);
             let sss_term = sss_tint * ((wrap_ndl * 0.35 + back_v * 0.85) * subsurface * (1.0 - metal));
-            direct = direct + sss_term * (sun_radiance * mix(0.35, 1.0, sun_shadow));
+            direct = direct + sss_term * (sun_radiance * sun_shadow);
         }
     }
 
@@ -2071,8 +2086,16 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                     let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_ls, a_prime);
                     let pf = f_schlick(pv_dot_h, f0);
                     let pspec = (pd * pvis) * pf * energy_comp * spec_norm;
-                    let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
-                    direct = direct + (pdiff + pspec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
+                    let pdiff = max(vec3<f32>(1.0) - pf * energy_comp, vec3<f32>(0.0)) * diff_base;
+                    var p_brdf = pdiff + pspec;
+                    if (clearcoat > 0.001) {
+                        let cc_a = cc_rough * cc_rough;
+                        let cc_d = d_ggx(pn_dot_h, cc_a);
+                        let cc_vis = v_smith_ggx_correlated(n_dot_v, pn_dot_ls, cc_a);
+                        let cc_f = f_schlick(pv_dot_h, vec3<f32>(0.04)).x * clearcoat;
+                        p_brdf = p_brdf * (1.0 - cc_f) + vec3<f32>(cc_d * cc_vis * cc_f);
+                    }
+                    direct = direct + p_brdf * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
                     continue;
                 }
                 let to_light = pos_inv_r2.xyz - in.world_pos;
@@ -2106,12 +2129,53 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                 let ph = normalize(v + pl);
                 let pn_dot_h = max(dot(n, ph), 0.0);
                 let pv_dot_h = max(dot(v, ph), 0.0);
-                let pd = d_ggx(pn_dot_h, a);
-                let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
+                var pd = d_ggx(pn_dot_h, a);
+                var pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
+                if (abs(aniso) > 0.001) {
+                    let up_la = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+                    let t_la = normalize(cross(up_la, n));
+                    let b_la = cross(n, t_la);
+                    let at_l = max(a * (1.0 + aniso), 0.004);
+                    let ab_l = max(a * (1.0 - aniso), 0.004);
+                    let th_l = dot(t_la, ph);
+                    let bh_l = dot(b_la, ph);
+                    let denom_la = (th_l * th_l) / (at_l * at_l) + (bh_l * bh_l) / (ab_l * ab_l) + pn_dot_h * pn_dot_h;
+                    pd = 1.0 / (3.14159265 * at_l * ab_l * denom_la * denom_la + 1e-5);
+                    pvis = v_smith_ggx_correlated_anisotropic(
+                        at_l,
+                        ab_l,
+                        dot(t_la, v),
+                        dot(b_la, v),
+                        dot(t_la, pl),
+                        dot(b_la, pl),
+                        n_dot_v,
+                        pn_dot_l,
+                    );
+                }
                 let pf = f_schlick(pv_dot_h, f0);
                 let pspec = (pd * pvis) * pf * energy_comp;
-                let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
-                direct = direct + (pdiff + pspec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
+                let pdiff = max(vec3<f32>(1.0) - pf * energy_comp, vec3<f32>(0.0)) * diff_base;
+                var p_brdf = pdiff + pspec;
+                if (clearcoat > 0.001) {
+                    let cc_a = cc_rough * cc_rough;
+                    let cc_d = d_ggx(pn_dot_h, cc_a);
+                    let cc_vis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, cc_a);
+                    let cc_f = f_schlick(pv_dot_h, vec3<f32>(0.04)).x * clearcoat;
+                    p_brdf = p_brdf * (1.0 - cc_f) + vec3<f32>(cc_d * cc_vis * cc_f);
+                }
+                let l_rad = col_flags.xyz * (atten * l_shadow);
+                direct = direct + p_brdf * (l_rad * pn_dot_l);
+                if (subsurface > 0.001) {
+                    let wrap_l = clamp((dot(n, pl) + 0.45) / 1.45, 0.0, 1.0);
+                    let back_pl = normalize(pl + n * 0.35);
+                    let back_pv = pow(clamp(dot(v, -back_pl), 0.0, 1.0), 3.0);
+                    let sss_tint_l = mix(albedo, albedo * vec3<f32>(1.15, 0.72, 0.55), 0.35);
+                    direct = direct + sss_tint_l * ((wrap_l * 0.35 + back_pv * 0.85) * subsurface * (1.0 - metal)) * l_rad;
+                }
+                if (trans_w > 0.001) {
+                    let back_ndl = max(dot(-n, pl), 0.0);
+                    direct = direct + (albedo * 0.31830989) * (trans_w * back_ndl) * l_rad;
+                }
             }
         }
 
@@ -2243,12 +2307,14 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
     let f_env = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
     var spec_occ: f32 = 1.0;
     if (mat_ao < 0.999) {
-        spec_occ = clamp(mat_ao + (1.0 - mat_ao) * n_dot_v * (1.0 - rough * 0.5), 0.0, 1.0);
+        // Lagarde & de Rousiers (2014), Moving Frostbite to PBR, Eq. 58
+        spec_occ = clamp(pow(n_dot_v + mat_ao, exp2(-16.0 * rough - 1.0)) - 1.0 + mat_ao, 0.0, 1.0);
     }
     let horiz_r = clamp(1.0 + dot(r_dir, n_geom), 0.0, 1.0);
     let horizon_occ = horiz_r * horiz_r;
-    var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
-    let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
+    let f_env_ms = clamp(f_env * energy_comp, vec3<f32>(0.0), vec3<f32>(1.0));
+    var spec_ibl = prefiltered * f_env_ms * (spec_occ * horizon_occ);
+    let kd_ibl = (vec3<f32>(1.0) - f_env_ms) * (1.0 - metal);
     var diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
     if (trans_w > 0.001) {
         let refr_dir = refract(-v, n, 0.6667);
@@ -3666,5 +3732,37 @@ mod tests {
         assert!(!pbr_skinned_opaque.contains("discard"));
         let op_spv = compile_wgsl_spirv(&pbr_skinned_opaque).unwrap();
         assert_eq!(op_spv.first().copied(), Some(0x0723_0203));
+    }
+
+    #[test]
+    fn wave2d_pbr_white_furnace_energy_conservation_and_lagarde_spec_occ() {
+        let dfg = crate::gi::DfgLut::from_embedded_default();
+        for &rough in &[0.08_f32, 0.25, 0.5, 0.85, 1.0] {
+            for &n_dot_v in &[0.15_f32, 0.5, 0.9] {
+                let d = dfg.sample(n_dot_v, rough);
+                for &metal in &[0.0_f32, 1.0] {
+                    let f0 = if metal > 0.5 { 1.0_f32 } else { 0.04_f32 };
+                    let energy_comp = 1.0 + f0 * (1.0 / (d[0] + d[1]).max(1e-4) - 1.0);
+                    let f_env = (f0 * d[0] + d[1]).clamp(0.0, 1.0);
+                    let f_env_ms = (f_env * energy_comp).clamp(0.0, 1.0);
+                    let kd_ibl = (1.0 - f_env_ms) * (1.0 - metal);
+                    let total_reflectance = f_env_ms + kd_ibl;
+                    assert!(
+                        total_reflectance <= 1.001,
+                        "white furnace exceeded 1.0: rough={rough} ndv={n_dot_v} metal={metal} total={total_reflectance}"
+                    );
+                    if metal > 0.5 {
+                        assert!(
+                            f_env_ms >= 0.92,
+                            "multiscatter metal lost energy: rough={rough} ndv={n_dot_v} spec={f_env_ms}"
+                        );
+                    }
+                }
+            }
+        }
+        // Lagarde (2014) specular occlusion: bounded [0, 1], monotonic in AO
+        let so_low = ((0.5_f32 + 0.2).powf((-16.0 * 0.3_f32 - 1.0).exp2()) - 1.0 + 0.2).clamp(0.0, 1.0);
+        let so_high = ((0.5_f32 + 0.8).powf((-16.0 * 0.3_f32 - 1.0).exp2()) - 1.0 + 0.8).clamp(0.0, 1.0);
+        assert!(so_low < so_high && so_low >= 0.0 && so_high <= 1.0);
     }
 }

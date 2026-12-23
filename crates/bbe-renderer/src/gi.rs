@@ -697,9 +697,20 @@ impl GiProbeVolume {
                     }
                     let p_pos = self.origin
                         + Vec3::new(px as f32 * cell.x, py as f32 * cell.y, pz as f32 * cell.z);
-                    let to_probe = (p_pos - world_pos + Vec3::new(0.0, 1e-5, 0.0)).normalize_or_zero();
+                    let to_probe_v = p_pos - world_pos;
+                    let dist = to_probe_v.length();
+                    let to_probe = (to_probe_v + Vec3::new(0.0, 1e-5, 0.0)).normalize_or_zero();
                     let w_dir = ((to_probe.dot(n) + 1.0) * 0.5).max(0.0);
-                    let w = wx * wy * wz * (w_dir * w_dir + 0.001);
+                    let mean_d = p.meta[2];
+                    let mean_d2 = p.meta[3];
+                    let mut w_vis = 1.0_f32;
+                    if mean_d > 1e-4 && dist > mean_d {
+                        let variance = (mean_d2 - mean_d * mean_d).max(1e-4);
+                        let delta = dist - mean_d;
+                        let cheb = variance / (variance + delta * delta);
+                        w_vis = (cheb * cheb * cheb).max(0.05);
+                    }
+                    let w = wx * wy * wz * (w_dir * w_dir + 0.001) * w_vis;
                     let r = (p.sh_r[0] * basis[0]
                         + p.sh_r[1] * basis[1]
                         + p.sh_r[2] * basis[2]
@@ -832,6 +843,8 @@ fn pack_l1_probe(
     c1_x: Vec3,
     valid: f32,
     sky_vis: f32,
+    mean_dist: f32,
+    mean_dist_sq: f32,
 ) -> GiProbeL1 {
     let k0 = LAMBERT_A0 * SH_C0;
     let k1 = LAMBERT_A1 * SH_C1;
@@ -839,7 +852,7 @@ fn pack_l1_probe(
         sh_r: [c0.x * k0, c1_y.x * k1, c1_z.x * k1, c1_x.x * k1],
         sh_g: [c0.y * k0, c1_y.y * k1, c1_z.y * k1, c1_x.y * k1],
         sh_b: [c0.z * k0, c1_y.z * k1, c1_z.z * k1, c1_x.z * k1],
-        meta: [valid, sky_vis, 0.0, 0.0],
+        meta: [valid, sky_vis, mean_dist, mean_dist_sq],
     }
 }
 
@@ -1213,6 +1226,8 @@ pub fn solve_world_gi_volume_with_grid(
 
         let mut backfaces = 0usize;
         let mut sky_hits = 0usize;
+        let mut sum_dist = 0.0f32;
+        let mut sum_dist_sq = 0.0f32;
         let mut rays_for_probe = Vec::with_capacity(n_rays);
 
         let mut c0 = Vec3::ZERO;
@@ -1259,8 +1274,9 @@ pub fn solve_world_gi_volume_with_grid(
                         continue;
                     }
                     if !bvh.is_occluded(shadow_origin, l_dir, (dist - 0.03).max(0.005)) {
-                        let range_fade = (1.0 - dist / max_r).max(0.0);
-                        let atten = (range_fade * range_fade) / (1.0 + dist_sq * 0.18);
+                        let r2 = (dist_sq / (max_r * max_r)).min(1.0);
+                        let window = (1.0 - r2 * r2).max(0.0);
+                        let atten = (window * window) / (1.0 + dist_sq);
                         direct_rad += (hit.albedo / PI)
                             * l.color
                             * (l.intensity * atten * ndl * bounce_w);
@@ -1273,6 +1289,9 @@ pub fn solve_world_gi_volume_with_grid(
                 c1_z += w_rad * (SH_C1 * dir.z);
                 c1_x += w_rad * (SH_C1 * dir.x);
 
+                let hd = (hit.pos - p).length().min(max_trace_dist);
+                sum_dist += hd;
+                sum_dist_sq += hd * hd;
                 rays_for_probe.push(CachedProbeRay {
                     dir,
                     hit_pos: hit.pos,
@@ -1283,6 +1302,8 @@ pub fn solve_world_gi_volume_with_grid(
                 });
             } else {
                 sky_hits += 1;
+                sum_dist += max_trace_dist;
+                sum_dist_sq += max_trace_dist * max_trace_dist;
                 let sky_rad = sky_sh.evaluate_radiance(dir).max(Vec3::ZERO) * sky_w;
                 let w_rad = sky_rad * d_omega;
                 c0 += w_rad * SH_C0;
@@ -1306,9 +1327,12 @@ pub fn solve_world_gi_volume_with_grid(
         }
 
         let sky_vis = (sky_hits as f32) / (n_rays as f32);
+        let valid_rays = (n_rays.saturating_sub(backfaces)).max(1) as f32;
+        let mean_d = sum_dist / valid_rays;
+        let mean_d2 = sum_dist_sq / valid_rays;
         c0 += amb_col * (1.0 / (LAMBERT_A0 * SH_C0));
         let _ = probe_slots[id].set((
-            pack_l1_probe(c0, c1_y, c1_z, c1_x, 1.0, sky_vis),
+            pack_l1_probe(c0, c1_y, c1_z, c1_x, 1.0, sky_vis, mean_d, mean_d2),
             rays_for_probe,
         ));
     });
@@ -1341,6 +1365,8 @@ pub fn solve_world_gi_volume_with_grid(
                     return;
                 }
                 let sky_vis = volume.probes[id].meta[1];
+                let mean_d = volume.probes[id].meta[2];
+                let mean_d2 = volume.probes[id].meta[3];
                 let mut c0 = Vec3::ZERO;
                 let mut c1_y = Vec3::ZERO;
                 let mut c1_z = Vec3::ZERO;
@@ -1363,7 +1389,7 @@ pub fn solve_world_gi_volume_with_grid(
                 }
 
                 c0 += amb_col * (1.0 / (LAMBERT_A0 * SH_C0));
-                let _ = next_slots[id].set(pack_l1_probe(c0, c1_y, c1_z, c1_x, 1.0, sky_vis));
+                let _ = next_slots[id].set(pack_l1_probe(c0, c1_y, c1_z, c1_x, 1.0, sky_vis, mean_d, mean_d2));
             });
             let mut next_probes = volume.probes.clone();
             for (id, slot) in next_slots.into_iter().enumerate() {
@@ -1379,7 +1405,33 @@ pub fn solve_world_gi_volume_with_grid(
     let cy = dy / 2;
     let cz = dz / 2;
     let center_id = idx3(cx, cy, cz).min(total.saturating_sub(1));
-    let cp = volume.probes[center_id];
+    let center_pos = origin
+        + Vec3::new(cx as f32 * cell_size.x, cy as f32 * cell_size.y, cz as f32 * cell_size.z);
+    let mut best_probe = volume.probes[center_id];
+    if best_probe.meta[0] < 0.5 {
+        let mut best_d2 = f32::MAX;
+        for pz in 0..dz {
+            for py in 0..dy {
+                for px in 0..dx {
+                    let p = volume.probes[idx3(px, py, pz)];
+                    if p.meta[0] >= 0.5 {
+                        let p_pos = origin
+                            + Vec3::new(
+                                px as f32 * cell_size.x,
+                                py as f32 * cell_size.y,
+                                pz as f32 * cell_size.z,
+                            );
+                        let d2 = p_pos.distance_squared(center_pos);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_probe = p;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let cp = best_probe;
     if cp.meta[0] >= 0.5 {
         let mut center_sh = ShL2::zero();
         let inv_k0 = 1.0 / (LAMBERT_A0 * SH_C0).max(1e-5);
@@ -1886,5 +1938,44 @@ mod tests {
         );
         assert!(vol.probes.len() <= super::MAX_GI_PROBES);
         let _ = vol.sample_irradiance_unscaled(bbe_core::Vec3::new(99.0, 99.0, 99.0), bbe_core::Vec3::Y);
+    }
+
+    #[test]
+    fn wave2d_gi_chebyshev_depth_moments_and_indoor_center_fallback() {
+        let mut vol = super::GiProbeVolume {
+            origin: Vec3::ZERO,
+            cell_size: Vec3::splat(4.0),
+            dims: [2, 1, 1],
+            intensity: 1.0,
+            enabled: true,
+            probes: vec![
+                super::GiProbeL1 {
+                    sh_r: [10.0, 0.0, 0.0, 0.0],
+                    sh_g: [0.0, 0.0, 0.0, 0.0],
+                    sh_b: [0.0, 0.0, 0.0, 0.0],
+                    // Wall at 0.5m from probe 0 (tight variance -> strong Chebyshev occlusion at 3.5m)
+                    meta: [1.0, 0.0, 0.5, 0.26],
+                },
+                super::GiProbeL1 {
+                    sh_r: [0.0, 0.0, 0.0, 0.0],
+                    sh_g: [0.0, 0.0, 0.0, 0.0],
+                    sh_b: [10.0, 0.0, 0.0, 0.0],
+                    // Open probe 1 with mean distance 4.0m
+                    meta: [1.0, 0.0, 4.0, 16.0],
+                },
+            ],
+            center_sh: ShL2::zero(),
+        };
+        let irr = vol
+            .sample_irradiance_unscaled(Vec3::new(3.0, 0.0, 0.0), Vec3::Y)
+            .expect("valid probes");
+        assert!(
+            irr.z > irr.x * 5.0,
+            "Chebyshev visibility must suppress occluded probe 0 (red={}) in favor of open probe 1 (blue={})",
+            irr.x,
+            irr.z
+        );
+        vol.probes[0].meta[0] = 0.0;
+        assert!(vol.sample_irradiance_unscaled(Vec3::new(3.0, 0.0, 0.0), Vec3::Y).is_some());
     }
 }
