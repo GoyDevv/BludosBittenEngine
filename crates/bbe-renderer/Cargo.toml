@@ -10,7 +10,7 @@ bbe-core = { workspace = true }
 egui = { workspace = true }
 ash = "0.38.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
-naga = { version = "29.0.1", features = ["wgsl-in", "spv-out", "glsl-out"] }
+naga = { version = "29.0.1", features = ["wgsl-in", "spv-out"] }
 
 [dev-dependencies]
 bbe-physics = { workspace = true }

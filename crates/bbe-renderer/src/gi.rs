@@ -511,6 +511,24 @@ impl DfgLut {
         bytes
     }
 
+    pub fn embedded_rg16f_bytes() -> Option<(u32, u32, &'static [u8])> {
+        let expected = (DFG_LUT_SIZE as usize) * (DFG_LUT_SIZE as usize) * 4;
+        if EMBEDDED_DFG_LUT_RG16F.len() == expected {
+            Some((DFG_LUT_SIZE, DFG_LUT_SIZE, EMBEDDED_DFG_LUT_RG16F))
+        } else {
+            None
+        }
+    }
+
+    pub fn to_rg16f_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.rgba32f.len() * 4);
+        for texel in &self.rgba32f {
+            bytes.extend_from_slice(&f32_to_f16(texel[0]).to_le_bytes());
+            bytes.extend_from_slice(&f32_to_f16(texel[1]).to_le_bytes());
+        }
+        bytes
+    }
+
     pub fn sample(&self, n_dot_v: f32, roughness: f32) -> [f32; 4] {
         let u = n_dot_v.clamp(0.0, 1.0) * (self.width - 1) as f32;
         let v = roughness.clamp(0.0, 1.0) * (self.height - 1) as f32;

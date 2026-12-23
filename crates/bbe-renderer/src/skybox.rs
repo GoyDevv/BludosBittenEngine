@@ -1081,16 +1081,14 @@ mod tests {
     fn naga_compiles_atmospheric_skybox_wgsl() {
         let compiled = compile_wgsl(ATMOSPHERIC_SKYBOX_WGSL, "vs_skybox", "fs_skybox").unwrap();
         assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
-        assert!(compiled.glsl_vs.contains("#version 300 es"));
-        assert!(compiled.glsl_fs.contains("#version 300 es"));
+        assert!(compiled.spirv.len() > 5);
     }
 
     #[test]
     fn naga_compiles_skybox_lut_wgsl() {
         let compiled = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox").unwrap();
         assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
-        assert!(compiled.glsl_vs.contains("#version 300 es"));
-        assert!(compiled.glsl_fs.contains("#version 300 es"));
+        assert!(compiled.spirv.len() > 5);
         assert_eq!(std::mem::size_of::<AtmosphereUniform>() % 16, 0);
         assert!(SKYBOX_LUT_WGSL.contains("eval_studio_sky"));
         assert!(SKYBOX_LUT_WGSL.contains("sky_env_tex"));

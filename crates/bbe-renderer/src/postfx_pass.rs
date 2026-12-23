@@ -3039,8 +3039,7 @@ mod tests {
         for (src, vs, fs) in cases {
             let compiled = compile_wgsl(src, vs, fs).unwrap();
             assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
-            assert!(compiled.glsl_vs.contains("#version 300 es"));
-            assert!(compiled.glsl_fs.contains("#version 300 es"));
+            assert!(compiled.spirv.len() > 5);
         }
         assert!(POSTFX_FAST_WGSL.contains("tonemap_mode <= 3.5"));
         assert!(POSTFX_WGSL.contains("tonemap_mode <= 3.5"));

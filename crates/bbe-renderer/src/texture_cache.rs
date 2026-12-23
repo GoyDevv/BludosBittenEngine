@@ -124,6 +124,7 @@ pub fn resize_rgba8_alpha_weighted(
         return dst;
     }
 
+    let srgb_lut = build_srgb_to_linear_lut();
     let mut x_spans = Vec::with_capacity(dw_usize);
     for dx in 0..dw_usize {
         let x0 = ((dx as f64) * (sw as f64) / (dw as f64)) as f32;
@@ -165,9 +166,9 @@ pub fn resize_rgba8_alpha_weighted(
                     let idx = (row + sx) * 4;
                     let a = src[idx + 3] as f32;
                     let aw = area_w * a;
-                    r_acc += (src[idx] as f32) * aw;
-                    g_acc += (src[idx + 1] as f32) * aw;
-                    b_acc += (src[idx + 2] as f32) * aw;
+                    r_acc += srgb_lut[src[idx] as usize] * aw;
+                    g_acc += srgb_lut[src[idx + 1] as usize] * aw;
+                    b_acc += srgb_lut[src[idx + 2] as usize] * aw;
                     aw_acc += aw;
                     area_acc += area_w;
                 }
@@ -176,9 +177,9 @@ pub fn resize_rgba8_alpha_weighted(
             let out_idx = (dy * dw_usize + dx) * 4;
             if aw_acc > 1e-6 {
                 let inv_aw = 1.0 / aw_acc;
-                dst[out_idx] = (r_acc * inv_aw).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 1] = (g_acc * inv_aw).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 2] = (b_acc * inv_aw).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx] = linear_to_srgb_u8(r_acc * inv_aw);
+                dst[out_idx + 1] = linear_to_srgb_u8(g_acc * inv_aw);
+                dst[out_idx + 2] = linear_to_srgb_u8(b_acc * inv_aw);
                 dst[out_idx + 3] = if area_acc > 1e-6 {
                     (aw_acc / area_acc).round().clamp(0.0, 255.0) as u8
                 } else {
@@ -205,15 +206,15 @@ pub fn resize_rgba8_alpha_weighted(
                             continue;
                         }
                         let idx = (row + sx) * 4;
-                        ur += (src[idx] as f32) * area_w;
-                        ug += (src[idx + 1] as f32) * area_w;
-                        ub += (src[idx + 2] as f32) * area_w;
+                        ur += srgb_lut[src[idx] as usize] * area_w;
+                        ug += srgb_lut[src[idx + 1] as usize] * area_w;
+                        ub += srgb_lut[src[idx + 2] as usize] * area_w;
                     }
                 }
                 let inv_area = 1.0 / area_acc;
-                dst[out_idx] = (ur * inv_area).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 1] = (ug * inv_area).round().clamp(0.0, 255.0) as u8;
-                dst[out_idx + 2] = (ub * inv_area).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx] = linear_to_srgb_u8(ur * inv_area);
+                dst[out_idx + 1] = linear_to_srgb_u8(ug * inv_area);
+                dst[out_idx + 2] = linear_to_srgb_u8(ub * inv_area);
                 dst[out_idx + 3] = 0;
             }
         }
@@ -1059,17 +1060,24 @@ fn downsample_rgba8_2x2(
         None
     };
 
+    let odd_w = sw > 1 && (sw & 1) == 1;
+    let odd_h = sh > 1 && (sh & 1) == 1;
     for y in 0..dh {
-        let sy0 = (y * 2).min(sh - 1);
-        let sy1 = (y * 2 + 1).min(sh - 1);
+        let sy_start = (y * 2).min(sh - 1);
+        let sy_end = if odd_h && y + 1 == dh {
+            sh
+        } else {
+            (y * 2 + 2).min(sh)
+        };
         for x in 0..dw {
-            let sx0 = (x * 2).min(sw - 1);
-            let sx1 = (x * 2 + 1).min(sw - 1);
-            let i00 = (sy0 * sw + sx0) * 4;
-            let i10 = (sy0 * sw + sx1) * 4;
-            let i01 = (sy1 * sw + sx0) * 4;
-            let i11 = (sy1 * sw + sx1) * 4;
+            let sx_start = (x * 2).min(sw - 1);
+            let sx_end = if odd_w && x + 1 == dw {
+                sw
+            } else {
+                (x * 2 + 2).min(sw)
+            };
             let out_idx = (y * dw + x) * 4;
+            let tap_count = ((sy_end - sy_start) * (sx_end - sx_start)) as u32;
 
             match color_space {
                 TextureColorSpace::Srgb => {
@@ -1077,75 +1085,75 @@ fn downsample_rgba8_2x2(
                         Some(l) => l,
                         None => continue,
                     };
-                    let w00 = src[i00 + 3] as f32 / 255.0;
-                    let w10 = src[i10 + 3] as f32 / 255.0;
-                    let w01 = src[i01 + 3] as f32 / 255.0;
-                    let w11 = src[i11 + 3] as f32 / 255.0;
-                    let w_sum = w00 + w10 + w01 + w11;
+                    let mut r_w = 0.0_f32;
+                    let mut g_w = 0.0_f32;
+                    let mut b_w = 0.0_f32;
+                    let mut r_u = 0.0_f32;
+                    let mut g_u = 0.0_f32;
+                    let mut b_u = 0.0_f32;
+                    let mut w_sum = 0.0_f32;
+                    let mut a_sum = 0u32;
+                    for sy in sy_start..sy_end {
+                        let row = sy * sw;
+                        for sx in sx_start..sx_end {
+                            let idx = (row + sx) * 4;
+                            let lr = lut[src[idx] as usize];
+                            let lg = lut[src[idx + 1] as usize];
+                            let lb = lut[src[idx + 2] as usize];
+                            let a_u8 = src[idx + 3];
+                            let w = a_u8 as f32 / 255.0;
+                            r_w += lr * w;
+                            g_w += lg * w;
+                            b_w += lb * w;
+                            r_u += lr;
+                            g_u += lg;
+                            b_u += lb;
+                            w_sum += w;
+                            a_sum += a_u8 as u32;
+                        }
+                    }
                     let (r, g, b) = if w_sum > 1e-4 {
                         let inv_w = 1.0 / w_sum;
-                        (
-                            (lut[src[i00] as usize] * w00
-                                + lut[src[i10] as usize] * w10
-                                + lut[src[i01] as usize] * w01
-                                + lut[src[i11] as usize] * w11)
-                                * inv_w,
-                            (lut[src[i00 + 1] as usize] * w00
-                                + lut[src[i10 + 1] as usize] * w10
-                                + lut[src[i01 + 1] as usize] * w01
-                                + lut[src[i11 + 1] as usize] * w11)
-                                * inv_w,
-                            (lut[src[i00 + 2] as usize] * w00
-                                + lut[src[i10 + 2] as usize] * w10
-                                + lut[src[i01 + 2] as usize] * w01
-                                + lut[src[i11 + 2] as usize] * w11)
-                                * inv_w,
-                        )
+                        (r_w * inv_w, g_w * inv_w, b_w * inv_w)
                     } else {
-                        (
-                            0.25 * (lut[src[i00] as usize]
-                                + lut[src[i10] as usize]
-                                + lut[src[i01] as usize]
-                                + lut[src[i11] as usize]),
-                            0.25 * (lut[src[i00 + 1] as usize]
-                                + lut[src[i10 + 1] as usize]
-                                + lut[src[i01 + 1] as usize]
-                                + lut[src[i11 + 1] as usize]),
-                            0.25 * (lut[src[i00 + 2] as usize]
-                                + lut[src[i10 + 2] as usize]
-                                + lut[src[i01 + 2] as usize]
-                                + lut[src[i11 + 2] as usize]),
-                        )
+                        let inv_n = 1.0 / (tap_count.max(1) as f32);
+                        (r_u * inv_n, g_u * inv_n, b_u * inv_n)
                     };
-                    let a = ((src[i00 + 3] as u16
-                        + src[i10 + 3] as u16
-                        + src[i01 + 3] as u16
-                        + src[i11 + 3] as u16
-                        + 2)
-                        / 4) as u8;
+                    let a = ((a_sum + tap_count / 2) / tap_count.max(1)) as u8;
                     dst[out_idx] = linear_to_srgb_u8(r);
                     dst[out_idx + 1] = linear_to_srgb_u8(g);
                     dst[out_idx + 2] = linear_to_srgb_u8(b);
                     dst[out_idx + 3] = a;
                 }
                 TextureColorSpace::Linear => {
+                    let mut acc = [0u32; 4];
+                    for sy in sy_start..sy_end {
+                        let row = sy * sw;
+                        for sx in sx_start..sx_end {
+                            let idx = (row + sx) * 4;
+                            for c in 0..4 {
+                                acc[c] += src[idx + c] as u32;
+                            }
+                        }
+                    }
                     for c in 0..4 {
-                        dst[out_idx + c] = ((src[i00 + c] as u16
-                            + src[i10 + c] as u16
-                            + src[i01 + c] as u16
-                            + src[i11 + c] as u16
-                            + 2)
-                            / 4) as u8;
+                        dst[out_idx + c] = ((acc[c] + tap_count / 2) / tap_count.max(1)) as u8;
                     }
                 }
                 TextureColorSpace::NormalMap => {
                     let mut nx = 0.0_f32;
                     let mut ny = 0.0_f32;
                     let mut nz = 0.0_f32;
-                    for idx in [i00, i10, i01, i11] {
-                        nx += src[idx] as f32 * (2.0 / 255.0) - 1.0;
-                        ny += src[idx + 1] as f32 * (2.0 / 255.0) - 1.0;
-                        nz += src[idx + 2] as f32 * (2.0 / 255.0) - 1.0;
+                    let mut a_sum = 0u32;
+                    for sy in sy_start..sy_end {
+                        let row = sy * sw;
+                        for sx in sx_start..sx_end {
+                            let idx = (row + sx) * 4;
+                            nx += src[idx] as f32 * (2.0 / 255.0) - 1.0;
+                            ny += src[idx + 1] as f32 * (2.0 / 255.0) - 1.0;
+                            nz += src[idx + 2] as f32 * (2.0 / 255.0) - 1.0;
+                            a_sum += src[idx + 3] as u32;
+                        }
                     }
                     let len = (nx * nx + ny * ny + nz * nz).sqrt();
                     let (rx, ry, rz) = if len > 1e-4 {
@@ -1156,7 +1164,7 @@ fn downsample_rgba8_2x2(
                     dst[out_idx] = ((rx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
                     dst[out_idx + 1] = ((ry * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
                     dst[out_idx + 2] = ((rz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
-                    dst[out_idx + 3] = 255;
+                    dst[out_idx + 3] = ((a_sum + tap_count / 2) / tap_count.max(1)) as u8;
                 }
             }
         }
@@ -1852,5 +1860,54 @@ mod tests {
         });
         let center_g = n.rgba[(1 * 3 + 1) * 4 + 1];
         assert!(center_g > 128);
+    }
+
+    #[test]
+    fn wave2d_resize_rgba8_filters_in_linear_space() {
+        let src = [
+            255u8, 255, 255, 255,
+            0, 0, 0, 255,
+        ];
+        let dst = super::resize_rgba8_alpha_weighted(&src, 2, 1, 1, 1);
+        assert_eq!(dst.len(), 4);
+        assert!(
+            dst[0] >= 184 && dst[0] <= 191,
+            "50/50 white+black linear average must encode near sRGB 188, got {}",
+            dst[0]
+        );
+        assert_eq!(dst[3], 255);
+    }
+
+    #[test]
+    fn wave2d_downsample_npot_includes_trailing_texels_and_normal_alpha() {
+        let mut src = vec![0u8; 3 * 3 * 4];
+        for y in 0..3 {
+            for x in 0..3 {
+                let idx = (y * 3 + x) * 4;
+                if x == 2 && y == 2 {
+                    src[idx] = 255;
+                    src[idx + 1] = 255;
+                    src[idx + 2] = 255;
+                }
+                src[idx + 3] = 255;
+            }
+        }
+        let (dw, dh, dst) =
+            super::downsample_rgba8_2x2(&src, 3, 3, super::TextureColorSpace::Linear, None);
+        assert_eq!((dw, dh), (1, 1));
+        assert!(
+            dst[0] >= 25 && dst[0] <= 31,
+            "NPOT 3x3->1x1 must include trailing corner (255/9 ~= 28), got {}",
+            dst[0]
+        );
+
+        let mut norm = vec![128u8; 2 * 2 * 4];
+        for i in 0..4 {
+            norm[i * 4 + 2] = 255;
+            norm[i * 4 + 3] = 80;
+        }
+        let (_, _, ndst) =
+            super::downsample_rgba8_2x2(&norm, 2, 2, super::TextureColorSpace::NormalMap, None);
+        assert_eq!(ndst[3], 80, "NormalMap downsample must preserve alpha channel");
     }
 }

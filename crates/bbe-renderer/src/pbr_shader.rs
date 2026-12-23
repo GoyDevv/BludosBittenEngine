@@ -184,7 +184,15 @@ var<uniform> scene: SceneUniform;
 
 @vertex
 fn vs_depth(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
-    let world_pos = (pc.model * vec4<f32>(pos, 1.0)).xyz;
+    var world_pos = (pc.model * vec4<f32>(pos, 1.0)).xyz;
+    let wave_amp = pc.obj_flags.z;
+    if (wave_amp > 0.0001) {
+        let ph = pc.obj_flags.w;
+        let p1 = world_pos.x * 0.85 + world_pos.z * 0.45 + ph * 1.6;
+        let p2 = world_pos.x * -0.55 + world_pos.z * 1.15 + ph * 2.1 + 1.3;
+        let p3 = (world_pos.x + world_pos.z) * 1.75 - ph * 2.7 + 2.4;
+        world_pos.y = world_pos.y + (sin(p1) * 0.5 + sin(p2) * 0.35 + sin(p3) * 0.15) * wave_amp;
+    }
     return scene.view_proj * vec4<f32>(world_pos, 1.0);
 }
 
@@ -292,6 +300,24 @@ struct ShadowAlphaVsOut {
     @location(3) flags: f32,
 };
 
+fn apply_wind_sway_shadow(world_pos: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let sway_amp = material.surface_ext2.y;
+    if (sway_amp <= 0.0001) {
+        return world_pos;
+    }
+    let t_wind = scene.post_params_d.w * 2.4;
+    let h_w = clamp(uv.y, 0.0, 1.0);
+    let bend = h_w * h_w * sway_amp * 0.14;
+    let gust = sin(world_pos.x * 0.65 + world_pos.z * 0.45 + t_wind) * 0.7
+        + sin(world_pos.x * 1.9 - world_pos.z * 1.4 + t_wind * 2.15) * 0.3;
+    let cross_gust = cos(world_pos.z * 0.75 - world_pos.x * 0.35 + t_wind * 1.35) * 0.55;
+    return vec3<f32>(
+        world_pos.x + gust * bend,
+        world_pos.y - abs(gust) * bend * 0.18,
+        world_pos.z + cross_gust * bend,
+    );
+}
+
 @vertex
 fn vs_shadow_alpha(
     @location(0) pos: vec3<f32>,
@@ -300,7 +326,8 @@ fn vs_shadow_alpha(
     @location(7) flags: f32,
 ) -> ShadowAlphaVsOut {
     var out: ShadowAlphaVsOut;
-    let world_pos = pc.model * vec4<f32>(pos, 1.0);
+    let raw_world = (pc.model * vec4<f32>(pos, 1.0)).xyz;
+    let world_pos = vec4<f32>(apply_wind_sway_shadow(raw_world, uv), 1.0);
     let c0 = pc.model[0].xyz;
     let c1 = pc.model[1].xyz;
     let c2 = pc.model[2].xyz;
@@ -2572,6 +2599,24 @@ struct OutlineAlphaVsOut {
     @location(3) flags: f32,
 };
 
+fn apply_wind_sway_outline(world_pos: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let sway_amp = material.surface_ext2.y;
+    if (sway_amp <= 0.0001) {
+        return world_pos;
+    }
+    let t_wind = outline.screen_params.w * 2.4;
+    let h_w = clamp(uv.y, 0.0, 1.0);
+    let bend = h_w * h_w * sway_amp * 0.14;
+    let gust = sin(world_pos.x * 0.65 + world_pos.z * 0.45 + t_wind) * 0.7
+        + sin(world_pos.x * 1.9 - world_pos.z * 1.4 + t_wind * 2.15) * 0.3;
+    let cross_gust = cos(world_pos.z * 0.75 - world_pos.x * 0.35 + t_wind * 1.35) * 0.55;
+    return vec3<f32>(
+        world_pos.x + gust * bend,
+        world_pos.y - abs(gust) * bend * 0.18,
+        world_pos.z + cross_gust * bend,
+    );
+}
+
 @vertex
 fn vs_outline_alpha(
     @location(0) pos: vec3<f32>,
@@ -2580,7 +2625,7 @@ fn vs_outline_alpha(
     @location(7) flags: f32,
 ) -> OutlineAlphaVsOut {
     var out: OutlineAlphaVsOut;
-    let world_pos = (pc.model * vec4<f32>(pos, 1.0)).xyz;
+    let world_pos = apply_wind_sway_outline((pc.model * vec4<f32>(pos, 1.0)).xyz, uv);
     let c0 = pc.model[0].xyz;
     let c1 = pc.model[1].xyz;
     let c2 = pc.model[2].xyz;
@@ -3094,6 +3139,24 @@ struct ShadowAlphaVsOut {
     @location(3) flags: f32,
 };
 
+fn apply_wind_sway_shadow_skinned(world_pos: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let sway_amp = material.surface_ext2.y;
+    if (sway_amp <= 0.0001) {
+        return world_pos;
+    }
+    let t_wind = scene.post_params_d.w * 2.4;
+    let h_w = clamp(uv.y, 0.0, 1.0);
+    let bend = h_w * h_w * sway_amp * 0.14;
+    let gust = sin(world_pos.x * 0.65 + world_pos.z * 0.45 + t_wind) * 0.7
+        + sin(world_pos.x * 1.9 - world_pos.z * 1.4 + t_wind * 2.15) * 0.3;
+    let cross_gust = cos(world_pos.z * 0.75 - world_pos.x * 0.35 + t_wind * 1.35) * 0.55;
+    return vec3<f32>(
+        world_pos.x + gust * bend,
+        world_pos.y - abs(gust) * bend * 0.18,
+        world_pos.z + cross_gust * bend,
+    );
+}
+
 @vertex
 fn vs_shadow_alpha_skinned(
     @location(0) pos: vec3<f32>,
@@ -3105,7 +3168,8 @@ fn vs_shadow_alpha_skinned(
 ) -> ShadowAlphaVsOut {
     var out: ShadowAlphaVsOut;
     let sk = skin_vertex(pos, normal, pc.skin_params, joints, weights);
-    let world_pos = pc.model * vec4<f32>(sk.pos, 1.0);
+    let raw_world = (pc.model * vec4<f32>(sk.pos, 1.0)).xyz;
+    let world_pos = vec4<f32>(apply_wind_sway_shadow_skinned(raw_world, uv), 1.0);
     let c0 = pc.model[0].xyz;
     let c1 = pc.model[1].xyz;
     let c2 = pc.model[2].xyz;
@@ -3379,6 +3443,24 @@ struct OutlineAlphaVsOut {
     @location(3) flags: f32,
 };
 
+fn apply_wind_sway_outline_skinned(world_pos: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let sway_amp = material.surface_ext2.y;
+    if (sway_amp <= 0.0001) {
+        return world_pos;
+    }
+    let t_wind = outline.screen_params.w * 2.4;
+    let h_w = clamp(uv.y, 0.0, 1.0);
+    let bend = h_w * h_w * sway_amp * 0.14;
+    let gust = sin(world_pos.x * 0.65 + world_pos.z * 0.45 + t_wind) * 0.7
+        + sin(world_pos.x * 1.9 - world_pos.z * 1.4 + t_wind * 2.15) * 0.3;
+    let cross_gust = cos(world_pos.z * 0.75 - world_pos.x * 0.35 + t_wind * 1.35) * 0.55;
+    return vec3<f32>(
+        world_pos.x + gust * bend,
+        world_pos.y - abs(gust) * bend * 0.18,
+        world_pos.z + cross_gust * bend,
+    );
+}
+
 @vertex
 fn vs_outline_alpha_skinned(
     @location(0) pos: vec3<f32>,
@@ -3390,7 +3472,7 @@ fn vs_outline_alpha_skinned(
 ) -> OutlineAlphaVsOut {
     var out: OutlineAlphaVsOut;
     let sk = skin_vertex(pos, normal, pc.skin_params, joints, weights);
-    let world_pos = (pc.model * vec4<f32>(sk.pos, 1.0)).xyz;
+    let world_pos = apply_wind_sway_outline_skinned((pc.model * vec4<f32>(sk.pos, 1.0)).xyz, uv);
     let c0 = pc.model[0].xyz;
     let c1 = pc.model[1].xyz;
     let c2 = pc.model[2].xyz;
@@ -3470,8 +3552,7 @@ mod tests {
         let pbr_alpha = compose_pbr_wgsl(PbrShaderKey::RIGID_ALPHA);
         let compiled = compile_wgsl(&pbr_alpha, "vs_pbr", "fs_pbr").unwrap();
         assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
-        assert!(compiled.glsl_vs.contains("#version 300 es"));
-        assert!(compiled.glsl_fs.contains("#version 300 es"));
+        assert!(compiled.spirv.len() > 5);
         assert!(pbr_alpha.contains("material.tex_flags.z"));
         assert!(pbr_alpha.contains("material.tex_flags.w"));
         assert!(pbr_alpha.contains("textureSampleBias(albedo_tex"));
@@ -3517,14 +3598,14 @@ mod tests {
         assert!(!pbr_opaque.contains("discard"));
         let op_res = compile_wgsl(&pbr_opaque, "vs_pbr", "fs_pbr").expect("pbr_opaque compiles");
         assert_eq!(op_res.spirv[0], 0x0723_0203);
-        assert!(op_res.glsl_fs.contains("#version 300 es"));
+        assert_eq!(op_res.spirv.first().copied(), Some(0x0723_0203));
 
         let pbr_fast = compose_pbr_wgsl(PbrShaderKey::RIGID_FAST_OPAQUE);
         assert!(!pbr_fast.contains("discard"));
         assert!(!pbr_fast.contains("select_point_shadow_face"));
         let fast_res = compile_wgsl(&pbr_fast, "vs_pbr", "fs_pbr").expect("pbr_fast compiles");
         assert_eq!(fast_res.spirv[0], 0x0723_0203);
-        assert!(fast_res.glsl_fs.contains("#version 300 es"));
+        assert_eq!(fast_res.spirv.first().copied(), Some(0x0723_0203));
     }
 
     #[test]
@@ -3544,8 +3625,7 @@ mod tests {
         for (src, vs, fs) in cases {
             let compiled = compile_wgsl(src, vs, fs).unwrap();
             assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
-            assert!(compiled.glsl_vs.contains("#version 300 es"));
-            assert!(compiled.glsl_fs.contains("#version 300 es"));
+            assert!(compiled.spirv.len() > 5);
         }
         assert!(OUTLINE_WGSL.contains("skin_params: vec4<u32>"));
         assert!(OUTLINE_ALPHA_WGSL.contains("skin_params: vec4<u32>"));

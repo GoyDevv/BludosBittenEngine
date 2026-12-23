@@ -1,12 +1,10 @@
 use crate::RenderError;
-use naga::back::{glsl, spv};
+use naga::back::spv;
 use naga::front::wgsl;
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
 pub struct CompiledShader {
     pub spirv: Vec<u32>,
-    pub glsl_vs: String,
-    pub glsl_fs: String,
 }
 
 fn parse_and_validate_wgsl(
@@ -44,50 +42,24 @@ pub fn compile_wgsl(
     fs_entry: &str,
 ) -> Result<CompiledShader, RenderError> {
     let (module, info) = parse_and_validate_wgsl(source)?;
+    let has_vs = module.entry_points.iter().any(|ep| {
+        ep.stage == naga::ShaderStage::Vertex && ep.name == vs_entry
+    });
+    if !has_vs {
+        return Err(RenderError::ShaderCompile(format!(
+            "missing vertex entry point `{vs_entry}`"
+        )));
+    }
+    let has_fs = module.entry_points.iter().any(|ep| {
+        ep.stage == naga::ShaderStage::Fragment && ep.name == fs_entry
+    });
+    if !has_fs {
+        return Err(RenderError::ShaderCompile(format!(
+            "missing fragment entry point `{fs_entry}`"
+        )));
+    }
     let spirv = write_spirv(&module, &info)?;
-
-    let glsl_vs = compile_glsl_stage(&module, &info, naga::ShaderStage::Vertex, vs_entry)?;
-    let glsl_fs = compile_glsl_stage(&module, &info, naga::ShaderStage::Fragment, fs_entry)?;
-
-    Ok(CompiledShader {
-        spirv,
-        glsl_vs,
-        glsl_fs,
-    })
-}
-
-fn compile_glsl_stage(
-    module: &naga::Module,
-    info: &naga::valid::ModuleInfo,
-    stage: naga::ShaderStage,
-    entry_point: &str,
-) -> Result<String, RenderError> {
-    let mut out = String::new();
-    let opts = glsl::Options {
-        version: glsl::Version::Embedded {
-            version: 300,
-            is_webgl: false,
-        },
-        ..Default::default()
-    };
-    let pipe = glsl::PipelineOptions {
-        shader_stage: stage,
-        entry_point: entry_point.to_string(),
-        multiview: None,
-    };
-    let mut writer = glsl::Writer::new(
-        &mut out,
-        module,
-        info,
-        &opts,
-        &pipe,
-        naga::proc::BoundsCheckPolicies::default(),
-    )
-    .map_err(|e| RenderError::ShaderCompile(format!("{:?}", e)))?;
-    writer
-        .write()
-        .map_err(|e| RenderError::ShaderCompile(format!("{:?}", e)))?;
-    Ok(out)
+    Ok(CompiledShader { spirv })
 }
 
 pub const TRIANGLE_WGSL: &str = r#"
@@ -128,8 +100,7 @@ mod tests {
     fn naga_compiles_triangle_to_spirv_and_gles300() {
         let compiled = compile_wgsl(TRIANGLE_WGSL, "vs_main", "fs_main").unwrap();
         assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
-        assert!(compiled.glsl_vs.contains("#version 300 es"));
-        assert!(compiled.glsl_fs.contains("#version 300 es"));
+        assert!(compiled.spirv.len() > 5);
     }
 
     #[test]

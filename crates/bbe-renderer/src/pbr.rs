@@ -1475,16 +1475,14 @@ mod tests {
     fn naga_compiles_pbr_and_shadow_wgsl_with_sh_and_dfg_lut() {
         let pbr = compile_wgsl(PBR_WGSL, "vs_pbr", "fs_pbr").unwrap();
         assert_eq!(pbr.spirv.first().copied(), Some(0x0723_0203));
-        assert!(pbr.glsl_vs.contains("#version 300 es"));
-        assert!(pbr.glsl_fs.contains("#version 300 es"));
+        assert!(pbr.spirv.len() > 5);
 
         let shadow = compile_wgsl(SHADOW_WGSL, "vs_shadow", "fs_shadow").unwrap();
         assert_eq!(shadow.spirv.first().copied(), Some(0x0723_0203));
 
         let grid = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid").unwrap();
         assert_eq!(grid.spirv.first().copied(), Some(0x0723_0203));
-        assert!(grid.glsl_vs.contains("#version 300 es"));
-        assert!(grid.glsl_fs.contains("#version 300 es"));
+        assert!(grid.spirv.len() > 5);
     }
 
     #[test]

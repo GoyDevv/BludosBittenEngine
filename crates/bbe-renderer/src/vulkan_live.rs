@@ -2660,11 +2660,15 @@ pub struct VulkanLiveRenderer {
     vol_blur_pipeline_layout: vk::PipelineLayout,
     postfx_pipeline_layout: vk::PipelineLayout,
     shadow_pipeline: vk::Pipeline,
+    shadow_cull_none_pipeline: vk::Pipeline,
     shadow_skinned_pipeline: vk::Pipeline,
+    shadow_skinned_cull_none_pipeline: vk::Pipeline,
     shadow_alpha_pipeline: vk::Pipeline,
     shadow_alpha_skinned_pipeline: vk::Pipeline,
     local_shadow_pipeline: vk::Pipeline,
+    local_shadow_cull_none_pipeline: vk::Pipeline,
     local_shadow_skinned_pipeline: vk::Pipeline,
+    local_shadow_skinned_cull_none_pipeline: vk::Pipeline,
     local_shadow_alpha_pipeline: vk::Pipeline,
     local_shadow_alpha_skinned_pipeline: vk::Pipeline,
     sky_pipeline: vk::Pipeline,
@@ -3743,18 +3747,31 @@ impl VulkanLiveRenderer {
             )?,
         ];
 
-        let dfg_lut = DfgLut::generate_default();
-        let dfg_bytes = dfg_lut.to_rgba16f_bytes();
-        let dfg_img = upload_rgba16f_image(
-            &instance,
-            physical_device,
-            &device,
-            graphics_queue,
-            command_pool,
-            dfg_lut.width(),
-            dfg_lut.height(),
-            &dfg_bytes,
-        )?;
+        let dfg_img = if let Some((w, h, bytes)) = DfgLut::embedded_rg16f_bytes() {
+            upload_rg16f_image(
+                &instance,
+                physical_device,
+                &device,
+                graphics_queue,
+                command_pool,
+                w,
+                h,
+                bytes,
+            )?
+        } else {
+            let dfg_lut = DfgLut::generate_default();
+            let dfg_bytes = dfg_lut.to_rg16f_bytes();
+            upload_rg16f_image(
+                &instance,
+                physical_device,
+                &device,
+                graphics_queue,
+                command_pool,
+                dfg_lut.width(),
+                dfg_lut.height(),
+                &dfg_bytes,
+            )?
+        };
         let sky_env_img = create_sky_env_image(
             &instance,
             physical_device,
@@ -4985,6 +5002,17 @@ impl VulkanLiveRenderer {
             shadow_mod,
             false,
             true,
+            vk::CullModeFlags::BACK,
+        )?;
+        let shadow_cull_none_pipeline = create_shadow_pipeline(
+            &device,
+            pipeline_cache,
+            shadow_rp,
+            pbr_pipeline_layout,
+            shadow_mod,
+            false,
+            true,
+            vk::CullModeFlags::NONE,
         )?;
         let shadow_skinned_pipeline = create_shadow_pipeline(
             &device,
@@ -4994,6 +5022,17 @@ impl VulkanLiveRenderer {
             shadow_skinned_mod,
             true,
             true,
+            vk::CullModeFlags::BACK,
+        )?;
+        let shadow_skinned_cull_none_pipeline = create_shadow_pipeline(
+            &device,
+            pipeline_cache,
+            shadow_rp,
+            pbr_pipeline_layout,
+            shadow_skinned_mod,
+            true,
+            true,
+            vk::CullModeFlags::NONE,
         )?;
         let shadow_alpha_pipeline = create_shadow_alpha_pipeline(
             &device,
@@ -5021,6 +5060,17 @@ impl VulkanLiveRenderer {
             shadow_mod,
             false,
             false,
+            vk::CullModeFlags::BACK,
+        )?;
+        let local_shadow_cull_none_pipeline = create_shadow_pipeline(
+            &device,
+            pipeline_cache,
+            local_shadow_rp,
+            pbr_pipeline_layout,
+            shadow_mod,
+            false,
+            false,
+            vk::CullModeFlags::NONE,
         )?;
         let local_shadow_skinned_pipeline = create_shadow_pipeline(
             &device,
@@ -5030,6 +5080,17 @@ impl VulkanLiveRenderer {
             shadow_skinned_mod,
             true,
             false,
+            vk::CullModeFlags::BACK,
+        )?;
+        let local_shadow_skinned_cull_none_pipeline = create_shadow_pipeline(
+            &device,
+            pipeline_cache,
+            local_shadow_rp,
+            pbr_pipeline_layout,
+            shadow_skinned_mod,
+            true,
+            false,
+            vk::CullModeFlags::NONE,
         )?;
         let local_shadow_alpha_pipeline = create_shadow_alpha_pipeline(
             &device,
@@ -5697,11 +5758,15 @@ impl VulkanLiveRenderer {
             vol_blur_pipeline_layout,
             postfx_pipeline_layout,
             shadow_pipeline,
+            shadow_cull_none_pipeline,
             shadow_skinned_pipeline,
+            shadow_skinned_cull_none_pipeline,
             shadow_alpha_pipeline,
             shadow_alpha_skinned_pipeline,
             local_shadow_pipeline,
+            local_shadow_cull_none_pipeline,
             local_shadow_skinned_pipeline,
+            local_shadow_skinned_cull_none_pipeline,
             local_shadow_alpha_pipeline,
             local_shadow_alpha_skinned_pipeline,
             sky_pipeline,
@@ -6343,7 +6408,15 @@ impl VulkanLiveRenderer {
     }
 
     fn recreate_shadow_target(&mut self, new_size: u32) -> Result<(), RenderError> {
-        let size = new_size.clamp(256, 4096);
+        // SAFETY: `self.physical_device` is a valid physical device handle owned by `self.instance`.
+        let hw_max = unsafe {
+            self.instance
+                .get_physical_device_properties(self.physical_device)
+                .limits
+                .max_image_dimension2_d
+        }
+        .max(256);
+        let size = new_size.clamp(256, hw_max);
         if size == self.shadow_size {
             return Ok(());
         }
@@ -8252,7 +8325,7 @@ impl VulkanLiveRenderer {
                     self.hdr_extent.width.max(1) as f32,
                     self.hdr_extent.height.max(1) as f32,
                     thickness_px,
-                    0.0,
+                    scene_u.post_params_d[3],
                 ],
             };
             write_buffer_data(
@@ -8706,10 +8779,17 @@ impl VulkanLiveRenderer {
                                 continue;
                             }
                             let skin = self.resolve_object_skin(obj_idx, meta.mesh_vb_skin);
-                            let want_pipe = if skin.is_some() {
-                                self.shadow_skinned_pipeline
-                            } else {
-                                self.shadow_pipeline
+                            let no_cull = meta.flip_winding
+                                || self
+                                    .params.objects
+                                    .get(obj_idx)
+                                    .map(|o| o.double_sided || o.cull_mode != MaterialCullMode::Back)
+                                    .unwrap_or(false);
+                            let want_pipe = match (skin.is_some(), no_cull) {
+                                (true, true) => self.shadow_skinned_cull_none_pipeline,
+                                (true, false) => self.shadow_skinned_pipeline,
+                                (false, true) => self.shadow_cull_none_pipeline,
+                                (false, false) => self.shadow_pipeline,
                             };
                             if bound_shadow_pipe != want_pipe {
                                 self.device.cmd_bind_pipeline(
@@ -9279,10 +9359,20 @@ impl VulkanLiveRenderer {
                                     continue;
                                 }
                                 let skin = self.resolve_object_skin(obj_idx, meta.mesh_vb_skin);
-                                let want_pipe = if skin.is_some() {
-                                    self.local_shadow_skinned_pipeline
-                                } else {
-                                    self.local_shadow_pipeline
+                                let no_cull = meta.flip_winding
+                                    || self
+                                        .params.objects
+                                        .get(obj_idx)
+                                        .map(|o| {
+                                            o.double_sided
+                                                || o.cull_mode != MaterialCullMode::Back
+                                        })
+                                        .unwrap_or(false);
+                                let want_pipe = match (skin.is_some(), no_cull) {
+                                    (true, true) => self.local_shadow_skinned_cull_none_pipeline,
+                                    (true, false) => self.local_shadow_skinned_pipeline,
+                                    (false, true) => self.local_shadow_cull_none_pipeline,
+                                    (false, false) => self.local_shadow_pipeline,
                                 };
                                 if bound_local_pipe != want_pipe {
                                     self.device.cmd_bind_pipeline(
@@ -11606,10 +11696,14 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_pipeline(self.local_shadow_alpha_skinned_pipeline, None);
             self.device.destroy_pipeline(self.local_shadow_alpha_pipeline, None);
             self.device.destroy_pipeline(self.local_shadow_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.local_shadow_skinned_cull_none_pipeline, None);
+            self.device.destroy_pipeline(self.local_shadow_cull_none_pipeline, None);
             self.device.destroy_pipeline(self.local_shadow_pipeline, None);
             self.device.destroy_pipeline(self.shadow_alpha_skinned_pipeline, None);
             self.device.destroy_pipeline(self.shadow_alpha_pipeline, None);
+            self.device.destroy_pipeline(self.shadow_skinned_cull_none_pipeline, None);
             self.device.destroy_pipeline(self.shadow_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.shadow_cull_none_pipeline, None);
             self.device.destroy_pipeline(self.shadow_pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.postfx_pipeline_layout, None);
@@ -16884,7 +16978,7 @@ fn create_dummy_depth_image(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn upload_rgba16f_image(
+fn upload_rg16f_image(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     device: &ash::Device,
@@ -16894,7 +16988,7 @@ fn upload_rgba16f_image(
     height: u32,
     bytes: &[u8],
 ) -> Result<ImageAlloc, RenderError> {
-    assert_eq!(bytes.len(), (width as usize) * (height as usize) * 8);
+    assert_eq!(bytes.len(), (width as usize) * (height as usize) * 4);
     let staging = create_buffer_with_data(
         instance,
         physical_device,
@@ -16908,11 +17002,12 @@ fn upload_rgba16f_image(
         device,
         width,
         height,
-        vk::Format::R16G16B16A16_SFLOAT,
+        vk::Format::R16G16_SFLOAT,
         vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
         vk::ImageAspectFlags::COLOR,
     )?;
 
+    // SAFETY: `device` and `command_pool` are valid; single-use primary command buffer + fence are cleaned up before return.
     let cmd = unsafe {
         device
             .allocate_command_buffers(
@@ -16932,7 +17027,6 @@ fn upload_rgba16f_image(
         base_array_layer: 0,
         layer_count: 1,
     };
-
     unsafe {
         device
             .begin_command_buffer(
@@ -16941,7 +17035,6 @@ fn upload_rgba16f_image(
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )
             .map_err(RenderError::Vulkan)?;
-
         let to_transfer = [vk::ImageMemoryBarrier::default()
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
@@ -16960,7 +17053,6 @@ fn upload_rgba16f_image(
             &[],
             &to_transfer,
         );
-
         let region = vk::BufferImageCopy::default()
             .image_subresource(vk::ImageSubresourceLayers {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -16980,7 +17072,6 @@ fn upload_rgba16f_image(
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &[region],
         );
-
         let to_read = [vk::ImageMemoryBarrier::default()
             .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
@@ -16999,10 +17090,7 @@ fn upload_rgba16f_image(
             &[],
             &to_read,
         );
-
-        device
-            .end_command_buffer(cmd)
-            .map_err(RenderError::Vulkan)?;
+        device.end_command_buffer(cmd).map_err(RenderError::Vulkan)?;
         let cmds = [cmd];
         let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
         device
@@ -17015,9 +17103,9 @@ fn upload_rgba16f_image(
         device.free_command_buffers(command_pool, &[cmd]);
         destroy_buffer(device, &staging);
     }
-
     Ok(img)
 }
+
 
 unsafe fn destroy_buffer(device: &ash::Device, b: &BufferAlloc) {
     unsafe {
@@ -17638,6 +17726,7 @@ fn create_framebuffer(
     unsafe { device.create_framebuffer(&info, None) }.map_err(RenderError::Vulkan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_shadow_pipeline(
     device: &ash::Device,
     pipeline_cache: vk::PipelineCache,
@@ -17646,6 +17735,7 @@ fn create_shadow_pipeline(
     module: vk::ShaderModule,
     skinned: bool,
     reverse_z: bool,
+    cull_mode: vk::CullModeFlags,
 ) -> Result<vk::Pipeline, RenderError> {
     let vs_name = if skinned { c"vs_shadow_skinned" } else { c"vs_shadow" };
     let stages = [vk::PipelineShaderStageCreateInfo::default()
@@ -17708,7 +17798,7 @@ fn create_shadow_pipeline(
     let bias_sign = if reverse_z { -1.0 } else { 1.0 };
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
         .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::BACK)
+        .cull_mode(cull_mode)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(true)
         .depth_bias_constant_factor(0.5 * bias_sign)
