@@ -6799,8 +6799,6 @@ impl VulkanLiveRenderer {
         self.deferred_gpu_retires
             .push((retire, DeferredGpuResource::Image(old_img)));
         self.shadow_desc_dirty_mask = (1u8 << FRAMES_IN_FLIGHT) - 1;
-        let cur_fi = self.frame_index % FRAMES_IN_FLIGHT;
-        self.sync_shadow_descriptor_for_slot(cur_fi);
         self.shadow_size = size;
         self.shadow_dirty = true;
         self.last_shadow_key = None;
@@ -7639,6 +7637,8 @@ impl VulkanLiveRenderer {
 
         self.texture_cache.begin_frame(&self.device, self.frame_counter);
         self.flush_deferred_custom_meshes();
+        self.sync_shadow_descriptor_for_slot(fi);
+        self.sync_local_shadow_descriptor_for_slot(fi);
         if self.params.custom_meshes_version != self.synced_custom_meshes_version {
             self.sync_gpu_custom_meshes()?;
             self.synced_custom_meshes_version = self.params.custom_meshes_version;
