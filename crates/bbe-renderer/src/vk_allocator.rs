@@ -205,6 +205,12 @@ pub struct VkSubAllocator {
     host_slab_bytes: u64,
 }
 
+impl Default for VkSubAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl VkSubAllocator {
     pub fn new() -> Self {
         Self {
@@ -274,16 +280,15 @@ impl VkSubAllocator {
             if slab.memory_type_index == memory_type_index
                 && slab.kind == kind
                 && slab.host_visible == host_visible
+                && let Some((token, mapped)) = slab.try_alloc(req.size, req.alignment)
             {
-                if let Some((token, mapped)) = slab.try_alloc(req.size, req.alignment) {
-                    self.stats.suballoc_hits += 1;
-                    return Ok(SubAllocationResult {
-                        memory: slab.memory,
-                        offset: token.offset,
-                        mapped,
-                        token: Some(token),
-                    });
-                }
+                self.stats.suballoc_hits += 1;
+                return Ok(SubAllocationResult {
+                    memory: slab.memory,
+                    offset: token.offset,
+                    mapped,
+                    token: Some(token),
+                });
             }
         }
 
@@ -395,9 +400,36 @@ pub fn register_device(device: &ash::Device) {
 
 pub fn unregister_and_destroy_device(device: &ash::Device) {
     let key = device.handle().as_raw();
-    if let Ok(mut map) = registry().lock() {
-        if let Some(mut alloc) = map.remove(&key) {
-            alloc.destroy_all(device);
+    if let Ok(mut map) = registry().lock()
+        && let Some(mut alloc) = map.remove(&key)
+    {
+        alloc.destroy_all(device);
+    }
+}
+
+/// Disarmable RAII guard ensuring `unregister_and_destroy_device` runs if renderer
+/// initialization returns `Err` after `register_device`.
+pub struct DeviceAllocGuard {
+    device: Option<ash::Device>,
+}
+
+impl DeviceAllocGuard {
+    pub fn register(device: &ash::Device) -> Self {
+        register_device(device);
+        Self {
+            device: Some(device.clone()),
+        }
+    }
+
+    pub fn disarm(mut self) {
+        self.device = None;
+    }
+}
+
+impl Drop for DeviceAllocGuard {
+    fn drop(&mut self) {
+        if let Some(dev) = self.device.take() {
+            unregister_and_destroy_device(&dev);
         }
     }
 }
@@ -418,10 +450,10 @@ pub fn allocate_for_device(
     host_visible: bool,
 ) -> Result<SubAllocationResult, vk::Result> {
     let key = device.handle().as_raw();
-    if let Ok(mut map) = registry().lock() {
-        if let Some(alloc) = map.get_mut(&key) {
-            return alloc.allocate(device, req, memory_type_index, kind, host_visible);
-        }
+    if let Ok(mut map) = registry().lock()
+        && let Some(alloc) = map.get_mut(&key)
+    {
+        return alloc.allocate(device, req, memory_type_index, kind, host_visible);
     }
     // Fallback if device is not registered (e.g. standalone helper call).
     let alloc_info = vk::MemoryAllocateInfo::default()
@@ -432,10 +464,9 @@ pub fn allocate_for_device(
     let mapped = if host_visible {
         // SAFETY: `memory` is HOST_VISIBLE.
         unsafe { device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
-            .map_err(|e| {
+            .inspect_err(|_| {
                 // SAFETY: `memory` is unused on error.
                 unsafe { device.free_memory(memory, None) };
-                e
             })? as *mut u8
     } else {
         std::ptr::null_mut()
@@ -450,10 +481,10 @@ pub fn allocate_for_device(
 
 pub fn free_for_device(device: &ash::Device, token: SubAllocToken) {
     let key = device.handle().as_raw();
-    if let Ok(mut map) = registry().lock() {
-        if let Some(alloc) = map.get_mut(&key) {
-            alloc.free(device, token);
-        }
+    if let Ok(mut map) = registry().lock()
+        && let Some(alloc) = map.get_mut(&key)
+    {
+        alloc.free(device, token);
     }
 }
 

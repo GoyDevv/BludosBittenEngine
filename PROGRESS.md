@@ -215,8 +215,8 @@
   - `d6f84a3` (Wave 2D-B4): `BBE-B08` real BVH octahedral reflection probe capture + Karis GGX prefilter bound at PBR `@group(0) @binding(12)`.
   - `b8dadcd` (Wave 2D-Fix): Bound missing `sky_trans_tex` at `pbr.rs` binding 3 + unconditional post-fence per-slot shadow descriptor sync in `render_frame_inner`.
 - Vulkan Sync Audit (`crates/bbe-renderer/src/vulkan_live.rs`):
-  - `wait_all_submitted_fences()` calls: **14** (0 in steady-state render loop; all cold-path: offscreen/swapchain resize, `trim_memory`, sky/mesh/custom-mesh/outline/probe rebuild, custom PostFX compile/prune).
-  - `wait_for_fences()` calls: **10** (1 per-frame in-flight slot wait, 1 helper inside `wait_all_submitted_fences`, 8 cold-path one-shot transfer/readback helpers).
+  - `wait_all_submitted_fences()` calls: **15** (+ 1 def) (0 in steady-state render loop; all cold-path: offscreen/swapchain resize, `trim_memory`, sky/mesh/custom-mesh/outline/probe rebuild, custom PostFX compile/prune).
+  - `wait_for_fences()` calls: **11** (1 per-frame in-flight slot wait, 1 in `render_frame_headless`, 1 inside `wait_all_submitted_fences`, 8 cold-path one-shot transfer/readback helpers).
   - `device_wait_idle()` calls: **3** (`detach_surface`, `recreate_swapchain`, `Drop`).
 - Verification: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test --workspace --all-targets` -> **637 passed, 0 failed, 0 ignored, 0 compiler warnings** (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE`).
 - Environment Blockers: `clippy`, `miri`, `VK_LAYER_KHRONOS_validation`, Android NDK/APK/`kotlinc`, physical Android hardware — `UNVERIFIED(missing in VM environment)`.

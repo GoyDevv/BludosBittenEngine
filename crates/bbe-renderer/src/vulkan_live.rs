@@ -3215,7 +3215,7 @@ impl VulkanLiveRenderer {
 
         let device = unsafe { instance.create_device(physical_device, &dev_ci, None) }
             .map_err(RenderError::Vulkan)?;
-        crate::vk_allocator::register_device(&device);
+        let alloc_guard = crate::vk_allocator::DeviceAllocGuard::register(&device);
         let pipeline_cache_dir =
             std::env::var_os("BBE_PIPELINE_CACHE_DIR").map(std::path::PathBuf::from);
         let pipeline_cache = load_pipeline_cache(
@@ -5969,6 +5969,7 @@ impl VulkanLiveRenderer {
                 .max_image_dimension2_d
                 .max(256);
         let local_shadow_atlas_size = LOCAL_SHADOW_ATLAS_SIZE.min(max_image_dim_2d);
+        alloc_guard.disarm();
         Ok(Self {
             _entry: entry,
             instance,
@@ -7997,7 +7998,6 @@ impl VulkanLiveRenderer {
                 self.custom_postfx_ubos = new_ubos;
                 self.custom_postfx_ubo_capacity = new_cap;
                 self.update_custom_postfx_descriptor_sets();
-        self.update_ae_hist_descriptor_sets();
             }
             let active_names: std::collections::HashSet<&str> = self
                 .params
@@ -8047,10 +8047,11 @@ impl VulkanLiveRenderer {
                     self.hdr_extent.width.max(1),
                     self.hdr_extent.height.max(1),
                 )?;
+                self.wait_all_submitted_fences()
+                    .map_err(RenderError::Vulkan)?;
                 self.hdr_b_img = Some(img_b);
                 self.hdr_b_fb = Some(fb_b);
                 self.update_custom_postfx_descriptor_sets();
-        self.update_ae_hist_descriptor_sets();
             }
         }
 
@@ -8088,6 +8089,9 @@ impl VulkanLiveRenderer {
                 self.last_gi_job_hash = gi_hash;
                 let mut surfaces = Vec::with_capacity(self.params.objects.len());
                 for obj in &self.params.objects {
+                    if obj.render_layers == 0 || obj.opacity <= 1e-4 || obj.transparency >= 0.999 {
+                        continue;
+                    }
                     surfaces.push(crate::gi::GiSurfaceSample {
                         position: Vec3::from_array(obj.position),
                         half_extents: Vec3::new(
@@ -8142,6 +8146,9 @@ impl VulkanLiveRenderer {
             if rp_hash != self.last_refl_probe_hash {
                 let mut surfaces = Vec::with_capacity(self.params.objects.len());
                 for obj in &self.params.objects {
+                    if obj.render_layers == 0 || obj.opacity <= 1e-4 || obj.transparency >= 0.999 {
+                        continue;
+                    }
                     surfaces.push(crate::gi::GiSurfaceSample {
                         position: Vec3::from_array(obj.position),
                         half_extents: Vec3::new(
@@ -8270,6 +8277,8 @@ impl VulkanLiveRenderer {
             }
             let adapted_gain = (-self.adapted_ev).exp2().clamp(0.0625, 16.0);
             postfx_u.post_params_a[1] = (postfx_u.post_params_a[1] * adapted_gain).clamp(0.05, 16.0);
+        } else {
+            self.ae_hist_written = [false; FRAMES_IN_FLIGHT];
         }
         postfx_u.pre_transform_mat = pre_transform_wgsl_mat2(self.pre_transform);
         write_buffer_data(
@@ -17358,11 +17367,6 @@ fn compute_refl_probe_hash(
         for v in p.position {
             ((v * 100.0).round() as i32).hash(&mut h);
         }
-        for v in p.box_size {
-            ((v * 100.0).round() as i32).hash(&mut h);
-        }
-        ((p.intensity * 100.0).round() as i32).hash(&mut h);
-        p.box_projection.hash(&mut h);
         p.interior.hash(&mut h);
         for v in p.sky_color {
             ((v * 100.0).round() as i32).hash(&mut h);
@@ -17373,6 +17377,11 @@ fn compute_refl_probe_hash(
     }
     params.objects.len().hash(&mut h);
     for o in &params.objects {
+        let vis = o.render_layers != 0 && o.opacity > 1e-4 && o.transparency < 0.999;
+        vis.hash(&mut h);
+        if !vis {
+            continue;
+        }
         for v in o.position {
             ((v * 50.0).round() as i32).hash(&mut h);
         }
@@ -17396,6 +17405,7 @@ fn compute_refl_probe_hash(
         }
         ((l.intensity * 50.0).round() as i32).hash(&mut h);
         ((l.range * 50.0).round() as i32).hash(&mut h);
+        ((l.spot_angle_deg * 10.0).round() as i32).hash(&mut h);
     }
     for v in sun_dir.to_array() {
         ((v * 100.0).round() as i32).hash(&mut h);
@@ -17403,6 +17413,7 @@ fn compute_refl_probe_hash(
     for v in sun_color.to_array() {
         ((v * 100.0).round() as i32).hash(&mut h);
     }
+    ((params.sun_intensity * 100.0).round() as i32).hash(&mut h);
     ((params.time_of_day_hours * 100.0).round() as i32).hash(&mut h);
     ((params.turbidity * 100.0).round() as i32).hash(&mut h);
     let out = h.finish();
@@ -22561,8 +22572,11 @@ mod tests {
         let atlas_2k = super::compute_required_local_shadow_atlas_size(&params.lights, true, 2048);
         assert_eq!(atlas_2k, 2048);
         // Live Lavapipe dynamic resize & deferred retirement test.
-        let mut renderer = super::VulkanLiveRenderer::new_headless(256, 256, params.clone(), None)
-            .expect("Lavapipe headless renderer");
+        let mut renderer = match super::VulkanLiveRenderer::new_headless(256, 256, params.clone(), None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
         let _ = renderer.render_frame_headless().expect("frame 0 with 512px point light");
         assert!(
             renderer.local_shadow_atlas_size >= 3072,
@@ -22585,13 +22599,16 @@ mod tests {
 
     #[test]
     fn wave2d_b2_vk_suballocator_coalesces_allocations_lavapipe() {
-        let renderer = super::VulkanLiveRenderer::new_headless(
+        let renderer = match super::VulkanLiveRenderer::new_headless(
             256,
             256,
             LiveSceneParams::default(),
             None,
-        )
-        .expect("Lavapipe headless renderer");
+        ) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
         let stats = crate::vk_allocator::stats_for_device(&renderer.device)
             .expect("allocator registered for device");
         assert!(
@@ -22613,8 +22630,11 @@ mod tests {
         bright_params.auto_exposure_min_ev = -4.0;
         bright_params.auto_exposure_max_ev = 6.0;
         bright_params.auto_exposure_speed = 16.0;
-        let mut bright_r = super::VulkanLiveRenderer::new_headless(128, 128, bright_params, None)
-            .expect("Lavapipe bright renderer");
+        let mut bright_r = match super::VulkanLiveRenderer::new_headless(128, 128, bright_params, None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
         for _ in 0..8 {
             bright_r.last_ae_instant = std::time::Instant::now() - std::time::Duration::from_millis(100);
             let _ = bright_r.render_frame_headless().expect("bright frame");
@@ -22740,8 +22760,11 @@ mod tests {
         chrome_ball.roughness = 0.08;
         params.objects = vec![wall_obj, chrome_ball];
         params.reflection_probes = vec![probe];
-        let mut renderer = super::VulkanLiveRenderer::new_headless(128, 128, params, None)
-            .expect("Lavapipe reflection probe renderer");
+        let mut renderer = match super::VulkanLiveRenderer::new_headless(128, 128, params, None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
         let _ = renderer.render_frame_headless().expect("frame 1");
         assert_eq!(
             renderer.refl_probe_capture_count, 1,

@@ -2272,7 +2272,6 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
             let w_p = clamp(min_margin / max(p_ext_bld.w, 0.05), 0.0, 1.0);
             let w_smooth = w_p * w_p * (3.0 - 2.0 * w_p);
             let p_sky_f = scene.probe_sky_flags[pi];
-            let p_gnd = scene.probe_ground_pad[pi].xyz;
             let p_flags = bitcast<u32>(p_sky_f.w);
             let use_box = (p_flags & 1u) != 0u;
             let is_interior = (p_flags & 2u) != 0u;
