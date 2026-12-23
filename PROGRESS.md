@@ -1,6 +1,6 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: Wave 0.5 + Wave 1 Complete on `feat/sprint3-optimization-dead-code-purge` (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE` — 607/607 Workspace Tests Passing, 0 Warnings; `UNVERIFIED(clippy/miri/VK_LAYER_KHRONOS_validation/Android NDK/kotlinc/device)`)
+## Current Status: Wave 0.5 + Wave 1 + Wave 1.5 + Wave 2A..2D Complete on `feat/sprint3-optimization-dead-code-purge` (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE` — 627/627 Workspace Tests Passing, 0 Warnings; `UNVERIFIED(clippy/miri/VK_LAYER_KHRONOS_validation/Android NDK/kotlinc/device)`)
 
 ### Wave 0.5 & Wave 1 — Stability, Zero-Downgrade Remediation & Dead/Fake Feature Purge
 - [x] `VERIFIED_HOST` + `VERIFIED_LAVAPIPE` (**Wave 0.5** — `973e053`, `61c9535`, `a2cd2f9`): Amended `AGENT_RULES.md` safety/math comment contract; isolated and fixed Lavapipe `LiveSceneObject` Box `SIGSEGV` (`PBR_FS_FAST_OPAQUE_WGSL` 7-deep `any_tex` CFG); fixed `recreate_offscreen_targets` Custom PostFX rebind regression (`617a53c`); extracted real `MeshBufferBindCache<V>`; closed `BBE-F03`, `BBE-F05`, `BBE-E05`.
@@ -192,3 +192,15 @@
 - Commits: `b792f8a`, `169aba6` (Wave 1.5), `59b6080` (Wave 2A), `298f447` (Wave 2B), `ad750cf` (Wave 2C).
 - Verification: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test --workspace --all-targets` -> **614 passed, 0 failed, 0 ignored, 0 compiler warnings** (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE`).
 - Remaining Wave 2 deep architectural work (`BBE-C06`, `BBE-C07`, `BBE-C08`, `BBE-C24`, `BBE-D07`, `BBE-D09..D11`, `BBE-D13`, `BBE-A06`, `BBE-B02`, `BBE-B08`) explicitly tracked as `UNVERIFIED` / deferred before Wave 3.
+
+### Wave 2C-Patch & Wave 2D (2026-12-23)
+- Commits:
+  - `631ad10` (Wave 2C-Patch): `BBE-C22`, `BBE-C12`, `BBE-C16`, `BBE-A11`, `BBE-A04`, exponential `WaterVolume` drag / `WindZone` / `sim_time`, `ik.rs`/`ui_mode.rs`/`studio_host.rs` cleanups.
+  - `c85ed1f` (Wave 2D-1): `BBE-C07` unified true Reverse-Z depth pipeline.
+  - `2ff1e5d` (Wave 2D-2): `BBE-C08` 4-cascade `TYPE_2D_ARRAY` CSM in `VOLUMETRIC_MARCH_WGSL`.
+  - `8705d2b` (Wave 2D-3): `BBE-D16`, `BBE-D13`, `BBE-D07`, `BBE-C17`, dead `glsl-out` removal.
+  - `a59a144` (Wave 2D-4): `BBE-D10`/`C21`, `BBE-D09`/`C19`/`C20`, `BBE-D11`/`C23`.
+  - `017bd3e` (Wave 2D-5): `BBE-C24` RAII upload guards + `deferred_gpu_retires` queue, `BBE-A06` hw-clamped `local_shadow_atlas_size`.
+- Verification: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test --workspace --all-targets` -> **627 passed, 0 failed, 0 ignored, 0 warnings** (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE`).
+- Explicitly Deferred Before Wave 3: `BBE-C06` (Vulkan slab/buddy memory sub-allocator), `BBE-B02` (GPU 256-bin log-luminance histogram auto-exposure), `BBE-B08` (runtime reflection-probe capture + GPU GGX prefilter) — `UNVERIFIED(deferred before Wave 3)`.
+- Environment Blockers: `clippy`, `miri`, `VK_LAYER_KHRONOS_validation`, Android NDK/APK/`kotlinc`, physical Android hardware — `UNVERIFIED(missing in VM environment)`.
