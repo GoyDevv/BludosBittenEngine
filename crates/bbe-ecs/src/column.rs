@@ -289,7 +289,7 @@ impl Column {
         } else {
             match self.cap.checked_mul(2) {
                 Some(c) => c,
-                None => panic!("column capacity overflow"),
+                None => handle_alloc_error(self.item_layout),
             }
         };
         if size == 0 {
@@ -299,23 +299,25 @@ impl Column {
         let align = self.item_layout.align();
         let new_bytes = match new_cap.checked_mul(size) {
             Some(b) if b <= isize::MAX as usize => b,
-            _ => panic!("column byte size overflow"),
+            _ => handle_alloc_error(self.item_layout),
         };
         let new_layout = match Layout::from_size_align(new_bytes, align) {
             Ok(l) => l,
-            Err(_) => panic!("invalid column allocation layout"),
+            Err(_) => handle_alloc_error(self.item_layout),
         };
         let new_ptr = if self.cap == 0 {
+            // SAFETY: `new_layout` has non-zero size (`size > 0 && new_cap >= 16`) and valid alignment.
             unsafe { alloc(new_layout) }
         } else {
             let old_bytes = match self.cap.checked_mul(size) {
                 Some(b) => b,
-                None => panic!("column old byte size overflow"),
+                None => handle_alloc_error(self.item_layout),
             };
             let old_layout = match Layout::from_size_align(old_bytes, align) {
                 Ok(l) => l,
-                Err(_) => panic!("invalid column old layout"),
+                Err(_) => handle_alloc_error(self.item_layout),
             };
+            // SAFETY: `self.ptr` was allocated with `old_layout` by the global allocator and `new_bytes > 0`.
             unsafe { realloc(self.ptr.as_ptr(), old_layout, new_bytes) }
         };
         match NonNull::new(new_ptr) {

@@ -169,25 +169,27 @@ impl JobSystem {
         for (idx, worker) in perf_workers.into_iter().enumerate() {
             let s = Arc::clone(&shared);
             let stealers = perf_stealers.clone();
-            let handle = thread::Builder::new()
+            if let Ok(handle) = thread::Builder::new()
                 .name(format!("bbe-perf-{idx}"))
                 .spawn(move || {
                     worker_loop(worker, &s.perf_injector, &stealers, &s.perf_wake, &s);
                 })
-                .expect("failed to spawn perf worker thread");
-            handles.push(handle);
+            {
+                handles.push(handle);
+            }
         }
 
         for (idx, worker) in bg_workers.into_iter().enumerate() {
             let s = Arc::clone(&shared);
             let stealers = bg_stealers.clone();
-            let handle = thread::Builder::new()
+            if let Ok(handle) = thread::Builder::new()
                 .name(format!("bbe-bg-{idx}"))
                 .spawn(move || {
                     worker_loop(worker, &s.bg_injector, &stealers, &s.bg_wake, &s);
                 })
-                .expect("failed to spawn background worker thread");
-            handles.push(handle);
+            {
+                handles.push(handle);
+            }
         }
 
         Self {

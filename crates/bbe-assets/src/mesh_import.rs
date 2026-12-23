@@ -164,7 +164,10 @@ impl ImportedMesh {
     /// without altering triangle winding, hard-edge normals, UV seams, or skinning weights.
     pub fn deduplicate_and_reindex(&mut self) {
         let vcount = self.positions.len();
-        if vcount == 0 || self.indices.is_empty() {
+        if vcount == 0
+            || self.indices.is_empty()
+            || self.indices.iter().any(|&i| i as usize >= vcount)
+        {
             return;
         }
         let has_normals = self.normals.len() == vcount;
@@ -205,9 +208,6 @@ impl ImportedMesh {
 
         for &raw_idx in &self.indices {
             let idx = raw_idx as usize;
-            if idx >= vcount {
-                continue;
-            }
             let p = self.positions[idx];
             let n = if has_normals { self.normals[idx] } else { [0.0; 3] };
             let uv = if has_uvs { self.uvs[idx] } else { [0.0; 2] };
@@ -14524,5 +14524,27 @@ Connections: {
             .map(|&i| mesh.positions[i as usize])
             .collect();
         assert_eq!(orig_tris, new_tris, "triangle geometry must be bit-identical");
+    }
+
+    #[test]
+    fn wave4_deduplicate_and_reindex_aborts_on_out_of_bounds_index() {
+        let mut mesh = ImportedMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            colors: Vec::new(),
+            indices: vec![0, 1, 99],
+            bounds_min: [0.0; 3],
+            bounds_max: [1.0, 0.0, 0.0],
+            material: None,
+            embedded_textures: Vec::new(),
+            skin_joints: Vec::new(),
+            skin_weights: Vec::new(),
+            bind_positions: Vec::new(),
+            bind_normals: Vec::new(),
+        };
+        mesh.deduplicate_and_reindex();
+        assert_eq!(mesh.positions.len(), 3, "must abort without mutating vertices");
+        assert_eq!(mesh.indices, vec![0, 1, 99], "must preserve indices unchanged when corrupt");
     }
 }
