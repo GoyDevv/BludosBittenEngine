@@ -2720,7 +2720,9 @@ pub struct VulkanLiveRenderer {
     shadow_fbs: [vk::Framebuffer; CASCADE_COUNT],
     shadow_depth_format: vk::Format,
     shadow_size: u32,
+    max_image_dim_2d: u32,
     local_shadow_atlas_size: u32,
+    local_shadow_desc_dirty_mask: u8,
     dummy_depth_img: ImageAlloc,
     local_shadow_img: Option<ImageAlloc>,
     local_shadow_rp: vk::RenderPass,
@@ -5790,12 +5792,12 @@ impl VulkanLiveRenderer {
         egui_pass.set_surface_transform(logical_extent, physical_extent, pre_transform);
 
         // SAFETY: `physical_device` is valid and owned by `instance`.
-        let local_shadow_atlas_size = LOCAL_SHADOW_ATLAS_SIZE.min(
+        let max_image_dim_2d =
             unsafe { instance.get_physical_device_properties(physical_device) }
                 .limits
                 .max_image_dimension2_d
-                .max(256),
-        );
+                .max(256);
+        let local_shadow_atlas_size = LOCAL_SHADOW_ATLAS_SIZE.min(max_image_dim_2d);
         Ok(Self {
             _entry: entry,
             instance,
@@ -5865,7 +5867,9 @@ impl VulkanLiveRenderer {
             shadow_fbs,
             shadow_depth_format,
             shadow_size,
+            max_image_dim_2d,
             local_shadow_atlas_size,
+            local_shadow_desc_dirty_mask: 0,
             dummy_depth_img,
             local_shadow_img,
             local_shadow_rp,
@@ -7299,21 +7303,40 @@ impl VulkanLiveRenderer {
         self.material_slots_cached_rev = [None; FRAMES_IN_FLIGHT];
     }
 
-    fn ensure_local_shadow_atlas(&mut self) -> Result<(), RenderError> {
-        if self.local_shadow_img.is_some() {
+    fn sync_local_shadow_descriptor_for_slot(&mut self, fi: usize) {
+        let bit = 1u8 << fi;
+        if (self.local_shadow_desc_dirty_mask & bit) == 0 {
+            return;
+        }
+        if let Some(ref img) = self.local_shadow_img {
+            let local_shadow_img_info = [vk::DescriptorImageInfo::default()
+                .image_view(img.view)
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(self.pbr_sets[fi])
+                .dst_binding(6)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&local_shadow_img_info)];
+            // SAFETY: `pbr_sets[fi]` belongs to the fence-waited frame slot `fi`.
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+            self.local_shadow_desc_dirty_mask &= !bit;
+        }
+    }
+
+    fn ensure_local_shadow_atlas(&mut self, required_size: u32, fi: usize) -> Result<(), RenderError> {
+        let clamped_sz = required_size.clamp(256, self.max_image_dim_2d.min(8192));
+        if self.local_shadow_img.is_some() && self.local_shadow_atlas_size == clamped_sz {
+            self.sync_local_shadow_descriptor_for_slot(fi);
             return Ok(());
         }
-        self.wait_all_submitted_fences()
-            .map_err(RenderError::Vulkan)?;
-        let atlas_sz = self.local_shadow_atlas_size;
         let img = ScopedImageAlloc::new(
             &self.device,
             create_image(
                 &self.instance,
                 self.physical_device,
                 &self.device,
-                atlas_sz,
-                atlas_sz,
+                clamped_sz,
+                clamped_sz,
                 self.shadow_depth_format,
                 vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
                 vk::ImageAspectFlags::DEPTH,
@@ -7323,22 +7346,21 @@ impl VulkanLiveRenderer {
             &self.device,
             self.local_shadow_rp,
             &[img.view()],
-            atlas_sz,
-            atlas_sz,
+            clamped_sz,
+            clamped_sz,
         )?;
-        let local_shadow_img_info = [vk::DescriptorImageInfo::default()
-            .image_view(img.view())
-            .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
-        for i in 0..FRAMES_IN_FLIGHT {
-            let writes = [vk::WriteDescriptorSet::default()
-                .dst_set(self.pbr_sets[i])
-                .dst_binding(6)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(&local_shadow_img_info)];
-            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        let retire = self.frame_counter.saturating_add(FRAMES_IN_FLIGHT as u64 + 1);
+        if let Some(old_fb) = self.local_shadow_fb.replace(fb) {
+            self.deferred_gpu_retires
+                .push((retire, DeferredGpuResource::Framebuffer(old_fb)));
         }
-        self.local_shadow_img = Some(img.into_inner());
-        self.local_shadow_fb = Some(fb);
+        if let Some(old_img) = self.local_shadow_img.replace(img.into_inner()) {
+            self.deferred_gpu_retires
+                .push((retire, DeferredGpuResource::Image(old_img)));
+        }
+        self.local_shadow_atlas_size = clamped_sz;
+        self.local_shadow_desc_dirty_mask = (1u8 << FRAMES_IN_FLIGHT) - 1;
+        self.sync_local_shadow_descriptor_for_slot(fi);
         self.local_shadow_atlas_initialized = false;
         self.local_shadow_dirty = true;
         Ok(())
@@ -7902,6 +7924,17 @@ impl VulkanLiveRenderer {
             self.gi_probes_dirty_mask = 0;
             self.last_gi_job_hash = 0;
         }
+        let desired_local_atlas = compute_required_local_shadow_atlas_size(
+            &self.params.lights,
+            self.params.cast_shadows,
+            self.max_image_dim_2d,
+        );
+        if self.local_shadow_img.is_some() && desired_local_atlas != self.local_shadow_atlas_size {
+            self.ensure_local_shadow_atlas(desired_local_atlas, fi)?;
+        } else {
+            self.local_shadow_atlas_size = desired_local_atlas;
+            self.sync_local_shadow_descriptor_for_slot(fi);
+        }
         let (mut scene_u, atmo_u, local_shadow_u, frustum_planes) =
             build_uniforms_with_local_shadows_into(
                 &self.params,
@@ -7920,8 +7953,8 @@ impl VulkanLiveRenderer {
                 None,
                 Some(self.latest_gi_volume.as_ref()),
             );
-        if !self.scratch_local_shadow_jobs.is_empty() && self.local_shadow_img.is_none() {
-            self.ensure_local_shadow_atlas()?;
+        if !self.scratch_local_shadow_jobs.is_empty() {
+            self.ensure_local_shadow_atlas(desired_local_atlas, fi)?;
         }
         let hdr_w = self.hdr_extent.width.max(1) as f32;
         let hdr_h = self.hdr_extent.height.max(1) as f32;
@@ -14025,6 +14058,41 @@ fn build_uniforms_with_local_shadows(
         None,
     );
     (scene_u, atmo_u, local_shadow_u, local_shadow_jobs)
+}
+
+pub fn compute_required_local_shadow_atlas_size(
+    lights: &[LiveLight],
+    cast_shadows: bool,
+    max_image_dim_2d: u32,
+) -> u32 {
+    let hw_cap = ((max_image_dim_2d.min(8192) / 64) * 64).max(256);
+    let mut required = LOCAL_SHADOW_ATLAS_SIZE.min(hw_cap);
+    if !cast_shadows {
+        return required;
+    }
+    let mut active_casters = 0usize;
+    for l in lights {
+        if active_casters >= MAX_LOCAL_SHADOW_LIGHTS {
+            break;
+        }
+        let max_ch = l.color[0].max(l.color[1]).max(l.color[2]);
+        if !l.cast_shadows || l.intensity <= 1e-4 || l.range <= 1e-3 || max_ch <= 1e-4 {
+            continue;
+        }
+        active_casters += 1;
+        let is_area = l.area_shape > 0;
+        let is_spot = !is_area && l.spot_angle_deg > 0.0;
+        let req_res = ((l.shadow_resolution as u32).clamp(128, 2048) / 16) * 16;
+        let needed_atlas = if is_spot || is_area {
+            req_res.saturating_mul(2)
+        } else {
+            // Point light occupies 3x2 cube faces inside one atlas quadrant (half atlas per axis).
+            req_res.saturating_mul(6)
+        };
+        let aligned = ((needed_atlas + 63) / 64) * 64;
+        required = required.max(aligned.min(hw_cap));
+    }
+    required.clamp(256, hw_cap)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -21675,5 +21743,81 @@ mod tests {
             "deferred_gpu_retires must drain cleanly after FRAMES_IN_FLIGHT frames, remaining={}",
             renderer.deferred_gpu_retires.len()
         );
+    }
+
+    #[test]
+    fn wave2d_b1_dynamic_local_shadow_atlas_exceeds_336px_point_faces() {
+        let mut params = LiveSceneParams::default();
+        params.cast_shadows = true;
+        params.lights = vec![LiveLight {
+            position: [0.0, 2.0, 0.0],
+            color: [1.0, 0.95, 0.9],
+            intensity: 4.0,
+            range: 20.0,
+            direction: [0.0, -1.0, 0.0],
+            spot_angle_deg: 0.0,
+            inner_cone_cos: -1.0,
+            cast_shadows: true,
+            shadow_bias: 0.002,
+            shadow_range: 20.0,
+            shadow_resolution: 512,
+            is_lite: false,
+            area_shape: 0,
+            ..Default::default()
+        }];
+        let atlas_4k = super::compute_required_local_shadow_atlas_size(&params.lights, true, 4096);
+        assert_eq!(atlas_4k, 3072, "512px point faces require 512*6=3072 atlas");
+        let sky_sh = crate::skybox::bake_sky_sh(super::Vec3::new(0.4, 0.8, 0.4).normalize(), 2.0, 16);
+        let mut jobs = Vec::new();
+        let mut scored = Vec::new();
+        let mut partitioned = Vec::new();
+        let _ = super::build_uniforms_with_local_shadows_into(
+            &params,
+            vk::Extent2D { width: 1280, height: 720 },
+            &sky_sh,
+            0,
+            [0.0; 4],
+            true,
+            None,
+            Some(1024),
+            atlas_4k,
+            false,
+            &mut jobs,
+            &mut scored,
+            &mut partitioned,
+            None,
+            None,
+        );
+        assert!(!jobs.is_empty(), "point light must emit visible face shadow jobs");
+        for job in &jobs {
+            assert_eq!(job.px_w, 512, "point face must reach 512px (>336px cap)");
+            assert_eq!(job.px_h, 512);
+            assert!(job.px_x + job.px_w <= atlas_4k);
+            assert!(job.px_y + job.px_h <= atlas_4k);
+        }
+        // Constrained 2048 hardware clamps honestly without overflowing.
+        let atlas_2k = super::compute_required_local_shadow_atlas_size(&params.lights, true, 2048);
+        assert_eq!(atlas_2k, 2048);
+        // Live Lavapipe dynamic resize & deferred retirement test.
+        let mut renderer = super::VulkanLiveRenderer::new_headless(256, 256, params.clone(), None)
+            .expect("Lavapipe headless renderer");
+        let _ = renderer.render_frame_headless().expect("frame 0 with 512px point light");
+        assert!(
+            renderer.local_shadow_atlas_size >= 3072,
+            "live renderer must allocate >=3072 atlas for 512px point faces, got {}",
+            renderer.local_shadow_atlas_size
+        );
+        params.lights[0].shadow_resolution = 256;
+        renderer.set_params(params);
+        let _ = renderer.render_frame_headless().expect("frame 1 after shrink to 2048");
+        assert_eq!(renderer.local_shadow_atlas_size, 2048);
+        assert!(
+            !renderer.deferred_gpu_retires.is_empty(),
+            "old local shadow atlas must be retired via deferred_gpu_retires without blocking"
+        );
+        for _ in 0..=super::FRAMES_IN_FLIGHT + 1 {
+            let _ = renderer.render_frame_headless().expect("drain frame");
+        }
+        assert!(renderer.deferred_gpu_retires.is_empty());
     }
 }
