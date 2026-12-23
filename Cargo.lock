@@ -125,6 +125,7 @@ name = "bbe-android"
 version = "0.1.0"
 dependencies = [
  "bbe-assets",
+ "bbe-audio",
  "bbe-bb",
  "bbe-core",
  "bbe-editor-ui",
@@ -161,6 +162,7 @@ dependencies = [
  "bbe-core",
  "hound",
  "lewton",
+ "libc",
  "rtrb",
 ]
 
