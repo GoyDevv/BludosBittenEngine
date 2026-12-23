@@ -229,8 +229,6 @@ mod android_aaudio {
         ctx_ptr: *mut CallbackContext,
         sample_rate: u32,
         paused: Arc<AtomicBool>,
-        needs_restart: Arc<AtomicBool>,
-        last_error_code: Arc<AtomicI32>,
     }
 
     // SAFETY: AAudioStreamHandle is owned under Mutex and AAudio stream control APIs are thread-safe.
@@ -263,8 +261,8 @@ mod android_aaudio {
                 mixer,
                 channels: 2,
                 paused: Arc::clone(&paused),
-                needs_restart: Arc::clone(&needs_restart),
-                last_error_code: Arc::clone(&last_error_code),
+                needs_restart,
+                last_error_code,
             });
             let ctx_ptr = Box::into_raw(ctx_box);
 
@@ -343,8 +341,6 @@ mod android_aaudio {
                     ctx_ptr,
                     sample_rate: effective_rate,
                     paused,
-                    needs_restart,
-                    last_error_code,
                 },
                 final_producer,
             ))
