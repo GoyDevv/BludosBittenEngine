@@ -8707,10 +8707,57 @@ impl StudioHost {
                                 rendered = true;
                             }
                             Err(err) => {
-                                self.ui.log_error(format!("Vulkan render error: {err}"));
+                                let msg = format!("Vulkan render error: {err}");
+                                crate::crash_guard::push_log("VK_ERR", &msg);
+                                if let Ok(c_msg) = std::ffi::CString::new(msg.as_str()) {
+                                    // SAFETY: Static C-string tag and NUL-terminated CString message are valid for __android_log_write.
+                                    unsafe {
+                                        ndk_sys::__android_log_write(
+                                            ndk_sys::android_LogPriority::ANDROID_LOG_ERROR.0 as i32,
+                                            c"BBE_VK".as_ptr(),
+                                            c_msg.as_ptr(),
+                                        );
+                                    }
+                                }
+                                self.ui.log_error(msg);
                             }
                         }
                         self.ui.frame_timings = v.last_frame_timings();
+                        if rendered && self.ui.frame_timings.frame_index % 60 == 1 {
+                            let ft = self.ui.frame_timings;
+                            let perf_msg = format!(
+                                "frame={} fps={:.1} gpu={:.2}ms (csm={:.2} local={:.2} pbr={:.2} gtao={:.2} vol={:.2} bloom={:.2} postfx={:.2}) cpu={:.2}ms draws={} sh_draws={} local_sh={} tris={} vis={}/{} res={}x{}",
+                                ft.frame_index,
+                                self.smoothed_fps,
+                                ft.gpu_total_ms,
+                                ft.gpu_shadow_csm_ms,
+                                ft.gpu_shadow_local_ms,
+                                ft.gpu_scene_pbr_ms,
+                                ft.gpu_gtao_ms,
+                                ft.gpu_volumetric_ms,
+                                ft.gpu_bloom_ms,
+                                ft.gpu_postfx_ms,
+                                ft.cpu_total_ms,
+                                ft.draw_calls,
+                                ft.shadow_draw_calls,
+                                ft.local_shadow_draw_calls,
+                                ft.triangle_count,
+                                ft.visible_objects,
+                                ft.visible_objects.saturating_add(ft.culled_objects),
+                                ft.render_width,
+                                ft.render_height,
+                            );
+                            if let Ok(c_msg) = std::ffi::CString::new(perf_msg.as_str()) {
+                                // SAFETY: Static C-string tag and NUL-terminated CString message are valid for __android_log_write.
+                                unsafe {
+                                    ndk_sys::__android_log_write(
+                                        ndk_sys::android_LogPriority::ANDROID_LOG_INFO.0 as i32,
+                                        c"BBE_PERF".as_ptr(),
+                                        c_msg.as_ptr(),
+                                    );
+                                }
+                            }
+                        }
                         mat_diag_logs = v.take_material_diag_logs();
                         let gpu_errs = v.custom_postfx_errors();
                         if self.ui.custom_postfx_errors != *gpu_errs {

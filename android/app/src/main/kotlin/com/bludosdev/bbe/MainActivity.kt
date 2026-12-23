@@ -777,7 +777,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if (!renderResumed || !renderSurfaceReady) {
             return@FrameCallback
         }
+        AutoLogcatWatchdog.onFrameBegin()
         val status = BbeNativeBridge.studioRenderFrame(frameTimeNanos)
+        AutoLogcatWatchdog.onFrameEnd(status)
         if (status >= 0 && (status and BbeNativeBridge.FRAME_STATUS_HAS_PENDING_CRASH) != 0) {
             val pendingCrash = BbeNativeBridge.studioTakePendingCrashReport()
             if (pendingCrash.isNotEmpty()) {
@@ -839,6 +841,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (activeProject != lastSyncedProjectName) {
                     lastSyncedProjectName = activeProject
                     CrashHandler.updateProject(this@MainActivity, activeProject)
+                    AutoLogcatWatchdog.onProjectChanged(activeProject)
                 }
             }
             val wantsKb = (flags and BbeNativeBridge.FRAME_STATUS_WANTS_KEYBOARD) != 0
@@ -921,6 +924,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
         renderThread = HandlerThread("BbeRenderThread").apply { start() }
         renderHandler = Handler(renderThread.looper)
+        AutoLogcatWatchdog.start(this, renderThread)
 
         surfaceView = StudioSurfaceView(
             context = this,
@@ -1074,6 +1078,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
+        AutoLogcatWatchdog.onResume()
         BbeAudioPlayer.resumeAll()
         applyStorageRoot()
         enableImmersiveMode()
@@ -1101,6 +1106,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         isActivityResumed = false
+        AutoLogcatWatchdog.onPause()
         runOnRenderThreadSync(250L) {
             renderResumed = false
             stopRenderFrameOnThread()
@@ -1125,6 +1131,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         isActivityDestroyed = true
+        AutoLogcatWatchdog.stop()
         pointerCaptureBridge?.detach()
         pointerCaptureBridge = null
         ioExecutor.shutdownNow()
