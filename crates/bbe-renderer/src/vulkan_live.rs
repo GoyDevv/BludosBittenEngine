@@ -57,6 +57,8 @@ const BLOOM_UP_SET_COUNT: usize = BLOOM_UP_COUNT + 1;
 const BLOOM_PASS_SLOTS: usize = BLOOM_MIP_COUNT + BLOOM_UP_SET_COUNT;
 const BLOOM_UBO_STRIDE: usize = 256;
 const HDR_MIN_EXTENT: u32 = 64;
+const INITIAL_MATERIAL_SLOTS: usize = 128;
+const MATERIAL_SLOT_PAGE: usize = 128;
 const MAX_MATERIAL_SLOTS: usize = 2048;
 const MATERIAL_UBO_STRIDE: usize = 256;
 const MAX_LIGHTS: usize = 64;
@@ -2578,7 +2580,7 @@ pub struct VulkanLiveRenderer {
     vol_blur_ds_layout: vk::DescriptorSetLayout,
     postfx_ds_layout: vk::DescriptorSetLayout,
     ds_pool: vk::DescriptorPool,
-    material_ds_pool: vk::DescriptorPool,
+    material_ds_pools: Vec<vk::DescriptorPool>,
     pbr_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     material_sets: [Vec<vk::DescriptorSet>; FRAMES_IN_FLIGHT],
     material_slot_views: [Vec<Option<MaterialSlotViews>>; FRAMES_IN_FLIGHT],
@@ -3145,7 +3147,7 @@ impl VulkanLiveRenderer {
                 width.max(1),
                 height.max(1),
                 vk::SwapchainKHR::null(),
-                false,
+                LiveSceneParams::default().vsync_mailbox,
             )?;
             (Some(sc), log_ext, phys_ext, pre_xform, views, fbs, rf, None, None)
         } else {
@@ -3885,7 +3887,7 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
-        let total_mat_sets = (FRAMES_IN_FLIGHT * MAX_MATERIAL_SLOTS) as u32;
+        let total_mat_sets = (FRAMES_IN_FLIGHT * INITIAL_MATERIAL_SLOTS) as u32;
         let mat_pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
@@ -3900,7 +3902,8 @@ impl VulkanLiveRenderer {
                 descriptor_count: total_mat_sets * 7,
             },
         ];
-        let material_ds_pool = unsafe {
+        // SAFETY: device is valid; descriptor pool sizes match material_ds_layout bindings.
+        let initial_mat_pool = unsafe {
             device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
@@ -3910,19 +3913,21 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
+        let material_ds_pools = vec![initial_mat_pool];
         let mat_alloc_layouts = vec![material_ds_layout; total_mat_sets as usize];
+        // SAFETY: initial_mat_pool has capacity for total_mat_sets sets of material_ds_layout.
         let mat_sets_vec = unsafe {
             device
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default()
-                        .descriptor_pool(material_ds_pool)
+                        .descriptor_pool(initial_mat_pool)
                         .set_layouts(&mat_alloc_layouts),
                 )
                 .map_err(RenderError::Vulkan)?
         };
-        let mut material_sets = std::array::from_fn(|_| vec![vk::DescriptorSet::null(); MAX_MATERIAL_SLOTS]);
+        let mut material_sets = std::array::from_fn(|_| vec![vk::DescriptorSet::null(); INITIAL_MATERIAL_SLOTS]);
         let mut material_slot_views =
-            std::array::from_fn(|_| vec![None; MAX_MATERIAL_SLOTS]);
+            std::array::from_fn(|_| vec![None; INITIAL_MATERIAL_SLOTS]);
         let default_views = MaterialSlotViews {
             sampler: texture_cache.sampler(),
             albedo: texture_cache.white_view(),
@@ -3934,8 +3939,8 @@ impl VulkanLiveRenderer {
             roughness: texture_cache.white_linear_view(),
         };
         for fi in 0..FRAMES_IN_FLIGHT {
-            for slot in 0..MAX_MATERIAL_SLOTS {
-                let ds = mat_sets_vec[fi * MAX_MATERIAL_SLOTS + slot];
+            for slot in 0..INITIAL_MATERIAL_SLOTS {
+                let ds = mat_sets_vec[fi * INITIAL_MATERIAL_SLOTS + slot];
                 material_sets[fi][slot] = ds;
                 material_slot_views[fi][slot] = Some(default_views);
                 let ubo_info = [vk::DescriptorBufferInfo::default()
@@ -5609,7 +5614,7 @@ impl VulkanLiveRenderer {
             vol_blur_ds_layout,
             postfx_ds_layout,
             ds_pool,
-            material_ds_pool,
+            material_ds_pools,
             pbr_sets,
             material_sets,
             material_slot_views,
@@ -11514,7 +11519,9 @@ impl Drop for VulkanLiveRenderer {
                 .destroy_pipeline_layout(self.sky_pipeline_layout, None);
             self.device
                 .destroy_pipeline_layout(self.pbr_pipeline_layout, None);
-            self.device.destroy_descriptor_pool(self.material_ds_pool, None);
+            for pool in &self.material_ds_pools {
+                self.device.destroy_descriptor_pool(*pool, None);
+            }
             self.device.destroy_descriptor_pool(self.ds_pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.postfx_ds_layout, None);
@@ -11965,6 +11972,153 @@ impl VulkanLiveRenderer {
         self.resolve_material_slot_for_mat(fi, &mat, next_slot, dedup_map)
     }
 
+    fn grow_material_slot_page(&mut self) -> bool {
+        let old_cap = self.material_sets[0].len();
+        if old_cap >= MAX_MATERIAL_SLOTS {
+            return false;
+        }
+        let add_slots = MATERIAL_SLOT_PAGE.min(MAX_MATERIAL_SLOTS - old_cap);
+        let total_sets = (FRAMES_IN_FLIGHT * add_slots) as u32;
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: total_sets,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: total_sets,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: total_sets * 7,
+            },
+        ];
+        // SAFETY: self.device and self.material_ds_layout are valid for the lifetime of Self.
+        let Ok(pool) = (unsafe {
+            self.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(total_sets)
+                    .pool_sizes(&pool_sizes),
+                None,
+            )
+        }) else {
+            return false;
+        };
+        let layouts = vec![self.material_ds_layout; total_sets as usize];
+        // SAFETY: pool was just created with exact capacity for total_sets sets of material_ds_layout.
+        let Ok(sets) = (unsafe {
+            self.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(pool)
+                    .set_layouts(&layouts),
+            )
+        }) else {
+            // SAFETY: pool is valid and not referenced by any command buffer.
+            unsafe {
+                self.device.destroy_descriptor_pool(pool, None);
+            }
+            return false;
+        };
+        self.material_ds_pools.push(pool);
+        let default_views = MaterialSlotViews {
+            sampler: self.texture_cache.sampler(),
+            albedo: self.texture_cache.white_view(),
+            emission: self.texture_cache.black_view(),
+            normal: self.texture_cache.flat_normal_view(),
+            orm: self.texture_cache.white_linear_view(),
+            ao: self.texture_cache.white_linear_view(),
+            metallic: self.texture_cache.white_linear_view(),
+            roughness: self.texture_cache.white_linear_view(),
+        };
+        for fi in 0..FRAMES_IN_FLIGHT {
+            for local_i in 0..add_slots {
+                let slot = old_cap + local_i;
+                let ds = sets[fi * add_slots + local_i];
+                self.material_sets[fi].push(ds);
+                self.material_slot_views[fi].push(Some(default_views));
+                let ubo_info = [vk::DescriptorBufferInfo::default()
+                    .buffer(self.material_ubos[fi].buffer)
+                    .offset((slot * MATERIAL_UBO_STRIDE) as u64)
+                    .range(std::mem::size_of::<PbrMaterialUniform>() as u64)];
+                let smp_info =
+                    [vk::DescriptorImageInfo::default().sampler(default_views.sampler)];
+                let albedo_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.albedo)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let emission_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.emission)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let normal_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.normal)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let orm_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.orm)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let ao_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.ao)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let metallic_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.metallic)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let roughness_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.roughness)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&ubo_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(&smp_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&albedo_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&emission_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(4)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&normal_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(5)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&orm_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(6)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&ao_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(7)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&metallic_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(8)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&roughness_info),
+                ];
+                // SAFETY: all buffer/image handles and descriptor set ds are valid and freshly allocated.
+                unsafe {
+                    self.device.update_descriptor_sets(&writes, &[]);
+                }
+            }
+        }
+        true
+    }
+
     fn resolve_material_slot_for_mat(
         &mut self,
         fi: usize,
@@ -11993,6 +12147,11 @@ impl VulkanLiveRenderer {
             return 0;
         }
         let slot = *next_slot;
+        if slot >= self.material_sets[fi].len() {
+            if !self.grow_material_slot_page() {
+                return 0;
+            }
+        }
         *next_slot += 1;
         let (albedo_view, has_albedo) = match mat.albedo_tex_path.as_deref() {
             Some(p) => match self.texture_cache.get_or_load_with_space(
@@ -20732,12 +20891,22 @@ mod tests {
     fn headless_recreate_offscreen_targets_rebinds_custom_postfx_under_lavapipe() {
         let mut params = LiveSceneParams::default();
         params.objects.push(super::LiveSceneObject::default());
+        params.custom_postfx.push(super::CustomPostFxPassSpec {
+            name: "scene_passthrough_verify".to_string(),
+            wgsl: "fn postfx_main(uv: vec2<f32>) -> vec4<f32> { let c = sample_scene(uv); return vec4<f32>(c.rgb * vec3<f32>(0.25, 1.0, 0.25), 1.0); }".to_string(),
+            enabled: true,
+            params: [0.0; 16],
+        });
         let mut renderer = match super::VulkanLiveRenderer::new_headless(256, 256, params, None) {
             Ok(r) => r,
             Err(_) if !require_vulkan_in_env() => return,
             Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
         };
-        let _ = renderer.render_frame_headless().expect("pre-resize frame");
+        let frame_before = renderer.render_frame_headless().expect("pre-resize frame");
+        assert!(renderer.custom_postfx_errors().is_empty(), "custom postfx shader must compile cleanly");
+        let green_before: u64 = frame_before.chunks_exact(4).map(|px| px[1] as u64).sum();
+        assert!(green_before > 1000, "pre-resize custom postfx frame must contain lit scene pixels");
+
         let new_ext = vk::Extent2D { width: 128, height: 128 };
         renderer
             .recreate_offscreen_targets(new_ext)
@@ -20745,7 +20914,11 @@ mod tests {
         assert_eq!(renderer.hdr_extent, new_ext);
         let frame_after = renderer.render_frame_headless().expect("post-resize frame");
         assert_eq!(frame_after.len(), 256 * 256 * 4);
-        assert!(frame_after.iter().any(|&b| b != 0), "post-resize frame must not be all-zero");
+        let green_after: u64 = frame_after.chunks_exact(4).map(|px| px[1] as u64).sum();
+        assert!(
+            green_after > 1000,
+            "post-resize custom postfx must read rebound hdr_color_img (not black fallback!), got green_sum={green_after}"
+        );
     }
 }
 

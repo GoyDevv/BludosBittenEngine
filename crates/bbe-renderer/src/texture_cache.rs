@@ -459,8 +459,7 @@ impl GpuTextureCache {
             instance.get_physical_device_properties(physical_device)
         }
         .limits
-        .max_image_dimension2_d
-        .max(1024);
+        .max_image_dimension2_d;
         let sampler_ci = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)
@@ -790,7 +789,23 @@ impl GpuTextureCache {
                 return None;
             }
         };
-        let decoded = match decode_image_bytes_with_limit(&bytes, self.max_image_dim) {
+        // Compute budget-safe max dimension so a single decoded RGBA8+mip texture cannot exceed max_vram_bytes.
+        // Estimated mipmapped RGBA8 bytes ~= (4/3) * 4 * dim^2 = 5.33 * dim^2.
+        let budget_dim = if self.max_vram_bytes > 0 {
+            (((self.max_vram_bytes as f64) / 5.34).sqrt().floor() as u32).max(64)
+        } else {
+            self.max_image_dim
+        };
+        let effective_dim = self.max_image_dim.min(budget_dim);
+        if effective_dim < self.max_image_dim {
+            eprintln!(
+                "texture_cache: capping single-texture dim to {} (hw max {}) to fit {} MB VRAM budget",
+                effective_dim,
+                self.max_image_dim,
+                self.max_vram_bytes / (1024 * 1024)
+            );
+        }
+        let decoded = match decode_image_bytes_with_limit(&bytes, effective_dim) {
             Ok(tex) => {
                 if matches!(color_space, TextureColorSpace::NormalMap) {
                     convert_grayscale_bump_to_normal_if_needed(tex)
