@@ -21,7 +21,9 @@ use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWr
 use crate::postfx_pass::{
     AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
     POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, VOLUMETRIC_BLUR_WGSL, VOLUMETRIC_MARCH_WGSL,
-    VolumetricUniform, is_srgb_format, select_ao_packed_format, select_bloom_hdr_format,
+    AE_HISTOGRAM_BINS, AE_LOG2_LUM_RANGE, AE_MIN_LOG2_LUM, AUTO_EXPOSURE_HISTOGRAM_WGSL,
+    AutoExposurePushConstants, VolumetricUniform, compute_ev_from_log_luminance_histogram,
+    is_srgb_format, select_ao_packed_format, select_bloom_hdr_format,
     select_hdr_format, select_sampled_depth_format, select_volumetric_format,
 };
 use crate::profiler::{BandwidthEstimateInput, FrameTimings, estimate_frame_bandwidth_bytes};
@@ -2976,6 +2978,14 @@ pub struct VulkanLiveRenderer {
     adapted_ev: f32,
     last_ae_reset_seq: u64,
     last_ae_instant: Instant,
+    ae_hist_pool: vk::DescriptorPool,
+    ae_hist_dsl: vk::DescriptorSetLayout,
+    ae_hist_pipe_layout: vk::PipelineLayout,
+    ae_hist_pipeline: vk::Pipeline,
+    ae_hist_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    ae_hist_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    ae_hist_written: [bool; FRAMES_IN_FLIGHT],
+    ae_last_histogram_samples: u64,
     cloud_elapsed_secs: f32,
     prev_cloud_reactor_pos: HashMap<u64, [f32; 3]>,
     cloud_reactor_vels: HashMap<u64, [f32; 3]>,
@@ -4910,6 +4920,130 @@ impl VulkanLiveRenderer {
             .as_ref()
             .map(|i| i.view)
             .unwrap_or_else(|| texture_cache.black_view());
+        let ae_hist_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        ];
+        // SAFETY: `device` is valid; descriptor layout, pool, pipeline, and buffers are destroyed in `Drop`.
+        let ae_hist_dsl = unsafe {
+            device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&ae_hist_bindings),
+                None,
+            )
+        }
+        .map_err(RenderError::Vulkan)?;
+        let ae_hist_pool_sizes = [
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(FRAMES_IN_FLIGHT as u32),
+            vk::DescriptorPoolSize::default()
+                .ty(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(FRAMES_IN_FLIGHT as u32),
+        ];
+        let ae_hist_pool = unsafe {
+            device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(FRAMES_IN_FLIGHT as u32)
+                    .pool_sizes(&ae_hist_pool_sizes),
+                None,
+            )
+        }
+        .map_err(RenderError::Vulkan)?;
+        let ae_dsls = [ae_hist_dsl; FRAMES_IN_FLIGHT];
+        let ae_sets_vec = unsafe {
+            device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(ae_hist_pool)
+                    .set_layouts(&ae_dsls),
+            )
+        }
+        .map_err(RenderError::Vulkan)?;
+        let ae_hist_sets = [ae_sets_vec[0], ae_sets_vec[1]];
+        let ae_hist_bytes = (AE_HISTOGRAM_BINS * std::mem::size_of::<u32>()) as u64;
+        let ae_hist_bufs = [
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                ae_hist_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?,
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                ae_hist_bytes,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?,
+        ];
+        let ae_pc_ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(std::mem::size_of::<AutoExposurePushConstants>() as u32)];
+        let ae_set_layouts = [ae_hist_dsl];
+        let ae_hist_pipe_layout = unsafe {
+            device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&ae_set_layouts)
+                    .push_constant_ranges(&ae_pc_ranges),
+                None,
+            )
+        }
+        .map_err(RenderError::Vulkan)?;
+        let ae_spv = compile_wgsl_spirv(AUTO_EXPOSURE_HISTOGRAM_WGSL)?;
+        let ae_mod = unsafe {
+            device.create_shader_module(
+                &vk::ShaderModuleCreateInfo::default().code(&ae_spv),
+                None,
+            )
+        }
+        .map_err(RenderError::Vulkan)?;
+        let ae_entry = std::ffi::CString::new("cs_auto_exposure_histogram").map_err(|_| RenderError::ShaderCompile("ae entry".into()))?;
+        let ae_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(ae_mod)
+            .name(&ae_entry);
+        let ae_ci = [vk::ComputePipelineCreateInfo::default()
+            .stage(ae_stage)
+            .layout(ae_hist_pipe_layout)];
+        let ae_hist_pipeline = unsafe {
+            device.create_compute_pipelines(vk::PipelineCache::null(), &ae_ci, None)
+        }
+        .map_err(|(_, e)| RenderError::Vulkan(e))?[0];
+        unsafe { device.destroy_shader_module(ae_mod, None) };
+        for i in 0..FRAMES_IN_FLIGHT {
+            let hdr_info = [vk::DescriptorImageInfo::default()
+                .image_view(hdr_color_img.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let buf_info = [vk::DescriptorBufferInfo::default()
+                .buffer(ae_hist_bufs[i].buffer)
+                .offset(0)
+                .range(ae_hist_bytes)];
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ae_hist_sets[i])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&hdr_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ae_hist_sets[i])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buf_info),
+            ];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+
         update_multipass_descriptor_sets(
             &device,
             &bloom_down_sets,
@@ -6058,9 +6192,17 @@ impl VulkanLiveRenderer {
             packed_skin_version: None,
             frame_skin_offsets: HashMap::new(),
             frame_skin_has_neg_det: HashSet::new(),
-            adapted_ev: 1.15,
+            adapted_ev: 0.0,
             last_ae_reset_seq: 0,
             last_ae_instant: Instant::now(),
+            ae_hist_pool,
+            ae_hist_dsl,
+            ae_hist_pipe_layout,
+            ae_hist_pipeline,
+            ae_hist_sets,
+            ae_hist_bufs,
+            ae_hist_written: [false; FRAMES_IN_FLIGHT],
+            ae_last_histogram_samples: 0,
             cloud_elapsed_secs: 0.0,
             prev_cloud_reactor_pos: HashMap::new(),
             cloud_reactor_vels: HashMap::new(),
@@ -7008,6 +7150,7 @@ impl VulkanLiveRenderer {
             self.quirks.compact_mobile_bloom(),
         );
         self.update_custom_postfx_descriptor_sets();
+        self.update_ae_hist_descriptor_sets();
         Ok(())
     }
 
@@ -7284,6 +7427,21 @@ impl VulkanLiveRenderer {
             self.texture_cache.trim_unused(&self.device, 30);
         }
         self.material_slots_cached_rev = [None; FRAMES_IN_FLIGHT];
+    }
+
+    fn update_ae_hist_descriptor_sets(&self) {
+        let hdr_info = [vk::DescriptorImageInfo::default()
+            .image_view(self.hdr_color_img.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        for i in 0..FRAMES_IN_FLIGHT {
+            let writes = [vk::WriteDescriptorSet::default()
+                .dst_set(self.ae_hist_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&hdr_info)];
+            // SAFETY: called only after GPU idle during offscreen target recreation.
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        }
     }
 
     fn sync_shadow_descriptor_for_slot(&mut self, fi: usize) {
@@ -7803,6 +7961,7 @@ impl VulkanLiveRenderer {
                 self.custom_postfx_ubos = new_ubos;
                 self.custom_postfx_ubo_capacity = new_cap;
                 self.update_custom_postfx_descriptor_sets();
+        self.update_ae_hist_descriptor_sets();
             }
             let active_names: std::collections::HashSet<&str> = self
                 .params
@@ -7855,6 +8014,7 @@ impl VulkanLiveRenderer {
                 self.hdr_b_img = Some(img_b);
                 self.hdr_b_fb = Some(fb_b);
                 self.update_custom_postfx_descriptor_sets();
+        self.update_ae_hist_descriptor_sets();
             }
         }
 
@@ -7976,7 +8136,9 @@ impl VulkanLiveRenderer {
         self.last_ae_instant = ae_now;
         if self.params.auto_exposure_reset_seq != self.last_ae_reset_seq {
             self.last_ae_reset_seq = self.params.auto_exposure_reset_seq;
-            self.adapted_ev = 1.15;
+            self.adapted_ev = 0.0;
+            self.ae_hist_written = [false; FRAMES_IN_FLIGHT];
+            self.ae_last_histogram_samples = 0;
         }
         let mut postfx_u = build_postfx_uniform(
             &self.params,
@@ -7987,15 +8149,32 @@ impl VulkanLiveRenderer {
             cam_vel,
         );
         if self.params.auto_exposure_enabled {
-            let target_ev = compute_auto_exposure_target_ev(&self.params);
-            let min_ev = self.params.auto_exposure_min_ev.clamp(-4.0, 0.0);
-            let max_ev = self.params.auto_exposure_max_ev.clamp(min_ev, 4.0);
-            let clamped_target = target_ev.clamp(min_ev, max_ev);
-            let speed = self.params.auto_exposure_speed.clamp(0.2, 8.0);
-            let alpha = 1.0 - (-ae_dt * speed).exp();
-            self.adapted_ev += (clamped_target - self.adapted_ev) * alpha;
-            let adapted_gain = (-self.adapted_ev).exp2().clamp(0.2, 4.0);
-            postfx_u.post_params_a[1] = (postfx_u.post_params_a[1] * adapted_gain).clamp(0.1, 4.0);
+            if self.ae_hist_written[fi] && !self.ae_hist_bufs[fi].mapped.is_null() {
+                let mut bins = [0u32; AE_HISTOGRAM_BINS];
+                // SAFETY: `in_flight_fences[fi]` was awaited above and the GPU barrier flushed SHADER_WRITE -> HOST_READ.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        self.ae_hist_bufs[fi].mapped as *const u32,
+                        bins.as_mut_ptr(),
+                        AE_HISTOGRAM_BINS,
+                    );
+                }
+                self.ae_last_histogram_samples = bins.iter().map(|&c| c as u64).sum();
+                if let Some(target_ev) = compute_ev_from_log_luminance_histogram(
+                    &bins,
+                    AE_MIN_LOG2_LUM,
+                    AE_LOG2_LUM_RANGE,
+                ) {
+                    let min_ev = self.params.auto_exposure_min_ev.clamp(-6.0, 4.0);
+                    let max_ev = self.params.auto_exposure_max_ev.clamp(min_ev, 8.0);
+                    let clamped_target = target_ev.clamp(min_ev, max_ev);
+                    let speed = self.params.auto_exposure_speed.clamp(0.2, 16.0);
+                    let alpha = (1.0 - (-ae_dt * speed).exp()).clamp(0.0, 1.0);
+                    self.adapted_ev += (clamped_target - self.adapted_ev) * alpha;
+                }
+            }
+            let adapted_gain = (-self.adapted_ev).exp2().clamp(0.0625, 16.0);
+            postfx_u.post_params_a[1] = (postfx_u.post_params_a[1] * adapted_gain).clamp(0.05, 16.0);
         }
         postfx_u.pre_transform_mat = pre_transform_wgsl_mat2(self.pre_transform);
         write_buffer_data(
@@ -11126,7 +11305,8 @@ impl VulkanLiveRenderer {
                         cmd,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                             | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
@@ -11137,12 +11317,87 @@ impl VulkanLiveRenderer {
                     self.device.cmd_pipeline_barrier(
                         cmd,
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-                        vk::PipelineStageFlags::FRAGMENT_SHADER,
+                        vk::PipelineStageFlags::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags::COMPUTE_SHADER,
                         vk::DependencyFlags::empty(),
                         &[],
                         &[],
                         &[color_barrier],
                     );
+                }
+
+                if self.params.auto_exposure_enabled {
+                    let hist_buf = self.ae_hist_bufs[fi].buffer;
+                    let hist_bytes = (AE_HISTOGRAM_BINS * std::mem::size_of::<u32>()) as u64;
+                    self.device.cmd_fill_buffer(cmd, hist_buf, 0, hist_bytes, 0);
+                    let clear_barrier = [vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(hist_buf)
+                        .offset(0)
+                        .size(hist_bytes)];
+                    self.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &clear_barrier,
+                        &[],
+                    );
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.ae_hist_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.ae_hist_pipe_layout,
+                        0,
+                        &[self.ae_hist_sets[fi]],
+                        &[],
+                    );
+                    let ae_pc = AutoExposurePushConstants {
+                        width: self.hdr_extent.width.max(1),
+                        height: self.hdr_extent.height.max(1),
+                        min_log_lum: AE_MIN_LOG2_LUM,
+                        inv_log_lum_range: 1.0 / AE_LOG2_LUM_RANGE,
+                    };
+                    let ae_pc_bytes: &[u8] = std::slice::from_raw_parts(
+                        (&ae_pc as *const AutoExposurePushConstants) as *const u8,
+                        std::mem::size_of::<AutoExposurePushConstants>(),
+                    );
+                    self.device.cmd_push_constants(
+                        cmd,
+                        self.ae_hist_pipe_layout,
+                        vk::ShaderStageFlags::COMPUTE,
+                        0,
+                        ae_pc_bytes,
+                    );
+                    let gx = (self.hdr_extent.width.max(1) + 15) / 16;
+                    let gy = (self.hdr_extent.height.max(1) + 15) / 16;
+                    self.device.cmd_dispatch(cmd, gx, gy, 1);
+                    let host_barrier = [vk::BufferMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                        .dst_access_mask(vk::AccessFlags::HOST_READ)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .buffer(hist_buf)
+                        .offset(0)
+                        .size(hist_bytes)];
+                    self.device.cmd_pipeline_barrier(
+                        cmd,
+                        vk::PipelineStageFlags::COMPUTE_SHADER,
+                        vk::PipelineStageFlags::HOST,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &host_barrier,
+                        &[],
+                    );
+                    self.ae_hist_written[fi] = true;
                 }
 
                 if run_ao {
@@ -12166,6 +12421,13 @@ impl Drop for VulkanLiveRenderer {
             {
                 sw_loader.destroy_swapchain(sw, None);
             }
+            for b in &self.ae_hist_bufs {
+                destroy_buffer(&self.device, b);
+            }
+            self.device.destroy_pipeline(self.ae_hist_pipeline, None);
+            self.device.destroy_pipeline_layout(self.ae_hist_pipe_layout, None);
+            self.device.destroy_descriptor_pool(self.ae_hist_pool, None);
+            self.device.destroy_descriptor_set_layout(self.ae_hist_dsl, None);
             crate::vk_allocator::unregister_and_destroy_device(&self.device);
             self.device.destroy_device(None);
             if let (Some(sl), Some(surf)) = (self.surface_loader.as_ref(), self.surface) {
@@ -15460,25 +15722,7 @@ fn should_use_compact_bloom(bloom_quality: u8, _quirks: &DeviceQuirks) -> bool {
     bloom_quality <= 1
 }
 
-fn compute_auto_exposure_target_ev(params: &LiveSceneParams) -> f32 {
-    let sun_dir = params.evaluate_celestial().sun_dir.normalize_or_zero();
-    let sun_elev = sun_dir.y.clamp(-0.2, 1.0);
-    let day_factor = ((sun_elev + 0.12) / 0.65).clamp(0.0, 1.0);
-    let cam_pos = params.camera_position();
-    let cam_fwd = (Vec3::from_array(params.camera_target) - cam_pos).normalize_or_zero();
-    let sun_align = cam_fwd.dot(sun_dir).clamp(0.0, 1.0);
-    let sky_view = cam_fwd.y.clamp(-0.5, 1.0) * 0.5 + 0.5;
-    let light_energy = params
-        .lights
-        .iter()
-        .take(8)
-        .map(|l| l.intensity.clamp(0.0, 10.0) * 0.06)
-        .sum::<f32>()
-        .min(1.2);
-    let scene_lum = (0.18 + day_factor * (0.65 + 0.25 * sky_view) + sun_align * day_factor * 0.35 + light_energy)
-        * params.exposure.clamp(0.2, 3.0);
-    (scene_lum.max(0.08) / 0.92).log2()
-}
+
 
 fn build_bloom_pass_ubo_bytes(
     params: &LiveSceneParams,
@@ -21918,5 +22162,52 @@ mod tests {
         );
         assert!(stats.active_slab_count >= 1);
         drop(renderer);
+    }
+
+    #[test]
+    fn wave2d_b3_gpu_auto_exposure_histogram_bright_vs_dark_lavapipe() {
+        let mut bright_params = LiveSceneParams::default();
+        bright_params.time_of_day_hours = 12.0;
+        bright_params.sun_intensity = 10.0;
+        bright_params.auto_exposure_enabled = true;
+        bright_params.auto_exposure_min_ev = -4.0;
+        bright_params.auto_exposure_max_ev = 6.0;
+        bright_params.auto_exposure_speed = 16.0;
+        let mut bright_r = super::VulkanLiveRenderer::new_headless(128, 128, bright_params, None)
+            .expect("Lavapipe bright renderer");
+        for _ in 0..8 {
+            bright_r.last_ae_instant = std::time::Instant::now() - std::time::Duration::from_millis(100);
+            let _ = bright_r.render_frame_headless().expect("bright frame");
+        }
+        let bright_ev = bright_r.adapted_ev;
+        let bright_samples = bright_r.ae_last_histogram_samples;
+        assert!(bright_samples >= 128 * 128, "GPU histogram must count all HDR pixels, got {bright_samples}");
+
+        let mut dark_params = LiveSceneParams::default();
+        dark_params.time_of_day_hours = 0.0;
+        dark_params.sun_intensity = 0.0;
+        dark_params.auto_exposure_enabled = true;
+        dark_params.auto_exposure_min_ev = -4.0;
+        dark_params.auto_exposure_max_ev = 6.0;
+        dark_params.auto_exposure_speed = 16.0;
+        let mut dark_r = super::VulkanLiveRenderer::new_headless(128, 128, dark_params.clone(), None)
+            .expect("Lavapipe dark renderer");
+        for _ in 0..8 {
+            dark_r.last_ae_instant = std::time::Instant::now() - std::time::Duration::from_millis(100);
+            let _ = dark_r.render_frame_headless().expect("dark frame");
+        }
+        let dark_ev = dark_r.adapted_ev;
+        assert!(
+            bright_ev > dark_ev + 0.5,
+            "GPU 256-bin histogram auto-exposure must adapt higher EV for bright day than dark night (bright_ev={bright_ev:.3}, dark_ev={dark_ev:.3})"
+        );
+        dark_params.auto_exposure_reset_seq = 1;
+        dark_r.set_params(dark_params);
+        let _ = dark_r.render_frame_headless().expect("reset frame");
+        assert!(
+            dark_r.adapted_ev.abs() < 1e-4,
+            "auto_exposure_reset_seq must reset adapted_ev to 0.0, got {}",
+            dark_r.adapted_ev
+        );
     }
 }

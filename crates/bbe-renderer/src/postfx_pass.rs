@@ -3010,6 +3010,115 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+
+pub const AE_HISTOGRAM_BINS: usize = 256;
+pub const AE_MIN_LOG2_LUM: f32 = -8.0;
+pub const AE_LOG2_LUM_RANGE: f32 = 12.0;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AutoExposurePushConstants {
+    pub width: u32,
+    pub height: u32,
+    pub min_log_lum: f32,
+    pub inv_log_lum_range: f32,
+}
+
+pub const AUTO_EXPOSURE_HISTOGRAM_WGSL: &str = r#"
+struct AePush {
+    width: u32,
+    height: u32,
+    min_log_lum: f32,
+    inv_log_lum_range: f32,
+};
+
+var<immediate> pc: AePush;
+
+@group(0) @binding(0)
+var t_hdr: texture_2d<f32>;
+
+@group(0) @binding(1)
+var<storage, read_write> hist_bins: array<atomic<u32>, 256>;
+
+var<workgroup> local_hist: array<atomic<u32>, 256>;
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_auto_exposure_histogram(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    atomicStore(&local_hist[lidx], 0u);
+    workgroupBarrier();
+
+    if (gid.x < pc.width && gid.y < pc.height) {
+        let rgb = textureLoad(t_hdr, vec2<i32>(i32(gid.x), i32(gid.y)), 0).rgb;
+        let safe_rgb = select(vec3<f32>(0.0), max(rgb, vec3<f32>(0.0)), rgb == rgb);
+        let luma = dot(safe_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        var bin: u32 = 0u;
+        if (luma >= 1e-4) {
+            let log_l = clamp((log2(luma) - pc.min_log_lum) * pc.inv_log_lum_range, 0.0, 1.0);
+            bin = min(u32(log_l * 254.0 + 1.0), 255u);
+        }
+        atomicAdd(&local_hist[bin], 1u);
+    }
+
+    workgroupBarrier();
+    let count = atomicLoad(&local_hist[lidx]);
+    if (count > 0u) {
+        atomicAdd(&hist_bins[lidx], count);
+    }
+}
+"#;
+
+/// Computes target EV from a GPU 256-bin log2-luminance histogram using a 5%..95% trimmed mean
+/// over non-black bins (1..256), calibrated so 18% middle gray maps to EV 0.0 (gain 1.0).
+pub fn compute_ev_from_log_luminance_histogram(
+    bins: &[u32; AE_HISTOGRAM_BINS],
+    min_log_lum: f32,
+    log_lum_range: f32,
+) -> Option<f32> {
+    let total_all: u64 = bins.iter().map(|&c| c as u64).sum();
+    if total_all == 0 {
+        return None;
+    }
+    let non_black: u64 = bins[1..].iter().map(|&c| c as u64).sum();
+    if non_black == 0 {
+        // Pure-black frame maps to minimum log luminance.
+        let middle_gray_log2 = 0.18_f32.log2();
+        return Some(min_log_lum - middle_gray_log2);
+    }
+    let trim_low = (non_black as f64 * 0.05) as u64;
+    let trim_high = (non_black as f64 * 0.95).ceil() as u64;
+    let mut seen = 0u64;
+    let mut weighted_sum = 0.0f64;
+    let mut kept = 0u64;
+    for (idx, &count_u32) in bins.iter().enumerate().skip(1) {
+        let count = count_u32 as u64;
+        if count == 0 {
+            continue;
+        }
+        let span_start = seen;
+        let span_end = seen + count;
+        seen = span_end;
+        let lo = span_start.max(trim_low);
+        let hi = span_end.min(trim_high);
+        if hi > lo {
+            let take = hi - lo;
+            let bin_t = (idx as f64 - 0.5) / 254.0;
+            let bin_log2 = min_log_lum as f64 + bin_t * log_lum_range as f64;
+            weighted_sum += bin_log2 * take as f64;
+            kept += take;
+        }
+    }
+    if kept == 0 {
+        return None;
+    }
+    let avg_log2 = (weighted_sum / kept as f64) as f32;
+    let middle_gray_log2 = 0.18_f32.log2();
+    let ev = avg_log2 - middle_gray_log2;
+    if ev.is_finite() { Some(ev) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -3103,5 +3212,33 @@ mod tests {
         for c in out {
             assert!((c - expected).abs() < 1e-6, "neutral gray must be invariant under sat step: got {c}, expected {expected}");
         }
+    }
+
+    #[test]
+    fn wave2d_b3_histogram_ev_math_bright_vs_dark() {
+        let spv = crate::shader::compile_wgsl_spirv(super::AUTO_EXPOSURE_HISTOGRAM_WGSL)
+            .expect("AUTO_EXPOSURE_HISTOGRAM_WGSL must compile to SPIR-V");
+        assert_eq!(spv.first().copied(), Some(0x0723_0203));
+
+        let mut dark_bins = [0u32; super::AE_HISTOGRAM_BINS];
+        dark_bins[40] = 1000;
+        let mut bright_bins = [0u32; super::AE_HISTOGRAM_BINS];
+        bright_bins[210] = 1000;
+        let dark_ev = super::compute_ev_from_log_luminance_histogram(
+            &dark_bins,
+            super::AE_MIN_LOG2_LUM,
+            super::AE_LOG2_LUM_RANGE,
+        )
+        .expect("dark ev");
+        let bright_ev = super::compute_ev_from_log_luminance_histogram(
+            &bright_bins,
+            super::AE_MIN_LOG2_LUM,
+            super::AE_LOG2_LUM_RANGE,
+        )
+        .expect("bright ev");
+        assert!(
+            bright_ev > dark_ev + 4.0,
+            "bright histogram must produce higher EV than dark (bright={bright_ev:.3}, dark={dark_ev:.3})"
+        );
     }
 }
