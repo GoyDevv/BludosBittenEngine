@@ -8,13 +8,14 @@
 - **Gradle 9.9.4 Release Notes**: https://docs.gradle.org/9.9.4/release-notes.html
 - **Kotlin Releases (2.5.0)**: https://kotlinlang.org/docs/releases.html
 - **Android NDK Downloads & Revision History**: https://developer.android.com/ndk/downloads
-- **Jetpack Compose BOM & Material 3 (1.5.0 Expressive)**: https://developer.android.com/jetpack/androidx/releases/compose-material3
-- **AndroidExternalSurface API**: https://developer.android.com/reference/kotlin/androidx/compose/foundation/AndroidExternalSurface.composable
-- **Android Vulkan Overview & ANGLE**: https://developer.android.com/games/develop/vulkan/overview
+- **Android NDK AAudio Guide**: https://developer.android.com/ndk/guides/audio/aaudio/aaudio
+- **Android Vulkan Overview**: https://developer.android.com/games/develop/vulkan/overview
 - **Vulkan 1.4 Specification**: https://docs.vulkan.org/refpages/latest/refpages/source/VK_VERSION_1_4.html
 - **Arm Mali GPU Best Practices**: https://armkeil.blob.core.windows.net/developer/Arm%20Developer%20Community/PDF/Arm%20Mali%20GPU%20Best%20Practices.pdf
 - **Qualcomm Adreno Mobile Best Practices**: https://docs.qualcomm.com/bundle/publicresource/topics/80-78185-2/mobile_best_practices.html
-- **Google Filament (v1.81.2)**: https://github.com/google/filament
+- **Hillaire (2020) — A Scalable and Production Ready Sky and Atmosphere Rendering Technique**: https://sebh.github.io/publications/egsr2020.pdf
+- **Karis (2013) — Real Shading in Unreal Engine 4**: https://cdn2.unrealengine.com/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf
+- **Schüler (2013) — Followup: Normal Mapping Without Precomputed Tangents**: http://www.thetenthplanet.de/archives/1180
 - **Luau Performance & Bytecode Architecture**: https://luau.org/performance/
 - **Lua 5.0 Register VM Paper**: https://www.lua.org/doc/jucs05.pdf
 - **SELinux on Android (W^X / app_data_file)**: https://source.android.com/docs/security/features/selinux/concepts

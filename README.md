@@ -8,7 +8,7 @@
 
 [![Platform](https://img.shields.io/badge/Android-11%20to%2017%20(API%2030–37)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com)
 [![Core](https://img.shields.io/badge/Core-Pure%20Rust-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
-[![Renderer](https://img.shields.io/badge/Renderer-Vulkan%201.1%2B%20%7C%20GLES%203.0-AC162C?style=flat-square&logo=vulkan&logoColor=white)](https://www.vulkan.org)
+[![Renderer](https://img.shields.io/badge/Renderer-Vulkan%201.1%2B-AC162C?style=flat-square&logo=vulkan&logoColor=white)](https://www.vulkan.org)
 [![Page Size](https://img.shields.io/badge/16%20KB%20ELF-Aligned-1E88E5?style=flat-square)](https://developer.android.com/guide/practices/page-sizes)
 [![License](https://img.shields.io/badge/License-Source--Available%20(GoyDevv)-B71C1C?style=flat-square)](LICENSE)
 
@@ -16,13 +16,13 @@
 
 ---
 
-BludosBittenEngine (`com.bludosdev.bbe`) combines a custom pure-Rust Vulkan PBR renderer, `3D | 2D | UI` workspace modes, a Godot-inspired scene hierarchy, an original beginner-friendly bytecode scripting language (**BludosBitten `.bb`**), and a Material 3 landscape editor designed to run smoothly on everyday Android GPUs—from entry-level Mali-G52 devices up to flagship tablets.
+BludosBittenEngine (`com.bludosdev.bbe`) combines a custom pure-Rust Vulkan 1.1+ PBR renderer, `3D | 2D | UI` workspace modes, a Godot-inspired scene hierarchy, an original beginner-friendly bytecode scripting language (**BludosBitten `.bb`**), and a pure-Rust `egui` landscape editor rendered directly on an Android Vulkan `SurfaceView`.
 
 ## Highlights
 
-- **Pure-Rust PBR & Dynamic Sky** — Vulkan 1.1+ primary renderer with automatic GLES 3.0 fallback, Cook-Torrance GGX shading, L2 Spherical Harmonics global illumination, 64×32 Rayleigh-Mie sky LUT, AgX tonemapping, and real-time shadows.
-- **Unified `3D | 2D | UI` Editor** — Switch seamlessly between 3D PBR scenes (`Environment`, `SunLight`, `PointLight`, `SpotLight`, `Camera`, `AudioSource`, `TriggerZone`, procedural meshes, 3D Translate/Rotate/Scale gizmos), 2D canvas (`Sprite2D`, `Camera2D`, interactive `Tilemap2D` paint/erase brush), and UI HUD layout (`Panel`, `Label`, `Button`, `ProgressBar`, `Joystick`).
-- **2D/3D Physics & `ParticleEmitter` System** — Rapier3D physics, 2D rigid-body simulation with `Tilemap2D` cell collisions, and a live 60 FPS `ParticleEmitter` node supporting continuous emission, start/end color gradients, gravity, and script-triggered bursts in both 2D and 3D viewports.
+- **Pure-Rust Vulkan 1.1+ PBR & Dynamic Sky** — Custom `ash` + `naga` Vulkan 1.1+ renderer with audited slab sub-allocation, unified Reverse-Z 4-cascade CSM, Cook-Torrance GGX shading with multiscattering energy conservation, UV-derived cotangent frames, runtime octahedral reflection probes, Chebyshev L1 Spherical Harmonics GI probe volumes, Rayleigh-Mie multi-scattering sky LUT, GPU histogram auto-exposure, AgX/ACES tonemapping, and Custom PostFX shaders.
+- **Unified `3D | 2D | UI` Editor** — Pure-Rust `egui` editor (`bbe-editor-ui`) switching seamlessly between 3D PBR scenes (`Environment`, `SunLight`, `PointLight`, `SpotLight`, `Camera`, `AudioSource`, `TriggerZone`, procedural meshes, 3D Translate/Rotate/Scale gizmos), 2D canvas (`Sprite2D`, `Camera2D`, interactive `Tilemap2D` paint/erase brush), and UI HUD layout (`Panel`, `Label`, `Button`, `ProgressBar`, `Joystick`).
+- **2D/3D Physics, Real AAudio & `ParticleEmitter` System** — Rapier3D physics, 2D rigid-body simulation with `Tilemap2D` cell collisions, direct `libaaudio.so` low-latency audio mixing (WAV/OGG), and a live `ParticleEmitter` node supporting continuous emission, start/end color gradients, gravity, and script-triggered bursts in both 2D and 3D viewports.
 - **BludosBitten (`.bb`) v1.0 Scripting** — Original, readable language (`on once`, `on repeat`, `on trigger`, per-node scripts, `act`, `bite`, `lock`, `give`, `elif`, `repeat N times`, clear `{ }` blocks) with live UI reactivity (`set_ui_value`, `set_ui_progress`), touch/joystick input, 2D/3D physics (`set_velocity`, `apply_impulse`), audio cues, and particle bursts (`emit_particles`) on a NaN-boxed bytecode VM (1.57×–2.30× faster than Lua 5.4 in host benchmarks).
 - **Multi-Scene, Undo/Redo, Live Profiler & 16 KB `.bbpak` Export** — Manage multiple scenes per project, full Undo/Redo history, toggleable live FPS sparkline & engine Profiler HUD, on-device Playtest with automatic restore on Stop, and 16 KB page-aligned, FNV-1a verified `.bbpak` export.
 
@@ -53,9 +53,9 @@ See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCH
 | :--- | :--- | :--- |
 | **Core & ECS** | `bbe-core`, `bbe-ecs` | Frame arenas, job system, cache-friendly SoA archetype ECS |
 | **Scripting** | `bbe-bb`, `bbe-bb-bench` | Lexer, parser, typechecker, bytecode compiler, VM, benchmarks |
-| **Rendering** | `bbe-renderer` | Vulkan 1.1+ PBR/GI/SkyLUT/CSM/Gizmos (`ash` + `naga`) & GLES 3.0 fallback |
-| **Runtime** | `bbe-engine`, `bbe-physics`, `bbe-audio`, `bbe-anim`, `bbe-input`, `bbe-assets` | Scene tree, gizmo math, 2D/3D playtest, `.bbpak` exporter, Rapier3D, lock-free audio, skeletal animation |
-| **Android Editor** | `bbe-android`, `android/` | Native JNI bridge + Jetpack Compose Material 3 `3D | 2D | UI` landscape editor & live particle overlay |
+| **Rendering** | `bbe-renderer` | Vulkan 1.1+ PBR/GI/SkyLUT/CSM/PostFX/Gizmos (`ash` + `naga`) |
+| **Runtime** | `bbe-engine`, `bbe-physics`, `bbe-audio`, `bbe-anim`, `bbe-input`, `bbe-assets` | Scene tree, gizmo math, 2D/3D playtest, `.bbpak` exporter, Rapier3D, `libaaudio.so` mixer, skeletal animation |
+| **Android Editor** | `bbe-editor-ui`, `bbe-android`, `android/` | Pure-Rust `egui` `3D \| 2D \| UI` landscape editor, native JNI bridge, Android Vulkan `SurfaceView` host |
 
 ## Building from Source
 
@@ -65,7 +65,7 @@ See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCH
 
 ### Host Tests
 ```bash
-cargo test --workspace
+cargo test --workspace --all-targets
 ```
 
 ### Android Native Libraries & Signed Release APK
@@ -81,6 +81,7 @@ cd android && gradle assembleRelease --no-daemon
 - [`LANGUAGE.md`](LANGUAGE.md) — BludosBitten (`.bb`) syntax, types, and VM design
 - [`ROADMAP.md`](ROADMAP.md) & [`PROGRESS.md`](PROGRESS.md) — Milestone plan and verified build status
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Reproducible VM and renderer timings
+- [`DECISIONS.md`](DECISIONS.md) — Architecture decisions and driver mitigations
 - [`LICENSES.md`](LICENSES.md) — Third-party open-source attributions
 
 ## License
