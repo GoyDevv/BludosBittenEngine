@@ -1300,6 +1300,33 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3
     return select(n, out_n, dot(out_n, n) > 0.0);
 }
 
+fn compute_surface_tangent(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
+    let raw_dp1 = dpdx(world_pos);
+    let raw_dp2 = dpdy(world_pos);
+    let raw_duv1 = dpdx(uv);
+    let raw_duv2 = dpdy(uv);
+    let dp_sq = max(dot(raw_dp1, raw_dp1), dot(raw_dp2, raw_dp2));
+    let duv_sq = max(dot(raw_duv1, raw_duv1), dot(raw_duv2, raw_duv2));
+    if (dp_sq >= 1e-24 && duv_sq >= 1e-24) {
+        let inv_dp = inverseSqrt(dp_sq);
+        let inv_duv = inverseSqrt(duv_sq);
+        let dp1 = raw_dp1 * inv_dp;
+        let dp2 = raw_dp2 * inv_dp;
+        let duv1 = raw_duv1 * inv_duv;
+        let duv2 = raw_duv2 * inv_duv;
+        let dp2perp = cross(dp2, n);
+        let dp1perp = cross(n, dp1);
+        let t_raw = dp2perp * duv1.x + dp1perp * duv2.x;
+        let t_ortho = t_raw - n * dot(t_raw, n);
+        let t_sq = dot(t_ortho, t_ortho);
+        if (t_sq > 1e-10) {
+            return t_ortho * inverseSqrt(t_sq);
+        }
+    }
+    let up_fb = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+    return normalize(cross(up_fb, n));
+}
+
 fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
     let a_safe = max(a, 0.0036);
     let a2 = a_safe * a_safe;
@@ -1868,15 +1895,20 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
     let aniso = clamp(material.surface_ext2.x, -1.0, 1.0);
     let detail_scale = clamp(material.surface_ext2.z, 1.0, 64.0);
     let detail_strength = clamp(material.surface_ext2.w, 0.0, 1.0);
+    var surf_t = compute_surface_tangent(n, in.world_pos, mat_uv);
+    var surf_b = cross(n, surf_t);
 
     if (detail_strength > 0.001) {
         let duv = mat_uv * detail_scale;
         let gx = sin(duv.x * 12.9898 + duv.y * 4.1414) * cos(duv.y * 9.317 - duv.x * 3.713);
         let gy = cos(duv.x * 7.8233 - duv.y * 11.421) * sin(duv.x * 5.193 + duv.y * 8.617);
-        let up_det = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
-        let t_det = normalize(cross(up_det, n));
-        let b_det = cross(n, t_det);
-        n = normalize(n + (t_det * gx + b_det * gy) * (detail_strength * 0.16));
+        n = normalize(n + (surf_t * gx + surf_b * gy) * (detail_strength * 0.16));
+        let t_re = surf_t - n * dot(surf_t, n);
+        let t_re_sq = dot(t_re, t_re);
+        if (t_re_sq > 1e-10) {
+            surf_t = t_re * inverseSqrt(t_re_sq);
+            surf_b = cross(n, surf_t);
+        }
         rough = clamp(rough + (gx * gy) * (detail_strength * 0.12), 0.04, 1.0);
     }
 
@@ -1909,9 +1941,8 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                 var d = d_ggx(n_dot_h, a);
                 var vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
                 if (abs(aniso) > 0.001) {
-                    let up_a = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
-                    let t_a = normalize(cross(up_a, n));
-                    let b_a = cross(n, t_a);
+                    let t_a = surf_t;
+                    let b_a = surf_b;
                     let at = max(a * (1.0 + aniso), 0.004);
                     let ab = max(a * (1.0 - aniso), 0.004);
                     let th = dot(t_a, h);
@@ -2136,9 +2167,8 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
                 var pd = d_ggx(pn_dot_h, a);
                 var pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
                 if (abs(aniso) > 0.001) {
-                    let up_la = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
-                    let t_la = normalize(cross(up_la, n));
-                    let b_la = cross(n, t_la);
+                    let t_la = surf_t;
+                    let b_la = surf_b;
                     let at_l = max(a * (1.0 + aniso), 0.004);
                     let ab_l = max(a * (1.0 - aniso), 0.004);
                     let th_l = dot(t_la, ph);
@@ -2241,9 +2271,8 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
 
     var n_refl = n;
     if (abs(aniso) > 0.001) {
-        let up_ar = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
-        let t_ar = normalize(cross(up_ar, n));
-        let b_ar = cross(n, t_ar);
+        let t_ar = surf_t;
+        let b_ar = surf_b;
         let aniso_dir = select(t_ar, b_ar, aniso >= 0.0);
         let aniso_t = cross(aniso_dir, v);
         let aniso_n = cross(aniso_t, aniso_dir);
@@ -3779,5 +3808,59 @@ mod tests {
         let so_low = ((0.5_f32 + 0.2).powf((-16.0 * 0.3_f32 - 1.0).exp2()) - 1.0 + 0.2).clamp(0.0, 1.0);
         let so_high = ((0.5_f32 + 0.8).powf((-16.0 * 0.3_f32 - 1.0).exp2()) - 1.0 + 0.8).clamp(0.0, 1.0);
         assert!(so_low < so_high && so_low >= 0.0 && so_high <= 1.0);
+    }
+
+    #[test]
+    fn wave3_pbr_anisotropy_uses_uv_cotangent_frame_and_compiles_cleanly() {
+        let src = compose_pbr_wgsl(PbrShaderKey::RIGID_OPAQUE);
+        assert!(
+            src.contains("fn compute_surface_tangent("),
+            "PBR shader must define compute_surface_tangent"
+        );
+        for legacy in ["up_det", "up_a", "up_la", "up_ar"] {
+            assert!(
+                !src.contains(legacy),
+                "legacy world-up tangent hack `{legacy}` must be removed from PBR shader"
+            );
+        }
+        let module = naga::front::wgsl::parse_str(&src).expect("pbr_wgsl parses");
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        validator.validate(&module).expect("pbr_wgsl validates with UV cotangent frame");
+
+        // CPU parity check of Schüler/Kotajarvi cotangent tangent derivation on a rotated UV quad:
+        // World quad in XZ plane (n = +Y), with +U pointing along normalized (1, 0, 1)
+        let n = [0.0_f32, 1.0, 0.0];
+        let dp1 = [1.0_f32, 0.0, 0.0];
+        let dp2 = [0.0_f32, 0.0, 1.0];
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+        // duv1 = d(uv)/dx = (cos45, -sin45), duv2 = d(uv)/dz = (sin45, cos45)
+        let duv1 = [inv_sqrt2, -inv_sqrt2];
+        let duv2 = [inv_sqrt2, inv_sqrt2];
+        let cross3 = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let dp2perp = cross3(dp2, n);
+        let dp1perp = cross3(n, dp1);
+        let t_raw = [
+            dp2perp[0] * duv1[0] + dp1perp[0] * duv2[0],
+            dp2perp[1] * duv1[0] + dp1perp[1] * duv2[0],
+            dp2perp[2] * duv1[0] + dp1perp[2] * duv2[0],
+        ];
+        let t_len = (t_raw[0] * t_raw[0] + t_raw[1] * t_raw[1] + t_raw[2] * t_raw[2]).sqrt();
+        let t = [t_raw[0] / t_len, t_raw[1] / t_len, t_raw[2] / t_len];
+        // Tangent is orthogonal to n and aligned with the rotated UV axis (45 deg in XZ)
+        let n_dot_t = n[0] * t[0] + n[1] * t[1] + n[2] * t[2];
+        assert!(n_dot_t.abs() < 1e-5, "tangent must be orthogonal to normal");
+        assert!(
+            (t[0].abs() - inv_sqrt2).abs() < 1e-4 && (t[2].abs() - inv_sqrt2).abs() < 1e-4,
+            "expected 45-degree UV-aligned tangent, got {t:?}"
+        );
     }
 }
