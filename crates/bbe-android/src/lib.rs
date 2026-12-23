@@ -1,5 +1,6 @@
 #![deny(warnings)]
 
+pub mod audio_bridge;
 pub mod crash_guard;
 pub mod frame_status;
 pub mod input_queue;
@@ -2196,6 +2197,111 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestAudio
             })
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
     })
+}
+
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_audioInit<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    sample_rate: jni::sys::jint,
+) -> jboolean {
+    crate::crash_guard::run_guarded("audioInit", false, || {
+        audio_bridge::audio_init(sample_rate.max(0) as u32)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_audioLoadClipBytes<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    sound_id: jni::sys::jint,
+    bytes: JByteArray<'local>,
+) -> jboolean {
+    crate::crash_guard::run_guarded("audioLoadClipBytes", false, || {
+        let data = unowned_env
+            .with_env(|env| env.convert_byte_array(&bytes))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        if data.is_empty() {
+            return false;
+        }
+        audio_bridge::audio_load_clip_bytes(sound_id.max(0) as u32, &data).is_ok()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_audioPlayCue<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    sound_id: jni::sys::jint,
+    volume: jfloat,
+    pitch: jfloat,
+    looping: jboolean,
+) -> jboolean {
+    crate::crash_guard::run_guarded("audioPlayCue", false, || {
+        audio_bridge::audio_play_cue(sound_id.max(0) as u32, volume, pitch, looping)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_audioStopAll<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    crate::crash_guard::run_guarded("audioStopAll", (), || {
+        audio_bridge::audio_stop_all();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_audioPause<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    crate::crash_guard::run_guarded("audioPause", (), || {
+        audio_bridge::audio_pause();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_audioResume<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    crate::crash_guard::run_guarded("audioResume", (), || {
+        audio_bridge::audio_resume();
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_audioSetMasterVolume<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    volume: jfloat,
+) {
+    crate::crash_guard::run_guarded("audioSetMasterVolume", (), || {
+        audio_bridge::audio_set_master_volume(volume);
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_audioIsNativeActive<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    crate::crash_guard::run_guarded("audioIsNativeActive", false, || {
+        audio_bridge::audio_is_native_active()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_audioShutdown<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    crate::crash_guard::run_guarded("audioShutdown", (), || {
+        audio_bridge::audio_shutdown();
+    });
 }
 
 #[unsafe(no_mangle)]

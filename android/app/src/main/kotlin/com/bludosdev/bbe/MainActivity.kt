@@ -82,6 +82,15 @@ object BbeNativeBridge {
     external fun drainPlaytestAudioCues(): FloatArray
     external fun studioIsPlaytestRunning(): Boolean
     external fun studioShouldStopAudio(): Boolean
+    external fun audioInit(sampleRate: Int): Boolean
+    external fun audioLoadClipBytes(soundId: Int, bytes: ByteArray): Boolean
+    external fun audioPlayCue(soundId: Int, volume: Float, pitch: Float, looping: Boolean): Boolean
+    external fun audioStopAll()
+    external fun audioPause()
+    external fun audioResume()
+    external fun audioSetMasterVolume(volume: Float)
+    external fun audioIsNativeActive(): Boolean
+    external fun audioShutdown()
     external fun studioAutoSave()
     external fun studioOnTrimMemory(level: Int)
     external fun studioOnMultiTouch(pointerId: Int, action: Int, x: Float, y: Float)
@@ -903,6 +912,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashHandler.install(this)
+        BbeAudioPlayer.init(this)
         BbeNativeBridge.studioSetPendingCrashDir(CrashHandler.pendingCrashesDir(this).absolutePath)
         val root = applyStorageRoot()
         CrashHandler.updateContext(this, root.absolutePath, "")
@@ -1064,6 +1074,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
+        BbeAudioPlayer.resumeAll()
         applyStorageRoot()
         enableImmersiveMode()
         renderHandler.post {
@@ -1108,7 +1119,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             BbeNativeBridge.studioSetImeInset(0)
         }
         lastKbToggleMs = SystemClock.uptimeMillis()
-        BbeAudioPlayer.stopAll()
+        BbeAudioPlayer.pauseAll()
         super.onPause()
     }
 
@@ -1130,7 +1141,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
         }
-        BbeAudioPlayer.stopAll()
+        BbeAudioPlayer.shutdown()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backInvokedCallback?.let { callback ->
                 onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)

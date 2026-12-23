@@ -1,5 +1,7 @@
 #![deny(warnings)]
 
+pub mod aaudio;
+
 use bbe_core::Vec3;
 use hound::{SampleFormat, WavReader};
 use lewton::inside_ogg::OggStreamReader;
