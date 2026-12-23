@@ -696,11 +696,13 @@ fn sample_depth(uv: vec2<f32>) -> f32 {{
 
 fn linearize_depth(raw_depth: f32) -> f32 {{
     let d = clamp(raw_depth, 0.0, 1.0);
+    if (u_fx.camera_info.x > 0.5) {{
+        let n_o = u_fx.time_info.z;
+        let f_o = max(u_fx.time_info.w, n_o + 0.1);
+        return mix(f_o, n_o, d);
+    }}
     let n = max(u_fx.time_info.z, 0.01);
     let f = max(u_fx.time_info.w, n + 0.1);
-    if (u_fx.camera_info.x > 0.5) {{
-        return mix(f, n, d);
-    }}
     return (n * f) / max(n + d * (f - n), 1e-4);
 }}
 
@@ -2256,58 +2258,68 @@ enum DeferredGpuResource {
     Image(ImageAlloc),
     Framebuffer(vk::Framebuffer),
     ImageView(vk::ImageView),
-    #[allow(dead_code)]
-    Pipeline(vk::Pipeline),
 }
 
 struct ScopedBufferAlloc<'a> {
     device: &'a ash::Device,
-    buf: Option<BufferAlloc>,
+    buf: std::mem::ManuallyDrop<BufferAlloc>,
 }
 
 impl<'a> ScopedBufferAlloc<'a> {
     fn new(device: &'a ash::Device, buf: BufferAlloc) -> Self {
-        Self { device, buf: Some(buf) }
+        Self {
+            device,
+            buf: std::mem::ManuallyDrop::new(buf),
+        }
     }
     fn buffer(&self) -> vk::Buffer {
-        self.buf.as_ref().expect("buffer active").buffer
+        self.buf.buffer
     }
 }
 
 impl Drop for ScopedBufferAlloc<'_> {
     fn drop(&mut self) {
-        if let Some(buf) = self.buf.take() {
-            // SAFETY: `self.device` owns `buf` and it is no longer in flight on the GPU.
-            unsafe { destroy_buffer(self.device, &buf); }
+        // SAFETY: `self.device` owns `self.buf`, it is no longer in flight on the GPU,
+        // and `Drop` runs at most once (moved-out guards are forgotten).
+        unsafe {
+            destroy_buffer(self.device, &self.buf);
+            std::mem::ManuallyDrop::drop(&mut self.buf);
         }
     }
 }
 
 struct ScopedImageAlloc<'a> {
     device: &'a ash::Device,
-    img: Option<ImageAlloc>,
+    img: std::mem::ManuallyDrop<ImageAlloc>,
 }
 
 impl<'a> ScopedImageAlloc<'a> {
     fn new(device: &'a ash::Device, img: ImageAlloc) -> Self {
-        Self { device, img: Some(img) }
+        Self {
+            device,
+            img: std::mem::ManuallyDrop::new(img),
+        }
     }
     fn image(&self) -> vk::Image {
-        self.img.as_ref().expect("image active").image
+        self.img.image
     }
     fn view(&self) -> vk::ImageView {
-        self.img.as_ref().expect("image active").view
+        self.img.view
     }
     fn into_inner(mut self) -> ImageAlloc {
-        self.img.take().expect("image active")
+        // SAFETY: `self.img` is initialized and `std::mem::forget(self)` prevents `Drop` from running.
+        let img = unsafe { std::mem::ManuallyDrop::take(&mut self.img) };
+        std::mem::forget(self);
+        img
     }
 }
 
 impl Drop for ScopedImageAlloc<'_> {
     fn drop(&mut self) {
-        if let Some(img) = self.img.take() {
-            // SAFETY: `self.device` owns `img`; dropped only on early-error path before handoff.
-            unsafe { destroy_image(self.device, &img); }
+        // SAFETY: `self.device` owns `self.img`; dropped only on early-error path before handoff.
+        unsafe {
+            destroy_image(self.device, &self.img);
+            std::mem::ManuallyDrop::drop(&mut self.img);
         }
     }
 }
@@ -2881,6 +2893,8 @@ pub struct VulkanLiveRenderer {
     frame_index: usize,
     frame_counter: u64,
     init_instant: std::time::Instant,
+    last_frame_instant: std::time::Instant,
+    last_frame_dt: f32,
     prev_yaw: f32,
     prev_pitch: f32,
     smooth_vel: [f32; 2],
@@ -3544,6 +3558,7 @@ impl VulkanLiveRenderer {
             supports_wireframe,
             None,
             None,
+            LOCAL_SHADOW_ATLAS_SIZE,
             false,
             &mut init_local_jobs,
             &mut init_scored_lights,
@@ -6023,6 +6038,8 @@ impl VulkanLiveRenderer {
             frame_index: 0,
             frame_counter: 0,
             init_instant: std::time::Instant::now(),
+            last_frame_instant: std::time::Instant::now(),
+            last_frame_dt: 1.0 / 60.0,
             prev_yaw: initial_params.camera_yaw,
             prev_pitch: initial_params.camera_pitch,
             smooth_vel: [0.0, 0.0],
@@ -7382,6 +7399,15 @@ impl VulkanLiveRenderer {
             self.read_frame_timestamps(fi);
         }
         let t_frame_start = Instant::now();
+        let dt_raw = t_frame_start
+            .saturating_duration_since(self.last_frame_instant)
+            .as_secs_f32();
+        self.last_frame_instant = t_frame_start;
+        self.last_frame_dt = if dt_raw.is_finite() && dt_raw > 0.0 {
+            dt_raw.clamp(1.0 / 240.0, 0.25)
+        } else {
+            1.0 / 60.0
+        };
 
         self.texture_cache.begin_frame(&self.device, self.frame_counter);
         self.flush_deferred_custom_meshes();
@@ -7886,6 +7912,7 @@ impl VulkanLiveRenderer {
                 self.supports_wireframe,
                 Some(stable_shadow_focus),
                 Some(self.shadow_size),
+                self.local_shadow_atlas_size,
                 false,
                 &mut self.scratch_local_shadow_jobs,
                 &mut self.scratch_scored_lights,
@@ -11350,6 +11377,7 @@ impl VulkanLiveRenderer {
                     let w_f = self.hdr_extent.width.max(1) as f32;
                     let h_f = self.hdr_extent.height.max(1) as f32;
                     let elapsed_now = self.init_instant.elapsed().as_secs_f32();
+                    let frame_dt = self.last_frame_dt;
                     let stride = self.custom_postfx_ubo_stride;
                     let pass_count = active_custom.len().min(self.custom_postfx_ubo_capacity);
                     let mut packed_ubos = vec![0u8; self.custom_postfx_ubo_capacity * stride];
@@ -11365,7 +11393,7 @@ impl VulkanLiveRenderer {
                         let custom_u = CustomPostFxUniform {
                             time_info: [
                                 elapsed_now,
-                                1.0 / 60.0,
+                                frame_dt,
                                 cam_near,
                                 cam_far,
                             ],
@@ -11778,9 +11806,6 @@ impl Drop for VulkanLiveRenderer {
                     DeferredGpuResource::ImageView(view) => {
                         self.device.destroy_image_view(view, None)
                     }
-                    DeferredGpuResource::Pipeline(pipe) => {
-                        self.device.destroy_pipeline(pipe, None)
-                    }
                 }
             }
             self.egui_pass.destroy(&self.device);
@@ -12143,9 +12168,6 @@ impl VulkanLiveRenderer {
                         }
                         DeferredGpuResource::ImageView(view) => {
                             self.device.destroy_image_view(view, None)
-                        }
-                        DeferredGpuResource::Pipeline(pipe) => {
-                            self.device.destroy_pipeline(pipe, None)
                         }
                     }
                 }
@@ -13994,6 +14016,7 @@ fn build_uniforms_with_local_shadows(
         supports_wireframe,
         None,
         None,
+        LOCAL_SHADOW_ATLAS_SIZE,
         false,
         &mut local_shadow_jobs,
         &mut scored_lights,
@@ -14014,6 +14037,7 @@ fn build_uniforms_with_local_shadows_into(
     supports_wireframe: bool,
     shadow_focus_override: Option<Vec3>,
     actual_shadow_res: Option<u32>,
+    local_shadow_atlas_size: u32,
     fast_pcf_only: bool,
     local_shadow_jobs: &mut Vec<LocalShadowTileJob>,
     scored_lights: &mut Vec<(usize, f32)>,
@@ -14195,7 +14219,8 @@ fn build_uniforms_with_local_shadows_into(
 
     let mut local_shadow_light_count = 0usize;
     let mut next_tile_idx = 0usize;
-    let atlas_f = LOCAL_SHADOW_ATLAS_SIZE as f32;
+    let atlas_sz = local_shadow_atlas_size.max(256);
+    let atlas_f = atlas_sz as f32;
     let inv_atlas = 1.0 / atlas_f;
 
     for (idx, &src_idx) in partitioned.iter().enumerate() {
@@ -14235,7 +14260,7 @@ fn build_uniforms_with_local_shadows_into(
             && next_tile_idx + needed_tiles <= MAX_LOCAL_SHADOW_TILES
         {
             let quadrant = local_shadow_light_count;
-            let quad_size = LOCAL_SHADOW_ATLAS_SIZE / 2;
+            let quad_size = atlas_sz / 2;
             let qx = ((quadrant % 2) as u32) * quad_size;
             let qy = ((quadrant / 2) as u32) * quad_size;
             let s_range = if light.shadow_range > 0.0 {
@@ -15088,7 +15113,18 @@ fn build_volumetric_uniform(
         cloud_vol_anim,
         csm_view_proj: scene_u.csm_view_proj,
         csm_splits: scene_u.csm_splits,
-        csm_texel_sizes: scene_u.csm_texel_sizes,
+        csm_depth_bias: {
+            let mut biases = [0.001f32; 4];
+            for ci in 0..4 {
+                // Reverse-Z ortho projection maps depth span linearly to [0, 1];
+                // extract ortho_depth = 1 / |row2(vp)| so bias is normalized to Reverse-Z NDC.
+                let vp = scene_u.csm_view_proj[ci];
+                let z_scale = (vp[0][2] * vp[0][2] + vp[1][2] * vp[1][2] + vp[2][2] * vp[2][2]).sqrt();
+                let ortho_depth = if z_scale > 1e-6 { 1.0 / z_scale } else { 100.0 };
+                biases[ci] = (1.5 * scene_u.csm_texel_sizes[ci] / ortho_depth.max(1.0)).clamp(0.0001, 0.02);
+            }
+            biases
+        },
         camera_forward: scene_u.camera_forward,
     }
 }
@@ -17066,9 +17102,6 @@ fn upload_sky_env_mips(
         device
             .wait_for_fences(&[fence], true, u64::MAX)
             .map_err(RenderError::Vulkan)?;
-        device.destroy_fence(fence, None);
-        device.free_command_buffers(command_pool, &[cmd]);
-        destroy_buffer(device, &staging);
     }
     Ok(())
 }
@@ -17194,26 +17227,39 @@ fn upload_rgba16f_to_existing_image(
     bytes: &[u8],
 ) -> Result<(), RenderError> {
     assert_eq!(bytes.len(), (width as usize) * (height as usize) * 8);
-    let staging = create_buffer_with_data(
-        instance,
-        physical_device,
+    let staging = ScopedBufferAlloc::new(
         device,
-        bytes,
-        vk::BufferUsageFlags::TRANSFER_SRC,
-    )?;
-    // SAFETY: `device` and `command_pool` are valid; single-use primary command buffer and fence are freed before returning.
-    let cmd = unsafe {
-        device
-            .allocate_command_buffers(
-                &vk::CommandBufferAllocateInfo::default()
-                    .command_pool(command_pool)
-                    .level(vk::CommandBufferLevel::PRIMARY)
-                    .command_buffer_count(1),
-            )
-            .map_err(RenderError::Vulkan)?[0]
-    };
-    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
-        .map_err(RenderError::Vulkan)?;
+        create_buffer_with_data(
+            instance,
+            physical_device,
+            device,
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?,
+    );
+    // SAFETY: `device` and `command_pool` are valid; RAII guards free handles on all exit paths.
+    let cmd_guard = ScopedOneShotCmd::new(
+        device,
+        command_pool,
+        unsafe {
+            device
+                .allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(command_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+                .map_err(RenderError::Vulkan)?[0]
+        },
+    );
+    let cmd = cmd_guard.cmd;
+    // SAFETY: `device` is valid; RAII guard destroys fence on all exit paths.
+    let fence_guard = ScopedFence::new(
+        device,
+        unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+            .map_err(RenderError::Vulkan)?,
+    );
+    let fence = fence_guard.fence;
     let subresource_range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
@@ -17261,7 +17307,7 @@ fn upload_rgba16f_to_existing_image(
             });
         device.cmd_copy_buffer_to_image(
             cmd,
-            staging.buffer,
+            staging.buffer(),
             image,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &[region],
@@ -17293,9 +17339,6 @@ fn upload_rgba16f_to_existing_image(
         device
             .wait_for_fences(&[fence], true, u64::MAX)
             .map_err(RenderError::Vulkan)?;
-        device.destroy_fence(fence, None);
-        device.free_command_buffers(command_pool, &[cmd]);
-        destroy_buffer(device, &staging);
     }
     Ok(())
 }
@@ -21157,6 +21200,7 @@ mod tests {
             true,
             None,
             Some(1024),
+            super::LOCAL_SHADOW_ATLAS_SIZE,
             true,
             &mut jobs,
             &mut scored,
@@ -21175,6 +21219,7 @@ mod tests {
             true,
             None,
             Some(2048),
+            super::LOCAL_SHADOW_ATLAS_SIZE,
             false,
             &mut jobs,
             &mut scored,
@@ -21250,6 +21295,7 @@ mod tests {
             true,
             None,
             Some(2048),
+            super::LOCAL_SHADOW_ATLAS_SIZE,
             false,
             &mut jobs,
             &mut scored,

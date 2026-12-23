@@ -31,6 +31,7 @@ pub struct CascadeSlice {
     pub light_view: Mat4,
     pub light_proj: Mat4,
     pub texel_world_size: f32,
+    pub ortho_depth: f32,
     pub bounding_radius: f32,
     pub snapped_center_ls: Vec3,
 }
@@ -47,6 +48,7 @@ pub struct CsmGpuUniform {
     pub light_view_proj: [[[f32; 4]; 4]; CASCADE_COUNT],
     pub split_depths: [f32; CASCADE_COUNT],
     pub texel_world_sizes: [f32; CASCADE_COUNT],
+    pub ortho_depths: [f32; CASCADE_COUNT],
 }
 
 pub fn compute_practical_splits(
@@ -184,6 +186,7 @@ impl CsmData {
             light_view: Mat4::IDENTITY,
             light_proj: Mat4::IDENTITY,
             texel_world_size: 0.0,
+            ortho_depth: 100.0,
             bounding_radius: 0.0,
             snapped_center_ls: Vec3::ZERO,
         }; CASCADE_COUNT];
@@ -252,6 +255,7 @@ impl CsmData {
                 light_view,
                 light_proj,
                 texel_world_size,
+                ortho_depth: (ortho_far - ortho_near).max(1.0),
                 bounding_radius,
                 snapped_center_ls,
             };
@@ -300,14 +304,17 @@ impl CsmData {
     pub fn to_gpu_uniform(&self) -> CsmGpuUniform {
         let mut light_view_proj = [[[0.0f32; 4]; 4]; CASCADE_COUNT];
         let mut texel_world_sizes = [0.0f32; CASCADE_COUNT];
+        let mut ortho_depths = [100.0f32; CASCADE_COUNT];
         for i in 0..CASCADE_COUNT {
             light_view_proj[i] = self.cascades[i].view_proj.to_cols_array_2d();
             texel_world_sizes[i] = self.cascades[i].texel_world_size;
+            ortho_depths[i] = self.cascades[i].ortho_depth;
         }
         CsmGpuUniform {
             light_view_proj,
             split_depths: self.split_depths,
             texel_world_sizes,
+            ortho_depths,
         }
     }
 }

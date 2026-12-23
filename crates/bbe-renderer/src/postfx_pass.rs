@@ -130,7 +130,7 @@ pub struct VolumetricUniform {
     pub cloud_vol_anim: [[f32; 4]; 8],
     pub csm_view_proj: [[[f32; 4]; 4]; 4],
     pub csm_splits: [f32; 4],
-    pub csm_texel_sizes: [f32; 4],
+    pub csm_depth_bias: [f32; 4],
     pub camera_forward: [f32; 4],
 }
 
@@ -180,7 +180,7 @@ impl Default for VolumetricUniform {
                 [0.0, 0.0, 0.0, 1.0],
             ]; 4],
             csm_splits: [12.0, 36.0, 110.0, 320.0],
-            csm_texel_sizes: [0.02, 0.06, 0.18, 0.50],
+            csm_depth_bias: [0.0006, 0.0012, 0.0024, 0.0045],
             camera_forward: [0.0, 0.0, -1.0, 0.1],
         }
     }
@@ -1020,7 +1020,7 @@ struct VolumetricUniform {
     cloud_vol_anim: array<vec4<f32>, 8>,
     csm_view_proj: array<mat4x4<f32>, 4>,
     csm_splits: vec4<f32>,
-    csm_texel_sizes: vec4<f32>,
+    csm_depth_bias: vec4<f32>,
     camera_forward: vec4<f32>,
 };
 
@@ -1069,16 +1069,16 @@ fn hg_phase(cos_theta: f32, g: f32) -> f32 {
 
 fn sample_volumetric_shadow_csm(world_p: vec3<f32>, view_depth: f32) -> f32 {
     var cidx: i32 = 3;
-    var texel_w: f32 = vol.csm_texel_sizes.w;
+    var bias: f32 = vol.csm_depth_bias.w;
     if (view_depth <= vol.csm_splits.x) {
         cidx = 0;
-        texel_w = vol.csm_texel_sizes.x;
+        bias = vol.csm_depth_bias.x;
     } else if (view_depth <= vol.csm_splits.y) {
         cidx = 1;
-        texel_w = vol.csm_texel_sizes.y;
+        bias = vol.csm_depth_bias.y;
     } else if (view_depth <= vol.csm_splits.z) {
         cidx = 2;
-        texel_w = vol.csm_texel_sizes.z;
+        bias = vol.csm_depth_bias.z;
     }
     let lclip = vol.csm_view_proj[cidx] * vec4<f32>(world_p, 1.0);
     if (lclip.w <= 1e-4) {
@@ -1091,8 +1091,7 @@ fn sample_volumetric_shadow_csm(world_p: vec3<f32>, view_depth: f32) -> f32 {
     if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || ndc_z <= 0.0 || ndc_z >= 1.0) {
         return 1.0;
     }
-    // Texel-world-size-scaled Reverse-Z bias for GREATER_OR_EQUAL shadow compare.
-    let bias = clamp(max(texel_w, 0.005) * 0.015, 0.0005, 0.008);
+    // Reverse-Z NDC depth bias pre-normalized on CPU as k * texel_world_size / (z_far - z_near).
     return textureSampleCompareLevel(t_shadow, s_shadow, suv, cidx, clamp(ndc_z + bias, 0.0, 1.0));
 }
 
