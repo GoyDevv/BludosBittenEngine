@@ -721,8 +721,10 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
     let z_x = select(z_r, z_l, use_l);
     let c_y = select(c_u, c_d, use_d);
     let z_y = select(z_u, z_d, use_d);
-    let p_x = view_pos_from_coord_fast(c_x, min(z_x, 500000.0), proj_xy, is_ortho);
-    let p_y = view_pos_from_coord_fast(c_y, min(z_y, 500000.0), proj_xy, is_ortho);
+    let z_x_valid = select(z_x, center_z, z_x > 500000.0);
+    let z_y_valid = select(z_y, center_z, z_y > 500000.0);
+    let p_x = view_pos_from_coord_fast(c_x, z_x_valid, proj_xy, is_ortho);
+    let p_y = view_pos_from_coord_fast(c_y, z_y_valid, proj_xy, is_ortho);
     let dx_vec = select(p_x - p, p - p_x, use_l);
     let dy_vec = select(p_y - p, p - p_y, use_d);
 
@@ -935,6 +937,30 @@ fn bilateral_cross_5tap(pos_xy: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(denoised_ao, center.g, 0.0, 1.0);
 }
 
+fn bilateral_separable_5tap(pos_xy: vec2<f32>, axis: vec2<i32>) -> vec4<f32> {
+    let ao_dims = vec2<i32>(textureDimensions(t_ao));
+    let max_c = max(ao_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let base_c = clamp(vec2<i32>(pos_xy), vec2<i32>(0, 0), max_c);
+    let center = textureLoad(t_ao, base_c, 0).rg;
+    if (center.g >= 0.995) {
+        return vec4<f32>(1.0, center.g, 0.0, 1.0);
+    }
+    let inv_sigma = 1.0 / max(u_ao.tuning_params.z * 0.65, 0.018);
+    var acc = center.r * 0.30;
+    var w_sum = 0.30;
+    let offsets = array<i32, 4>(-2, -1, 1, 2);
+    let spatial = array<f32, 4>(0.12, 0.23, 0.23, 0.12);
+    for (var i = 0; i < 4; i = i + 1) {
+        let tap_c = clamp(base_c + axis * offsets[i], vec2<i32>(0, 0), max_c);
+        let tap = textureLoad(t_ao, tap_c, 0).rg;
+        let dz = abs(tap.g - center.g) * inv_sigma;
+        let w = spatial[i] / (1.0 + dz * dz * 4.0);
+        acc = acc + tap.r * w;
+        w_sum = w_sum + w;
+    }
+    return vec4<f32>(clamp(acc / max(w_sum, 1e-4), 0.0, 1.0), center.g, 0.0, 1.0);
+}
+
 @fragment
 fn fs_ao_blur(in: VsOut) -> @location(0) vec4<f32> {
     return bilateral_cross_5tap(in.pos.xy);
@@ -942,12 +968,12 @@ fn fs_ao_blur(in: VsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_ao_blur_h(in: VsOut) -> @location(0) vec4<f32> {
-    return bilateral_cross_5tap(in.pos.xy);
+    return bilateral_separable_5tap(in.pos.xy, vec2<i32>(1, 0));
 }
 
 @fragment
 fn fs_ao_blur_v(in: VsOut) -> @location(0) vec4<f32> {
-    return bilateral_cross_5tap(in.pos.xy);
+    return bilateral_separable_5tap(in.pos.xy, vec2<i32>(0, 1));
 }
 "#;
 
@@ -2019,6 +2045,11 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = clamp(log2(val), vec3<f32>(min_ev), vec3<f32>(max_ev));
     val = (val - vec3<f32>(min_ev)) * (1.0 / (max_ev - min_ev));
     val = agx_default_contrast_approx(val);
+    // Troy Sobotka AgX Punchy CDL look (power = 1.35, saturation = 1.4).
+    val = clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
+    let agx_luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
+    val = pow(val, vec3<f32>(1.35));
+    val = vec3<f32>(agx_luma) + (val - vec3<f32>(agx_luma)) * 1.4;
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
         return fast_srgb_to_linear(val);
@@ -2061,20 +2092,23 @@ fn khronos_pbr_neutral_linear(color: vec3<f32>) -> vec3<f32> {
     return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn softplus3(z: vec3<f32>) -> vec3<f32> {
+    // Numerically stable log(1 + exp(z)) = max(z, 0) + log(1 + exp(-|z|)) without fp16/fp32 overflow.
+    return max(z, vec3<f32>(0.0)) + log(vec3<f32>(1.0) + exp(-abs(z)));
+}
+
 fn aces_filmic_custom(color: vec3<f32>, slope: f32, toe: f32, shoulder: f32, black_clip: f32, white_clip: f32) -> vec3<f32> {
-    let base = aces_hill_linear(color);
-    let x = max(color, vec3<f32>(1e-5));
+    let x = clamp(color, vec3<f32>(1e-5), vec3<f32>(65504.0));
     let log_x = log2(x / vec3<f32>(0.18)) * 0.30103;
     let s = max(slope, 0.2);
     let t = max(toe, 0.1);
     let sh = max(shoulder, 0.05);
     let straight = log_x * s + vec3<f32>(0.18);
-    let toe_curve = straight - vec3<f32>(t) * log(vec3<f32>(1.0) + exp(-straight / max(t, 0.05)));
-    let shoulder_curve = vec3<f32>(1.0) - vec3<f32>(sh) * log(vec3<f32>(1.0) + exp((vec3<f32>(1.0) - toe_curve) / max(sh, 0.05)));
-    let custom = clamp((shoulder_curve - vec3<f32>(black_clip)) / max(1.0 - black_clip - white_clip, 0.1), vec3<f32>(0.0), vec3<f32>(1.0));
-    let is_default = abs(slope - 0.88) + abs(toe - 0.55) + abs(shoulder - 0.26) + abs(black_clip) + abs(white_clip - 0.04);
-    let blend = clamp(is_default * 4.0, 0.0, 1.0);
-    return mix(base, custom, blend);
+    let toe_curve = straight - vec3<f32>(t) * softplus3(-straight / t);
+    let shoulder_curve = vec3<f32>(1.0) - vec3<f32>(sh) * softplus3((vec3<f32>(1.0) - toe_curve) / sh);
+    let bc = clamp(black_clip, 0.0, 0.45);
+    let wc = clamp(white_clip, 0.0, 0.45);
+    return clamp((shoulder_curve - vec3<f32>(bc)) / max(1.0 - bc - wc, 0.1), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn apply_grade_and_tonemap(
@@ -2087,7 +2121,8 @@ fn apply_grade_and_tonemap(
     tint: f32,
     is_srgb_swapchain: f32,
 ) -> vec3<f32> {
-    var hdr = max(hdr_in, vec3<f32>(0.0)) * pp_exposure;
+    let safe_hdr = clamp(select(vec3<f32>(0.0), hdr_in, hdr_in == hdr_in), vec3<f32>(0.0), vec3<f32>(65504.0));
+    var hdr = safe_hdr * pp_exposure;
     if (abs(temp) > 0.001 || abs(tint) > 0.001) {
         let grade = vec3<f32>(1.0 + temp * 0.28, 1.0 + tint * 0.18, 1.0 - temp * 0.28);
         hdr = max(hdr * grade, vec3<f32>(0.0));
@@ -2212,6 +2247,12 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
         postfx.post_params_d.z
     );
 
+    // Apply vignette, film grain, and 8-bit dither in display/sRGB space (prevents 6.5x linear shadow dither error).
+    let fast_is_srgb = postfx.post_params_d.z > 0.5;
+    if (fast_is_srgb) {
+        col = fast_linear_to_srgb(col);
+    }
+
     let vig_int = postfx.post_params_b.x;
     if (vig_int > 0.001) {
         let vp_span = max(vp_max - vp_min, postfx.texel_size);
@@ -2240,6 +2281,9 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
 
     let ign_dither = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     col = clamp(col + vec3<f32>((ign_dither - 0.5) / 255.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (fast_is_srgb) {
+        col = fast_srgb_to_linear(col);
+    }
     return vec4<f32>(col, 1.0);
 }
 "#;
@@ -2404,6 +2448,11 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = clamp(log2(val), vec3<f32>(min_ev), vec3<f32>(max_ev));
     val = (val - vec3<f32>(min_ev)) * (1.0 / (max_ev - min_ev));
     val = agx_default_contrast_approx(val);
+    // Troy Sobotka AgX Punchy CDL look (power = 1.35, saturation = 1.4).
+    val = clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
+    let agx_luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
+    val = pow(val, vec3<f32>(1.35));
+    val = vec3<f32>(agx_luma) + (val - vec3<f32>(agx_luma)) * 1.4;
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
         return fast_srgb_to_linear(val);
@@ -2446,20 +2495,23 @@ fn khronos_pbr_neutral_linear(color: vec3<f32>) -> vec3<f32> {
     return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn softplus3(z: vec3<f32>) -> vec3<f32> {
+    // Numerically stable log(1 + exp(z)) = max(z, 0) + log(1 + exp(-|z|)) without fp16/fp32 overflow.
+    return max(z, vec3<f32>(0.0)) + log(vec3<f32>(1.0) + exp(-abs(z)));
+}
+
 fn aces_filmic_custom(color: vec3<f32>, slope: f32, toe: f32, shoulder: f32, black_clip: f32, white_clip: f32) -> vec3<f32> {
-    let base = aces_hill_linear(color);
-    let x = max(color, vec3<f32>(1e-5));
+    let x = clamp(color, vec3<f32>(1e-5), vec3<f32>(65504.0));
     let log_x = log2(x / vec3<f32>(0.18)) * 0.30103;
     let s = max(slope, 0.2);
     let t = max(toe, 0.1);
     let sh = max(shoulder, 0.05);
     let straight = log_x * s + vec3<f32>(0.18);
-    let toe_curve = straight - vec3<f32>(t) * log(vec3<f32>(1.0) + exp(-straight / max(t, 0.05)));
-    let shoulder_curve = vec3<f32>(1.0) - vec3<f32>(sh) * log(vec3<f32>(1.0) + exp((vec3<f32>(1.0) - toe_curve) / max(sh, 0.05)));
-    let custom = clamp((shoulder_curve - vec3<f32>(black_clip)) / max(1.0 - black_clip - white_clip, 0.1), vec3<f32>(0.0), vec3<f32>(1.0));
-    let is_default = abs(slope - 0.88) + abs(toe - 0.55) + abs(shoulder - 0.26) + abs(black_clip) + abs(white_clip - 0.04);
-    let blend = clamp(is_default * 4.0, 0.0, 1.0);
-    return mix(base, custom, blend);
+    let toe_curve = straight - vec3<f32>(t) * softplus3(-straight / t);
+    let shoulder_curve = vec3<f32>(1.0) - vec3<f32>(sh) * softplus3((vec3<f32>(1.0) - toe_curve) / sh);
+    let bc = clamp(black_clip, 0.0, 0.45);
+    let wc = clamp(white_clip, 0.0, 0.45);
+    return clamp((shoulder_curve - vec3<f32>(bc)) / max(1.0 - bc - wc, 0.1), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn apply_grade_and_tonemap(
@@ -2472,7 +2524,8 @@ fn apply_grade_and_tonemap(
     tint: f32,
     is_srgb_swapchain: f32,
 ) -> vec3<f32> {
-    var hdr = max(hdr_in, vec3<f32>(0.0)) * pp_exposure;
+    let safe_hdr = clamp(select(vec3<f32>(0.0), hdr_in, hdr_in == hdr_in), vec3<f32>(0.0), vec3<f32>(65504.0));
+    var hdr = safe_hdr * pp_exposure;
     if (abs(temp) > 0.001 || abs(tint) > 0.001) {
         let grade = vec3<f32>(1.0 + temp * 0.28, 1.0 + tint * 0.18, 1.0 - temp * 0.28);
         hdr = max(hdr * grade, vec3<f32>(0.0));
@@ -2753,7 +2806,7 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
             postfx.camera_velocity.w
         );
         let dof_max_blur = clamp(postfx.flare_params.z, 1.0, 16.0);
-        let center_coc = clamp(abs(center_dist - dof_focus) * dof_aperture * 0.25, 0.0, 1.0) * dof_max_blur;
+        let center_coc = clamp((abs(center_dist - dof_focus) / max(center_dist, 0.05)) * dof_aperture, 0.0, 1.0) * dof_max_blur;
         if (center_coc > 0.05) {
             let ign_rot = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
             var bokeh = center_raw;
@@ -2769,7 +2822,7 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
                     postfx.far_plane,
                     postfx.camera_velocity.w
                 );
-                let s_coc = clamp(abs(s_dist - dof_focus) * dof_aperture * 0.25, 0.0, 1.0) * dof_max_blur;
+                let s_coc = clamp((abs(s_dist - dof_focus) / max(s_dist, 0.05)) * dof_aperture, 0.0, 1.0) * dof_max_blur;
                 var w = 1.0;
                 if (s_dist < center_dist - 0.15) {
                     w = smoothstep(0.05, 0.65, s_coc);
@@ -2812,7 +2865,7 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (ao_int > 0.001) {
-        let ao_val = upsample_ao(in.local_uv, tex_uv);
+        let ao_val = upsample_ao(local_uv, tex_uv);
         let luma = dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
         let ao_protect = smoothstep(0.6, 2.2, luma);
         let eff_ao = mix(ao_val, 1.0, ao_protect * 0.65);
@@ -2828,7 +2881,7 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (vol.height_params.x > 0.5) {
-        let vol_res = upsample_volumetric_fog(in.local_uv, tex_uv);
+        let vol_res = upsample_volumetric_fog(local_uv, tex_uv);
         hdr = hdr * vol_res.a + vol_res.rgb;
     }
 
@@ -2858,7 +2911,7 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (sharpen > 0.001) {
-        let raw_l_c = max(dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
+        let raw_l_c = max(dot(max(center_raw + bloom_add, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0);
         let l_c = raw_l_c / (1.0 + raw_l_c);
         let l_n = compressed_luma(textureSampleLevel(t_hdr, s_linear, clamp_vp_uv(tex_uv + vec2<f32>(0.0, -tx.y)), 0.0).rgb + bloom_add);
         let l_s = compressed_luma(textureSampleLevel(t_hdr, s_linear, clamp_vp_uv(tex_uv + vec2<f32>(0.0, tx.y)), 0.0).rgb + bloom_add);
@@ -2885,6 +2938,11 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
         tint,
         is_srgb_swapchain
     );
+
+    let full_is_srgb = is_srgb_swapchain > 0.5;
+    if (full_is_srgb) {
+        col = fast_linear_to_srgb(col);
+    }
 
     if (vig_int > 0.001) {
         let vp_px = vp_span / max(tx, vec2<f32>(1e-6));
@@ -2914,6 +2972,9 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
 
     let ign_dither = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
     col = clamp(col + vec3<f32>((ign_dither - 0.5) / 255.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    if (full_is_srgb) {
+        col = fast_srgb_to_linear(col);
+    }
     return vec4<f32>(col, 1.0);
 }
 "#;
