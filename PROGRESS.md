@@ -220,3 +220,13 @@
   - `device_wait_idle()` calls: **3** (`detach_surface`, `recreate_swapchain`, `Drop`).
 - Verification: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test --workspace --all-targets` -> **637 passed, 0 failed, 0 ignored, 0 compiler warnings** (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE`).
 - Environment Blockers: `clippy`, `miri`, `VK_LAYER_KHRONOS_validation`, Android NDK/APK/`kotlinc`, physical Android hardware — `UNVERIFIED(missing in VM environment)`.
+
+### Wave 2D-Cleanup & Wave 3 (2026-12-23)
+- Commits:
+  - `2a45192` (`fix(wave2d-cleanup)`): lazy `hdr_b_img` fence wait, `DeviceAllocGuard` + 6 `vk_allocator.rs` clippy fixes, probe visibility/hash cleanup + dead `p_gnd` removal, `ae_hist_written` reset, `csm.rs` unused `ortho_depth` cleanup, `require_vulkan_in_env()` ICD gate.
+  - `e9b980e` (`feat(wave3-1)`): `bbe-ecs/src/column.rs` `# Safety` docs (6 `pub unsafe fn`) + `bbe-bb/src/vm.rs` atomic verified `try_hot_reload`.
+  - `e2be643` (`feat(wave3-2)`): real `bbe-audio` dynamic `libaaudio.so` FFI backend (`aaudio.rs`) + `bbe-android/src/audio_bridge.rs` JNI bridge + `BbeAudioPlayer.kt` / `MainActivity.kt` real native wiring (removed `IS_STUB_SYNTH_BACKEND` sine-wave `AudioTrack` stub).
+  - `3dcbbe4` (`feat(wave3-3)`): uniform-flow UV-derived Schüler/Kotajarvi cotangent frame (`compute_surface_tangent`) replacing all 4 world-up anisotropy/detail hacks (`up_det`, `up_a`, `up_la`, `up_ar`) in `pbr_shader.rs`.
+- Unmerged PR Commit Audit (`31bcfac`, `356d795`, `7739879`, `8dabe45`): `8dabe45`, `7739879`, and `31bcfac` confirmed already merged/superseded on HEAD; `356d795` skipped (Mali-G52 local shadow downgrade violates zero-downgrade rules; superseded by `cb37306`).
+- Verification: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test --workspace --all-targets` -> **641 passed, 0 failed, 0 ignored, 0 compiler warnings** (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE`).
+- Environment Blockers: `clippy`, `miri`, `VK_LAYER_KHRONOS_validation`, Android NDK/APK/`kotlinc`, physical Android hardware (`libaaudio.so` live stream & Mali-G52/Adreno) — `UNVERIFIED(missing in VM environment)`.
