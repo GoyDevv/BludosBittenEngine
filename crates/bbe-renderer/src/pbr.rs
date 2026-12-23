@@ -199,7 +199,7 @@ impl VulkanPbrOffscreenRenderer {
         let camera_pos = Vec3::new(0.0, 2.35, 8.4);
         let target = Vec3::new(0.0, 1.25, -0.4);
         let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(42.0_f32.to_radians(), width as f32 / height as f32, 0.1, 80.0);
+        let proj = Mat4::perspective_rh(42.0_f32.to_radians(), width as f32 / height as f32, 80.0, 0.1);
         let view_proj = proj * view;
         let inv_view_proj = view_proj.inverse();
 
@@ -598,7 +598,7 @@ impl VulkanPbrOffscreenRenderer {
                     },
                     vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
-                            depth: 1.0,
+                            depth: 0.0,
                             stencil: 0,
                         },
                     },
@@ -1427,7 +1427,7 @@ impl VulkanPbrOffscreenRenderer {
         let depth = vk::PipelineDepthStencilStateCreateInfo::default()
             .depth_test_enable(true)
             .depth_write_enable(true)
-            .depth_compare_op(vk::CompareOp::LESS);
+            .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
         let blend_att = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);

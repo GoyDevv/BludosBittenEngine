@@ -583,6 +583,7 @@ struct CustomPostFxUniform {
     params1: vec4<f32>,
     params2: vec4<f32>,
     params3: vec4<f32>,
+    camera_info: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -631,6 +632,7 @@ struct CustomPostFxUniform {
     params1: [f32; 4],
     params2: [f32; 4],
     params3: [f32; 4],
+    camera_info: [f32; 4],
 }
 
 pub fn wrap_custom_postfx_wgsl(user_code: &str) -> String {
@@ -646,6 +648,7 @@ struct CustomPostFxUniform {{
     params1: vec4<f32>,
     params2: vec4<f32>,
     params3: vec4<f32>,
+    camera_info: vec4<f32>,
 }};
 
 @group(0) @binding(0)
@@ -691,9 +694,13 @@ fn sample_depth(uv: vec2<f32>) -> f32 {{
 }}
 
 fn linearize_depth(raw_depth: f32) -> f32 {{
+    let d = clamp(raw_depth, 0.0, 1.0);
     let n = max(u_fx.time_info.z, 0.01);
-    let f = max(u_fx.time_info.w, n + 1.0);
-    return (n * f) / max(f - raw_depth * (f - n), 1e-4);
+    let f = max(u_fx.time_info.w, n + 0.1);
+    if (u_fx.camera_info.x > 0.5) {{
+        return mix(f, n, d);
+    }}
+    return (n * f) / max(n + d * (f - n), 1e-4);
 }}
 
 fn screen_luma(rgb: vec3<f32>) -> f32 {{
@@ -1758,10 +1765,12 @@ impl LiveSceneParams {
             let proj = if cam.orthographic {
                 let half_h = cam.ortho_size.clamp(0.1, 200.0);
                 let half_w = half_h * asp;
-                Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, near, far)
+                // Reverse-Z: near -> 1.0, far -> 0.0 in Vulkan [0, 1] NDC.
+                Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, far, near)
             } else {
                 let fov = cam.fov_deg.clamp(20.0, 120.0).to_radians();
-                Mat4::perspective_rh(fov, asp, near, far)
+                // Reverse-Z: near -> 1.0, far -> 0.0 in Vulkan [0, 1] NDC.
+                Mat4::perspective_rh(fov, asp, far, near)
             };
             return (proj * view).to_cols_array_2d();
         }
@@ -1779,10 +1788,12 @@ impl LiveSceneParams {
         let (near, far, half_h) = self.editor_clip_planes();
         let proj = if self.is_ortho {
             let half_w = half_h * asp;
-            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, near, far)
+            // Reverse-Z: near -> 1.0, far -> 0.0 in Vulkan [0, 1] NDC.
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, far, near)
         } else {
             let fov = self.camera_fov_deg.clamp(20.0, 120.0).to_radians();
-            Mat4::perspective_rh(fov, asp, near, far)
+            // Reverse-Z: near -> 1.0, far -> 0.0 in Vulkan [0, 1] NDC.
+            Mat4::perspective_rh(fov, asp, far, near)
         };
         (proj * view).to_cols_array_2d()
     }
@@ -5373,7 +5384,7 @@ impl VulkanLiveRenderer {
             scene_rp_depth_discard,
             outline_pipeline_layout,
             outline_mod,
-            vk::CompareOp::LESS,
+            vk::CompareOp::GREATER,
             false,
         )?;
         let outline_visible_skinned_pipeline = create_outline_pipeline(
@@ -5382,7 +5393,7 @@ impl VulkanLiveRenderer {
             scene_rp_depth_discard,
             outline_pipeline_layout,
             outline_skinned_mod,
-            vk::CompareOp::LESS,
+            vk::CompareOp::GREATER,
             true,
         )?;
         let outline_alpha_pipeline = create_outline_alpha_pipeline(
@@ -5391,7 +5402,7 @@ impl VulkanLiveRenderer {
             scene_rp_depth_discard,
             outline_alpha_pipeline_layout,
             outline_alpha_mod,
-            vk::CompareOp::LESS_OR_EQUAL,
+            vk::CompareOp::GREATER_OR_EQUAL,
             false,
         )?;
         let outline_alpha_skinned_pipeline = create_outline_alpha_pipeline(
@@ -5400,7 +5411,7 @@ impl VulkanLiveRenderer {
             scene_rp_depth_discard,
             outline_alpha_pipeline_layout,
             outline_alpha_skinned_mod,
-            vk::CompareOp::LESS_OR_EQUAL,
+            vk::CompareOp::GREATER_OR_EQUAL,
             true,
         )?;
         let particle_alpha_pipeline = create_particle_pipeline(
@@ -9587,7 +9598,7 @@ impl VulkanLiveRenderer {
                     },
                     vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
-                            depth: 1.0,
+                            depth: 0.0,
                             stencil: 0,
                         },
                     },
@@ -11087,18 +11098,27 @@ impl VulkanLiveRenderer {
                     let pass_count = active_custom.len().min(self.custom_postfx_ubo_capacity);
                     let mut packed_ubos = vec![0u8; self.custom_postfx_ubo_capacity * stride];
                     for (slot, (_, p_arr)) in active_custom.iter().take(pass_count).enumerate() {
+                        let (cam_near, cam_far, cam_ortho) = if let Some(cam) = self.params.active_camera_override {
+                            let n = cam.near_clip.clamp(0.01, 10.0);
+                            let f = cam.far_clip.clamp(0.5, 5000.0).max(n + 0.1);
+                            (n, f, if cam.orthographic { 1.0 } else { 0.0 })
+                        } else {
+                            let (n, f, _) = self.params.editor_clip_planes();
+                            (n, f, if self.params.is_ortho { 1.0 } else { 0.0 })
+                        };
                         let custom_u = CustomPostFxUniform {
                             time_info: [
                                 elapsed_now,
                                 1.0 / 60.0,
-                                self.params.camera_near.max(0.01),
-                                self.params.camera_far.max(1.0),
+                                cam_near,
+                                cam_far,
                             ],
                             resolution: [w_f, h_f, 1.0 / w_f, 1.0 / h_f],
                             params0: [p_arr[0], p_arr[1], p_arr[2], p_arr[3]],
                             params1: [p_arr[4], p_arr[5], p_arr[6], p_arr[7]],
                             params2: [p_arr[8], p_arr[9], p_arr[10], p_arr[11]],
                             params3: [p_arr[12], p_arr[13], p_arr[14], p_arr[15]],
+                            camera_info: [cam_ortho, 0.0, 0.0, 0.0],
                         };
                         let u_bytes: &[u8] = std::slice::from_raw_parts(
                             (&custom_u as *const CustomPostFxUniform) as *const u8,
@@ -17324,7 +17344,7 @@ fn create_depth_prepass_pipeline(
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(true)
-        .depth_compare_op(vk::CompareOp::LESS);
+        .depth_compare_op(vk::CompareOp::GREATER);
     let blend_att = [vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::empty())];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
@@ -17908,7 +17928,7 @@ fn create_sky_pipeline(
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(false)
-        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
     let blend_att = [vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::RGBA)];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
@@ -18058,7 +18078,7 @@ fn create_pbr_pipeline(
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(!alpha_blend)
-        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
     let blend_att = [if alpha_blend {
         vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(true)
@@ -18130,7 +18150,7 @@ fn create_grid_pipeline(
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(false)
-        .depth_compare_op(vk::CompareOp::LESS);
+        .depth_compare_op(vk::CompareOp::GREATER);
     let blend_att = [vk::PipelineColorBlendAttachmentState::default()
         .blend_enable(true)
         .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
@@ -18477,7 +18497,7 @@ fn create_particle_pipeline(
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(false)
-        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
     let blend_att = [if additive {
         vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(true)
@@ -18578,7 +18598,7 @@ fn create_debug_line_pipeline(
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(false)
-        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+        .depth_compare_op(vk::CompareOp::GREATER_OR_EQUAL);
     let blend_att = [vk::PipelineColorBlendAttachmentState::default()
         .blend_enable(true)
         .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
@@ -21046,6 +21066,82 @@ mod tests {
         assert!(
             renderer.compiled_custom_postfx.is_empty(),
             "stale compiled custom postfx cache must be pruned"
+        );
+    }
+
+    #[test]
+    fn wave2d_reverse_z_depth_round_trip_perspective_and_ortho() {
+        let mut params = super::LiveSceneParams::default();
+        params.active_camera_override = Some(super::PlaytestCameraOverride {
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            fov_deg: 60.0,
+            near_clip: 0.1,
+            far_clip: 500.0,
+            cull_mask: u32::MAX,
+            orthographic: false,
+            ortho_size: 5.0,
+            clear_color: None,
+        });
+        let vp_persp = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let p_near = vp_persp * bbe_core::Vec4::new(0.0, 0.0, -0.1, 1.0);
+        let p_far = vp_persp * bbe_core::Vec4::new(0.0, 0.0, -500.0, 1.0);
+        let p_mid = vp_persp * bbe_core::Vec4::new(0.0, 0.0, -25.0, 1.0);
+        assert!(((p_near.z / p_near.w) - 1.0).abs() < 1e-4, "near must map to 1.0");
+        assert!((p_far.z / p_far.w).abs() < 1e-4, "far must map to 0.0");
+        let raw_mid = p_mid.z / p_mid.w;
+        let lin_mid = (0.1 * 500.0) / (0.1 + raw_mid * (500.0 - 0.1));
+        assert!((lin_mid - 25.0).abs() < 1e-2, "perspective Reverse-Z round-trip failed: {lin_mid}");
+
+        params.active_camera_override.as_mut().unwrap().orthographic = true;
+        let vp_ortho = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let o_near = vp_ortho * bbe_core::Vec4::new(0.0, 0.0, -0.1, 1.0);
+        let o_far = vp_ortho * bbe_core::Vec4::new(0.0, 0.0, -500.0, 1.0);
+        let o_mid = vp_ortho * bbe_core::Vec4::new(0.0, 0.0, -120.0, 1.0);
+        assert!((o_near.z - 1.0).abs() < 1e-4, "ortho near must map to 1.0");
+        assert!(o_far.z.abs() < 1e-4, "ortho far must map to 0.0");
+        let raw_omid = o_mid.z;
+        let lin_omid = 500.0 * (1.0 - raw_omid) + 0.1 * raw_omid;
+        assert!((lin_omid - 120.0).abs() < 1e-2, "ortho Reverse-Z round-trip failed: {lin_omid}");
+    }
+
+    #[test]
+    fn wave2d_reverse_z_skybox_renders_behind_geometry_lavapipe() {
+        let mut params = super::LiveSceneParams::default();
+        params.show_grid = false;
+        params.camera_dist = 4.0;
+        params.camera_pitch = 0.0;
+        params.camera_yaw = 0.0;
+        params.objects = vec![crate::mesh::LiveSceneObject {
+            id: 1,
+            shape: crate::mesh::PrimitiveShape::Cube,
+            position: [0.0, 0.0, 0.0],
+            scale: [1.5, 1.5, 1.5],
+            base_color: [0.95, 0.05, 0.05],
+            roughness: 0.5,
+            metallic: 0.0,
+            ..Default::default()
+        }];
+        let mut renderer = match super::VulkanLiveRenderer::new_headless(128, 128, params, None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
+        assert_eq!(renderer.depth_format, vk::Format::D32_SFLOAT, "Reverse-Z should select D32_SFLOAT on Lavapipe");
+        let pixels = renderer.render_frame_headless().expect("reverse-z headless render");
+        let center_idx = (64 * 128 + 64) * 4;
+        let corner_idx = (4 * 128 + 4) * 4;
+        // Center pixel hits the red box (R > B); top-left corner hits sky (B > R or non-black sky).
+        assert!(
+            pixels[center_idx] > pixels[center_idx + 2] + 30,
+            "center pixel should be red box in front of skybox, got rgba={:?}",
+            &pixels[center_idx..center_idx + 4]
+        );
+        let corner_luma = pixels[corner_idx] as u32 + pixels[corner_idx + 1] as u32 + pixels[corner_idx + 2] as u32;
+        assert!(
+            corner_luma > 30 && pixels[corner_idx + 2] >= pixels[corner_idx],
+            "corner pixel should be skybox behind geometry, got rgba={:?}",
+            &pixels[corner_idx..corner_idx + 4]
         );
     }
 }

@@ -752,9 +752,9 @@ fn vs_skybox(@builtin(vertex_index) vid: u32) -> SkyboxOut {
     );
     var out: SkyboxOut;
     let p = verts[vid];
-    out.pos = vec4<f32>(p, 0.9999, 1.0);
-    let near_w = atmo.inv_view_proj * vec4<f32>(p, 0.0, 1.0);
-    let far_w = atmo.inv_view_proj * vec4<f32>(p, 1.0, 1.0);
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    let near_w = atmo.inv_view_proj * vec4<f32>(p, 1.0, 1.0);
+    let far_w = atmo.inv_view_proj * vec4<f32>(p, 0.0, 1.0);
     out.ray_dir = (far_w.xyz / far_w.w) - (near_w.xyz / near_w.w);
     return out;
 }
@@ -905,9 +905,9 @@ fn vs_skybox(@builtin(vertex_index) vid: u32) -> SkyboxOut {
     );
     var out: SkyboxOut;
     let p = verts[vid];
-    out.pos = vec4<f32>(p, 0.9999, 1.0);
-    let near_w = atmo.inv_view_proj * vec4<f32>(p, 0.0, 1.0);
-    let far_w = atmo.inv_view_proj * vec4<f32>(p, 1.0, 1.0);
+    out.pos = vec4<f32>(p, 0.0, 1.0);
+    let near_w = atmo.inv_view_proj * vec4<f32>(p, 1.0, 1.0);
+    let far_w = atmo.inv_view_proj * vec4<f32>(p, 0.0, 1.0);
     out.ray_dir = (far_w.xyz / far_w.w) - (near_w.xyz / near_w.w);
     return out;
 }

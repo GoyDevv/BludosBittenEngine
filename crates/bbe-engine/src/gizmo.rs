@@ -159,8 +159,9 @@ pub fn camera_ray_from_norm(
     let ndc_y = 1.0 - norm_y * 2.0;
     let inv = Mat4::from_cols_array_2d(&inv_view_proj);
 
-    let near_h = inv * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
-    let far_h = inv * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+    // Reverse-Z: NDC z=1.0 is near plane, z=0.0 is far plane.
+    let near_h = inv * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+    let far_h = inv * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
 
     let near_w = if near_h.w.abs() > 1e-7 { near_h.w } else { 1.0 };
     let far_w = if far_h.w.abs() > 1e-7 { far_h.w } else { 1.0 };
@@ -874,7 +875,7 @@ mod tests {
 
     fn test_inv_view_proj(eye: Vec3, target: Vec3) -> [[f32; 4]; 4] {
         let view = Mat4::look_at_rh(eye, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(45.0_f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+        let proj = Mat4::perspective_rh(45.0_f32.to_radians(), 16.0 / 9.0, 100.0, 0.1);
         (proj * view).inverse().to_cols_array_2d()
     }
 

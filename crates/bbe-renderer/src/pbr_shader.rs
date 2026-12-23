@@ -2508,13 +2508,13 @@ fn vs_outline(
     let thickness_px = select(3.8, outline.screen_params.z, outline.screen_params.z > 0.1);
     if (clip_n_len > 1e-5 && clip_pos.w > 1e-4) {
         let ndc_offset = (clip_n / clip_n_len) * (thickness_px * 2.0 / screen_px) * clip_pos.w;
-        let z_biased = min(clip_pos.z + 0.0006 * clip_pos.w, clip_pos.w * 0.99999);
+        let z_biased = max(clip_pos.z - 0.0006 * clip_pos.w, 0.0);
         return vec4<f32>(clip_pos.xy + ndc_offset, z_biased, clip_pos.w);
     }
     let dist = length(outline.camera_pos.xyz - world_pos);
     let fallback_width = clamp(dist * 0.004, 0.006, 0.08);
     var fb = outline.view_proj * vec4<f32>(world_pos + n * fallback_width, 1.0);
-    fb.z = min(fb.z + 0.0006 * fb.w, fb.w * 0.99999);
+    fb.z = max(fb.z - 0.0006 * fb.w, 0.0);
     return fb;
 }
 
@@ -3261,13 +3261,13 @@ fn vs_outline_skinned(
     let thickness_px = select(3.8, outline.screen_params.z, outline.screen_params.z > 0.1);
     if (clip_n_len > 1e-5 && clip_pos.w > 1e-4) {
         let ndc_offset = (clip_n / clip_n_len) * (thickness_px * 2.0 / screen_px) * clip_pos.w;
-        let z_biased = min(clip_pos.z + 0.0006 * clip_pos.w, clip_pos.w * 0.99999);
+        let z_biased = max(clip_pos.z - 0.0006 * clip_pos.w, 0.0);
         return vec4<f32>(clip_pos.xy + ndc_offset, z_biased, clip_pos.w);
     }
     let dist = length(outline.camera_pos.xyz - world_pos);
     let fallback_width = clamp(dist * 0.004, 0.006, 0.08);
     var fb = outline.view_proj * vec4<f32>(world_pos + n * fallback_width, 1.0);
-    fb.z = min(fb.z + 0.0006 * fb.w, fb.w * 0.99999);
+    fb.z = max(fb.z - 0.0006 * fb.w, 0.0);
     return fb;
 }
 

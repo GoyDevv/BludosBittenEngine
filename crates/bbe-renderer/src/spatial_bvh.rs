@@ -67,7 +67,7 @@ pub struct CoarseOccluderGrid {
 impl Default for CoarseOccluderGrid {
     fn default() -> Self {
         Self {
-            depth: [1.0; OCCLUDER_GRID_LEN],
+            depth: [0.0; OCCLUDER_GRID_LEN],
             active: false,
         }
     }
@@ -75,7 +75,7 @@ impl Default for CoarseOccluderGrid {
 
 impl CoarseOccluderGrid {
     pub fn clear(&mut self) {
-        self.depth.fill(1.0);
+        self.depth.fill(0.0);
         self.active = false;
     }
 
@@ -105,7 +105,8 @@ impl CoarseOccluderGrid {
         let mut max_x = f32::NEG_INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        let mut far_z = 0.0f32;
+        // Reverse-Z: smaller NDC z is farther away.
+        let mut far_z = 1.0f32;
         for c in &corners {
             let clip = *vp * Vec4::new(c.x, c.y, c.z, 1.0);
             if clip.w <= 0.1 {
@@ -122,7 +123,7 @@ impl CoarseOccluderGrid {
             max_x = max_x.max(nx);
             min_y = min_y.min(ny);
             max_y = max_y.max(ny);
-            far_z = far_z.max(nz);
+            far_z = far_z.min(nz);
         }
         let u0 = (min_x * 0.5 + 0.5).clamp(0.0, 1.0);
         let u1 = (max_x * 0.5 + 0.5).clamp(0.0, 1.0);
@@ -139,7 +140,7 @@ impl CoarseOccluderGrid {
             let row = y * OCCLUDER_GRID_W;
             for x in x0..x1 {
                 let idx = row + x;
-                if far_z < self.depth[idx] {
+                if far_z > self.depth[idx] {
                     self.depth[idx] = far_z;
                     self.active = true;
                 }
@@ -165,7 +166,8 @@ impl CoarseOccluderGrid {
         let mut max_x = f32::NEG_INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
-        let mut near_z = 1.0f32;
+        // Reverse-Z: larger NDC z is closer to camera.
+        let mut near_z = 0.0f32;
         for c in &corners {
             let clip = *vp * Vec4::new(c.x, c.y, c.z, 1.0);
             if clip.w <= 0.05 {
@@ -179,9 +181,9 @@ impl CoarseOccluderGrid {
             max_x = max_x.max(nx);
             min_y = min_y.min(ny);
             max_y = max_y.max(ny);
-            near_z = near_z.min(nz);
+            near_z = near_z.max(nz);
         }
-        if near_z <= 0.0 {
+        if near_z >= 1.0 {
             return false;
         }
         let u0 = (min_x * 0.5 + 0.5).clamp(0.0, 1.0);
@@ -194,11 +196,11 @@ impl CoarseOccluderGrid {
         let y0 = ((v0 * OCCLUDER_GRID_H as f32).floor() as usize).min(OCCLUDER_GRID_H - 1);
         let y1 = ((v1 * OCCLUDER_GRID_H as f32).ceil() as usize)
             .clamp(y0 + 1, OCCLUDER_GRID_H);
-        let test_z = near_z - 1e-3;
+        let test_z = near_z + 1e-3;
         for y in y0..y1 {
             let row = y * OCCLUDER_GRID_W;
             for x in x0..x1 {
-                if test_z <= self.depth[row + x] {
+                if test_z >= self.depth[row + x] {
                     return false;
                 }
             }

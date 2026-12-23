@@ -582,16 +582,16 @@ fn fs_ao_depth(in: VsOut) -> @location(0) vec4<f32> {
     let max_c = max(vec2<i32>(dims) - vec2<i32>(1, 1), vec2<i32>(0, 0));
     let coord = clamp(vec2<i32>(uv * dims), vec2<i32>(0, 0), max_c);
     let raw_d = clamp(textureLoad(t_depth, coord, 0).r, 0.0, 1.0);
-    if (raw_d >= 0.9995) {
+    if (raw_d <= 0.0005) {
         return vec4<f32>(1000000.0, 0.0, 0.0, 1.0);
     }
     let near_p = ao.proj_params.x;
     let far_p = ao.proj_params.y;
     var z_lin = 0.0;
     if (ao.ao_params.w > 0.5) {
-        z_lin = mix(near_p, far_p, raw_d);
+        z_lin = mix(far_p, near_p, raw_d);
     } else {
-        z_lin = (near_p * far_p) / max(far_p - raw_d * (far_p - near_p), 1e-4);
+        z_lin = (near_p * far_p) / max(near_p + raw_d * (far_p - near_p), 1e-4);
     }
     return vec4<f32>(z_lin, 0.0, 0.0, 1.0);
 }
@@ -665,13 +665,13 @@ fn load_linear_depth_fast(
     let uv = clamp(vp_min + vp_span * local_uv, lo, hi);
     let coord = clamp(vec2<i32>(uv * depth_dims), vec2<i32>(0, 0), max_dc);
     let raw_d = clamp(textureLoad(t_depth, coord, 0).r, 0.0, 1.0);
-    if (raw_d >= 0.9995) {
+    if (raw_d <= 0.0005) {
         return 1000000.0;
     }
     if (is_ortho) {
-        return mix(near_p, far_p, raw_d);
+        return mix(far_p, near_p, raw_d);
     }
-    return near_far / max(far_p - raw_d * far_minus_near, 1e-4);
+    return near_far / max(near_p + raw_d * far_minus_near, 1e-4);
 }
 
 fn view_pos_from_coord_fast(c: vec2<i32>, z_lin: f32, proj_xy: vec2<f32>, is_ortho: bool) -> vec3<f32> {
@@ -1396,7 +1396,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
     var scattered = vec3<f32>(0.0);
 
     if (fog_on) {
-        let march_dist = min(select(hit_dist, max_dist, raw_depth >= 0.9998), max_dist);
+        let march_dist = min(select(hit_dist, max_dist, raw_depth <= 0.0002), max_dist);
         if (march_dist > 0.05) {
             let phase_sun = mix(0.0795775, hg_phase(cos_theta, g), 0.85) * 4.0 * 3.14159265;
             let step_len = march_dist / f32(max_steps);
@@ -1450,7 +1450,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let cloud_max_dist = clamp(vol.near_far_ortho.y * 0.9, 140.0, 2000.0);
-    let scene_limit = select(min(hit_dist, cloud_max_dist), cloud_max_dist, raw_depth >= 0.9998);
+    let scene_limit = select(min(hit_dist, cloud_max_dist), cloud_max_dist, raw_depth <= 0.0002);
 
     if (vol_count > 0 && transmittance > 0.015) {
         let hg_fwd_v = hg_phase(cos_theta, 0.62) * (4.0 * 3.14159265) * 0.34;
@@ -1917,10 +1917,11 @@ fn sample_depth_raw_fast(uv: vec2<f32>) -> f32 {
 }
 
 fn linearize_depth_fast(raw_d: f32, near_p: f32, far_p: f32, is_ortho: f32) -> f32 {
+    let d = clamp(raw_d, 0.0, 1.0);
     if (is_ortho > 0.5) {
-        return mix(near_p, far_p, raw_d);
+        return mix(far_p, near_p, d);
     }
-    return (near_p * far_p) / max(far_p - raw_d * (far_p - near_p), 1e-4);
+    return (near_p * far_p) / max(near_p + d * (far_p - near_p), 1e-4);
 }
 
 fn upsample_volumetric_fast(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> vec4<f32> {
@@ -2404,9 +2405,9 @@ fn sample_depth_raw(uv: vec2<f32>) -> f32 {
 fn linearize_depth(raw_d: f32, near_p: f32, far_p: f32, is_ortho: f32) -> f32 {
     let d = clamp(raw_d, 0.0, 1.0);
     if (is_ortho > 0.5) {
-        return mix(near_p, far_p, d);
+        return mix(far_p, near_p, d);
     }
-    return (near_p * far_p) / max(far_p - d * (far_p - near_p), 1e-4);
+    return (near_p * far_p) / max(near_p + d * (far_p - near_p), 1e-4);
 }
 
 fn fast_linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
@@ -2703,7 +2704,7 @@ fn pack_log_depth(z_lin: f32, near_p: f32, far_p: f32) -> f32 {
 
 fn upsample_ao(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> f32 {
     let center_raw = sample_depth_raw(tex_uv);
-    if (center_raw >= 0.9995) {
+    if (center_raw <= 0.0005) {
         return 1.0;
     }
     let center_z = linearize_depth(center_raw, postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
