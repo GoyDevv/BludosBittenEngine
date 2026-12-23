@@ -187,3 +187,8 @@
   - Zero comments added (`0` comment lines in `git diff 1a341e0..HEAD -- *.rs *.kt *.kts`); zero production `.unwrap()`/`.expect()` added.
   - **Open/Observed Blocker**: Adding a `LiveSceneObject` box to `VulkanLiveRenderer::new_headless` under Mesa 22.3.6 Lavapipe (`libllvm15`) triggered `SIGSEGV` inside Lavapipe during `wait_for_fences` on frame 1 (default empty scene renders 2 frames + `trim_memory(true)` cleanly on Lavapipe). Needs investigation with `VK_LAYER_KHRONOS_validation` / newer Lavapipe or device before Wave 1 rendering work.
   - `UNVERIFIED(no miri, clippy, VK_LAYER_KHRONOS_validation, Android NDK/SDK/kotlinc, or physical Android hardware in VM)`: Miri UB verification on `bbe-ecs`/`bbe-bb`, `cargo clippy`, Vulkan validation layers, `aarch64-linux-android` native link (`ufbx` needs `aarch64-linux-android-clang`), Kotlin compilation, and on-device runtime.
+
+### Wave 1.5 Patch & Wave 2A/2B/2C (2026-12-22)
+- Commits: `b792f8a`, `169aba6` (Wave 1.5), `59b6080` (Wave 2A), `298f447` (Wave 2B), `ad750cf` (Wave 2C).
+- Verification: `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json cargo test --workspace --all-targets` -> **614 passed, 0 failed, 0 ignored, 0 compiler warnings** (`VERIFIED_HOST` + `VERIFIED_LAVAPIPE`).
+- Remaining Wave 2 deep architectural work (`BBE-C06`, `BBE-C07`, `BBE-C08`, `BBE-C24`, `BBE-D07`, `BBE-D09..D11`, `BBE-D13`, `BBE-A06`, `BBE-B02`, `BBE-B08`) explicitly tracked as `UNVERIFIED` / deferred before Wave 3.
