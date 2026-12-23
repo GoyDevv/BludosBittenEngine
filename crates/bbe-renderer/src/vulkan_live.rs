@@ -1927,6 +1927,10 @@ struct ShadowCacheKey {
     cast_shadows: bool,
     sun_enabled: bool,
     index_count: u32,
+    camera_cull_mask: u32,
+    custom_shadow_hash: u64,
+    skin_palettes_version: u64,
+    shadow_size: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2313,8 +2317,9 @@ struct GiSolveJob {
 }
 
 struct GiWorkerShared {
-    pending: Option<GiSolveJob>,
-    completed: Option<crate::gi::GiProbeVolume>,
+    generation: u64,
+    pending: Option<(u64, GiSolveJob)>,
+    completed: Option<(u64, crate::gi::GiProbeVolume)>,
     shutdown: bool,
 }
 
@@ -2327,6 +2332,7 @@ impl GiWorker {
     fn new() -> Self {
         let state = std::sync::Arc::new((
             std::sync::Mutex::new(GiWorkerShared {
+                generation: 1,
                 pending: None,
                 completed: None,
                 shutdown: false,
@@ -2334,7 +2340,7 @@ impl GiWorker {
             std::sync::Condvar::new(),
         ));
         let bg = std::sync::Arc::clone(&state);
-        let handle = std::thread::Builder::new()
+        let handle = match std::thread::Builder::new()
             .name("bbe-gi-worker".to_string())
             .spawn(move || {
                 let (lock, cvar) = &*bg;
@@ -2355,7 +2361,7 @@ impl GiWorker {
                         }
                         guard.pending.take()
                     };
-                    if let Some(job) = job {
+                    if let Some((gen_id, job)) = job {
                         let vol = crate::gi::solve_world_gi_volume(
                             &job.gi,
                             &job.sky_sh,
@@ -2369,11 +2375,18 @@ impl GiWorker {
                             Ok(g) => g,
                             Err(e) => e.into_inner(),
                         };
-                        guard.completed = Some(vol);
+                        if guard.generation == gen_id {
+                            guard.completed = Some((gen_id, vol));
+                        }
                     }
                 }
-            })
-            .ok();
+            }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                eprintln!("[bbe-renderer] GiWorker thread spawn failed ({err}); falling back to synchronous GI solve");
+                None
+            }
+        };
         Self { state, handle }
     }
 
@@ -2383,14 +2396,41 @@ impl GiWorker {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        guard.pending = Some(job);
+        guard.generation = guard.generation.wrapping_add(1).max(1);
+        let gen_id = guard.generation;
+        guard.completed = None;
+        if self.handle.is_none() {
+            drop(guard);
+            let vol = crate::gi::solve_world_gi_volume(
+                &job.gi,
+                &job.sky_sh,
+                job.focus_center,
+                job.sun_dir,
+                job.sun_color,
+                &job.surfaces,
+                &job.lights,
+            );
+            let mut g2 = match lock.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            if g2.generation == gen_id {
+                g2.completed = Some((gen_id, vol));
+            }
+            return;
+        }
+        guard.pending = Some((gen_id, job));
         cvar.notify_one();
     }
 
     fn poll_completed(&self) -> Option<crate::gi::GiProbeVolume> {
         let (lock, _) = &*self.state;
         if let Ok(mut guard) = lock.try_lock() {
-            guard.completed.take()
+            let cur_gen = guard.generation;
+            match guard.completed.take() {
+                Some((gen_id, vol)) if gen_id == cur_gen => Some(vol),
+                _ => None,
+            }
         } else {
             None
         }
@@ -2770,6 +2810,8 @@ pub struct VulkanLiveRenderer {
     scratch_selected_custom_outlines: Vec<(usize, [[f32; 4]; 4])>,
     custom_bvh: Arc<SceneSpatialBvh>,
     custom_bvh_rev: Option<(u64, u64, usize)>,
+    custom_bvh_built_rev: Option<(u64, u64, usize)>,
+    custom_bvh_pending_rev: Option<(u64, u64, usize)>,
     custom_bvh_builder: AsyncSceneBvhBuilder,
     custom_bvh_next_key: u64,
     scratch_bvh_visible: Vec<u32>,
@@ -5818,6 +5860,8 @@ impl VulkanLiveRenderer {
             scratch_selected_custom_outlines: Vec::new(),
             custom_bvh: Arc::new(SceneSpatialBvh::default()),
             custom_bvh_rev: None,
+            custom_bvh_built_rev: None,
+            custom_bvh_pending_rev: None,
             custom_bvh_builder: AsyncSceneBvhBuilder::new(),
             custom_bvh_next_key: 1,
             scratch_bvh_visible: Vec::with_capacity(256),
@@ -7933,15 +7977,19 @@ impl VulkanLiveRenderer {
             if self.custom_bvh.is_empty() || bvh_entries.len() <= 64 {
                 self.custom_bvh = Arc::new(SceneSpatialBvh::build(&bvh_entries));
                 self.custom_bvh_rev = self.cached_custom_meta_rev;
+                self.custom_bvh_built_rev = self.cached_custom_meta_rev;
+                self.custom_bvh_pending_rev = None;
             } else {
                 let bvh_key = self.custom_bvh_next_key;
                 self.custom_bvh_next_key = self.custom_bvh_next_key.wrapping_add(1);
                 self.custom_bvh_builder.submit(bvh_key, bvh_entries);
                 self.custom_bvh_rev = self.cached_custom_meta_rev;
+                self.custom_bvh_pending_rev = self.cached_custom_meta_rev;
             }
         }
         if let Some((_k, new_bvh)) = self.custom_bvh_builder.try_take() {
             self.custom_bvh = new_bvh;
+            self.custom_bvh_built_rev = self.custom_bvh_pending_rev;
             self.local_shadow_dirty = true;
             self.shadow_dirty = true;
         }
@@ -8421,6 +8469,10 @@ impl VulkanLiveRenderer {
                     cast_shadows: self.params.cast_shadows,
                     sun_enabled: self.params.sun_enabled,
                     index_count: self.index_count,
+                    camera_cull_mask: self.params.camera_cull_mask,
+                    custom_shadow_hash: self.baked_custom_shadow_hash,
+                    skin_palettes_version: self.params.skin_palettes_version,
+                    shadow_size: self.shadow_size,
                 };
                 if self.shadow_dirty || self.last_shadow_key != Some(shadow_key) {
                     let shadow_clear = [vk::ClearValue {
@@ -8537,6 +8589,7 @@ impl VulkanLiveRenderer {
                         self.scratch_shadow_custom_draws.clear();
                         self.scratch_shadow_alpha_custom_draws.clear();
                         let use_bvh_csm = !self.custom_bvh.is_empty()
+                            && self.custom_bvh_built_rev == self.cached_custom_meta_rev
                             && self.custom_bvh.item_count() == custom_draw_indices.len();
                         if use_bvh_csm {
                             self.custom_bvh.query_frustum(
@@ -8944,6 +8997,7 @@ impl VulkanLiveRenderer {
                         self.index_count > 0 || !custom_draw_indices.is_empty();
                     if self.params.cast_shadows && !self.scratch_local_shadow_jobs.is_empty() && has_shadow_geo {
                         let use_bvh_local = !self.custom_bvh.is_empty()
+                            && self.custom_bvh_built_rev == self.cached_custom_meta_rev
                             && self.custom_bvh.item_count() == custom_draw_indices.len();
                         if !use_bvh_local {
                             self.scratch_shadow_custom_draws.clear();

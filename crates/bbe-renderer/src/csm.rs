@@ -163,7 +163,16 @@ impl CsmData {
         let up = light_up_vector(sun_dir);
         let light_basis = Mat4::look_at_rh(Vec3::ZERO, -sun_dir, up);
         let inv_light_basis = light_basis.inverse();
-        let inv_camera_view = camera_view.inverse();
+        let inv_camera_view = if camera_view.determinant().is_finite() && camera_view.determinant().abs() > 1e-8 {
+            camera_view.inverse()
+        } else {
+            Mat4::IDENTITY
+        };
+        let safe_pullback = if config.z_pullback.is_finite() {
+            config.z_pullback.max(0.0)
+        } else {
+            0.0
+        };
 
         let split_depths = compute_practical_splits(safe_near, safe_far, safe_lambda);
 
@@ -208,11 +217,12 @@ impl CsmData {
             let snapped_center_ls = Vec3::new(snapped_x, snapped_y, snapped_z);
             let snapped_center_ws = inv_light_basis.transform_point3(snapped_center_ls);
 
-            let light_eye = snapped_center_ws + sun_dir * (bounding_radius + config.z_pullback);
+            // Include +0.5 * z_step on light_eye as well as ortho_far so front sphere never clips on Z-snap.
+            let light_eye = snapped_center_ws + sun_dir * (bounding_radius + safe_pullback + 0.5 * z_step);
             let light_view = Mat4::look_at_rh(light_eye, snapped_center_ws, up);
 
             let ortho_near = 0.0;
-            let ortho_far = 2.0 * bounding_radius + config.z_pullback + 0.5 * z_step;
+            let ortho_far = 2.0 * bounding_radius + safe_pullback + z_step;
             let light_proj = if reverse_z {
                 reverse_z_orthographic_rh(
                     -bounding_radius,

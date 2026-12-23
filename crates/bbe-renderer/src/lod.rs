@@ -167,6 +167,8 @@ impl Ord for HeapEdge {
             .total_cmp(&self.cost)
             .then_with(|| other.u.cmp(&self.u))
             .then_with(|| other.v.cmp(&self.v))
+            .then_with(|| other.ver_u.cmp(&self.ver_u))
+            .then_with(|| other.ver_v.cmp(&self.ver_v))
     }
 }
 

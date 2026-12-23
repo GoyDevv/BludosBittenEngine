@@ -250,11 +250,13 @@ pub struct BandwidthEstimateInput {
 
 pub fn estimate_frame_bandwidth_bytes(inp: &BandwidthEstimateInput) -> u64 {
     let mut bytes = 0u64;
+    let shadow_bpp = inp.depth_bpp.max(2);
     if inp.csm_rendered {
-        bytes += (inp.csm_size as u64) * (inp.csm_size as u64) * 2;
+        // CSM writes all 4 cascade layers (CASCADE_COUNT = 4).
+        bytes += (inp.csm_size as u64) * (inp.csm_size as u64) * shadow_bpp * (crate::csm::CASCADE_COUNT as u64);
     }
     if inp.local_shadow_rendered {
-        bytes += (inp.local_shadow_atlas_size as u64) * (inp.local_shadow_atlas_size as u64) * 2;
+        bytes += (inp.local_shadow_atlas_size as u64) * (inp.local_shadow_atlas_size as u64) * shadow_bpp;
     }
     let hdr_px = (inp.hdr_width as u64) * (inp.hdr_height as u64);
     bytes += hdr_px * inp.hdr_bpp;
@@ -303,9 +305,15 @@ impl ProfilerRing {
     }
 
     pub fn average(&self) -> FrameTimings {
-        let Some(&last) = self.samples.last() else {
+        if self.samples.is_empty() {
             return FrameTimings::default();
+        }
+        let latest_idx = if self.samples.len() < self.capacity {
+            self.samples.len() - 1
+        } else {
+            (self.cursor + self.capacity - 1) % self.capacity
         };
+        let last = self.samples[latest_idx];
         let n = self.samples.len() as f32;
         let mut avg = last;
         avg.gpu_shadow_csm_ms = self.samples.iter().map(|s| s.gpu_shadow_csm_ms).sum::<f32>() / n;
@@ -354,5 +362,41 @@ mod tests {
         assert!(j.contains("\"frame_index\":42"));
         assert!(j.contains("\"gpu_scene_pbr_ms\":4.5000"));
         assert!(j.contains("\"draw_calls\":17"));
+    }
+
+    #[test]
+    fn wave2_profiler_ring_tracks_latest_after_wraparound_and_csm_4x_bandwidth() {
+        let mut ring = ProfilerRing::new(2);
+        let mut a = FrameTimings::default();
+        a.draw_calls = 10;
+        let mut b = FrameTimings::default();
+        b.draw_calls = 20;
+        let mut c = FrameTimings::default();
+        c.draw_calls = 30;
+        ring.push(a);
+        ring.push(b);
+        ring.push(c);
+        assert_eq!(ring.average().draw_calls, 30, "latest sample after wraparound must be cursor-1, not samples.last()");
+        let bw = estimate_frame_bandwidth_bytes(&BandwidthEstimateInput {
+            csm_rendered: true,
+            csm_size: 1024,
+            local_shadow_rendered: false,
+            local_shadow_atlas_size: 0,
+            hdr_width: 0,
+            hdr_height: 0,
+            hdr_bpp: 8,
+            depth_stored: false,
+            depth_bpp: 4,
+            output_width: 0,
+            output_height: 0,
+            ao_rendered: false,
+            ao_width: 0,
+            ao_height: 0,
+            vol_rendered: false,
+            vol_width: 0,
+            vol_height: 0,
+            bloom_rendered: false,
+        });
+        assert_eq!(bw, 1024 * 1024 * 4 * 4, "CSM bandwidth must account for 4 cascades * 4 bpp D32F");
     }
 }
