@@ -156,9 +156,15 @@ jobs:
         continue-on-error: true
         run: cargo clippy --workspace --all-targets --locked
       - name: Run workspace tests including Lavapipe GPU and Naga shader validation
-        env:
-          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-        run: cargo test --workspace --locked --all-targets
+        run: |
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1)"
+          if [ -z "${LVP_ICD}" ]; then
+            echo "ERROR: Lavapipe ICD JSON not found in /usr/share/vulkan/icd.d/" >&2
+            ls -la /usr/share/vulkan/icd.d/ >&2 || true
+            exit 1
+          fi
+          echo "Using Lavapipe ICD: ${LVP_ICD}"
+          VK_ICD_FILENAMES="${LVP_ICD}" VK_DRIVER_FILES="${LVP_ICD}" cargo test --workspace --locked --all-targets
       - name: Run .bb vs Lua 5.4 benchmark smoke
         run: cargo bench --locked -p bbe-bb-bench -- --test
       - name: Run cargo-audit security advisory check (advisory)
