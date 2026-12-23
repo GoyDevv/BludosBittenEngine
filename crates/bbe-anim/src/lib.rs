@@ -339,6 +339,9 @@ fn validate_times(times: &[f32], value_count: usize) -> Result<(), AnimError> {
     if times.len() != value_count {
         return Err(AnimError::MismatchedTrackLengths);
     }
+    if times.iter().any(|t| !t.is_finite()) {
+        return Err(AnimError::NonMonotonicKeyframes);
+    }
     for pair in times.windows(2) {
         if !(pair[1] > pair[0]) {
             return Err(AnimError::NonMonotonicKeyframes);
@@ -404,6 +407,38 @@ impl AnimationClip {
     pub fn sample_clip(&self, skeleton: &Skeleton, time: f32) -> PoseBuffer {
         let mut pose = skeleton.bind_pose();
         sample_clip_into(skeleton, self, time, &mut pose);
+        pose
+    }
+
+    pub fn sample_clip_clamped(&self, skeleton: &Skeleton, time: f32) -> PoseBuffer {
+        let mut pose = skeleton.bind_pose();
+        let t = if !time.is_finite() || self.duration <= 0.0 {
+            0.0
+        } else {
+            time.clamp(0.0, self.duration)
+        };
+        let joint_count = skeleton.joint_count();
+        for (&joint, track) in self.translation_joints.iter().zip(&self.translation_tracks) {
+            if joint < joint_count {
+                if let Some(v) = track.sample(t) {
+                    pose.translations[joint] = v;
+                }
+            }
+        }
+        for (&joint, track) in self.rotation_joints.iter().zip(&self.rotation_tracks) {
+            if joint < joint_count {
+                if let Some(q) = track.sample(t) {
+                    pose.rotations[joint] = q;
+                }
+            }
+        }
+        for (&joint, track) in self.scale_joints.iter().zip(&self.scale_tracks) {
+            if joint < joint_count {
+                if let Some(sc) = track.sample(t) {
+                    pose.scales[joint] = sc;
+                }
+            }
+        }
         pose
     }
 }

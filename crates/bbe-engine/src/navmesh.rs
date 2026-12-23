@@ -277,6 +277,8 @@ impl NavMesh {
             }
             if (self.heights[side_a] - self.heights[i0]).abs() > self.max_climb
                 || (self.heights[side_b] - self.heights[i0]).abs() > self.max_climb
+                || (self.heights[i1] - self.heights[side_a]).abs() > self.max_climb
+                || (self.heights[i1] - self.heights[side_b]).abs() > self.max_climb
             {
                 return false;
             }
@@ -509,7 +511,8 @@ impl NavCrowd {
         }
         let resolved_path = match path {
             Some(p) if !p.is_empty() => p,
-            _ => vec![goal],
+            _ if self.navmeshes.is_empty() => vec![goal],
+            _ => return false,
         };
         let waypoint_idx = if resolved_path.len() > 1
             && (resolved_path[0] - start).length_squared() < 0.25
@@ -775,5 +778,34 @@ mod tests {
         }
         assert!(crowd.is_arrived(1));
         assert!(crowd.remaining_distance(1) < 0.3);
+    }
+
+    #[test]
+    fn wave2_navcrowd_blocks_when_wall_prevents_path() {
+        // 3x1 walkable strip with middle cell blocked (wall)
+        let nm = NavMesh {
+            origin: [0.0, 0.0, 0.0],
+            bounds_min_x: 0.0,
+            bounds_min_z: 0.0,
+            bounds_min_y: -1.0,
+            bounds_max_y: 5.0,
+            cell_size: 1.0,
+            max_climb: 0.5,
+            cols: 3,
+            rows: 1,
+            walkable: vec![true, false, true],
+            heights: vec![0.0, 0.0, 0.0],
+            walkable_count: 2,
+        };
+        let mut crowd = NavCrowd::default();
+        crowd.set_navmeshes(vec![nm]);
+        let ok = crowd.set_agent_target(
+            1,
+            Vec3::new(0.5, 0.0, 0.5),
+            Vec3::new(2.5, 0.0, 0.5),
+            4.0,
+            0.4,
+        );
+        assert!(!ok, "NavCrowd must refuse unreachable goal instead of walking straight through walls");
     }
 }

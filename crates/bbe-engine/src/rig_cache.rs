@@ -90,8 +90,13 @@ impl RigRuntimeCache {
             return false;
         }
 
-        self.palettes
-            .insert(skeleton_id, self.scratch_palette.clone());
+        if let Some(existing) = self.palettes.get_mut(&skeleton_id) {
+            existing.clear();
+            existing.extend_from_slice(&self.scratch_palette);
+        } else {
+            self.palettes
+                .insert(skeleton_id, self.scratch_palette.clone());
+        }
         self.version = self.version.wrapping_add(1).max(1);
         true
     }

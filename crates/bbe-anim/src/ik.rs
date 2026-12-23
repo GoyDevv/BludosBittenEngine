@@ -235,7 +235,14 @@ pub fn solve_foot_grounding_ik(
                     .to_scale_rotation_translation()
                     .1
                     .normalize();
-                let desired_foot_world = (tilt_rot * cur_foot_world).normalize();
+                let target_normal = (tilt_rot * Vec3::Y).normalize_or_zero();
+                let cur_up = (cur_foot_world * Vec3::Y).normalize_or_zero();
+                let align_rot = if target_normal.length_squared() > 0.5 && cur_up.length_squared() > 0.5 {
+                    rotation_from_to(cur_up, target_normal)
+                } else {
+                    Quat::IDENTITY
+                };
+                let desired_foot_world = (align_rot * cur_foot_world).normalize();
                 let desired_foot_local = (foot_parent_rot.inverse() * desired_foot_world).normalize();
                 pose.rotations[chain.foot_joint] =
                     shortest_slerp(pose.rotations[chain.foot_joint], desired_foot_local, w);
@@ -314,13 +321,22 @@ fn canonical_bone_key(name: &str) -> String {
         .rsplit_once(':')
         .map(|(_, tail)| tail)
         .unwrap_or(name);
-    let mut out = String::with_capacity(stripped.len());
-    for ch in stripped.chars() {
+    let lower_raw = stripped.to_ascii_lowercase();
+    let trimmed = ["def", "org", "jnt", "bone"]
+        .iter()
+        .find_map(|pfx| {
+            lower_raw
+                .strip_prefix(pfx)
+                .and_then(|rest| rest.strip_prefix(['_', '-', '.', ' ']))
+        })
+        .unwrap_or(&lower_raw);
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
         if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
+            out.push(ch);
         }
     }
-    for prefix in ["mixamorig", "bip01", "bip001", "def", "org", "jnt", "bone"] {
+    for prefix in ["mixamorig", "bip01", "bip001"] {
         if let Some(rest) = out.strip_prefix(prefix)
             && !rest.is_empty()
         {
@@ -371,6 +387,27 @@ impl SkeletonRetargetMap {
     }
 }
 
+fn compute_world_rest_rotations(skeleton: &Skeleton) -> Vec<Quat> {
+    let n = skeleton.joint_count();
+    let mut world = vec![Quat::IDENTITY; n];
+    for i in 0..n {
+        let local = {
+            let q = skeleton.bind_rotations[i];
+            if q.length_squared().is_finite() && q.length_squared() > 1e-12 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            }
+        };
+        world[i] = match skeleton.parents[i] {
+            Some(p) if p < i => (world[p] * local).normalize(),
+            _ => local,
+        };
+    }
+    world
+}
+
+/// Conjugates source rest-relative rotation delta through world rest-pose frames.
 pub fn retarget_pose_into(
     src_skeleton: &Skeleton,
     dst_skeleton: &Skeleton,
@@ -379,14 +416,33 @@ pub fn retarget_pose_into(
     dst_pose: &mut PoseBuffer,
 ) {
     dst_pose.reset_to_bind(dst_skeleton);
+    let src_rest_world = compute_world_rest_rotations(src_skeleton);
+    let dst_rest_world = compute_world_rest_rotations(dst_skeleton);
     for &(src_idx, dst_idx) in &map.pairs {
         if src_idx >= src_skeleton.joint_count() || dst_idx >= dst_skeleton.joint_count() {
             continue;
         }
         let q_src_rest = src_skeleton.bind_rotations[src_idx].normalize();
-        let q_dst_rest = dst_skeleton.bind_rotations[dst_idx].normalize();
-        let q_delta = (q_src_rest.inverse() * src_pose.rotations[src_idx].normalize()).normalize();
-        dst_pose.rotations[dst_idx] = (q_dst_rest * q_delta).normalize();
+        let q_src_anim = {
+            let q = src_pose.rotations[src_idx];
+            if q.length_squared().is_finite() && q.length_squared() > 1e-12 {
+                q.normalize()
+            } else {
+                q_src_rest
+            }
+        };
+        let src_parent_w = src_skeleton.parents[src_idx]
+            .and_then(|p| src_rest_world.get(p).copied())
+            .unwrap_or(Quat::IDENTITY);
+        let dst_parent_w = dst_skeleton.parents[dst_idx]
+            .and_then(|p| dst_rest_world.get(p).copied())
+            .unwrap_or(Quat::IDENTITY);
+        let q_world_delta =
+            (src_parent_w * (q_src_anim * q_src_rest.inverse()) * src_parent_w.inverse())
+                .normalize();
+        let q_dst_local =
+            (dst_parent_w.inverse() * q_world_delta * dst_rest_world[dst_idx]).normalize();
+        dst_pose.rotations[dst_idx] = q_dst_local;
     }
 
     if let Some((src_root, dst_root)) = map.root_pair
@@ -731,7 +787,7 @@ mod tests {
         let dst_pose = retarget_pose(&src, &dst, &map, &src_pose);
         assert!((dst_pose.translations[0].y - 2.5).abs() < 1e-4);
         assert!((dst_pose.translations[0].z - 1.0).abs() < 1e-4);
-        let expected_rot = (Quat::from_rotation_x(0.2) * Quat::from_rotation_y(0.5)).normalize();
+        let expected_rot = (Quat::from_rotation_y(0.5) * Quat::from_rotation_x(0.2)).normalize();
         assert!(dst_pose.rotations[1].dot(expected_rot).abs() > 0.9999);
     }
 
@@ -753,5 +809,12 @@ mod tests {
         assert!((out_p[1] - Vec3::new(1.0, 0.2, 0.1)).length() < 1e-5);
         assert!((out_n[1].length() - 1.0).abs() < 1e-5);
         assert!(out_n[1].z > 0.3);
+    }
+
+    #[test]
+    fn wave2_canonical_bone_key_does_not_mangle_default() {
+        assert_eq!(canonical_bone_key("default"), "default");
+        assert_eq!(canonical_bone_key("DEF_Spine"), "spine");
+        assert_eq!(canonical_bone_key("mixamorig:Hips"), "hips");
     }
 }

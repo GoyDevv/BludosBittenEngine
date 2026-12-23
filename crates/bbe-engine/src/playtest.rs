@@ -1296,7 +1296,7 @@ impl PlaytestSession {
             return Err("playtest session is not running".to_owned());
         }
 
-        let clamped_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let clamped_dt = if dt.is_finite() && dt > 0.0 { dt.min(1.0) } else { 0.0 };
         if clamped_dt > 0.0 {
             self.last_step_dt = clamped_dt;
         }
@@ -1343,11 +1343,26 @@ impl PlaytestSession {
                                 && (pos.y - wpos.y).abs() <= he.y
                                 && (pos.z - wpos.z).abs() <= he.z
                             {
+                                // Archimedes buoyancy: F_b = rho_fluid * V_submerged * |g_y| (independent of body mass).
+                                let Some(mass) = world.body_mass(handle) else { continue; };
+                                if mass <= 1e-6 {
+                                    continue;
+                                }
+                                let sc = node_scales.get(&node_id).copied().unwrap_or([1.0, 1.0, 1.0]);
+                                let sx = sc[0].abs().max(0.1);
+                                let sy = sc[1].abs().max(0.1);
+                                let sz = sc[2].abs().max(0.1);
+                                let body_vol = sx * sy * sz;
                                 let surface_y = wpos.y + he.y;
-                                let depth = (surface_y - pos.y).clamp(0.0, 2.0);
-                                let mass = world.body_mass(handle).unwrap_or(1.0).max(0.1);
-                                let buoyancy = mass * 9.81 * water.density.max(0.1) * (0.5 + depth * 0.5);
-                                let drag_f = -vel * (water.drag.max(0.0) * mass);
+                                let submerged_frac = ((surface_y - (pos.y - sy * 0.5)) / sy).clamp(0.0, 1.0);
+                                let rho_fluid = if water.density <= 20.0 {
+                                    water.density.max(0.01) * 1000.0
+                                } else {
+                                    water.density
+                                };
+                                let g_mag = world.gravity().y.abs().max(0.0);
+                                let buoyancy = rho_fluid * (body_vol * submerged_frac) * g_mag;
+                                let drag_f = -vel * (water.drag.max(0.0) * rho_fluid * body_vol * submerged_frac * 0.01);
                                 world.apply_impulse(
                                     handle,
                                     Vec3::new(drag_f.x * sub_dt, (buoyancy + drag_f.y) * sub_dt, drag_f.z * sub_dt),
@@ -1375,16 +1390,17 @@ impl PlaytestSession {
                                 let ny = (local.y.abs() / hy).clamp(0.0, 2.0);
                                 let nz = (local.z.abs() / hz).clamp(0.0, 2.0);
                                 let m = nx.max(ny).max(nz);
-                                if m > 1.0 {
+                                if m >= 1.0 {
                                     0.0
                                 } else {
-                                    (1.0_f32 - (m - 0.75_f32).max(0.0_f32) * 3.2_f32).clamp(0.25_f32, 1.0_f32)
+                                    // Smooth continuous ramp to 0 at box boundary (no discontinuity).
+                                    (1.0_f32 - ((m - 0.75_f32).max(0.0_f32) / 0.25_f32)).clamp(0.0_f32, 1.0_f32)
                                 }
                             } else {
                                 let dist_sq = diff.length_squared();
                                 let max_r = wind.radius.max(0.1);
-                                if dist_sq <= max_r * max_r {
-                                    (1.0 - (dist_sq.sqrt() / max_r)).clamp(0.15, 1.0)
+                                if dist_sq < max_r * max_r {
+                                    (1.0 - (dist_sq.sqrt() / max_r)).clamp(0.0, 1.0)
                                 } else {
                                     0.0
                                 }
@@ -1437,14 +1453,12 @@ impl PlaytestSession {
                                     .clamp(0.25, 25.0);
                                 let drag_coeff = 1.15_f32;
                                 let air_density = 1.225_f32;
+                                // Pure quadratic aerodynamic drag: F_d = 0.5 * rho * C_d * A * |v_rel| * v_rel.
+                                // Naturally approaches terminal velocity v == v_wind without accelerating past wind speed.
                                 let drag_force = v_rel * (0.5 * air_density * drag_coeff * area * rel_speed);
-                                let along_speed = vel.dot(dir);
-                                let target_speed = wind_speed.abs().max(0.5);
-                                let stream_factor = (1.0 - (along_speed / (target_speed * 1.35))).clamp(0.18, 1.0);
-                                let steady_push = dir * (wind_speed * area * 1.45 * stream_factor);
-                                let total_force = drag_force + steady_push;
-                                world.wake_body(handle);
-                                world.apply_impulse(handle, total_force * sub_dt);
+                                if drag_force.length_squared() > 1e-4 {
+                                    world.apply_impulse(handle, drag_force * sub_dt);
+                                }
                             }
                         }
                     }

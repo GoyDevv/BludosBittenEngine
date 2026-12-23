@@ -172,8 +172,15 @@ impl CharacterControllerState {
         }
 
         let can_coyote = self.time_since_grounded <= self.coyote_time.max(0.0);
+        // Read moving-platform carry BEFORE jump resets time_since_grounded so jumps inherit platform momentum.
+        let platform_carry = if self.carry_platform_velocity && self.time_since_grounded <= dt_safe * 1.5 {
+            self.last_ground_velocity
+        } else {
+            Vec3::ZERO
+        };
+
         if self.jump_buffer_remaining > 0.0 && can_coyote {
-            self.vertical_velocity = jump_speed.max(0.0);
+            self.vertical_velocity = jump_speed.max(0.0) + platform_carry.y.max(0.0);
             self.time_since_grounded = self.coyote_time + 1.0;
             self.jump_buffer_remaining = 0.0;
             self.jumped_this_step = true;
@@ -181,15 +188,14 @@ impl CharacterControllerState {
             self.vertical_velocity += gravity_y * dt_safe;
         }
 
-        let platform_carry = if self.carry_platform_velocity && self.time_since_grounded <= dt_safe * 1.5 {
-            self.last_ground_velocity
+        let carry_y = if self.jumped_this_step {
+            0.0
         } else {
-            Vec3::ZERO
+            platform_carry.y
         };
-
         let desired = Vec3::new(
             horizontal_velocity.x + platform_carry.x,
-            self.vertical_velocity + platform_carry.y.min(0.0),
+            self.vertical_velocity + carry_y,
             horizontal_velocity.z + platform_carry.z,
         ) * dt_safe;
 
@@ -228,15 +234,16 @@ pub enum PhysicsMaterialPreset {
 }
 
 impl PhysicsMaterialPreset {
+    /// Returns `(friction, restitution, density_kg_per_m3)` in SI units (1 unit = 1 m, mass in kg).
     pub fn properties(self) -> (f32, f32, f32) {
         match self {
-            Self::Default => (0.5, 0.0, 1.0),
-            Self::Ice => (0.04, 0.05, 0.92),
-            Self::Rubber => (0.95, 0.82, 1.15),
-            Self::Wood => (0.48, 0.15, 0.65),
-            Self::Metal => (0.32, 0.25, 7.8),
-            Self::Concrete => (0.78, 0.05, 2.4),
-            Self::Mud => (0.92, 0.0, 1.6),
+            Self::Default => (0.5, 0.0, 1000.0),
+            Self::Ice => (0.04, 0.05, 920.0),
+            Self::Rubber => (0.95, 0.82, 1150.0),
+            Self::Wood => (0.48, 0.15, 650.0),
+            Self::Metal => (0.32, 0.25, 7800.0),
+            Self::Concrete => (0.78, 0.05, 2400.0),
+            Self::Mud => (0.92, 0.0, 1600.0),
         }
     }
 }
@@ -565,9 +572,8 @@ impl PhysicsWorld {
         if fixed_dt.is_finite() && fixed_dt > 0.0 {
             self.fixed_dt = fixed_dt;
             self.inner.integration_parameters.dt = fixed_dt;
-            if self.accumulator > 0.0 && self.accumulator < fixed_dt {
-                self.accumulator = fixed_dt;
-            }
+            let max_accum = fixed_dt * self.max_substeps.max(1) as f32;
+            self.accumulator = self.accumulator.clamp(0.0, max_accum);
         }
     }
 
@@ -601,8 +607,16 @@ impl PhysicsWorld {
     }
 
     pub fn bind_node_id(&mut self, node_id: u64, body: BodyHandle) {
-        self.node_to_body.insert(node_id, body);
-        self.body_to_node.insert(body.0, node_id);
+        if let Some(old_body) = self.node_to_body.insert(node_id, body) {
+            if old_body.0 != body.0 {
+                self.body_to_node.remove(&old_body.0);
+            }
+        }
+        if let Some(old_node) = self.body_to_node.insert(body.0, node_id) {
+            if old_node != node_id {
+                self.node_to_body.remove(&old_node);
+            }
+        }
     }
 
     pub fn node_id_for_body(&self, body: BodyHandle) -> Option<u64> {
@@ -1008,11 +1022,8 @@ impl PhysicsWorld {
                 }
                 keep
             });
-            for (_, rb) in self.inner.bodies.iter_mut() {
-                if rb.is_dynamic() {
-                    rb.wake_up(true);
-                }
-            }
+            self.breakable_joints
+                .retain(|(_, b1, b2, _)| *b1 != body.0 && *b2 != body.0);
             self.queries_dirty = true;
         }
         removed
@@ -1032,7 +1043,7 @@ impl PhysicsWorld {
             Quat::IDENTITY
         };
         let pose = Pose::from_parts(to_rapier_vec(Vec3::from_array(pos)), to_rapier_rot(norm_q));
-        if rb.is_kinematic() {
+        if rb.body_type() == rapier3d::dynamics::RigidBodyType::KinematicPositionBased {
             rb.set_next_kinematic_position(pose);
         } else {
             rb.set_position(pose, true);
@@ -1549,6 +1560,7 @@ impl PhysicsWorld {
                 &mut self.inner.colliders,
                 filter,
             );
+            // Single physically-based impulse solve (no duplicate manual push loop).
             controller.solve_character_collision_impulses(
                 dt,
                 &mut queries_mut,
@@ -1556,54 +1568,6 @@ impl PhysicsWorld {
                 sanitize_pos(config.character_mass, 70.0),
                 collisions.iter(),
             );
-            let push_force = if config.push_force.is_finite() {
-                config.push_force.clamp(0.0, 200.0)
-            } else {
-                8.0
-            };
-            let horiz_move = Vec3::new(desired_translation.x, 0.0, desired_translation.z);
-            let horiz_len = horiz_move.length();
-            if push_force > 0.001 && horiz_len > 1e-4 {
-                let move_dir = horiz_move / horiz_len;
-                let move_speed = (horiz_len / dt.max(1e-4)).clamp(0.0, 25.0);
-                let mut pushed: Vec<(RigidBodyHandle, Vec3)> = Vec::new();
-                for col in &collisions {
-                    let n = from_rapier_vec(col.hit.normal1);
-                    if n.y >= 0.72 || n.y <= -0.72 {
-                        continue;
-                    }
-                    let Some(collider) = self.inner.colliders.get(col.handle) else {
-                        continue;
-                    };
-                    let Some(parent_rb) = collider.parent() else {
-                        continue;
-                    };
-                    let Some(rb) = self.inner.bodies.get(parent_rb) else {
-                        continue;
-                    };
-                    if !rb.is_dynamic() {
-                        continue;
-                    }
-                    let push_n = Vec3::new(-n.x, 0.0, -n.z);
-                    let push_dir = if push_n.length_squared() > 1e-5 {
-                        (push_n.normalize() * 0.65 + move_dir * 0.35).normalize_or_zero()
-                    } else {
-                        move_dir
-                    };
-                    if push_dir.length_squared() > 1e-5 {
-                        let mass_scale = rb.mass().clamp(0.25, 25.0);
-                        let impulse_mag = (push_force * move_speed * dt * 0.85)
-                            .min(mass_scale * 6.0);
-                        pushed.push((parent_rb, push_dir * impulse_mag));
-                    }
-                }
-                for (rb_h, imp) in pushed {
-                    if let Some(rb) = self.inner.bodies.get_mut(rb_h) {
-                        rb.wake_up(true);
-                        rb.apply_impulse(to_rapier_vec(imp), true);
-                    }
-                }
-            }
         }
         let mut on_wall = false;
         let mut on_ceiling = false;
@@ -1652,21 +1616,24 @@ impl PhysicsWorld {
                 let n = from_rapier_vec(hit.normal);
                 if n.y >= cos_slope {
                     floor_normal = n;
-                }
-                if let Some(collider) = self.inner.colliders.get(col_handle) {
-                    if let Some(parent_rb) = collider.parent() {
-                        ground_body = Some(BodyHandle(parent_rb));
-                        ground_node_id = self.body_to_node.get(&parent_rb).copied();
-                        if let Some(rb) = self.inner.bodies.get(parent_rb) {
-                            ground_velocity = from_rapier_vec(rb.linvel());
+                    if let Some(collider) = self.inner.colliders.get(col_handle) {
+                        if let Some(parent_rb) = collider.parent() {
+                            ground_body = Some(BodyHandle(parent_rb));
+                            ground_node_id = self.body_to_node.get(&parent_rb).copied();
+                            if let Some(rb) = self.inner.bodies.get(parent_rb) {
+                                ground_velocity = from_rapier_vec(rb.linvel());
+                            }
                         }
                     }
                 }
             }
         }
         if let Some(body) = self.inner.bodies.get_mut(body_handle.0) {
-            body.set_next_kinematic_translation(to_rapier_vec(new_pos));
-            body.set_translation(to_rapier_vec(new_pos), true);
+            if body.body_type() == rapier3d::dynamics::RigidBodyType::KinematicPositionBased {
+                body.set_next_kinematic_translation(to_rapier_vec(new_pos));
+            } else {
+                body.set_translation(to_rapier_vec(new_pos), true);
+            }
         }
         self.queries_dirty = true;
         CharacterMoveResult {
@@ -1760,14 +1727,19 @@ impl PhysicsWorld {
         damping: f32,
         max_force: f32,
     ) -> bool {
+        if !target_vel_rad_s.is_finite() || !max_force.is_finite() || max_force <= 0.0 {
+            return false;
+        }
         let Some(joint) = self.inner.impulse_joints.get_mut(handle.0, true) else {
             return false;
         };
-        let vel = if target_vel_rad_s.is_finite() { target_vel_rad_s } else { 0.0 };
-        joint.data.set_motor_velocity(JointAxis::AngX, vel, sanitize_nonneg(damping));
-        if max_force.is_finite() && max_force > 0.0 {
-            joint.data.set_motor_max_force(JointAxis::AngX, max_force);
+        if joint.data.locked_axes.contains(rapier3d::dynamics::JointAxesMask::ANG_X) {
+            return false;
         }
+        joint
+            .data
+            .set_motor_velocity(JointAxis::AngX, target_vel_rad_s, sanitize_nonneg(damping));
+        joint.data.set_motor_max_force(JointAxis::AngX, max_force);
         true
     }
 
@@ -1779,19 +1751,22 @@ impl PhysicsWorld {
         damping: f32,
         max_force: f32,
     ) -> bool {
+        if !target_angle_rad.is_finite() || !max_force.is_finite() || max_force <= 0.0 {
+            return false;
+        }
         let Some(joint) = self.inner.impulse_joints.get_mut(handle.0, true) else {
             return false;
         };
-        let pos = if target_angle_rad.is_finite() { target_angle_rad } else { 0.0 };
+        if joint.data.locked_axes.contains(rapier3d::dynamics::JointAxesMask::ANG_X) {
+            return false;
+        }
         joint.data.set_motor_position(
             JointAxis::AngX,
-            pos,
+            target_angle_rad,
             sanitize_nonneg(stiffness),
             sanitize_nonneg(damping),
         );
-        if max_force.is_finite() && max_force > 0.0 {
-            joint.data.set_motor_max_force(JointAxis::AngX, max_force);
-        }
+        joint.data.set_motor_max_force(JointAxis::AngX, max_force);
         true
     }
 
@@ -1802,14 +1777,19 @@ impl PhysicsWorld {
         damping: f32,
         max_force: f32,
     ) -> bool {
+        if !target_vel.is_finite() || !max_force.is_finite() || max_force <= 0.0 {
+            return false;
+        }
         let Some(joint) = self.inner.impulse_joints.get_mut(handle.0, true) else {
             return false;
         };
-        let vel = if target_vel.is_finite() { target_vel } else { 0.0 };
-        joint.data.set_motor_velocity(JointAxis::LinX, vel, sanitize_nonneg(damping));
-        if max_force.is_finite() && max_force > 0.0 {
-            joint.data.set_motor_max_force(JointAxis::LinX, max_force);
+        if joint.data.locked_axes.contains(rapier3d::dynamics::JointAxesMask::LIN_X) {
+            return false;
         }
+        joint
+            .data
+            .set_motor_velocity(JointAxis::LinX, target_vel, sanitize_nonneg(damping));
+        joint.data.set_motor_max_force(JointAxis::LinX, max_force);
         true
     }
 
@@ -1821,19 +1801,22 @@ impl PhysicsWorld {
         damping: f32,
         max_force: f32,
     ) -> bool {
+        if !target_pos.is_finite() || !max_force.is_finite() || max_force <= 0.0 {
+            return false;
+        }
         let Some(joint) = self.inner.impulse_joints.get_mut(handle.0, true) else {
             return false;
         };
-        let pos = if target_pos.is_finite() { target_pos } else { 0.0 };
+        if joint.data.locked_axes.contains(rapier3d::dynamics::JointAxesMask::LIN_X) {
+            return false;
+        }
         joint.data.set_motor_position(
             JointAxis::LinX,
-            pos,
+            target_pos,
             sanitize_nonneg(stiffness),
             sanitize_nonneg(damping),
         );
-        if max_force.is_finite() && max_force > 0.0 {
-            joint.data.set_motor_max_force(JointAxis::LinX, max_force);
-        }
+        joint.data.set_motor_max_force(JointAxis::LinX, max_force);
         true
     }
 
@@ -1881,25 +1864,72 @@ impl PhysicsWorld {
         if !center.is_finite() || !radius.is_finite() || radius <= 0.0 || !max_impulse.is_finite() {
             return 0;
         }
-        let bodies = self.overlap_sphere(center, radius, collision_mask);
-        let mut affected = 0usize;
-        for (bh, _) in bodies {
-            let Some(rb) = self.inner.bodies.get_mut(bh.0) else {
-                continue;
-            };
-            if !rb.is_dynamic() {
-                continue;
+        self.sync_queries();
+        let shape = SharedShape::ball(radius.max(0.01));
+        let pose = Pose::from_translation(to_rapier_vec(center));
+        let filter = QueryFilter::default()
+            .exclude_sensors()
+            .groups(InteractionGroups::new(
+                Group::ALL,
+                Group::from_bits_truncate(collision_mask),
+                InteractionTestMode::And,
+            ));
+        let mut targets: Vec<(RigidBodyHandle, Vec3, f32)> = Vec::new();
+        let mut seen = HashSet::new();
+        {
+            let queries = self.inner.query_pipeline_with_filter(filter);
+            for (col_handle, _) in queries.intersect_shape(pose, shape.as_ref()) {
+                let Some(col) = self.inner.colliders.get(col_handle) else {
+                    continue;
+                };
+                if col.is_sensor() {
+                    continue;
+                }
+                let Some(parent_rb) = col.parent() else {
+                    continue;
+                };
+                if !seen.insert(parent_rb) {
+                    continue;
+                }
+                let Some(rb) = self.inner.bodies.get(parent_rb) else {
+                    continue;
+                };
+                if !rb.is_dynamic() {
+                    continue;
+                }
+                let proj = col.shape().project_point(col.position(), to_rapier_vec(center), true);
+                let hit_pt = from_rapier_vec(proj.point);
+                let dist = (hit_pt - center).length();
+                if dist <= radius {
+                    targets.push((parent_rb, hit_pt, dist));
+                }
             }
-            let pos = from_rapier_vec(rb.translation());
-            let delta = pos - center;
-            let dist = delta.length();
-            let falloff = (1.0 - (dist / radius).clamp(0.0, 1.0)).max(0.0);
+        }
+        let mut affected = 0usize;
+        for (rb_h, hit_pt, dist) in targets {
+            let t = (1.0 - (dist / radius).clamp(0.0, 1.0)).max(0.0);
+            // Quadratic blast falloff: (1 - d/r)^2.
+            let falloff = t * t;
             if falloff <= 1e-4 {
                 continue;
             }
-            let dir = if dist > 1e-4 { delta / dist } else { Vec3::Y };
+            let Some(rb) = self.inner.bodies.get_mut(rb_h) else {
+                continue;
+            };
+            let com = from_rapier_vec(rb.center_of_mass());
+            let delta = hit_pt - center;
+            let dir = if delta.length_squared() > 1e-8 {
+                delta.normalize()
+            } else {
+                let c_delta = com - center;
+                if c_delta.length_squared() > 1e-8 {
+                    c_delta.normalize()
+                } else {
+                    Vec3::Y
+                }
+            };
             let impulse = (dir * max_impulse + Vec3::Y * upward_lift) * falloff;
-            rb.apply_impulse(to_rapier_vec(impulse), true);
+            rb.apply_impulse_at_point(to_rapier_vec(impulse), to_rapier_vec(hit_pt), true);
             affected += 1;
         }
         affected
@@ -1911,14 +1941,17 @@ impl PhysicsWorld {
         }
         let inv_dt = 1.0 / self.fixed_dt.max(1e-4);
         let mut to_break = Vec::new();
-        for &(jh, b1, b2, break_force) in &self.breakable_joints {
-            if let (Some(rb1), Some(rb2)) = (self.inner.bodies.get(b1), self.inner.bodies.get(b2)) {
-                let rel_v = from_rapier_vec(rb1.linvel()) - from_rapier_vec(rb2.linvel());
-                let eff_mass = rb1.mass().max(rb2.mass()).max(1.0);
-                let est_force = rel_v.length() * eff_mass * inv_dt;
-                if est_force > break_force {
+        for &(jh, _b1, _b2, break_force) in &self.breakable_joints {
+            if let Some(joint) = self.inner.impulse_joints.get(jh) {
+                // True solver reaction force: F = ||J_lin|| / dt (N) from Rapier's accumulated constraint impulse.
+                let imp = joint.impulses;
+                let lin_impulse = Vec3::new(imp[0], imp[1], imp[2]).length();
+                let reaction_force = lin_impulse * inv_dt;
+                if reaction_force.is_finite() && reaction_force > break_force {
                     to_break.push(jh);
                 }
+            } else {
+                to_break.push(jh);
             }
         }
         for jh in to_break {
@@ -2688,12 +2721,23 @@ fn from_rapier_vec(v: Vector) -> Vec3 {
 }
 
 fn to_rapier_rot(q: Quat) -> Rotation {
-    let n = q.normalize();
+    let len_sq = q.length_squared();
+    let n = if len_sq.is_finite() && len_sq > 1e-12 {
+        q / len_sq.sqrt()
+    } else {
+        Quat::IDENTITY
+    };
     Rotation::from_xyzw(n.x, n.y, n.z, n.w)
 }
 
 fn from_rapier_rot(r: Rotation) -> Quat {
-    Quat::from_xyzw(r.x, r.y, r.z, r.w).normalize()
+    let q = Quat::from_xyzw(r.x, r.y, r.z, r.w);
+    let len_sq = q.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        q / len_sq.sqrt()
+    } else {
+        Quat::IDENTITY
+    }
 }
 
 #[cfg(test)]

@@ -786,7 +786,8 @@ pub fn drag_gizmo_oriented(
                     let cam_up = plane_n.cross(cam_right).normalize_or_zero();
                     let diag = (cam_right + cam_up).normalize_or_zero();
                     let delta = (p1 - p0).dot(diag);
-                    let factor = (1.0 + delta).max(0.01);
+                    // Exponential factor makes incremental scale drags reversible: exp(+d) * exp(-d) == 1.
+                    let factor = delta.clamp(-10.0, 10.0).exp();
                     scale[0] = (scale[0] * factor).max(0.01);
                     scale[1] = (scale[1] * factor).max(0.01);
                     scale[2] = (scale[2] * factor).max(0.01);
@@ -799,7 +800,7 @@ pub fn drag_gizmo_oriented(
                     ray_plane_intersect(curr_o, curr_d, orig, plane_n),
                 ) {
                     let delta = (p1 - p0).dot(axis_vec);
-                    let factor = (1.0 + delta).max(0.01);
+                    let factor = delta.clamp(-10.0, 10.0).exp();
                     match axis {
                         GizmoAxis::X => scale[0] = (scale[0] * factor).max(0.01),
                         GizmoAxis::Y => scale[1] = (scale[1] * factor).max(0.01),
@@ -848,19 +849,11 @@ pub fn drag_gizmo_oriented(
                 }
             }
 
-            if delta_deg.is_finite() {
-                if is_local {
-                    let cur_q = euler_yxz_deg_to_quat(rot);
-                    let delta_q = Quat::from_axis_angle(axis_vec, delta_deg.to_radians());
-                    rot = quat_to_euler_yxz_deg((delta_q * cur_q).normalize());
-                } else {
-                    match axis {
-                        GizmoAxis::X => rot[0] += delta_deg,
-                        GizmoAxis::Y => rot[1] += delta_deg,
-                        GizmoAxis::Z => rot[2] += delta_deg,
-                        _ => {}
-                    }
-                }
+            let _ = is_local;
+            if delta_deg.is_finite() && axis_vec.length_squared() > 1e-8 {
+                let cur_q = euler_yxz_deg_to_quat(rot);
+                let delta_q = Quat::from_axis_angle(axis_vec, delta_deg.to_radians());
+                rot = quat_to_euler_yxz_deg((delta_q * cur_q).normalize());
             }
         }
     }
@@ -1215,7 +1208,22 @@ mod tests {
             [0.0, 0.0, 0.0],
             [1.0, 1.0, 1.0],
         );
-        assert!((clamped_scale[1] - 0.01).abs() < 1e-5);
+        assert!((clamped_scale[1] - (-2.0_f32).exp()).abs() < 1e-3);
+        let (_, _, roundtrip_scale) = drag_gizmo(
+            GizmoAxis::Y,
+            GizmoMode::Scale,
+            curr_s,
+            prev_s,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            clamped_scale,
+        );
+        assert!(
+            (roundtrip_scale[1] - 1.0).abs() < 1e-3,
+            "exponential scale drag must be reversible: got {}",
+            roundtrip_scale[1]
+        );
 
         let curr_s_up = ray_toward(eye_z, Vec3::new(0.0, 0.5, 0.0));
         let (_, _, prop_scale) = drag_gizmo(
@@ -1228,7 +1236,7 @@ mod tests {
             [0.0, 0.0, 0.0],
             [1.0, 4.0, 1.0],
         );
-        assert!((prop_scale[1] - 6.0).abs() < 1e-3);
+        assert!((prop_scale[1] - 4.0 * 0.5_f32.exp()).abs() < 1e-2);
 
         let curr_all = ray_toward(eye_z, Vec3::new(0.5, 0.5, 0.0));
         let (_, _, all_scale) = drag_gizmo(

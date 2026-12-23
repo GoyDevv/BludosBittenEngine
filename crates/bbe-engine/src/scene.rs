@@ -50,7 +50,9 @@ impl Default for EnvironmentNode {
 
 impl EnvironmentNode {
     pub fn set_time_of_day(&mut self, hours: f32) {
-        self.time_of_day_hours = hours.rem_euclid(24.0);
+        if hours.is_finite() {
+            self.time_of_day_hours = hours.rem_euclid(24.0);
+        }
     }
 
     pub fn evaluate_celestial(&self) -> CelestialState {

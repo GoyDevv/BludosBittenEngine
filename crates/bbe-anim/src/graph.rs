@@ -790,10 +790,20 @@ pub struct RootMotionDelta {
     pub delta_yaw_rad: f32,
 }
 
+fn safe_quat_norm(q: Quat) -> Quat {
+    let len_sq = q.length_squared();
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        q / len_sq.sqrt()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Intrinsic YXZ yaw extraction: rotates +Z forward to `(2(xz + wy), 2(yz - wx), 1 - 2(x^2 + y^2))`.
 fn extract_yaw_rad(q: Quat) -> f32 {
-    let q = q.normalize();
+    let q = safe_quat_norm(q);
     let siny_cosp = 2.0 * (q.w * q.y + q.x * q.z);
-    let cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z);
+    let cosy_cosp = 1.0 - 2.0 * (q.x * q.x + q.y * q.y);
     siny_cosp.atan2(cosy_cosp)
 }
 
@@ -822,10 +832,8 @@ pub fn extract_root_motion(
     let curr_t = clip.resolve_time(curr_time);
 
     let (delta_translation, delta_yaw_rad) = if clip.looping && curr_t < prev_t {
-        let mut end_clip = clip.clone();
-        end_clip.looping = false;
-        let end_pose = end_clip.sample_clip(skeleton, clip.duration);
-        let start_pose = end_clip.sample_clip(skeleton, 0.0);
+        let end_pose = clip.sample_clip_clamped(skeleton, clip.duration);
+        let start_pose = clip.sample_clip_clamped(skeleton, 0.0);
         let dt1 = end_pose.translations[root_joint] - prev_pose.translations[root_joint];
         let dt2 = curr_pose.translations[root_joint] - start_pose.translations[root_joint];
         let dy1 = wrap_angle_rad(
@@ -851,6 +859,13 @@ pub fn extract_root_motion(
     {
         pose.translations[root_joint].x = skeleton.bind_translations[root_joint].x;
         pose.translations[root_joint].z = skeleton.bind_translations[root_joint].z;
+        let cur_yaw = extract_yaw_rad(pose.rotations[root_joint]);
+        let bind_yaw = extract_yaw_rad(skeleton.bind_rotations[root_joint]);
+        let yaw_delta = wrap_angle_rad(cur_yaw - bind_yaw);
+        if yaw_delta.abs() > 1e-6 {
+            pose.rotations[root_joint] =
+                safe_quat_norm(Quat::from_rotation_y(-yaw_delta) * pose.rotations[root_joint]);
+        }
     }
 
     RootMotionDelta {
@@ -1045,5 +1060,14 @@ mod tests {
         assert_eq!(pose.translations[0].x, 0.0);
         assert_eq!(pose.translations[0].z, 0.0);
         assert!((pose.translations[0].y - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn wave2_extract_yaw_rad_unbiased_under_pitch() {
+        let yaw = 0.75f32;
+        let pitch = 0.6f32;
+        let q = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
+        let got = extract_yaw_rad(q);
+        assert!((got - yaw).abs() < 1e-4, "expected yaw={yaw}, got {got}");
     }
 }
