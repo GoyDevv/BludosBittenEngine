@@ -1737,6 +1737,8 @@ const PBR_FS_SURFACE_MATERIAL_WGSL: &str = r#"    var out_alpha = select(1.0, cl
         let map_n = vec3<f32>(clamped_xy, map_z);
         n = perturb_normal(n_geom, in.world_pos, mat_uv, map_n);
     }
+    var surf_t = compute_surface_tangent(n, in.world_pos, mat_uv);
+    var surf_b = cross(n, surf_t);
 
     var emissive_sample = vec3<f32>(1.0);
     if (material.tex_flags.y > 0.5) {
@@ -1895,8 +1897,6 @@ const PBR_FS_LIGHTING_AND_OUT_WGSL: &str = r#"
     let aniso = clamp(material.surface_ext2.x, -1.0, 1.0);
     let detail_scale = clamp(material.surface_ext2.z, 1.0, 64.0);
     let detail_strength = clamp(material.surface_ext2.w, 0.0, 1.0);
-    var surf_t = compute_surface_tangent(n, in.world_pos, mat_uv);
-    var surf_b = cross(n, surf_t);
 
     if (detail_strength > 0.001) {
         let duv = mat_uv * detail_scale;
@@ -3812,23 +3812,42 @@ mod tests {
 
     #[test]
     fn wave3_pbr_anisotropy_uses_uv_cotangent_frame_and_compiles_cleanly() {
-        let src = compose_pbr_wgsl(PbrShaderKey::RIGID_OPAQUE);
-        assert!(
-            src.contains("fn compute_surface_tangent("),
-            "PBR shader must define compute_surface_tangent"
-        );
-        for legacy in ["up_det", "up_a", "up_la", "up_ar"] {
-            assert!(
-                !src.contains(legacy),
-                "legacy world-up tangent hack `{legacy}` must be removed from PBR shader"
-            );
-        }
-        let module = naga::front::wgsl::parse_str(&src).expect("pbr_wgsl parses");
         let mut validator = naga::valid::Validator::new(
             naga::valid::ValidationFlags::all(),
             naga::valid::Capabilities::all(),
         );
-        validator.validate(&module).expect("pbr_wgsl validates with UV cotangent frame");
+        for (label, key, expect_discard) in [
+            ("RIGID_OPAQUE", PbrShaderKey::RIGID_OPAQUE, false),
+            ("RIGID_ALPHA", PbrShaderKey::RIGID_ALPHA, true),
+            ("SKINNED_ALPHA", PbrShaderKey::SKINNED_ALPHA, true),
+        ] {
+            let src = compose_pbr_wgsl(key);
+            assert!(
+                src.contains("fn compute_surface_tangent("),
+                "{label} must define compute_surface_tangent"
+            );
+            for legacy in ["up_det", "up_a", "up_la", "up_ar"] {
+                assert!(
+                    !src.contains(legacy),
+                    "legacy world-up tangent hack `{legacy}` must be removed from {label}"
+                );
+            }
+            if expect_discard {
+                let tangent_pos = src
+                    .find("var surf_t = compute_surface_tangent(")
+                    .expect("surf_t call present");
+                let discard_pos = src.find("discard;").expect("discard present in alpha variant");
+                assert!(
+                    tangent_pos < discard_pos,
+                    "{label}: compute_surface_tangent ({tangent_pos}) must run BEFORE discard; ({discard_pos}) for uniform derivative control flow"
+                );
+            }
+            let module = naga::front::wgsl::parse_str(&src)
+                .unwrap_or_else(|e| panic!("{label} parse failed: {e}"));
+            validator
+                .validate(&module)
+                .unwrap_or_else(|e| panic!("{label} validation failed: {e}"));
+        }
 
         // CPU parity check of Schüler/Kotajarvi cotangent tangent derivation on a rotated UV quad:
         // World quad in XZ plane (n = +Y), with +U pointing along normalized (1, 0, 1)

@@ -17,7 +17,7 @@ pub fn audio_init(sample_rate: u32) -> bool {
     let mut guard = lock_audio();
     if let Some(ref mut rt) = *guard {
         rt.poll_device_recovery();
-        return true;
+        return rt.is_hardware_active() || cfg!(not(target_os = "android"));
     }
     let rt = AudioRuntime::new_system(sample_rate);
     if let Some(err) = rt.last_error() {
@@ -127,6 +127,8 @@ mod tests {
         audio_set_master_volume(0.25);
         audio_resume();
         audio_stop_all();
+        assert!(audio_init(48_000));
+        assert!(audio_is_native_active());
         audio_shutdown();
         assert!(!audio_is_native_active());
     }

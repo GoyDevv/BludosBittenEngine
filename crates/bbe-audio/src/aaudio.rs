@@ -101,6 +101,19 @@ mod android_aaudio {
     // SAFETY: Function pointers resolved from libaaudio.so are immutable after load.
     unsafe impl Sync for AAudioApi {}
 
+    impl Drop for AAudioApi {
+        fn drop(&mut self) {
+            if !self._lib_handle.is_null() {
+                // SAFETY: `self._lib_handle` came from libc::dlopen and AAudioStreamHandle::drop
+                // closes the stream and joins callbacks strictly before fields (including `api`) drop.
+                unsafe {
+                    libc::dlclose(self._lib_handle);
+                }
+                self._lib_handle = ptr::null_mut();
+            }
+        }
+    }
+
     impl AAudioApi {
         fn load() -> Result<Self, String> {
             // SAFETY: Static NUL-terminated library name passed to POSIX dlopen on Android.
@@ -186,11 +199,7 @@ mod android_aaudio {
         }
 
         let res = catch_unwind(AssertUnwindSafe(|| {
-            if ctx.channels == 2 {
-                ctx.mixer.mix_interleaved_f32(out);
-            } else {
-                out.fill(0.0);
-            }
+            mix_into_channels(&mut ctx.mixer, out, ctx.channels);
         }));
         if res.is_err() {
             out.fill(0.0);
@@ -702,11 +711,47 @@ fn build_fallback_cue_clip(variant: u32, sample_rate: u32) -> Arc<AudioClip> {
         samples.push((wave * env * 0.65).clamp(-1.0, 1.0));
     }
     Arc::new(
-        AudioClip::from_pcm_f32(samples, rate, 1).unwrap_or_else(|_| {
-            AudioClip::from_pcm_f32(vec![0.0; 256], DEFAULT_SAMPLE_RATE, 1)
-                .unwrap_or_else(|_| unreachable!())
-        }),
+        AudioClip::from_pcm_f32(samples, rate, 1)
+            .unwrap_or_else(|_| AudioClip::silence(DEFAULT_SAMPLE_RATE)),
     )
+}
+
+pub fn mix_into_channels(mixer: &mut AudioMixer, out: &mut [f32], channels: usize) {
+    if channels == 0 || out.is_empty() {
+        return;
+    }
+    if channels == 2 {
+        mixer.mix_interleaved_f32(out);
+        return;
+    }
+    const CHUNK_FRAMES: usize = 256;
+    let mut scratch = [0.0f32; CHUNK_FRAMES * 2];
+    let total_frames = out.len() / channels;
+    let mut frame_offset = 0usize;
+    while frame_offset < total_frames {
+        let chunk = (total_frames - frame_offset).min(CHUNK_FRAMES);
+        let stereo_slice = &mut scratch[..chunk * 2];
+        mixer.mix_interleaved_f32(stereo_slice);
+        if channels == 1 {
+            for i in 0..chunk {
+                out[frame_offset + i] = 0.5 * (stereo_slice[i * 2] + stereo_slice[i * 2 + 1]);
+            }
+        } else {
+            for i in 0..chunk {
+                let dst_base = (frame_offset + i) * channels;
+                out[dst_base] = stereo_slice[i * 2];
+                out[dst_base + 1] = stereo_slice[i * 2 + 1];
+                for ch in 2..channels {
+                    out[dst_base + ch] = 0.0;
+                }
+            }
+        }
+        frame_offset += chunk;
+    }
+    let trailing_start = total_frames * channels;
+    if trailing_start < out.len() {
+        out[trailing_start..].fill(0.0);
+    }
 }
 
 #[cfg(test)]
@@ -796,5 +841,36 @@ mod tests {
         rt.pull_interleaved_f32(&mut buf);
         let peak = buf.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
         assert!(peak > 0.01 && buf.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn mix_into_channels_handles_mono_stereo_and_multichannel_without_muting() {
+        let clip = Arc::new(
+            AudioClip::from_pcm_f32(vec![0.4, 0.8].repeat(512), 48_000, 2).expect("stereo clip"),
+        );
+
+        let (mut prod_m, mut mix_m) = create_mixer_channel(48_000, 16);
+        prod_m.play(Arc::clone(&clip), 1.0, false, None).expect("play mono");
+        let mut mono_out = vec![0.0f32; 300];
+        mix_into_channels(&mut mix_m, &mut mono_out, 1);
+        assert!(
+            (mono_out[0] - 0.6).abs() < 1e-4 && (mono_out[299] - 0.6).abs() < 1e-4,
+            "mono downmix must average L/R (expected 0.6, got {}, {})",
+            mono_out[0],
+            mono_out[299]
+        );
+
+        let (mut prod_q, mut mix_q) = create_mixer_channel(48_000, 16);
+        prod_q.play(clip, 1.0, false, None).expect("play quad");
+        let mut quad_out = vec![9.0f32; 4 * 300];
+        mix_into_channels(&mut mix_q, &mut quad_out, 4);
+        assert!((quad_out[0] - 0.4).abs() < 1e-4);
+        assert!((quad_out[1] - 0.8).abs() < 1e-4);
+        assert_eq!(quad_out[2], 0.0);
+        assert_eq!(quad_out[3], 0.0);
+        assert!((quad_out[4 * 299] - 0.4).abs() < 1e-4);
+        assert!((quad_out[4 * 299 + 1] - 0.8).abs() < 1e-4);
+        assert_eq!(quad_out[4 * 299 + 2], 0.0);
+        assert_eq!(quad_out[4 * 299 + 3], 0.0);
     }
 }

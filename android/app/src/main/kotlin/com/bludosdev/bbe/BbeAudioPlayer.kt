@@ -90,15 +90,9 @@ object BbeAudioPlayer {
 
     fun playCue(soundId: Int, volume: Float, pitch: Float, looping: Boolean) {
         if (!volume.isFinite() || volume <= 0.001f) return
+        if (!isNativeActive()) return
         if (!ensureAudioFocus()) return
         val safePitch = if (pitch.isFinite()) pitch.coerceIn(0.125f, 8.0f) else 1.0f
-        if (!nativeReady) {
-            synchronized(lock) {
-                if (!nativeReady) {
-                    nativeReady = BbeNativeBridge.audioInit(0)
-                }
-            }
-        }
         BbeNativeBridge.audioPlayCue(soundId, volume.coerceIn(0f, 4f), safePitch, looping)
     }
 
@@ -110,11 +104,13 @@ object BbeAudioPlayer {
     }
 
     fun resumeAll() {
+        if (!hasAudioFocus && !ensureAudioFocus()) return
         synchronized(lock) {
             paused = false
             val scale = if (ducked) DUCK_VOLUME_SCALE else 1.0f
             BbeNativeBridge.audioSetMasterVolume(scale)
             BbeNativeBridge.audioResume()
+            nativeReady = BbeNativeBridge.audioIsNativeActive()
         }
     }
 

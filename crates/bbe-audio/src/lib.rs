@@ -98,6 +98,14 @@ impl AudioClip {
         })
     }
 
+    pub fn silence(sample_rate: u32) -> Self {
+        Self {
+            samples: Vec::new(),
+            sample_rate: sample_rate.max(1),
+            channels: 1,
+        }
+    }
+
     pub fn samples(&self) -> &[f32] {
         &self.samples
     }
