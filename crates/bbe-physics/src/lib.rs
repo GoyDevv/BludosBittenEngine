@@ -774,6 +774,24 @@ impl PhysicsWorld {
 
     pub fn add_collider(&mut self, body: BodyHandle, desc: ColliderDesc) -> ColliderId {
         let mut fallback_offset = Vec3::ZERO;
+        let mut fallback_rotation = Quat::IDENTITY;
+        let local_offset = Vec3::new(
+            if desc.local_offset.x.is_finite() {
+                desc.local_offset.x
+            } else {
+                0.0
+            },
+            if desc.local_offset.y.is_finite() {
+                desc.local_offset.y
+            } else {
+                0.0
+            },
+            if desc.local_offset.z.is_finite() {
+                desc.local_offset.z
+            } else {
+                0.0
+            },
+        );
         let mut builder = match desc.shape {
             ColliderShape::Box { half_extents } => ColliderBuilder::cuboid(
                 sanitize_pos(half_extents.x, 0.5),
@@ -878,9 +896,11 @@ impl PhysicsWorld {
                         InteractionTestMode::And,
                     );
                     let extra_start = if parts.is_empty() { 1 } else { 0 };
+                    let offset_pose = Pose::from_translation(to_rapier_vec(local_offset));
                     for (pose, tm_shape) in extra_trimeshes.iter().skip(extra_start) {
+                        let composed_pose = offset_pose * *pose;
                         let extra_col = ColliderBuilder::new(tm_shape.clone())
-                            .position(*pose)
+                            .position(composed_pose)
                             .friction(desc.friction)
                             .restitution(desc.restitution)
                             .density(desc.density)
@@ -901,6 +921,7 @@ impl PhysicsWorld {
                     if parts.is_empty() {
                         let (pose, tm_shape) = extra_trimeshes.remove(0);
                         fallback_offset = from_rapier_vec(pose.translation);
+                        fallback_rotation = from_rapier_rot(pose.rotation);
                         ColliderBuilder::new(tm_shape)
                     } else {
                         ColliderBuilder::compound(parts)
@@ -939,23 +960,6 @@ impl PhysicsWorld {
             0.5
         };
         let restitution = sanitize_nonneg(desc.restitution);
-        let local_offset = Vec3::new(
-            if desc.local_offset.x.is_finite() {
-                desc.local_offset.x
-            } else {
-                0.0
-            },
-            if desc.local_offset.y.is_finite() {
-                desc.local_offset.y
-            } else {
-                0.0
-            },
-            if desc.local_offset.z.is_finite() {
-                desc.local_offset.z
-            } else {
-                0.0
-            },
-        );
         if let Some(m) = desc.mass_override.filter(|m| m.is_finite() && *m > 0.0) {
             builder = builder.mass(m);
         } else {
@@ -965,7 +969,10 @@ impl PhysicsWorld {
             .friction(friction)
             .restitution(restitution)
             .sensor(desc.is_sensor)
-            .translation(to_rapier_vec(local_offset + fallback_offset))
+            .position(Pose::from_parts(
+                to_rapier_vec(local_offset + fallback_offset),
+                to_rapier_rot(fallback_rotation),
+            ))
             .collision_groups(groups);
         if desc.is_sensor {
             builder = builder
@@ -1271,6 +1278,35 @@ impl PhysicsWorld {
     pub fn body_mass(&self, body: BodyHandle) -> Option<f32> {
         let rb = self.inner.bodies.get(body.0)?;
         Some(rb.mass())
+    }
+
+    /// Computes total physical volume (m^3) across all colliders attached to `body`.
+    pub fn body_volume(&self, body: BodyHandle) -> Option<f32> {
+        let rb = self.inner.bodies.get(body.0)?;
+        let mut total = 0.0f32;
+        for &ch in rb.colliders() {
+            let Some(col) = self.inner.colliders.get(ch) else { continue; };
+            let sh = col.shape();
+            let v = if let Some(b) = sh.as_cuboid() {
+                8.0 * b.half_extents.x * b.half_extents.y * b.half_extents.z
+            } else if let Some(ball) = sh.as_ball() {
+                (4.0 / 3.0) * std::f32::consts::PI * ball.radius.powi(3)
+            } else if let Some(cap) = sh.as_capsule() {
+                let r = cap.radius;
+                let hh = cap.half_height();
+                std::f32::consts::PI * r * r * (2.0 * hh + (4.0 / 3.0) * r)
+            } else if let Some(cyl) = sh.as_cylinder() {
+                2.0 * std::f32::consts::PI * cyl.radius * cyl.radius * cyl.half_height
+            } else if let Some(cone) = sh.as_cone() {
+                (2.0 / 3.0) * std::f32::consts::PI * cone.radius * cone.radius * cone.half_height
+            } else {
+                sh.mass_properties(1.0).mass()
+            };
+            if v.is_finite() && v > 0.0 {
+                total += v;
+            }
+        }
+        (total > 1e-6).then_some(total)
     }
 
     pub fn raycast(
@@ -3822,5 +3858,38 @@ mod tests {
         assert_eq!(rb.colliders().len(), 1, "nested multi-triangle mesh must be 1 BVH trimesh collider");
         let col = world.inner.colliders.get(cid.0).expect("collider exists");
         assert!(col.shape().as_trimesh().is_some(), "collider shape must be a BVH TriMesh");
+    }
+
+    #[test]
+    fn wave2c_compound_rotated_nested_trimesh_preserves_rotation() {
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        // Flat quad in XY plane (normal along Z), rotated 90 deg around Y -> lies in YZ plane (normal along X).
+        let quad_verts = vec![
+            [-1.0, -1.0, 0.0],
+            [1.0, -1.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [-1.0, 1.0, 0.0],
+        ];
+        let quad_indices = vec![[0, 1, 2], [0, 2, 3]];
+        let rot_y_90 = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        world
+            .try_add_body_with_collider(
+                RigidBodyDesc::fixed(Vec3::ZERO),
+                ColliderDesc::new(ColliderShape::Compound {
+                    shapes: vec![(
+                        Vec3::ZERO,
+                        rot_y_90,
+                        ColliderShape::TriMesh {
+                            vertices: quad_verts,
+                            indices: quad_indices,
+                        },
+                    )],
+                }),
+            )
+            .expect("add rotated compound trimesh");
+        world.step(1.0 / 60.0);
+        let hit_x = world.raycast(Vec3::new(-2.0, 0.0, 0.0), Vec3::X, 5.0, true);
+        assert!(hit_x.is_some(), "rotated nested trimesh must block ray along +X");
+        assert!((hit_x.unwrap().distance - 2.0).abs() < 0.05);
     }
 }

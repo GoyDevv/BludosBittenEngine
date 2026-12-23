@@ -1326,7 +1326,7 @@ impl PlaytestSession {
                     }
                 }
             }
-            let mut sim_time = self.elapsed_secs;
+            let mut sim_time = (self.elapsed_secs - phys_dt).max(0.0);
             self.physics.step_with_callback(phys_dt, |world, sub_dt| {
                 sim_time += sub_dt;
                 for &(node_id, handle) in physics_bodies {
@@ -1352,7 +1352,7 @@ impl PlaytestSession {
                                 let sx = sc[0].abs().max(0.1);
                                 let sy = sc[1].abs().max(0.1);
                                 let sz = sc[2].abs().max(0.1);
-                                let body_vol = sx * sy * sz;
+                                let body_vol = world.body_volume(handle).unwrap_or(sx * sy * sz).max(1e-4);
                                 let surface_y = wpos.y + he.y;
                                 let submerged_frac = ((surface_y - (pos.y - sy * 0.5)) / sy).clamp(0.0, 1.0);
                                 let rho_fluid = if water.density <= 20.0 {
@@ -1362,10 +1362,23 @@ impl PlaytestSession {
                                 };
                                 let g_mag = world.gravity().y.abs().max(0.0);
                                 let buoyancy = rho_fluid * (body_vol * submerged_frac) * g_mag;
-                                let drag_f = -vel * (water.drag.max(0.0) * rho_fluid * body_vol * submerged_frac * 0.01);
+                                // Exact exponential integrator for m*dv/dt = F_b - c*v:
+                                // v_new = v * exp(-k*dt) + (a_b / k) * (1 - exp(-k*dt)), unconditionally stable without terminal-velocity overshoot.
+                                let k_drag = (water.drag.max(0.0) * rho_fluid * body_vol * submerged_frac * 0.01) / mass;
+                                let decay = (-k_drag * sub_dt).exp();
+                                let drag_dv = vel * (decay - 1.0);
+                                let buoy_impulse_y = if k_drag * sub_dt > 1e-4 {
+                                    buoyancy * (1.0 - decay) / k_drag
+                                } else {
+                                    buoyancy * sub_dt
+                                };
                                 world.apply_impulse(
                                     handle,
-                                    Vec3::new(drag_f.x * sub_dt, (buoyancy + drag_f.y) * sub_dt, drag_f.z * sub_dt),
+                                    Vec3::new(
+                                        drag_dv.x * mass,
+                                        buoy_impulse_y + drag_dv.y * mass,
+                                        drag_dv.z * mass,
+                                    ),
                                 );
                             }
                         }
@@ -1408,20 +1421,6 @@ impl PlaytestSession {
                             if falloff <= 0.0 {
                                 continue;
                             }
-                            let dist_to_body = diff.length();
-                            if dist_to_body > 0.35 {
-                                if let Some(hit) = world.raycast_static_only(
-                                    wpos,
-                                    diff / dist_to_body,
-                                    dist_to_body - 0.15,
-                                ) {
-                                    let is_between = hit.distance > 0.005 && hit.distance < dist_to_body - 0.15;
-                                    let crosses_y = (wpos.y - hit.point.y) * (pos.y - hit.point.y) < -1e-4;
-                                    if is_between && (hit.normal.y.abs() < 0.75 || crosses_y) {
-                                        continue;
-                                    }
-                                }
-                            }
                             let dir = if wind.is_radial && !wind.box_range {
                                 diff.normalize_or_zero()
                             } else {
@@ -1429,6 +1428,53 @@ impl PlaytestSession {
                             };
                             if dir.length_squared() < 1e-6 {
                                 continue;
+                            }
+                            if wind.is_radial && !wind.box_range {
+                                let dist_to_body = diff.length();
+                                if dist_to_body > 0.35 {
+                                    if let Some(hit) = world.raycast_static_only(
+                                        wpos,
+                                        diff / dist_to_body,
+                                        dist_to_body - 0.15,
+                                    ) {
+                                        let is_between = hit.distance > 0.005 && hit.distance < dist_to_body - 0.15;
+                                        let crosses_y = (wpos.y - hit.point.y) * (pos.y - hit.point.y) < -1e-4;
+                                        if is_between && (hit.normal.y.abs() < 0.75 || crosses_y) {
+                                            continue;
+                                        }
+                                    }
+                                }
+                            } else {
+                                // Directional fan: raycast upwind from body along -dir for wall occlusion,
+                                // and vertically from fan plane to body if separated by a floor/ceiling.
+                                let dy = pos.y - wpos.y;
+                                if dy.abs() > 0.35 {
+                                    let v_dir = Vec3::new(0.0, dy.signum(), 0.0);
+                                    let v_origin = Vec3::new(pos.x, wpos.y, pos.z);
+                                    if let Some(hit) = world.raycast_static_only(v_origin, v_dir, dy.abs() - 0.15) {
+                                        if hit.distance > 0.005 && hit.distance < dy.abs() - 0.15 {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                let upwind_dist = if wind.box_range {
+                                    wind.box_half_extents[0]
+                                        .max(wind.box_half_extents[1])
+                                        .max(wind.box_half_extents[2])
+                                        .max(0.5)
+                                        * 2.0
+                                } else {
+                                    wind.radius.max(0.5)
+                                };
+                                if let Some(hit) = world.raycast_static_only(
+                                    pos - dir * 0.15,
+                                    -dir,
+                                    upwind_dist,
+                                ) {
+                                    if hit.distance > 0.005 && hit.normal.y.abs() < 0.75 {
+                                        continue;
+                                    }
+                                }
                             }
                             let gust = 1.0 + 0.30 * (sim_time * wind.gust_frequency * std::f32::consts::TAU).sin();
                             let wind_speed = wind.strength * gust * falloff;
@@ -3980,5 +4026,46 @@ on once {
             x_final.abs() < 0.01,
             "wind placed below static floor should be occluded: x={x_final}"
         );
+    }
+}
+
+#[cfg(test)]
+mod wave2c_playtest_tests {
+    use super::*;
+
+    #[test]
+    fn wave2c_water_volume_high_drag_light_body_never_explodes() {
+        let mut session = PlaytestSession::start("", vec![]).expect("start");
+        let body = session.physics.add_body(RigidBodyDesc::dynamic(Vec3::ZERO));
+        session
+            .physics
+            .try_add_collider(
+                body,
+                ColliderDesc {
+                    mass_override: Some(0.1),
+                    ..ColliderDesc::new(ColliderShape::Sphere { radius: 0.25 })
+                },
+            )
+            .expect("add light sphere");
+        session.physics.set_linear_velocity(body, Vec3::new(5.0, -3.0, 2.0));
+        session.physics_bodies.push((1, body));
+        session.node_scales.insert(1, [0.5, 0.5, 0.5]);
+        session.set_water_volumes(vec![WaterVolumeConfig {
+            node_id: 2,
+            position: [0.0, 0.0, 0.0],
+            half_extents: [10.0, 10.0, 10.0],
+            density: 1.0,
+            drag: 20.0,
+        }]);
+        for _ in 0..60 {
+            session.step(1.0 / 60.0).expect("step");
+            let v = session.physics.linear_velocity(body).unwrap();
+            assert!(v.is_finite(), "velocity must remain finite, got {v:?}");
+            assert!(v.x >= -1e-4, "exponential drag must not reverse +X velocity, got {v:?}");
+            assert!(v.z >= -1e-4, "exponential drag must not reverse +Z velocity, got {v:?}");
+            assert!(v.length() < 100.0, "velocity must not explode, got {v:?}");
+        }
+        let final_v = session.physics.linear_velocity(body).unwrap();
+        assert!(final_v.x < 0.5, "high drag must damp horizontal velocity, got {final_v:?}");
     }
 }

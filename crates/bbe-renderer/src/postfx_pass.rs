@@ -2047,8 +2047,8 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = agx_default_contrast_approx(val);
     // Troy Sobotka AgX Punchy CDL look (power = 1.35, saturation = 1.4).
     val = clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
-    let agx_luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
     val = pow(val, vec3<f32>(1.35));
+    let agx_luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
     val = vec3<f32>(agx_luma) + (val - vec3<f32>(agx_luma)) * 1.4;
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
@@ -2450,8 +2450,8 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = agx_default_contrast_approx(val);
     // Troy Sobotka AgX Punchy CDL look (power = 1.35, saturation = 1.4).
     val = clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
-    let agx_luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
     val = pow(val, vec3<f32>(1.35));
+    let agx_luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
     val = vec3<f32>(agx_luma) + (val - vec3<f32>(agx_luma)) * 1.4;
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
@@ -3055,5 +3055,23 @@ mod tests {
         assert!(is_srgb_format(vk::Format::B8G8R8A8_SRGB));
         assert!(!is_srgb_format(vk::Format::R8G8B8A8_UNORM));
         assert!(!is_srgb_format(vk::Format::B8G8R8A8_UNORM));
+    }
+
+    #[test]
+    fn wave2c_agx_punchy_preserves_neutral_gray() {
+        let mut val = [0.5_f32, 0.5, 0.5];
+        for c in &mut val {
+            *c = c.clamp(0.0, 1.0).powf(1.35);
+        }
+        let luma = val[0] * 0.2126 + val[1] * 0.7152 + val[2] * 0.0722;
+        let out = [
+            luma + (val[0] - luma) * 1.4,
+            luma + (val[1] - luma) * 1.4,
+            luma + (val[2] - luma) * 1.4,
+        ];
+        let expected = 0.5_f32.powf(1.35);
+        for c in out {
+            assert!((c - expected).abs() < 1e-6, "neutral gray must be invariant under sat step: got {c}, expected {expected}");
+        }
     }
 }

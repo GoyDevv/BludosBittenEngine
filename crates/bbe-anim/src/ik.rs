@@ -314,6 +314,8 @@ pub struct SkeletonRetargetMap {
     pub pairs: Vec<(usize, usize)>,
     pub root_pair: Option<(usize, usize)>,
     pub root_scale_ratio: f32,
+    pub src_rest_world: Vec<Quat>,
+    pub dst_rest_world: Vec<Quat>,
 }
 
 fn canonical_bone_key(name: &str) -> String {
@@ -379,10 +381,14 @@ impl SkeletonRetargetMap {
             1.0
         };
 
+        let src_rest_world = compute_world_rest_rotations(src);
+        let dst_rest_world = compute_world_rest_rotations(dst);
         Self {
             pairs,
             root_pair,
             root_scale_ratio,
+            src_rest_world,
+            dst_rest_world,
         }
     }
 }
@@ -416,13 +422,32 @@ pub fn retarget_pose_into(
     dst_pose: &mut PoseBuffer,
 ) {
     dst_pose.reset_to_bind(dst_skeleton);
-    let src_rest_world = compute_world_rest_rotations(src_skeleton);
-    let dst_rest_world = compute_world_rest_rotations(dst_skeleton);
+    let src_rest_fallback;
+    let src_rest_world: &[Quat] = if map.src_rest_world.len() == src_skeleton.joint_count() {
+        &map.src_rest_world
+    } else {
+        src_rest_fallback = compute_world_rest_rotations(src_skeleton);
+        &src_rest_fallback
+    };
+    let dst_rest_fallback;
+    let dst_rest_world: &[Quat] = if map.dst_rest_world.len() == dst_skeleton.joint_count() {
+        &map.dst_rest_world
+    } else {
+        dst_rest_fallback = compute_world_rest_rotations(dst_skeleton);
+        &dst_rest_fallback
+    };
     for &(src_idx, dst_idx) in &map.pairs {
         if src_idx >= src_skeleton.joint_count() || dst_idx >= dst_skeleton.joint_count() {
             continue;
         }
-        let q_src_rest = src_skeleton.bind_rotations[src_idx].normalize();
+        let q_src_rest = {
+            let q = src_skeleton.bind_rotations[src_idx];
+            if q.length_squared().is_finite() && q.length_squared() > 1e-12 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            }
+        };
         let q_src_anim = {
             let q = src_pose.rotations[src_idx];
             if q.length_squared().is_finite() && q.length_squared() > 1e-12 {

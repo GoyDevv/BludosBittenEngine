@@ -2811,7 +2811,8 @@ pub struct VulkanLiveRenderer {
     custom_bvh: Arc<SceneSpatialBvh>,
     custom_bvh_rev: Option<(u64, u64, usize)>,
     custom_bvh_built_rev: Option<(u64, u64, usize)>,
-    custom_bvh_pending_rev: Option<(u64, u64, usize)>,
+    custom_bvh_built_key: u64,
+    custom_bvh_pending_revs: HashMap<u64, (u64, u64, usize)>,
     custom_bvh_builder: AsyncSceneBvhBuilder,
     custom_bvh_next_key: u64,
     scratch_bvh_visible: Vec<u32>,
@@ -3189,7 +3190,7 @@ impl VulkanLiveRenderer {
                 width.max(1),
                 height.max(1),
                 vk::SwapchainKHR::null(),
-                LiveSceneParams::default().vsync_mailbox,
+                initial_params.vsync_mailbox,
             )?;
             (Some(sc), log_ext, phys_ext, pre_xform, views, fbs, rf, None, None)
         } else {
@@ -5861,7 +5862,8 @@ impl VulkanLiveRenderer {
             custom_bvh: Arc::new(SceneSpatialBvh::default()),
             custom_bvh_rev: None,
             custom_bvh_built_rev: None,
-            custom_bvh_pending_rev: None,
+            custom_bvh_built_key: 0,
+            custom_bvh_pending_revs: HashMap::new(),
             custom_bvh_builder: AsyncSceneBvhBuilder::new(),
             custom_bvh_next_key: 1,
             scratch_bvh_visible: Vec::with_capacity(256),
@@ -7346,11 +7348,39 @@ impl VulkanLiveRenderer {
             .sqrt();
         let cam_vel = [self.smooth_vel[0], self.smooth_vel[1], vel_mag, 0.0];
 
-        let any_custom_postfx = self
+        let active_custom_postfx_names: std::collections::HashSet<&str> = self
             .params
             .custom_postfx
             .iter()
-            .any(|p| p.enabled && !p.wgsl.trim().is_empty());
+            .filter(|p| p.enabled && !p.wgsl.trim().is_empty())
+            .map(|p| p.name.as_str())
+            .collect();
+        self.custom_postfx_errors
+            .retain(|name, _| active_custom_postfx_names.contains(name.as_str()));
+        let stale_custom_names: Vec<String> = self
+            .compiled_custom_postfx
+            .keys()
+            .filter(|name| !active_custom_postfx_names.contains(name.as_str()))
+            .cloned()
+            .collect();
+        if !stale_custom_names.is_empty() {
+            let mut waited_fences = false;
+            for name in stale_custom_names {
+                if let Some((_, Some(old_pipe))) = self.compiled_custom_postfx.remove(&name) {
+                    if !waited_fences {
+                        if let Err(err) = self.wait_all_submitted_fences() {
+                            eprintln!("[BBE CustomPostFX] wait_for_fences failed: {err:?}");
+                        }
+                        waited_fences = true;
+                    }
+                    // SAFETY: All submitted frames using `old_pipe` have completed above.
+                    unsafe {
+                        self.device.destroy_pipeline(old_pipe, None);
+                    }
+                }
+            }
+        }
+        let any_custom_postfx = !active_custom_postfx_names.is_empty();
         if any_custom_postfx {
             for spec in &self.params.custom_postfx {
                 if !spec.enabled || spec.wgsl.trim().is_empty() {
@@ -7978,20 +8008,32 @@ impl VulkanLiveRenderer {
                 self.custom_bvh = Arc::new(SceneSpatialBvh::build(&bvh_entries));
                 self.custom_bvh_rev = self.cached_custom_meta_rev;
                 self.custom_bvh_built_rev = self.cached_custom_meta_rev;
-                self.custom_bvh_pending_rev = None;
+                self.custom_bvh_built_key = self.custom_bvh_next_key;
+                self.custom_bvh_next_key = self.custom_bvh_next_key.wrapping_add(1);
+                self.custom_bvh_pending_revs.clear();
             } else {
                 let bvh_key = self.custom_bvh_next_key;
                 self.custom_bvh_next_key = self.custom_bvh_next_key.wrapping_add(1);
                 self.custom_bvh_builder.submit(bvh_key, bvh_entries);
                 self.custom_bvh_rev = self.cached_custom_meta_rev;
-                self.custom_bvh_pending_rev = self.cached_custom_meta_rev;
+                if let Some(rev) = self.cached_custom_meta_rev {
+                    self.custom_bvh_pending_revs.insert(bvh_key, rev);
+                }
             }
         }
-        if let Some((_k, new_bvh)) = self.custom_bvh_builder.try_take() {
-            self.custom_bvh = new_bvh;
-            self.custom_bvh_built_rev = self.custom_bvh_pending_rev;
-            self.local_shadow_dirty = true;
-            self.shadow_dirty = true;
+        if let Some((k, new_bvh)) = self.custom_bvh_builder.try_take() {
+            if k >= self.custom_bvh_built_key {
+                if let Some(completed_rev) = self.custom_bvh_pending_revs.remove(&k) {
+                    self.custom_bvh_pending_revs.retain(|&pk, _| pk > k);
+                    self.custom_bvh = new_bvh;
+                    self.custom_bvh_built_key = k;
+                    self.custom_bvh_built_rev = Some(completed_rev);
+                    self.local_shadow_dirty = true;
+                    self.shadow_dirty = true;
+                }
+            } else {
+                self.custom_bvh_pending_revs.remove(&k);
+            }
         }
         {
             let lod_cam_pos = self.params.camera_position();
@@ -20972,6 +21014,38 @@ mod tests {
         assert!(
             green_after > 1000,
             "post-resize custom postfx must read rebound hdr_color_img (not black fallback!), got green_sum={green_after}"
+        );
+    }
+
+    #[test]
+    fn wave2c_custom_postfx_removed_pass_clears_error_and_pipeline() {
+        let mut params = super::LiveSceneParams::default();
+        params.custom_postfx = vec![super::CustomPostFxPassSpec {
+            name: "broken_pass".to_string(),
+            enabled: true,
+            wgsl: "this is not valid wgsl @@@".to_string(),
+            params: [0.0; 16],
+        }];
+        let mut renderer = match super::VulkanLiveRenderer::new_headless(128, 128, params.clone(), None) {
+            Ok(r) => r,
+            Err(_) if !require_vulkan_in_env() => return,
+            Err(e) => panic!("Vulkan headless init failed with VK_ICD_FILENAMES/CI set: {e:?}"),
+        };
+        renderer.render_frame_headless().expect("render with invalid custom postfx");
+        assert!(
+            renderer.custom_postfx_errors().contains_key("broken_pass"),
+            "invalid pass must record compile error"
+        );
+        params.custom_postfx.clear();
+        renderer.set_params(params);
+        renderer.render_frame_headless().expect("render after removing custom postfx");
+        assert!(
+            !renderer.custom_postfx_errors().contains_key("broken_pass"),
+            "removed pass error must be pruned even when any_custom_postfx == false"
+        );
+        assert!(
+            renderer.compiled_custom_postfx.is_empty(),
+            "stale compiled custom postfx cache must be pruned"
         );
     }
 }

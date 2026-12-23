@@ -7819,7 +7819,6 @@ impl StudioHost {
 
         for (&_pid, &(lx, ly)) in &self.playtest_pointers {
             let mut hit_widget = false;
-            let mut button_slot = 0u32;
             for n in &self.ui.scene.nodes {
                 if !self.ui.scene.is_effectively_visible(n.id) {
                     continue;
@@ -7833,11 +7832,10 @@ impl StudioHost {
                     let ry = n.ui.anchor_y * screen_h + n.ui.pos_y - n.ui.pivot_y * rh;
                     if lx >= rx && lx <= rx + rw && ly >= ry && ly <= ry + rh {
                         self.ui.pressed_ui_buttons.insert(n.id);
-                        let bit = 4u32.saturating_add(button_slot).min(63);
+                        let bit = 4u32 + ((n.id % 60) as u32);
                         mask |= 1u64 << bit;
                         hit_widget = true;
                     }
-                    button_slot = button_slot.saturating_add(1);
                 }
             }
             if !hit_widget && lx < screen_w * 0.45 && ly > screen_h * 0.45 {

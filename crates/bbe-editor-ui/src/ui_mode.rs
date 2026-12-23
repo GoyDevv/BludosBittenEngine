@@ -578,12 +578,15 @@ fn paint_ui_element(
                 }
             } else {
                 let cache_id = egui::Id::new(("bbe_ui_img_exists", raw_path));
+                let now_sec = painter.ctx().input(|i| i.time);
                 let exists = painter.ctx().data_mut(|d| {
-                    if let Some(cached) = d.get_temp::<bool>(cache_id) {
+                    if let Some((cached, ts)) = d.get_temp::<(bool, f64)>(cache_id)
+                        && (now_sec - ts).abs() < 2.0
+                    {
                         cached
                     } else {
                         let found = std::path::Path::new(raw_path).is_file();
-                        d.insert_temp(cache_id, found);
+                        d.insert_temp(cache_id, (found, now_sec));
                         found
                     }
                 });
