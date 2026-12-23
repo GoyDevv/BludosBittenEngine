@@ -13,7 +13,7 @@ const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 9] = [
     (NodeKind::ReflectionProbe, icons::ORBIT, "ReflectionProbe"),
     (NodeKind::Decal, icons::LAYERS, "Decal"),
     (NodeKind::FogVolume3D, icons::CLOUD_FOG, "FogVolume3D"),
-    (NodeKind::VolumetricCloud3D, icons::CLOUD_FOG, "VolumetricSmoke"),
+    (NodeKind::VolumetricCloud3D, icons::CLOUD_FOG, "VolumetricCloud3D"),
     (NodeKind::NavigationRegion3D, icons::COMPASS, "NavigationRegion3D"),
     (NodeKind::WindZone3D, icons::WIND, "WindZone3D"),
 ];

@@ -567,20 +567,20 @@ fn paint_ui_element(
             if stroke_w > 0.05 {
                 painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
             }
-            let icon_glyph = if node_kind == NodeKind::UiImageButton {
-                icons::IMAGE
-            } else {
-                icons::IMAGE
-            };
-            let label = ui_props
-                .image_path
-                .as_deref()
-                .and_then(|p| p.rsplit('/').next())
-                .unwrap_or(if node_kind == NodeKind::UiImageButton {
-                    "ImageButton"
+            let icon_glyph = icons::IMAGE;
+            let raw_path = ui_props.image_path.as_deref().unwrap_or("");
+            let file_name = raw_path.rsplit('/').next().unwrap_or("");
+            let label = if file_name.is_empty() {
+                if node_kind == NodeKind::UiImageButton {
+                    "ImageButton (no image)".to_string()
                 } else {
-                    "ImageView"
-                });
+                    "ImageView (no image)".to_string()
+                }
+            } else if std::path::Path::new(raw_path).is_file() {
+                file_name.to_string()
+            } else {
+                format!("{file_name} (missing)")
+            };
             let text_col = rgba_to_color32(ui_props.text_color, op);
             let fsize = (12.0 * scale_factor).clamp(8.0, 22.0);
             painter.text(
@@ -958,6 +958,8 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
                         {
                             if studio.ui_device_fit {
                                 studio.ui_device_fit = false;
+                                studio.ui_device_zoom = 0.50;
+                            } else if studio.ui_device_zoom < 0.65 {
                                 studio.ui_device_zoom = 0.75;
                             } else if studio.ui_device_zoom < 0.9 {
                                 studio.ui_device_zoom = 1.0;

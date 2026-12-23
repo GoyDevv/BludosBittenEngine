@@ -106,32 +106,56 @@ pub fn bake_scene_navmesh(scene: &SceneDocument, nav_node_id: u32) -> Option<Nav
     let mut obstacles: Vec<NavObstacleBox> = Vec::new();
 
     for n in &scene.nodes {
-        if !n.visible || n.id == nav_node_id {
+        if !scene.is_effectively_visible(n.id) || n.id == nav_node_id {
             continue;
         }
         let nwt = scene.world_transform(n.id);
+        let (sx, cx) = nwt.rotation_deg[0].to_radians().sin_cos();
+        let (sy, cy) = nwt.rotation_deg[1].to_radians().sin_cos();
+        let (sz, cz) = nwt.rotation_deg[2].to_radians().sin_cos();
+        // R = Ry * Rx * Rz (intrinsic YXZ rotation matrix)
+        let r00 = cy * cz + sy * sx * sz;
+        let r01 = -cy * sz + sy * sx * cz;
+        let r02 = sy * cx;
+        let r10 = cx * sz;
+        let r11 = cx * cz;
+        let r12 = -sx;
+        let r20 = -sy * cz + cy * sx * sz;
+        let r21 = sy * sz + cy * sx * cz;
+        let r22 = cy * cx;
+        let rotated_half = |lh: [f32; 3]| -> [f32; 3] {
+            [
+                r00.abs() * lh[0] + r01.abs() * lh[1] + r02.abs() * lh[2],
+                r10.abs() * lh[0] + r11.abs() * lh[1] + r12.abs() * lh[2],
+                r20.abs() * lh[0] + r21.abs() * lh[1] + r22.abs() * lh[2],
+            ]
+        };
         match n.kind {
             NodeKind::WaterVolume3D => {
+                let local_h = [
+                    n.water_volume.size[0].abs() * 0.5 * nwt.scale[0].abs().max(0.01),
+                    n.water_volume.size[1].abs() * 0.5 * nwt.scale[1].abs().max(0.01),
+                    n.water_volume.size[2].abs() * 0.5 * nwt.scale[2].abs().max(0.01),
+                ];
                 obstacles.push(NavObstacleBox {
                     center: nwt.position,
-                    half_extents: [
-                        n.water_volume.size[0].abs() * 0.5 * nwt.scale[0].abs().max(0.01),
-                        n.water_volume.size[1].abs() * 0.5 * nwt.scale[1].abs().max(0.01),
-                        n.water_volume.size[2].abs() * 0.5 * nwt.scale[2].abs().max(0.01),
-                    ],
+                    half_extents: rotated_half(local_h),
                     is_water: true,
                 });
             }
             NodeKind::Mesh3D => {
-                let hx = 0.5 * nwt.scale[0].abs().max(0.05);
-                let hy = 0.5 * nwt.scale[1].abs().max(0.05);
-                let hz = 0.5 * nwt.scale[2].abs().max(0.05);
+                let local_h = [
+                    0.5 * nwt.scale[0].abs().max(0.05),
+                    0.5 * nwt.scale[1].abs().max(0.05),
+                    0.5 * nwt.scale[2].abs().max(0.05),
+                ];
+                let he = rotated_half(local_h);
                 let is_large_floor =
-                    hx > 4.0 && hz > 4.0 && hy < 0.35 && nwt.position[1] <= wt.position[1] + 0.1;
+                    he[0] > 4.0 && he[2] > 4.0 && he[1] < 0.35 && nwt.position[1] <= wt.position[1] + 0.1;
                 if !is_large_floor {
                     obstacles.push(NavObstacleBox {
                         center: nwt.position,
-                        half_extents: [hx, hy, hz],
+                        half_extents: he,
                         is_water: false,
                     });
                 }

@@ -3899,7 +3899,7 @@ fn default_aces_white_clip() -> f32 {
 }
 
 fn default_bloom_quality() -> u8 {
-    1
+    2
 }
 
 fn default_bloom_radius() -> f32 {
@@ -3907,7 +3907,7 @@ fn default_bloom_radius() -> f32 {
 }
 
 fn default_auto_exposure_enabled() -> bool {
-    true
+    false
 }
 
 fn default_auto_exposure_min_ev() -> f32 {
@@ -3939,7 +3939,7 @@ fn default_shadows_enabled() -> bool {
 }
 
 fn default_shadow_resolution() -> u32 {
-    1024
+    2048
 }
 
 fn default_soft_shadows() -> bool {
@@ -7941,7 +7941,7 @@ mod wave1d_tests {
         assert!(!parsed.ccd_default);
         assert_eq!(parsed.target_fps, 60);
         assert!(parsed.shadows_enabled);
-        assert_eq!(parsed.shadow_resolution, 1024);
+        assert_eq!(parsed.shadow_resolution, 2048);
     }
 
     #[test]

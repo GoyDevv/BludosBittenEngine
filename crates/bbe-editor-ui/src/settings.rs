@@ -863,23 +863,6 @@ fn render_studio_category_content(
         SettingsCategory::Viewport => {
             render_section_header(ui, "Grid & Guides");
             changed |= setting_bool_row(ui, "Show Grid", &mut settings.show_grid, d.show_grid);
-            changed |= setting_u32_row(
-                ui,
-                "Grid Subdivisions",
-                &mut settings.grid_subdivisions,
-                d.grid_subdivisions,
-                2..=32,
-                "",
-            );
-            changed |= setting_slider_row(
-                ui,
-                "Grid Cell Size",
-                &mut settings.grid_size,
-                d.grid_size,
-                0.25..=10.0,
-                0.25,
-                " m",
-            );
             changed |= setting_bool_row(
                 ui,
                 "Orientation Cube",
@@ -1027,7 +1010,7 @@ fn render_studio_category_content(
                 "Render Scale",
                 &mut settings.render_scale,
                 d.render_scale,
-                0.50..=1.50,
+                0.50..=2.00,
                 0.05,
                 "x",
             );
@@ -1055,22 +1038,6 @@ fn render_studio_category_content(
                 "Show FPS Overlay",
                 &mut settings.show_fps_overlay,
                 d.show_fps_overlay,
-            );
-            changed |= setting_u32_row(
-                ui,
-                "Target FPS",
-                &mut settings.target_fps,
-                d.target_fps,
-                30..=240,
-                " fps",
-            );
-            changed |= setting_combo_row(
-                ui,
-                "bbe_settings_msaa_samples",
-                "MSAA Samples",
-                &mut settings.msaa_samples,
-                d.msaa_samples,
-                &[(1, "Off (1x)"), (2, "2x MSAA"), (4, "4x MSAA"), (8, "8x MSAA")],
             );
             changed |= setting_bool_row(
                 ui,
@@ -1110,12 +1077,6 @@ fn render_studio_category_content(
                 "",
             );
             render_section_header(ui, "Viewport Aids");
-            changed |= setting_bool_row(
-                ui,
-                "Show Gizmo Labels",
-                &mut settings.show_gizmo_labels,
-                d.show_gizmo_labels,
-            );
             changed |= setting_bool_row(
                 ui,
                 "Selection Outline",
@@ -1190,7 +1151,7 @@ fn render_project_category_content(
                 "Renderer",
                 &mut project_settings.renderer_preference,
                 &d.renderer_preference,
-                &["Vulkan", "OpenGL ES"],
+                &["Vulkan"],
             );
             changed |= setting_u32_row(
                 ui,
@@ -1279,23 +1240,6 @@ fn render_project_category_content(
                 0.0..=2000.0,
                 10.0,
                 " m",
-            );
-            changed |= setting_slider_row(
-                ui,
-                "Global Texture LOD Bias",
-                &mut project_settings.global_lod_bias,
-                d.global_lod_bias,
-                -2.0..=4.0,
-                0.1,
-                "",
-            );
-            changed |= setting_u32_row(
-                ui,
-                "Physics Max Substeps",
-                &mut project_settings.physics_max_substeps,
-                d.physics_max_substeps,
-                1..=8,
-                "",
             );
             ui.add_space(6.0);
             let display_path = if project_path.trim().is_empty() {

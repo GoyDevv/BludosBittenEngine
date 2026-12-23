@@ -437,6 +437,7 @@ pub struct BbeStudioUi {
     pub available_meshes: Vec<String>,
     pub available_audio: Vec<String>,
     pub custom_postfx: Vec<CustomPostFxPassSpec>,
+    pub custom_postfx_errors: std::collections::HashMap<String, String>,
     pub storage_access_granted: bool,
     pub pending_storage_access_request: bool,
     pub pending_file_actions: Vec<FileBrowserAction>,
@@ -627,6 +628,7 @@ impl BbeStudioUi {
             available_meshes: Vec::new(),
             available_audio: Vec::new(),
             custom_postfx: Vec::new(),
+            custom_postfx_errors: std::collections::HashMap::new(),
             storage_access_granted: true,
             pending_storage_access_request: false,
             pending_file_actions: Vec::new(),
@@ -1306,25 +1308,15 @@ impl BbeStudioUi {
 
             update_stage(
                 ProjectLoadStage::LoadingModels,
-                format!("Loading {} model asset(s)", model_paths.len()),
+                format!("Indexing {} model asset(s)", model_paths.len()),
             );
-            for mp in &model_paths {
-                let full = proj_dir.join(mp);
-                if full.exists() {
-                    let _ = std::fs::read(&full);
-                }
-            }
+            let _models_present = model_paths.iter().filter(|mp| proj_dir.join(mp).is_file()).count();
 
             update_stage(
                 ProjectLoadStage::ExtractingTextures,
-                format!("Extracting {} texture asset(s)", texture_paths.len()),
+                format!("Indexing {} texture asset(s)", texture_paths.len()),
             );
-            for tp in &texture_paths {
-                let full = proj_dir.join(tp);
-                if full.exists() {
-                    let _ = std::fs::read(&full);
-                }
-            }
+            let _textures_present = texture_paths.iter().filter(|tp| proj_dir.join(tp).is_file()).count();
 
 
             let payload = ProjectLoadPayload {
@@ -3105,8 +3097,9 @@ impl BbeStudioUi {
         } else {
             0.0
         };
-        params.gi_intensity = 0.0;
-        params.gi_specular_intensity = 0.0;
+        let egi_ref = &self.scene.environment.global_illumination;
+        params.gi_intensity = if egi_ref.enabled { egi_ref.intensity.clamp(0.0, 3.0) } else { 0.0 };
+        params.gi_specular_intensity = if egi_ref.enabled { egi_ref.bounce_strength.clamp(0.0, 2.0) } else { 0.0 };
         let egi = &self.scene.environment.global_illumination;
         params.env_gi = bbe_renderer::LiveGlobalIlluminationParams {
             enabled: egi.enabled,
@@ -3178,7 +3171,7 @@ impl BbeStudioUi {
         params.aces_black_clip = pp.aces_black_clip.clamp(0.0, 0.5);
         params.aces_white_clip = pp.aces_white_clip.clamp(0.0, 0.5);
 
-        params.render_scale = self.settings.render_scale.clamp(0.5, 1.5);
+        params.render_scale = self.settings.render_scale.clamp(0.5, 2.0);
         params.ao_resolution_scale = self.settings.ao_resolution_scale.clamp(0.25, 1.0);
         params.volumetric_resolution_scale =
             self.settings.volumetric_resolution_scale.clamp(0.25, 1.0);

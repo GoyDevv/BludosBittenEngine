@@ -1851,13 +1851,8 @@ pub fn render_2d_canvas(
 
     for &idx in &sprite_indices {
         let node = &studio.scene.nodes[idx];
-        let mut wx = node.node_2d.position[0];
-        let mut wy = node.node_2d.position[1];
-        if playtest_live && node.node_2d.physics_enabled && !node.node_2d.is_static {
-            wx += studio.joystick_axis[0] * 120.0 * studio.playtest_2d_elapsed.min(0.5);
-            let bounce = (studio.playtest_2d_elapsed * 2.4).sin().abs() * 18.0;
-            wy -= bounce;
-        }
+        let wx = node.node_2d.position[0];
+        let wy = node.node_2d.position[1];
         let center = world_to_screen(wx, wy);
         let sz = vec2(node.node_2d.size[0] * zoom, node.node_2d.size[1] * zoom);
         let rect = Rect::from_center_size(center, sz);

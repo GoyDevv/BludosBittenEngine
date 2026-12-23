@@ -1106,6 +1106,13 @@ pub fn render_center_shader_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
         }
         studio.shader_studio.cached_compile_hash = pass_wgsl_hash;
     }
+    if studio.shader_studio.cached_compile_ok {
+        let pass_name = &studio.scene.post_process.custom_passes[sel_idx].name;
+        if let Some(gpu_err) = studio.custom_postfx_errors.get(pass_name) {
+            studio.shader_studio.cached_compile_ok = false;
+            studio.shader_studio.cached_compile_err = format!("GPU pipeline error: {gpu_err}");
+        }
+    }
 
     main_ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;

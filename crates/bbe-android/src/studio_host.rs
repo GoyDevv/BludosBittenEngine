@@ -8679,6 +8679,7 @@ impl StudioHost {
                         }
                         self.ui.frame_timings = v.last_frame_timings();
                         mat_diag_logs = v.take_material_diag_logs();
+                        self.ui.custom_postfx_errors = v.custom_postfx_errors().clone();
                     }
                 }
             }

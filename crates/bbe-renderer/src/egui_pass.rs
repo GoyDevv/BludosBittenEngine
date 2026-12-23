@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::mem::{offset_of, size_of};
 
 const EGUI_FRAMES_IN_FLIGHT: usize = 2;
-const MAX_TEXTURE_SETS: u32 = 256;
+const MAX_TEXTURE_SETS: u32 = 1024;
 const MIN_BUFFER_BYTES: u64 = 64 * 1024;
 
 pub const EGUI_WGSL: &str = r#"

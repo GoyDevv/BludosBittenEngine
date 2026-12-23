@@ -4200,72 +4200,11 @@ pub fn render_properties_card_with_all_assets(
                                                         t.mark_discrete();
                                                     }
                                                 }
-                                                if matches_filter(&filter, "Update Mode") {
-                                                    kv_row(ui, split_x, "Update Mode", |ui| {
-                                                        let mode_label = match node
-                                                            .reflection_probe
-                                                            .update_mode
-                                                        {
-                                                            1 => "Realtime",
-                                                            _ => "Once",
-                                                        };
-                                                        ComboBox::from_id_salt((
-                                                            "probe_update_mode",
-                                                            sel_id,
-                                                        ))
-                                                        .selected_text(mode_label)
-                                                        .width(ui.available_width().max(48.0))
-                                                        .show_ui(ui, |ui| {
-                                                            for (val, lbl) in [
-                                                                (0u8, "Once"),
-                                                                (1u8, "Realtime"),
-                                                            ] {
-                                                                if ui
-                                                                    .selectable_value(
-                                                                        &mut node
-                                                                            .reflection_probe
-                                                                            .update_mode,
-                                                                        val,
-                                                                        lbl,
-                                                                    )
-                                                                    .changed()
-                                                                {
-                                                                    t.mark_discrete();
-                                                                }
-                                                            }
-                                                        });
-                                                    });
-                                                }
-                                                if matches_filter(&filter, "Resolution") {
-                                                    kv_row(ui, split_x, "Resolution", |ui| {
-                                                        let res_label = format!(
-                                                            "{}",
-                                                            node.reflection_probe.resolution
-                                                        );
-                                                        ComboBox::from_id_salt((
-                                                            "probe_resolution",
-                                                            sel_id,
-                                                        ))
-                                                        .selected_text(res_label)
-                                                        .width(ui.available_width().max(48.0))
-                                                        .show_ui(ui, |ui| {
-                                                            for res in [128u16, 256u16, 512u16] {
-                                                                if ui
-                                                                    .selectable_value(
-                                                                        &mut node
-                                                                            .reflection_probe
-                                                                            .resolution,
-                                                                        res,
-                                                                        format!("{res}"),
-                                                                    )
-                                                                    .changed()
-                                                                {
-                                                                    t.mark_discrete();
-                                                                }
-                                                            }
-                                                        });
-                                                    });
-                                                }
+                                                ui.label(
+                                                    RichText::new("Env gradient probe (cubemap capture scheduled in Wave 2)")
+                                                        .size(9.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
                                                 if matches_filter(&filter, "Blend Distance")
                                                     || matches_filter(&filter, "Blend")
                                                 {
