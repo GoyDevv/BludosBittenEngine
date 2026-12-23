@@ -334,7 +334,8 @@ impl MultiScatteringLut {
                         let inv_st = Vec3::ONE / sigma_t;
                         let s_int = (sigma_s - sigma_s * step_trans) * inv_st;
                         lum += throughput * (s_int * t_sun * iso_phase);
-                        f_acc += throughput * (s_int * iso_phase);
+                        // Hillaire (2020) §5.5.2: L_f assumes unit isotropic incoming radiance; sphere average cancels 1/(4*pi) with 4*pi.
+                        f_acc += throughput * s_int;
                         throughput *= step_trans;
                     }
                     if hit_ground {
@@ -661,20 +662,45 @@ pub fn pack_r11g11b10f(r: f32, g: f32, b: f32) -> u32 {
     rb | (gb << 11) | (bb << 22)
 }
 
+fn wrap_oct_coord(mut x: isize, mut y: isize, size: usize) -> (usize, usize) {
+    let s = size as isize;
+    let flip_x = x < 0 || x >= s;
+    let flip_y = y < 0 || y >= s;
+    if x < 0 {
+        x = -x - 1;
+    } else if x >= s {
+        x = 2 * s - 1 - x;
+    }
+    if y < 0 {
+        y = -y - 1;
+    } else if y >= s {
+        y = 2 * s - 1 - y;
+    }
+    if flip_x {
+        y = s - 1 - y;
+    }
+    if flip_y {
+        x = s - 1 - x;
+    }
+    (x.clamp(0, s - 1) as usize, y.clamp(0, s - 1) as usize)
+}
+
 fn sample_oct_bilinear(tex: &[Vec3], size: usize, dir: Vec3) -> Vec3 {
     let (u, v) = dir_to_oct_uv(dir);
-    let fx = (u * size as f32 - 0.5).clamp(0.0, (size - 1) as f32);
-    let fy = (v * size as f32 - 0.5).clamp(0.0, (size - 1) as f32);
-    let x0 = fx.floor() as usize;
-    let y0 = fy.floor() as usize;
-    let x1 = (x0 + 1).min(size - 1);
-    let y1 = (y0 + 1).min(size - 1);
-    let tx = fx - x0 as f32;
-    let ty = fy - y0 as f32;
-    let c00 = tex[y0 * size + x0];
-    let c10 = tex[y0 * size + x1];
-    let c01 = tex[y1 * size + x0];
-    let c11 = tex[y1 * size + x1];
+    let fx = u * size as f32 - 0.5;
+    let fy = v * size as f32 - 0.5;
+    let x0 = fx.floor() as isize;
+    let y0 = fy.floor() as isize;
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+    let (ax0, ay0) = wrap_oct_coord(x0, y0, size);
+    let (ax1, ay1) = wrap_oct_coord(x0 + 1, y0, size);
+    let (bx0, by0) = wrap_oct_coord(x0, y0 + 1, size);
+    let (bx1, by1) = wrap_oct_coord(x0 + 1, y0 + 1, size);
+    let c00 = tex[ay0 * size + ax0];
+    let c10 = tex[ay1 * size + ax1];
+    let c01 = tex[by0 * size + bx0];
+    let c11 = tex[by1 * size + bx1];
     c00.lerp(c10, tx).lerp(c01.lerp(c11, tx), ty)
 }
 
@@ -1536,5 +1562,47 @@ mod tests {
         for mip in &mips {
             assert!(mip.iter().all(|v| v.is_finite() && v.min_element() >= 0.0));
         }
+    }
+
+    #[test]
+    fn wave2d_patch_multiscatter_f_ms_is_physically_nontrivial() {
+        let params = AtmosphereParams::from_sun_and_turbidity(Vec3::new(0.0, 0.5, 0.866).normalize(), 2.5);
+        let trans = TransmittanceLut::bake(params.turbidity);
+        let ms = super::MultiScatteringLut::bake(params.turbidity, params.ground_albedo, &trans);
+        let zero_ms = super::MultiScatteringLut {
+            size: ms.size,
+            data: vec![Vec3::ZERO; ms.data.len()],
+        };
+        let horizon_dir = Vec3::new(1.0, 0.03, 0.0).normalize();
+        let rad_single = super::evaluate_sky_radiance_with_luts(horizon_dir, &params, &trans, &zero_ms);
+        let rad_multi = super::evaluate_sky_radiance_with_luts(horizon_dir, &params, &trans, &ms);
+        let gain_b = rad_multi.z / rad_single.z.max(1e-6);
+        assert!(
+            gain_b > 1.15,
+            "multi-scatter gain at sea-level horizon must be > 1.15x (got {gain_b:.3}, single={rad_single:?}, multi={rad_multi:?})"
+        );
+        let ms_sample = ms.sample(0.0, params.sun_direction.y);
+        assert!(
+            ms_sample.z > 0.02 && ms_sample.is_finite(),
+            "sea-level multi-scatter LUT must be physically non-trivial, got {ms_sample:?}"
+        );
+    }
+
+    #[test]
+    fn wave2d_patch_sample_oct_bilinear_wraps_fold_edges() {
+        let size = 4usize;
+        let mut tex = vec![Vec3::ZERO; size * size];
+        // Left border texel (x=0, y=1) vs its wrapped fold neighbor (x=0, y=2).
+        tex[1 * size + 0] = Vec3::new(1.0, 0.0, 0.0);
+        tex[2 * size + 0] = Vec3::new(0.0, 1.0, 0.0);
+        assert_eq!(super::wrap_oct_coord(-1, 1, size), (0, 2));
+        assert_eq!(super::wrap_oct_coord(-1, -1, size), (3, 3));
+        // u=0.0 places fx = -0.5, halfway between x=-1 (wrapped to (0,2)) and x=0 ((0,1)).
+        let dir = oct_uv_to_dir(0.0, 1.5 / size as f32);
+        let sampled = super::sample_oct_bilinear(&tex, size, dir);
+        assert!(
+            (sampled.x - 0.5).abs() < 1e-3 && (sampled.y - 0.5).abs() < 1e-3,
+            "octahedral edge tap must blend with wrapped fold neighbor, got {sampled:?}"
+        );
     }
 }

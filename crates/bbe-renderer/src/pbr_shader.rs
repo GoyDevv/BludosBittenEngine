@@ -740,7 +740,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
     let f = f_schlick(v_dot_h, f0);
     let spec_direct = (d * vis) * f * energy_comp;
-    let kd = (vec3<f32>(1.0) - f) * (1.0 - metal);
+    let kd = max(vec3<f32>(1.0) - f * energy_comp, vec3<f32>(0.0)) * (1.0 - metal);
     let diff_direct = kd * albedo * 0.31830989;
 
     var shadow = 0.0;
@@ -793,7 +793,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
             let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
             let pf = f_schlick(pv_dot_h, f0);
             let pspec = (pd * pvis) * pf * energy_comp;
-            let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
+            let pdiff = max(vec3<f32>(1.0) - pf * energy_comp, vec3<f32>(0.0)) * diff_base;
             direct = direct + (pdiff + pspec) * (col_int.xyz * (col_int.w * atten * pn_dot_l));
         }
     }
@@ -801,10 +801,11 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let r_dir = reflect(-v, n);
     let prefiltered = sample_sky_ibl(r_dir, rough, l);
     let f_env = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
-    let spec_ibl = prefiltered * f_env * energy_comp;
+    let f_env_ms = clamp(f_env * energy_comp, vec3<f32>(0.0), vec3<f32>(1.0));
+    let spec_ibl = prefiltered * f_env_ms;
 
     let irradiance = eval_sh_irradiance(n);
-    let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
+    let kd_ibl = (vec3<f32>(1.0) - f_env_ms) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance;
 
     let ibl = diff_ibl + spec_ibl;
@@ -2523,7 +2524,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
             let f = f_schlick(v_dot_h, f0);
             let spec_direct = (d * vis) * f * energy_comp;
-            let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
+            let diff_direct = max(vec3<f32>(1.0) - f * energy_comp, vec3<f32>(0.0)) * diff_base;
             direct = (diff_direct + spec_direct) * ((scene.sun_color.xyz * sun_horizon) * (n_dot_l * sun_shadow));
         }
     }
@@ -2535,14 +2536,16 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     );
     let irradiance = select(eval_sh_irradiance(n), sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
     let f_env = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
+    let f_env_ms = clamp(f_env * energy_comp, vec3<f32>(0.0), vec3<f32>(1.0));
     var spec_occ: f32 = 1.0;
     if (mat_ao < 0.999) {
-        spec_occ = clamp(mat_ao + (1.0 - mat_ao) * n_dot_v * (1.0 - rough * 0.5), 0.0, 1.0);
+        // Lagarde & de Rousiers (2014) roughness-aware specular occlusion.
+        spec_occ = clamp(pow(n_dot_v + mat_ao, exp2(-16.0 * rough - 1.0)) - 1.0 + mat_ao, 0.0, 1.0);
     }
     let horiz_r = clamp(1.0 + dot(r_dir, n_geom), 0.0, 1.0);
     let horizon_occ = horiz_r * horiz_r;
-    let spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
-    let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
+    let spec_ibl = prefiltered * f_env_ms * (spec_occ * horizon_occ);
+    let kd_ibl = (vec3<f32>(1.0) - f_env_ms) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
 
     var color = direct + diff_ibl + spec_ibl + emission;

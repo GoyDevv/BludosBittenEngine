@@ -1,6 +1,5 @@
 use crate::RenderError;
 use ash::vk;
-use image::imageops::FilterType;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -111,6 +110,17 @@ pub fn resize_rgba8_alpha_weighted(
     dw: u32,
     dh: u32,
 ) -> Vec<u8> {
+    resize_rgba8_color_space(src, sw, sh, dw, dh, TextureColorSpace::Srgb)
+}
+
+pub fn resize_rgba8_color_space(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+    color_space: TextureColorSpace,
+) -> Vec<u8> {
     if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
         return Vec::new();
     }
@@ -165,21 +175,62 @@ pub fn resize_rgba8_alpha_weighted(
                     }
                     let idx = (row + sx) * 4;
                     let a = src[idx + 3] as f32;
-                    let aw = area_w * a;
-                    r_acc += srgb_lut[src[idx] as usize] * aw;
-                    g_acc += srgb_lut[src[idx + 1] as usize] * aw;
-                    b_acc += srgb_lut[src[idx + 2] as usize] * aw;
-                    aw_acc += aw;
+                    let aw = match color_space {
+                        TextureColorSpace::NormalMap => area_w,
+                        TextureColorSpace::Srgb | TextureColorSpace::Linear => area_w * a,
+                    };
+                    match color_space {
+                        TextureColorSpace::Srgb => {
+                            r_acc += srgb_lut[src[idx] as usize] * aw;
+                            g_acc += srgb_lut[src[idx + 1] as usize] * aw;
+                            b_acc += srgb_lut[src[idx + 2] as usize] * aw;
+                        }
+                        TextureColorSpace::Linear => {
+                            r_acc += (src[idx] as f32) * aw;
+                            g_acc += (src[idx + 1] as f32) * aw;
+                            b_acc += (src[idx + 2] as f32) * aw;
+                        }
+                        TextureColorSpace::NormalMap => {
+                            r_acc += (src[idx] as f32 * (2.0 / 255.0) - 1.0) * area_w;
+                            g_acc += (src[idx + 1] as f32 * (2.0 / 255.0) - 1.0) * area_w;
+                            b_acc += (src[idx + 2] as f32 * (2.0 / 255.0) - 1.0) * area_w;
+                        }
+                    }
+                    aw_acc += if matches!(color_space, TextureColorSpace::NormalMap) {
+                        area_w * a
+                    } else {
+                        aw
+                    };
                     area_acc += area_w;
                 }
             }
 
             let out_idx = (dy * dw_usize + dx) * 4;
-            if aw_acc > 1e-6 {
+            if matches!(color_space, TextureColorSpace::NormalMap) && area_acc > 1e-6 {
+                let len = (r_acc * r_acc + g_acc * g_acc + b_acc * b_acc).sqrt();
+                let (nx, ny, nz) = if len > 1e-6 {
+                    (r_acc / len, g_acc / len, b_acc / len)
+                } else {
+                    (0.0, 0.0, 1.0)
+                };
+                dst[out_idx] = ((nx * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 1] = ((ny * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 2] = ((nz * 0.5 + 0.5) * 255.0).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 3] = (aw_acc / area_acc).round().clamp(0.0, 255.0) as u8;
+            } else if aw_acc > 1e-6 {
                 let inv_aw = 1.0 / aw_acc;
-                dst[out_idx] = linear_to_srgb_u8(r_acc * inv_aw);
-                dst[out_idx + 1] = linear_to_srgb_u8(g_acc * inv_aw);
-                dst[out_idx + 2] = linear_to_srgb_u8(b_acc * inv_aw);
+                match color_space {
+                    TextureColorSpace::Srgb => {
+                        dst[out_idx] = linear_to_srgb_u8(r_acc * inv_aw);
+                        dst[out_idx + 1] = linear_to_srgb_u8(g_acc * inv_aw);
+                        dst[out_idx + 2] = linear_to_srgb_u8(b_acc * inv_aw);
+                    }
+                    TextureColorSpace::Linear | TextureColorSpace::NormalMap => {
+                        dst[out_idx] = (r_acc * inv_aw).round().clamp(0.0, 255.0) as u8;
+                        dst[out_idx + 1] = (g_acc * inv_aw).round().clamp(0.0, 255.0) as u8;
+                        dst[out_idx + 2] = (b_acc * inv_aw).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
                 dst[out_idx + 3] = if area_acc > 1e-6 {
                     (aw_acc / area_acc).round().clamp(0.0, 255.0) as u8
                 } else {
@@ -206,15 +257,33 @@ pub fn resize_rgba8_alpha_weighted(
                             continue;
                         }
                         let idx = (row + sx) * 4;
-                        ur += srgb_lut[src[idx] as usize] * area_w;
-                        ug += srgb_lut[src[idx + 1] as usize] * area_w;
-                        ub += srgb_lut[src[idx + 2] as usize] * area_w;
+                        match color_space {
+                            TextureColorSpace::Srgb => {
+                                ur += srgb_lut[src[idx] as usize] * area_w;
+                                ug += srgb_lut[src[idx + 1] as usize] * area_w;
+                                ub += srgb_lut[src[idx + 2] as usize] * area_w;
+                            }
+                            TextureColorSpace::Linear | TextureColorSpace::NormalMap => {
+                                ur += (src[idx] as f32) * area_w;
+                                ug += (src[idx + 1] as f32) * area_w;
+                                ub += (src[idx + 2] as f32) * area_w;
+                            }
+                        }
                     }
                 }
                 let inv_area = 1.0 / area_acc;
-                dst[out_idx] = linear_to_srgb_u8(ur * inv_area);
-                dst[out_idx + 1] = linear_to_srgb_u8(ug * inv_area);
-                dst[out_idx + 2] = linear_to_srgb_u8(ub * inv_area);
+                match color_space {
+                    TextureColorSpace::Srgb => {
+                        dst[out_idx] = linear_to_srgb_u8(ur * inv_area);
+                        dst[out_idx + 1] = linear_to_srgb_u8(ug * inv_area);
+                        dst[out_idx + 2] = linear_to_srgb_u8(ub * inv_area);
+                    }
+                    TextureColorSpace::Linear | TextureColorSpace::NormalMap => {
+                        dst[out_idx] = (ur * inv_area).round().clamp(0.0, 255.0) as u8;
+                        dst[out_idx + 1] = (ug * inv_area).round().clamp(0.0, 255.0) as u8;
+                        dst[out_idx + 2] = (ub * inv_area).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
                 dst[out_idx + 3] = 0;
             }
         }
@@ -228,6 +297,14 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedTexture, String> {
 }
 
 pub fn decode_image_bytes_with_limit(bytes: &[u8], max_dim: u32) -> Result<DecodedTexture, String> {
+    decode_image_bytes_with_limit_and_color_space(bytes, max_dim, TextureColorSpace::Srgb)
+}
+
+pub fn decode_image_bytes_with_limit_and_color_space(
+    bytes: &[u8],
+    max_dim: u32,
+    color_space: TextureColorSpace,
+) -> Result<DecodedTexture, String> {
     if bytes.is_empty() {
         return Err("empty image buffer".to_string());
     }
@@ -242,25 +319,15 @@ pub fn decode_image_bytes_with_limit(bytes: &[u8], max_dim: u32) -> Result<Decod
         let scale = (limit as f32 / w as f32).min(limit as f32 / h as f32);
         let target_w = ((w as f32 * scale).round() as u32).clamp(1, limit);
         let target_h = ((h as f32 * scale).round() as u32).clamp(1, limit);
-        if !dyn_img.color().has_alpha() {
-            let rgba_img = dyn_img
-                .resize_exact(target_w, target_h, FilterType::Triangle)
-                .to_rgba8();
-            let (out_w, out_h) = rgba_img.dimensions();
-            return Ok(DecodedTexture {
-                width: out_w,
-                height: out_h,
-                rgba: rgba_img.into_raw(),
-            });
-        }
         let rgba_img = dyn_img.to_rgba8();
-        let raw = rgba_img.as_raw();
-        let has_transparency = raw.chunks_exact(4).any(|px| px[3] < 255);
-        let out_rgba = if has_transparency {
-            resize_rgba8_alpha_weighted(raw, w, h, target_w, target_h)
-        } else {
-            image::imageops::resize(&rgba_img, target_w, target_h, FilterType::Triangle).into_raw()
-        };
+        let out_rgba = resize_rgba8_color_space(
+            rgba_img.as_raw(),
+            w,
+            h,
+            target_w,
+            target_h,
+            color_space,
+        );
         return Ok(DecodedTexture {
             width: target_w,
             height: target_h,
@@ -806,7 +873,7 @@ impl GpuTextureCache {
                 self.max_vram_bytes / (1024 * 1024)
             );
         }
-        let decoded = match decode_image_bytes_with_limit(&bytes, effective_dim) {
+        let decoded = match decode_image_bytes_with_limit_and_color_space(&bytes, effective_dim, color_space) {
             Ok(tex) => {
                 if matches!(color_space, TextureColorSpace::NormalMap) {
                     convert_grayscale_bump_to_normal_if_needed(tex)
@@ -1909,5 +1976,63 @@ mod tests {
         let (_, _, ndst) =
             super::downsample_rgba8_2x2(&norm, 2, 2, super::TextureColorSpace::NormalMap, None);
         assert_eq!(ndst[3], 80, "NormalMap downsample must preserve alpha channel");
+    }
+
+    #[test]
+    fn wave2d_patch_opaque_srgb_resize_filters_in_linear_space() {
+        let mut img = image::RgbImage::new(2, 1);
+        img.put_pixel(0, 0, image::Rgb([0, 0, 0]));
+        img.put_pixel(1, 0, image::Rgb([255, 255, 255]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .expect("encode png");
+        let decoded = super::decode_image_bytes_with_limit_and_color_space(
+            &png,
+            1,
+            TextureColorSpace::Srgb,
+        )
+        .expect("decode");
+        assert!(
+            (decoded.rgba[0] as i32 - 188).abs() <= 2,
+            "opaque sRGB 50/50 white+black must average to ~188 in linear space, got {}",
+            decoded.rgba[0]
+        );
+    }
+
+    #[test]
+    fn wave2d_patch_linear_and_normal_resize_with_alpha_no_gamma_shift() {
+        let src_lin = [0u8, 0, 0, 128, 255, 255, 255, 128];
+        let dst_lin = super::resize_rgba8_color_space(
+            &src_lin,
+            2,
+            1,
+            1,
+            1,
+            TextureColorSpace::Linear,
+        );
+        assert!(
+            (dst_lin[0] as i32 - 128).abs() <= 1 && dst_lin[3] == 128,
+            "linear texture with alpha<255 must average linearly to ~128 without sRGB shift, got {dst_lin:?}"
+        );
+
+        // Two tangent-space normals tilted +X and +Z with alpha=128 -> normalized average (~0.707, 0, ~0.707)
+        let src_nrm = [255u8, 128, 128, 128, 128, 128, 255, 128];
+        let dst_nrm = super::resize_rgba8_color_space(
+            &src_nrm,
+            2,
+            1,
+            1,
+            1,
+            TextureColorSpace::NormalMap,
+        );
+        let nx = dst_nrm[0] as f32 / 255.0 * 2.0 - 1.0;
+        let ny = dst_nrm[1] as f32 / 255.0 * 2.0 - 1.0;
+        let nz = dst_nrm[2] as f32 / 255.0 * 2.0 - 1.0;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        assert!(
+            (len - 1.0).abs() < 0.03 && dst_nrm[3] == 128,
+            "normal map resize must produce unit normal and preserve alpha, got {dst_nrm:?} len={len:.3}"
+        );
     }
 }
