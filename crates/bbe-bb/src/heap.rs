@@ -77,7 +77,23 @@ impl Heap {
     }
 
     pub fn alloc_list(&mut self, items: Vec<Value>) -> ObjHandle {
-        self.alloc_raw(ObjKind::List(items))
+        let phase = self.phase;
+        let children: Vec<ObjHandle> = if phase != GcPhase::Idle {
+            items.iter().filter_map(|v| v.as_handle()).collect()
+        } else {
+            Vec::new()
+        };
+        let h = self.alloc_raw(ObjKind::List(items));
+        if phase == GcPhase::Marking {
+            for ch in children {
+                self.mark_handle(ch);
+            }
+        } else if phase == GcPhase::Sweeping {
+            for ch in children {
+                self.mark_transitive_black(ch);
+            }
+        }
+        h
     }
 
     fn alloc_raw(&mut self, kind: ObjKind) -> ObjHandle {
@@ -143,18 +159,30 @@ impl Heap {
 
     #[inline]
     pub fn write_barrier(&mut self, parent: ObjHandle, child: Value) {
-        if self.phase != GcPhase::Marking {
+        if self.phase == GcPhase::Idle {
             return;
         }
         let Some(ch) = child.as_handle() else {
             return;
         };
-        let parent_is_black = self
-            .slots
-            .get(parent.index as usize)
-            .is_some_and(|s| s.alive && s.generation == parent.generation && s.color == Color::Black);
-        if parent_is_black {
-            self.mark_handle(ch);
+        let parent_idx = parent.index as usize;
+        if self.phase == GcPhase::Marking {
+            let parent_is_black = self
+                .slots
+                .get(parent_idx)
+                .is_some_and(|s| s.alive && s.generation == parent.generation && s.color == Color::Black);
+            if parent_is_black {
+                self.mark_handle(ch);
+            }
+        } else if self.phase == GcPhase::Sweeping {
+            let parent_survives = self.slots.get(parent_idx).is_some_and(|s| {
+                s.alive
+                    && s.generation == parent.generation
+                    && (s.color == Color::Black || parent_idx < self.sweep_cursor)
+            });
+            if parent_survives {
+                self.mark_transitive_black(ch);
+            }
         }
     }
 
@@ -241,6 +269,25 @@ impl Heap {
             }
         }
     }
+
+    fn mark_transitive_black(&mut self, h: ObjHandle) {
+        self.mark_handle(h);
+        while let Some(idx) = self.gray_stack.pop() {
+            if let Some(slot) = self.slots.get_mut(idx as usize) {
+                if !slot.alive {
+                    continue;
+                }
+                slot.color = Color::Black;
+            }
+            let children: Vec<ObjHandle> = match &self.slots[idx as usize].kind {
+                Some(ObjKind::List(items)) => items.iter().filter_map(|v| v.as_handle()).collect(),
+                _ => Vec::new(),
+            };
+            for ch in children {
+                self.mark_handle(ch);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -274,5 +321,47 @@ mod tests {
         heap.gc_step(&[], Duration::from_secs(1));
         assert_eq!(heap.phase, GcPhase::Idle);
         assert!(matches!(heap.get(h_sweep), Some(ObjKind::String(s)) if s == "interned_sweeping"));
+    }
+}
+
+#[cfg(test)]
+mod wave0_gc_tests {
+    use super::*;
+
+    #[test]
+    fn alloc_list_during_marking_preserves_white_children() {
+        let mut heap = Heap::new();
+        let child = heap.alloc_string("child_value");
+        heap.phase = GcPhase::Marking;
+        let parent = heap.alloc_list(vec![Value::from_handle(child)]);
+        heap.gc_step(&[Value::from_handle(parent)], std::time::Duration::from_secs(1));
+        assert!(matches!(heap.get(child), Some(ObjKind::String(s)) if s == "child_value"));
+    }
+
+    #[test]
+    fn sweeping_alloc_list_and_write_barrier_mark_transitive_white_children() {
+        let mut heap = Heap::new();
+        let grandchild = heap.alloc_string("grandchild_alive");
+        let child = heap.alloc_list(vec![Value::from_handle(grandchild)]);
+        heap.phase = GcPhase::Sweeping;
+        heap.sweep_cursor = 0;
+        let parent = heap.alloc_list(vec![Value::from_handle(child)]);
+        heap.gc_step(&[Value::from_handle(parent)], std::time::Duration::from_secs(1));
+        assert_eq!(heap.phase, GcPhase::Idle);
+        assert!(matches!(heap.get(grandchild), Some(ObjKind::String(s)) if s == "grandchild_alive"));
+
+        let gc2 = heap.alloc_string("wb_grandchild_alive");
+        let c2 = heap.alloc_list(vec![Value::from_handle(gc2)]);
+        let p2 = heap.alloc_list(vec![]);
+        heap.phase = GcPhase::Sweeping;
+        heap.sweep_cursor = 0;
+        heap.slots[p2.index as usize].color = Color::Black;
+        if let Some(list) = heap.get_list_mut(p2) {
+            list.push(Value::from_handle(c2));
+        }
+        heap.write_barrier(p2, Value::from_handle(c2));
+        heap.gc_step(&[Value::from_handle(p2)], std::time::Duration::from_secs(1));
+        assert_eq!(heap.phase, GcPhase::Idle);
+        assert!(matches!(heap.get(gc2), Some(ObjKind::String(s)) if s == "wb_grandchild_alive"));
     }
 }
