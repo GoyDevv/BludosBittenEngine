@@ -84,15 +84,23 @@ pub fn safe_resolve_companion_path(base_dir: &Path, rel: &str) -> Option<PathBuf
     }
 
     if base_dir.exists() {
-        if candidate.exists() {
-            let canon_base = base_dir.canonicalize().ok()?;
-            let canon_candidate = candidate.canonicalize().ok()?;
-            if !canon_candidate.starts_with(&canon_base) {
-                return None;
-            }
-        } else if let Ok(meta) = std::fs::symlink_metadata(&candidate) {
-            if meta.file_type().is_symlink() {
-                return None;
+        let canon_base = base_dir.canonicalize().ok()?;
+        let mut prefix = base_dir.to_path_buf();
+        let rel = candidate.strip_prefix(base_dir).ok()?;
+        for comp in rel.components() {
+            prefix.push(comp);
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return None;
+                    }
+                    let canon_prefix = prefix.canonicalize().ok()?;
+                    if !canon_prefix.starts_with(&canon_base) {
+                        return None;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) => return None,
             }
         }
     }
@@ -218,5 +226,23 @@ mod tests {
         assert!(safe_resolve_companion_path(&base, "escape.txt").is_none());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn companion_path_rejects_intermediate_symlink_for_missing_leaf() {
+        use std::os::unix::fs::symlink;
+        let tmp = std::env::temp_dir().join(format!(
+            "bbe_ig_sym_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let base = tmp.join("base");
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, base.join("escape")).unwrap();
+        assert!(safe_resolve_companion_path(&base, "escape/nonexistent.bin").is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
