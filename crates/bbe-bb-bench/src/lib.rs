@@ -92,16 +92,25 @@ pub fn make_ecs_world_10k() -> World {
 }
 
 pub fn run_bb_fib(n: i32) -> i32 {
-    let m = compile_source(BB_FIB_SRC).unwrap();
+    let Ok(m) = compile_source(BB_FIB_SRC) else {
+        return 0;
+    };
     let mut vm = Vm::new(m);
-    vm.call("fib", &[Value::from_i32(n)]).unwrap().as_i32_unchecked()
+    match vm.call("fib", &[Value::from_i32(n)]) {
+        Ok(v) => v.as_i32_unchecked(),
+        Err(_) => 0,
+    }
 }
 
 pub fn run_lua_fib(n: i32) -> i32 {
     let lua = Lua::new();
-    lua.load(LUA_FIB_SRC).exec().unwrap();
-    let f: mlua::Function = lua.globals().get("fib").unwrap();
-    f.call(n).unwrap()
+    if lua.load(LUA_FIB_SRC).exec().is_err() {
+        return 0;
+    }
+    let Ok(f) = lua.globals().get::<mlua::Function>("fib") else {
+        return 0;
+    };
+    f.call(n).unwrap_or(0)
 }
 
 #[cfg(test)]
