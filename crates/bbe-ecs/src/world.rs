@@ -183,7 +183,9 @@ impl World {
         let src_row = meta.row as usize;
 
         if self.archetypes[src_arch_id].bitset.contains(comp_id.0) {
-            let col_idx = self.archetypes[src_arch_id].column_index(comp_id).unwrap();
+            let Some(col_idx) = self.archetypes[src_arch_id].column_index(comp_id) else {
+                return false;
+            };
             let tick = self.world_tick;
             unsafe {
                 let dst_ptr = self.archetypes[src_arch_id].columns[col_idx]
@@ -227,7 +229,9 @@ impl World {
         }
 
         for (src_col_idx, &cid) in src_arch.component_ids.iter().enumerate() {
-            let dst_col_idx = dst_arch.column_index(cid).unwrap();
+            let Some(dst_col_idx) = dst_arch.column_index(cid) else {
+                continue;
+            };
             unsafe {
                 src_arch.columns[src_col_idx].swap_remove_move_to(
                     src_row,
@@ -280,7 +284,7 @@ impl World {
         let Some(col_idx) = arch.column_index(meta_reg.id) else {
             return false;
         };
-        let cell_tick = arch.columns[col_idx].changed_ticks[meta.row as usize];
+        let cell_tick = arch.columns[col_idx].changed_tick(meta.row as usize);
         (cell_tick.wrapping_sub(since_tick) as i32) > 0
     }
 
@@ -295,7 +299,9 @@ impl World {
         mask.set(meta.id.0);
         for arch in &self.archetypes {
             if !arch.entities.is_empty() && arch.bitset.contains_all(&mask) {
-                let col_idx = arch.column_index(meta.id).unwrap();
+                let Some(col_idx) = arch.column_index(meta.id) else {
+                    continue;
+                };
                 let slice = unsafe { arch.columns[col_idx].as_slice::<A>() };
                 f(&arch.entities, slice);
             }
@@ -319,8 +325,11 @@ impl World {
         let tick = self.world_tick;
         for arch in &mut self.archetypes {
             if !arch.entities.is_empty() && arch.bitset.contains_all(&mask) {
-                let idx_a = arch.column_index(meta_a).unwrap();
-                let idx_b = arch.column_index(meta_b).unwrap();
+                let (Some(idx_a), Some(idx_b)) =
+                    (arch.column_index(meta_a), arch.column_index(meta_b))
+                else {
+                    continue;
+                };
                 let (col_a, col_b) = if idx_a < idx_b {
                     let (l, r) = arch.columns.split_at_mut(idx_b);
                     (&mut l[idx_a], &r[0])
@@ -355,14 +364,10 @@ impl World {
         let mut columns = Vec::with_capacity(ids.len());
         for &cid in &ids {
             if cid == added_id {
-                let factory = self
-                    .component_registry
-                    .get(&TypeId::of::<T>())
-                    .unwrap()
-                    .template_factory;
-                columns.push(factory());
-            } else {
-                let src_idx = self.archetypes[src_arch_id].column_index(cid).unwrap();
+                if let Some(meta) = self.component_registry.get(&TypeId::of::<T>()) {
+                    columns.push((meta.template_factory)());
+                }
+            } else if let Some(src_idx) = self.archetypes[src_arch_id].column_index(cid) {
                 columns.push(self.archetypes[src_arch_id].columns[src_idx].clone_empty());
             }
         }
