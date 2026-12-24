@@ -806,23 +806,25 @@ fn convert_ufbx_scene(
                 format!("{mesh_name}_{p_idx}")
             };
             let sub_idx = submeshes.len();
+            let mut mesh = ImportedMesh {
+                positions,
+                normals,
+                uvs,
+                colors,
+                indices,
+                bounds_min,
+                bounds_max,
+                material: mat_idx.and_then(|mi| materials.get(mi).cloned()),
+                embedded_textures: Vec::new(),
+                skin_joints,
+                skin_weights,
+                bind_positions,
+                bind_normals,
+            };
+            mesh.deduplicate_and_reindex();
             submeshes.push(ImportedSubMesh {
                 name: sub_name,
-                mesh: ImportedMesh {
-                    positions,
-                    normals,
-                    uvs,
-                    colors,
-                    indices,
-                    bounds_min,
-                    bounds_max,
-                    material: mat_idx.and_then(|mi| materials.get(mi).cloned()),
-                    embedded_textures: Vec::new(),
-                    skin_joints,
-                    skin_weights,
-                    bind_positions,
-                    bind_normals,
-                },
+                mesh,
                 material_index: mat_idx,
                 pivot_offset: [0.0; 3],
             });
