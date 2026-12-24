@@ -1174,7 +1174,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
     if let ScriptTab::Node(active_id) = studio.active_script_tab {
         if !seen_ids.contains(&active_id) {
             if let Some(node) = studio.scene.node_by_id(active_id) {
-                script_tabs.push((ScriptTab::Node(active_id), format!("{}.bb", if node.name.len() >= 3 && node.name[node.name.len() - 3..].eq_ignore_ascii_case(".bb") { &node.name[..node.name.len() - 3] } else { node.name.as_str() })));
+                script_tabs.push((ScriptTab::Node(active_id), format!("{}.bb", if node.name.len() >= 3 && node.name.is_char_boundary(node.name.len() - 3) && node.name[node.name.len() - 3..].eq_ignore_ascii_case(".bb") { &node.name[..node.name.len() - 3] } else { node.name.as_str() })));
                 seen_ids.insert(active_id);
             }
         }
@@ -1184,7 +1184,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
         if !seen_ids.contains(&sel_id) {
             if let Some(node) = studio.scene.node_by_id(sel_id) {
                 if node.kind != NodeKind::Environment {
-                    script_tabs.push((ScriptTab::Node(sel_id), format!("{}.bb", if node.name.len() >= 3 && node.name[node.name.len() - 3..].eq_ignore_ascii_case(".bb") { &node.name[..node.name.len() - 3] } else { node.name.as_str() })));
+                    script_tabs.push((ScriptTab::Node(sel_id), format!("{}.bb", if node.name.len() >= 3 && node.name.is_char_boundary(node.name.len() - 3) && node.name[node.name.len() - 3..].eq_ignore_ascii_case(".bb") { &node.name[..node.name.len() - 3] } else { node.name.as_str() })));
                 }
             }
         }
