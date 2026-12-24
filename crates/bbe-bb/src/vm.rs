@@ -99,7 +99,435 @@ pub enum HostCommand {
 
 const REG_FRAME_GUARD: usize = 512;
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VerifyError {
+    EmptyFunction {
+        fn_id: usize,
+    },
+    InvalidOpcode {
+        fn_id: usize,
+        pc: usize,
+        opcode: u8,
+    },
+    JumpTargetOutOfBounds {
+        fn_id: usize,
+        pc: usize,
+        target: isize,
+        code_len: usize,
+    },
+    TruncatedFusedJump {
+        fn_id: usize,
+        pc: usize,
+    },
+    ConstantOutOfBounds {
+        fn_id: usize,
+        pc: usize,
+        index: usize,
+        len: usize,
+    },
+    StringConstantOutOfBounds {
+        fn_id: usize,
+        pc: usize,
+        index: usize,
+        len: usize,
+    },
+    FunctionOutOfBounds {
+        fn_id: usize,
+        pc: usize,
+        callee: usize,
+        len: usize,
+    },
+    RegisterOutOfBounds {
+        fn_id: usize,
+        pc: usize,
+        reg: usize,
+        frame_limit: usize,
+    },
+    Vec3FieldOutOfBounds {
+        fn_id: usize,
+        pc: usize,
+        field: usize,
+    },
+    MissingReturnTerminator {
+        fn_id: usize,
+    },
+    LookupFunctionOutOfBounds {
+        name: String,
+        fn_id: u16,
+        len: usize,
+    },
+    InvalidFusedJumpTail {
+        fn_id: usize,
+        pc: usize,
+        opcode: u8,
+    },
+    MisalignedJumpTarget {
+        fn_id: usize,
+        pc: usize,
+        target: usize,
+    },
+    InvalidHostFn {
+        fn_id: usize,
+        pc: usize,
+        host_fn: usize,
+    },
+    ForgedConstantHandle {
+        index: usize,
+    },
+}
+
+fn host_fn_arity(id: u8) -> Option<usize> {
+    match id {
+        x if x == HostFn::InputX as u8
+            || x == HostFn::InputY as u8
+            || x == HostFn::Elapsed as u8
+            || x == HostFn::Rand as u8
+            || x == HostFn::GetSelfId as u8 => Some(0),
+        x if x == HostFn::GetPosX as u8
+            || x == HostFn::GetPosY as u8
+            || x == HostFn::GetPosZ as u8
+            || x == HostFn::SetTime as u8
+            || x == HostFn::LogValue as u8
+            || x == HostFn::PlaySound as u8
+            || x == HostFn::IsPressed as u8
+            || x == HostFn::LoadScene as u8
+            || x == HostFn::StopAnim as u8
+            || x == HostFn::MathTan as u8
+            || x == HostFn::MathAsin as u8
+            || x == HostFn::MathAcos as u8
+            || x == HostFn::MathFloor as u8
+            || x == HostFn::MathCeil as u8
+            || x == HostFn::MathRound as u8
+            || x == HostFn::MathDegToRad as u8
+            || x == HostFn::MathRadToDeg as u8
+            || x == HostFn::MathSign as u8
+            || x == HostFn::IsOnFloor as u8
+            || x == HostFn::IsOnWall as u8
+            || x == HostFn::IsOnCeiling as u8
+            || x == HostFn::GetVelX as u8
+            || x == HostFn::GetVelY as u8
+            || x == HostFn::GetVelZ as u8
+            || x == HostFn::GetRotX as u8
+            || x == HostFn::GetRotY as u8
+            || x == HostFn::GetRotZ as u8
+            || x == HostFn::GetForwardX as u8
+            || x == HostFn::GetForwardY as u8
+            || x == HostFn::GetForwardZ as u8
+            || x == HostFn::GetRightX as u8
+            || x == HostFn::GetRightY as u8
+            || x == HostFn::GetRightZ as u8
+            || x == HostFn::FindNode as u8
+            || x == HostFn::GetParent as u8
+            || x == HostFn::SetActiveCamera as u8
+            || x == HostFn::GetJoystickX as u8
+            || x == HostFn::GetJoystickY as u8
+            || x == HostFn::IsButtonPressed as u8
+            || x == HostFn::LogText as u8
+            || x == HostFn::GetVar as u8
+            || x == HostFn::GetUpX as u8
+            || x == HostFn::GetUpY as u8
+            || x == HostFn::GetUpZ as u8
+            || x == HostFn::GetScaleX as u8
+            || x == HostFn::GetScaleY as u8
+            || x == HostFn::GetScaleZ as u8
+            || x == HostFn::IsButtonClicked as u8
+            || x == HostFn::NavStop as u8
+            || x == HostFn::NavRemaining as u8 => Some(1),
+        x if x == HostFn::SetUiValue as u8
+            || x == HostFn::SetUiProgress as u8
+            || x == HostFn::EmitParticles as u8
+            || x == HostFn::SetVisible as u8
+            || x == HostFn::SetAnimSpeed as u8
+            || x == HostFn::MathAtan2 as u8
+            || x == HostFn::MathMin as u8
+            || x == HostFn::MathMax as u8
+            || x == HostFn::MathPow as u8
+            || x == HostFn::SetUiText as u8
+            || x == HostFn::SetVar as u8
+            || x == HostFn::SetFov as u8 => Some(2),
+        x if x == HostFn::PlayAnim as u8
+            || x == HostFn::MathClamp as u8
+            || x == HostFn::MathLerp as u8
+            || x == HostFn::SetUiPos as u8
+            || x == HostFn::JointSetMotor as u8 => Some(3),
+        x if x == HostFn::MoveNode as u8
+            || x == HostFn::SetPos as u8
+            || x == HostFn::RotateNode as u8
+            || x == HostFn::SetRot as u8
+            || x == HostFn::SetScale as u8
+            || x == HostFn::SetVelocity as u8
+            || x == HostFn::ApplyImpulse as u8
+            || x == HostFn::MoveAndSlide as u8
+            || x == HostFn::ApplyForce as u8
+            || x == HostFn::ApplyTorque as u8
+            || x == HostFn::SetAngularVelocity as u8
+            || x == HostFn::LookAt as u8 => Some(4),
+        x if x == HostFn::SetUiColor as u8 || x == HostFn::NavMoveTo as u8 => Some(5),
+        x if x == HostFn::Dist3D as u8 || x == HostFn::PhysicsExplosion as u8 => Some(6),
+        x if x == HostFn::RaycastDist as u8 || x == HostFn::RaycastNode as u8 => Some(7),
+        x if x == HostFn::SpherecastDist as u8 => Some(8),
+        _ => None,
+    }
+}
+
+pub fn verify_module(module: &CompiledModule) -> Result<(), VerifyError> {
+    for (index, val) in module.constants.iter().enumerate() {
+        if val.as_handle().is_some() {
+            return Err(VerifyError::ForgedConstantHandle { index });
+        }
+    }
+    let num_funcs = module.functions.len();
+    for (name, &fid) in &module.fn_lookup {
+        if usize::from(fid) >= num_funcs {
+            return Err(VerifyError::LookupFunctionOutOfBounds {
+                name: name.clone(),
+                fn_id: fid,
+                len: num_funcs,
+            });
+        }
+    }
+
+    let check_reg = |fn_id: usize, pc: usize, reg: usize| -> Result<(), VerifyError> {
+        if reg >= REG_FRAME_GUARD {
+            Err(VerifyError::RegisterOutOfBounds {
+                fn_id,
+                pc,
+                reg,
+                frame_limit: REG_FRAME_GUARD,
+            })
+        } else {
+            Ok(())
+        }
+    };
+
+    let check_jump =
+        |fn_id: usize, pc: usize, target: isize, code_len: usize| -> Result<(), VerifyError> {
+            if target < 0 || (target as usize) >= code_len {
+                Err(VerifyError::JumpTargetOutOfBounds {
+                    fn_id,
+                    pc,
+                    target,
+                    code_len,
+                })
+            } else {
+                Ok(())
+            }
+        };
+
+    let const_len = module.constants.len();
+    let str_len = module.string_constants.len();
+
+    for (fn_id, func) in module.functions.iter().enumerate() {
+        let code = &func.code;
+        if code.is_empty() {
+            return Err(VerifyError::EmptyFunction { fn_id });
+        }
+        let code_len = code.len();
+        let mut is_start = vec![false; code_len];
+        let mut jumps: Vec<(usize, isize)> = Vec::new();
+        let mut pc = 0usize;
+        let mut last_op = 0u8;
+        while pc < code_len {
+            is_start[pc] = true;
+            let ins = code[pc];
+            let op = decode_op(ins);
+            let a = decode_a(ins);
+            let b = decode_b(ins);
+            let c = decode_c(ins);
+            last_op = op;
+            match op {
+                OP_LOAD_NIL | OP_LOAD_BOOL | OP_LOAD_I16 | OP_RET => {
+                    check_reg(fn_id, pc, a)?;
+                }
+                OP_RET_VOID => {}
+                OP_LOAD_K => {
+                    check_reg(fn_id, pc, a)?;
+                    let bx = decode_bx(ins);
+                    if bx >= const_len {
+                        return Err(VerifyError::ConstantOutOfBounds {
+                            fn_id,
+                            pc,
+                            index: bx,
+                            len: const_len,
+                        });
+                    }
+                }
+                OP_LOAD_STR => {
+                    check_reg(fn_id, pc, a)?;
+                    let bx = decode_bx(ins);
+                    if bx >= str_len {
+                        return Err(VerifyError::StringConstantOutOfBounds {
+                            fn_id,
+                            pc,
+                            index: bx,
+                            len: str_len,
+                        });
+                    }
+                }
+                OP_MOVE | OP_NEG_I | OP_NEG_F | OP_NOT | OP_LIST_LEN | OP_BUILTIN_SQRT
+                | OP_BUILTIN_ABS | OP_BUILTIN_SIN | OP_BUILTIN_COS | OP_ADD_IMM_I => {
+                    check_reg(fn_id, pc, a)?;
+                    check_reg(fn_id, pc, b)?;
+                }
+                OP_ADD_II | OP_SUB_II | OP_MUL_II | OP_DIV_II | OP_MOD_II | OP_ADD_FF
+                | OP_SUB_FF | OP_MUL_FF | OP_DIV_FF | OP_EQ_II | OP_LT_II | OP_LE_II
+                | OP_EQ_FF | OP_LT_FF | OP_LE_FF | OP_LIST_GET | OP_LIST_SET | OP_VEC3_ADD
+                | OP_VEC3_SUB | OP_VEC3_MUL_S | OP_VEC3_DOT => {
+                    check_reg(fn_id, pc, a)?;
+                    check_reg(fn_id, pc, b)?;
+                    check_reg(fn_id, pc, c)?;
+                }
+                OP_VEC3_NEW => {
+                    check_reg(fn_id, pc, a)?;
+                    check_reg(fn_id, pc, b + 2)?;
+                }
+                OP_VEC3_FIELD => {
+                    check_reg(fn_id, pc, a)?;
+                    check_reg(fn_id, pc, b)?;
+                    if c >= 4 {
+                        return Err(VerifyError::Vec3FieldOutOfBounds {
+                            fn_id,
+                            pc,
+                            field: c,
+                        });
+                    }
+                }
+                OP_NEW_LIST => {
+                    check_reg(fn_id, pc, a)?;
+                    if c > 0 {
+                        check_reg(fn_id, pc, b + c - 1)?;
+                    } else {
+                        check_reg(fn_id, pc, b)?;
+                    }
+                }
+                OP_JMP => {
+                    let target = (pc as isize + 1) + decode_sbx(ins);
+                    jumps.push((pc, target));
+                }
+                OP_JMP_IF_FALSE => {
+                    check_reg(fn_id, pc, a)?;
+                    let target = (pc as isize + 1) + decode_sbx(ins);
+                    jumps.push((pc, target));
+                }
+                OP_FOR_PREP_I | OP_FOR_STEP_I => {
+                    check_reg(fn_id, pc, a + 1)?;
+                    let target = (pc as isize + 1) + decode_sbx(ins);
+                    jumps.push((pc, target));
+                }
+                OP_LT_JMP_I | OP_LE_JMP_I | OP_EQ_JMP_I => {
+                    check_reg(fn_id, pc, a)?;
+                    check_reg(fn_id, pc, b)?;
+                    if pc + 1 >= code_len {
+                        return Err(VerifyError::TruncatedFusedJump { fn_id, pc });
+                    }
+                    let jmp_ins = code[pc + 1];
+                    let tail_op = decode_op(jmp_ins);
+                    if tail_op != OP_JMP {
+                        return Err(VerifyError::InvalidFusedJumpTail {
+                            fn_id,
+                            pc: pc + 1,
+                            opcode: tail_op,
+                        });
+                    }
+                    let target = (pc as isize + 2) + decode_sbx(jmp_ins);
+                    jumps.push((pc, target));
+                    pc += 1;
+                }
+                OP_LT_IMM_JMP_I | OP_LE_IMM_JMP_I => {
+                    check_reg(fn_id, pc, a)?;
+                    if pc + 1 >= code_len {
+                        return Err(VerifyError::TruncatedFusedJump { fn_id, pc });
+                    }
+                    let jmp_ins = code[pc + 1];
+                    let tail_op = decode_op(jmp_ins);
+                    if tail_op != OP_JMP {
+                        return Err(VerifyError::InvalidFusedJumpTail {
+                            fn_id,
+                            pc: pc + 1,
+                            opcode: tail_op,
+                        });
+                    }
+                    let target = (pc as isize + 2) + decode_sbx(jmp_ins);
+                    jumps.push((pc, target));
+                    pc += 1;
+                }
+                OP_CALL => {
+                    check_reg(fn_id, pc, a)?;
+                    check_reg(fn_id, pc, b)?;
+                    if c >= num_funcs {
+                        return Err(VerifyError::FunctionOutOfBounds {
+                            fn_id,
+                            pc,
+                            callee: c,
+                            len: num_funcs,
+                        });
+                    }
+                    let callee = &module.functions[c];
+                    let arity = callee.arity as usize;
+                    if arity > 0 {
+                        check_reg(fn_id, pc, b + arity - 1)?;
+                        if b + arity > func.max_regs as usize {
+                            return Err(VerifyError::RegisterOutOfBounds {
+                                fn_id,
+                                pc,
+                                reg: b + arity - 1,
+                                frame_limit: func.max_regs as usize,
+                            });
+                        }
+                    }
+                    if callee.max_regs as usize > REG_FRAME_GUARD {
+                        return Err(VerifyError::RegisterOutOfBounds {
+                            fn_id: c,
+                            pc: 0,
+                            reg: callee.max_regs as usize,
+                            frame_limit: REG_FRAME_GUARD,
+                        });
+                    }
+                }
+                OP_HOST_CALL => {
+                    check_reg(fn_id, pc, a)?;
+                    let Some(arity) = host_fn_arity(c as u8) else {
+                        return Err(VerifyError::InvalidHostFn {
+                            fn_id,
+                            pc,
+                            host_fn: c,
+                        });
+                    };
+                    if arity > 0 {
+                        check_reg(fn_id, pc, b + arity - 1)?;
+                    } else {
+                        check_reg(fn_id, pc, b)?;
+                    }
+                }
+                _ => {
+                    return Err(VerifyError::InvalidOpcode {
+                        fn_id,
+                        pc,
+                        opcode: op,
+                    });
+                }
+            }
+            pc += 1;
+        }
+        for (src_pc, target) in jumps {
+            check_jump(fn_id, src_pc, target, code_len)?;
+            let tgt = target as usize;
+            if !is_start[tgt] {
+                return Err(VerifyError::MisalignedJumpTarget {
+                    fn_id,
+                    pc: src_pc,
+                    target: tgt,
+                });
+            }
+        }
+        if !matches!(last_op, OP_RET | OP_RET_VOID | OP_JMP) {
+            return Err(VerifyError::MissingReturnTerminator { fn_id });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Eq, PartialEq)]
 pub enum VmError {
     FunctionNotFound(String),
     DivisionByZero,
@@ -107,6 +535,7 @@ pub enum VmError {
     InvalidOpcode(u8),
     FuelExhausted,
     CallDepthExceeded,
+    VerificationFailed(VerifyError),
 }
 
 #[derive(Copy, Clone)]
@@ -128,12 +557,14 @@ impl CallFrame {
 
 pub struct Vm {
     module: CompiledModule,
+    verification: Result<(), VerifyError>,
     regs: Vec<Value>,
     simd_regs: Vec<[f32; 4]>,
     frames: Vec<CallFrame>,
     pub heap: Heap,
     string_handles: Vec<Value>,
     gc_roots: Vec<Value>,
+    last_return_root: Value,
     active_reg_top: usize,
     instruction_limit: u64,
     max_call_depth: usize,
@@ -169,16 +600,19 @@ impl Vm {
     }
 
     pub fn new(module: CompiledModule) -> Self {
+        let verification = verify_module(&module);
         let mut heap = Heap::new();
         let string_handles = Self::alloc_module_strings(&mut heap, &module);
         Self {
             module,
+            verification,
             regs: vec![Value::NIL; 4096],
             simd_regs: vec![[0.0; 4]; 4096],
             frames: vec![CallFrame::EMPTY; 256],
             heap,
             string_handles,
             gc_roots: Vec::new(),
+            last_return_root: Value::NIL,
             active_reg_top: 0,
             instruction_limit: 1_000_000,
             max_call_depth: 256,
@@ -210,13 +644,34 @@ impl Vm {
     }
 
     pub fn set_max_call_depth(&mut self, max_depth: usize) {
-        self.max_call_depth = max_depth;
+        self.max_call_depth = max_depth.clamp(1, 4096);
     }
 
-    pub fn hot_reload(&mut self, mut new_module: CompiledModule) {
+    pub fn new_verified(module: CompiledModule) -> Result<Self, VerifyError> {
+        verify_module(&module)?;
+        Ok(Self::new(module))
+    }
+
+    /// Atomically verifies `new_module` before swapping bytecode and string roots.
+    /// On verification failure, the previous verified module remains intact and callable.
+    pub fn try_hot_reload(&mut self, mut new_module: CompiledModule) -> Result<(), VerifyError> {
+        verify_module(&new_module)?;
         new_module.version = self.module.version + 1;
         self.string_handles = Self::alloc_module_strings(&mut self.heap, &new_module);
         self.module = new_module;
+        self.verification = Ok(());
+        Ok(())
+    }
+
+    pub fn hot_reload(&mut self, mut new_module: CompiledModule) {
+        if let Err(err) = verify_module(&new_module) {
+            self.verification = Err(err);
+            return;
+        }
+        new_module.version = self.module.version + 1;
+        self.string_handles = Self::alloc_module_strings(&mut self.heap, &new_module);
+        self.module = new_module;
+        self.verification = Ok(());
     }
 
     pub fn module_version(&self) -> u64 {
@@ -228,6 +683,9 @@ impl Vm {
         self.gc_roots.clear();
         self.gc_roots.extend_from_slice(&self.regs[..top]);
         self.gc_roots.extend_from_slice(&self.string_handles);
+        if self.last_return_root.as_handle().is_some() {
+            self.gc_roots.push(self.last_return_root);
+        }
         self.heap.gc_step(&self.gc_roots, budget);
     }
 
@@ -332,33 +790,61 @@ impl Vm {
         radius: f32,
         max_dist: f32,
     ) -> Option<(u64, f32)> {
-        let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
-        if len_sq < 1.0e-12 || !max_dist.is_finite() || max_dist <= 0.0 {
+        if !origin.iter().all(|v| v.is_finite())
+            || !dir.iter().all(|v| v.is_finite())
+            || !radius.is_finite()
+            || !max_dist.is_finite()
+            || max_dist <= 0.0
+        {
             return None;
         }
-        let inv_len = len_sq.sqrt().recip();
-        let d = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
-        let pad = radius.max(0.0);
+        let dx = f64::from(dir[0]);
+        let dy = f64::from(dir[1]);
+        let dz = f64::from(dir[2]);
+        let len_sq = dx * dx + dy * dy + dz * dz;
+        if !len_sq.is_finite() || len_sq <= 0.0 {
+            return None;
+        }
+        let len = len_sq.sqrt();
+        let d = [dx / len, dy / len, dz / len];
+        let o = [f64::from(origin[0]), f64::from(origin[1]), f64::from(origin[2])];
+        let pad = f64::from(radius.max(0.0));
+        let max_d = f64::from(max_dist);
         let mut best: Option<(u64, f32)> = None;
         for &(nid, bmin, bmax) in &self.host_colliders {
             if nid == self.host_self_id && self.host_self_id != 0 {
                 continue;
             }
-            let min = [bmin[0] - pad, bmin[1] - pad, bmin[2] - pad];
-            let max = [bmax[0] + pad, bmax[1] + pad, bmax[2] + pad];
-            let mut tmin = 0.0_f32;
-            let mut tmax = max_dist;
+            if !bmin.iter().all(|v| v.is_finite()) || !bmax.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let min = [
+                f64::from(bmin[0]) - pad,
+                f64::from(bmin[1]) - pad,
+                f64::from(bmin[2]) - pad,
+            ];
+            let max = [
+                f64::from(bmax[0]) + pad,
+                f64::from(bmax[1]) + pad,
+                f64::from(bmax[2]) + pad,
+            ];
+            let mut tmin = 0.0_f64;
+            let mut tmax = max_d;
             let mut hit = true;
             for axis in 0..3 {
-                if d[axis].abs() < 1.0e-8 {
-                    if origin[axis] < min[axis] || origin[axis] > max[axis] {
+                if d[axis].abs() < 1.0e-12 {
+                    if o[axis] < min[axis] || o[axis] > max[axis] {
                         hit = false;
                         break;
                     }
                 } else {
                     let inv = 1.0 / d[axis];
-                    let mut t1 = (min[axis] - origin[axis]) * inv;
-                    let mut t2 = (max[axis] - origin[axis]) * inv;
+                    let mut t1 = (min[axis] - o[axis]) * inv;
+                    let mut t2 = (max[axis] - o[axis]) * inv;
+                    if !t1.is_finite() || !t2.is_finite() {
+                        hit = false;
+                        break;
+                    }
                     if t1 > t2 {
                         std::mem::swap(&mut t1, &mut t2);
                     }
@@ -370,9 +856,10 @@ impl Vm {
                     }
                 }
             }
-            if hit && tmin >= 0.0 && tmin <= max_dist {
-                if best.map(|(_, bd)| tmin < bd).unwrap_or(true) {
-                    best = Some((nid, tmin));
+            if hit && tmin.is_finite() && tmin >= 0.0 && tmin <= max_d {
+                let t_f32 = tmin as f32;
+                if best.map(|(_, bd)| t_f32 < bd).unwrap_or(true) {
+                    best = Some((nid, t_f32));
                 }
             }
         }
@@ -427,10 +914,13 @@ impl Vm {
 
     pub fn function_arity(&self, name: &str) -> Option<u8> {
         let &id = self.module.fn_lookup.get(name)?;
-        Some(self.module.functions[id as usize].arity)
+        self.module.functions.get(id as usize).map(|f| f.arity)
     }
 
     pub fn call_id(&mut self, fn_id: u16, args: &[Value]) -> Result<Value, VmError> {
+        if let Err(err) = &self.verification {
+            return Err(VmError::VerificationFailed(err.clone()));
+        }
         let idx = fn_id as usize;
         if idx >= self.module.functions.len() {
             return Err(VmError::IndexOutOfBounds);
@@ -450,6 +940,10 @@ impl Vm {
         self.active_reg_top = entry_regs;
         let res = self.run_loop(idx);
         self.active_reg_top = 0;
+        self.last_return_root = match &res {
+            Ok(v) if v.as_handle().is_some() => *v,
+            _ => Value::NIL,
+        };
         res
     }
 
@@ -766,11 +1260,15 @@ impl Vm {
                     }
                     sp -= 1;
                     let prev = unsafe { *frames_ptr.add(sp) };
+                    // SAFETY: prev.ret_reg was verified against caller max_regs and self.regs is grown on OP_CALL.
+                    unsafe {
+                        *regs.add(prev.ret_reg) = Value::NIL;
+                    }
                     fn_id = prev.fn_id;
                     base = prev.base;
                     pc = prev.pc;
                     let prev_max = unsafe { (*funcs.add(fn_id)).max_regs as usize };
-                    self.active_reg_top = base + prev_max;
+                    self.active_reg_top = (base + prev_max).max(prev.ret_reg + 1);
                     code = unsafe { (*funcs.add(fn_id)).code.as_ptr() };
                 }
                 OP_NEW_LIST => {
@@ -1116,10 +1614,16 @@ impl Vm {
                             *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).max(f64::from(f32_at(1))));
                         }
                         x if x == HostFn::MathClamp as u8 => {
+                            let v = f64::from(f32_at(0));
                             let lo = f64::from(f32_at(1));
                             let hi = f64::from(f32_at(2));
-                            let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).clamp(min_v, max_v));
+                            let out = if !v.is_finite() || !lo.is_finite() || !hi.is_finite() {
+                                f64::NAN
+                            } else {
+                                let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                                v.clamp(min_v, max_v)
+                            };
+                            *regs.add(base + a) = Value::from_f64(out);
                         }
                         x if x == HostFn::MathLerp as u8 => {
                             let av = f64::from(f32_at(0));
@@ -1616,7 +2120,14 @@ fn nested_for(a: i32, b: i32) -> i32 {
 
         let v2 = "act tick()\n    give 42\nend\n";
         let m2 = compile_source(v2).unwrap();
-        vm.hot_reload(m2);
+        vm.try_hot_reload(m2).unwrap();
+        assert_eq!(vm.module_version(), 2);
+        assert_eq!(vm.call("tick", &[]).unwrap().as_i32_unchecked(), 42);
+
+        // Adversarial negative test: corrupt module must be rejected without clobbering v2.
+        let mut corrupt = compile_source("act tick()\n    give 99\nend\n").unwrap();
+        corrupt.functions[0].code.push(0xFF);
+        assert!(vm.try_hot_reload(corrupt).is_err());
         assert_eq!(vm.module_version(), 2);
         assert_eq!(vm.call("tick", &[]).unwrap().as_i32_unchecked(), 42);
     }
@@ -2144,5 +2655,278 @@ fn drive_speed(s: f64) {
                 speed: -10.0,
             }
         );
+    }
+
+    #[test]
+    fn bytecode_verifier_rejects_corrupted_modules_without_ub() {
+        use crate::bytecode::{CompiledModule, FunctionProto, Op, encode_abc, encode_abx, encode_asbx};
+        use super::{VerifyError, VmError, verify_module};
+
+        let mut bad_jmp = CompiledModule {
+            constants: Vec::new(),
+            string_constants: Vec::new(),
+            functions: vec![FunctionProto {
+                name: "main".to_string(),
+                arity: 0,
+                max_regs: 4,
+                code: vec![encode_asbx(Op::Jmp, 0, 42), encode_abc(Op::RetVoid, 0, 0, 0)],
+            }],
+            fn_lookup: [("main".to_string(), 0)].into_iter().collect(),
+            version: 1,
+        };
+        assert!(matches!(
+            verify_module(&bad_jmp),
+            Err(VerifyError::JumpTargetOutOfBounds { fn_id: 0, pc: 0, .. })
+        ));
+        let mut vm = Vm::new(bad_jmp.clone());
+        assert!(matches!(
+            vm.call("main", &[]),
+            Err(VmError::VerificationFailed(VerifyError::JumpTargetOutOfBounds { .. }))
+        ));
+
+        bad_jmp.functions[0].code = vec![
+            encode_abx(Op::LoadK, 0, 99),
+            encode_abc(Op::RetVoid, 0, 0, 0),
+        ];
+        assert!(matches!(
+            verify_module(&bad_jmp),
+            Err(VerifyError::ConstantOutOfBounds { index: 99, len: 0, .. })
+        ));
+
+        bad_jmp.functions[0].code = vec![
+            encode_abc(Op::Call, 0, 1, 7),
+            encode_abc(Op::RetVoid, 0, 0, 0),
+        ];
+        assert!(matches!(
+            verify_module(&bad_jmp),
+            Err(VerifyError::FunctionOutOfBounds { callee: 7, len: 1, .. })
+        ));
+
+        bad_jmp.functions[0].code = vec![
+            encode_abc(Op::Vec3Field, 0, 1, 9),
+            encode_abc(Op::RetVoid, 0, 0, 0),
+        ];
+        assert!(matches!(
+            verify_module(&bad_jmp),
+            Err(VerifyError::Vec3FieldOutOfBounds { field: 9, .. })
+        ));
+
+        bad_jmp.functions[0].code = vec![encode_abc(Op::LtJmpI, 0, 1, 0)];
+        assert!(matches!(
+            verify_module(&bad_jmp),
+            Err(VerifyError::TruncatedFusedJump { fn_id: 0, pc: 0 })
+        ));
+
+        bad_jmp.functions[0].code = vec![encode_abc(Op::LoadNil, 0, 0, 0)];
+        assert!(matches!(
+            verify_module(&bad_jmp),
+            Err(VerifyError::MissingReturnTerminator { fn_id: 0 })
+        ));
+    }
+
+    #[test]
+    fn verify_rejects_jump_into_fused_tail_and_forged_constant_handle() {
+        use super::*;
+        use crate::bytecode::{FunctionProto, Op, encode_abc, encode_abx, encode_asbx};
+        use crate::value::ObjHandle;
+
+        let exploit_const = CompiledModule {
+            constants: vec![],
+            string_constants: vec![],
+            functions: vec![FunctionProto {
+                name: "exploit_const".to_string(),
+                arity: 0,
+                max_regs: 2,
+                code: vec![
+                    encode_asbx(Op::Jmp, 0, 1),
+                    encode_abc(Op::LtImmJmpI, 0, 1, 1),
+                    encode_abx(Op::LoadK, 0, u16::MAX),
+                    encode_abc(Op::RetVoid, 0, 0, 0),
+                ],
+            }],
+            fn_lookup: HashMap::from([("exploit_const".to_string(), 0)]),
+            version: 1,
+        };
+        assert!(verify_module(&exploit_const).is_err());
+
+        let exploit_code = CompiledModule {
+            constants: vec![],
+            string_constants: vec![],
+            functions: vec![FunctionProto {
+                name: "exploit_code".to_string(),
+                arity: 0,
+                max_regs: 2,
+                code: vec![
+                    encode_asbx(Op::Jmp, 0, 1),
+                    encode_abc(Op::LtJmpI, 0, 1, 1),
+                    encode_abc(Op::LtImmJmpI, 0, 1, 0),
+                    encode_asbx(Op::Jmp, 0, 1000),
+                    encode_abc(Op::RetVoid, 0, 0, 0),
+                ],
+            }],
+            fn_lookup: HashMap::from([("exploit_code".to_string(), 0)]),
+            version: 1,
+        };
+        assert!(verify_module(&exploit_code).is_err());
+
+        let bad_tail = CompiledModule {
+            constants: vec![],
+            string_constants: vec![],
+            functions: vec![FunctionProto {
+                name: "bad_tail".to_string(),
+                arity: 0,
+                max_regs: 2,
+                code: vec![
+                    encode_abc(Op::LtImmJmpI, 0, 1, 1),
+                    encode_abx(Op::LoadK, 0, 0),
+                    encode_abc(Op::RetVoid, 0, 0, 0),
+                ],
+            }],
+            fn_lookup: HashMap::from([("bad_tail".to_string(), 0)]),
+            version: 1,
+        };
+        assert!(matches!(
+            verify_module(&bad_tail),
+            Err(VerifyError::InvalidFusedJumpTail { fn_id: 0, pc: 1, .. })
+        ));
+
+        let bad_host = CompiledModule {
+            constants: vec![],
+            string_constants: vec![],
+            functions: vec![FunctionProto {
+                name: "bad_host".to_string(),
+                arity: 0,
+                max_regs: 1,
+                code: vec![
+                    encode_abc(Op::HostCall, 0, 0, 91),
+                    encode_abc(Op::RetVoid, 0, 0, 0),
+                ],
+            }],
+            fn_lookup: HashMap::from([("bad_host".to_string(), 0)]),
+            version: 1,
+        };
+        assert!(matches!(
+            verify_module(&bad_host),
+            Err(VerifyError::InvalidHostFn { fn_id: 0, pc: 0, host_fn: 91 })
+        ));
+
+        let forged = CompiledModule {
+            constants: vec![Value::from_handle(ObjHandle { index: 0, generation: 1 })],
+            string_constants: vec![],
+            functions: vec![FunctionProto {
+                name: "forged".to_string(),
+                arity: 0,
+                max_regs: 1,
+                code: vec![encode_abc(Op::RetVoid, 0, 0, 0)],
+            }],
+            fn_lookup: HashMap::from([("forged".to_string(), 0)]),
+            version: 1,
+        };
+        assert!(matches!(
+            verify_module(&forged),
+            Err(VerifyError::ForgedConstantHandle { index: 0 })
+        ));
+    }
+
+    #[test]
+    fn math_clamp_nan_and_cast_aabb_nan_do_not_panic_or_false_hit() {
+        use super::*;
+        use crate::bytecode::{FunctionProto, Op, encode_abc, encode_abx};
+
+        let module = CompiledModule {
+            constants: vec![Value::from_f64(0.5), Value::from_f64(f64::NAN), Value::from_f64(1.0)],
+            string_constants: vec![],
+            functions: vec![FunctionProto {
+                name: "clamp_nan".to_string(),
+                arity: 0,
+                max_regs: 4,
+                code: vec![
+                    encode_abx(Op::LoadK, 0, 0),
+                    encode_abx(Op::LoadK, 1, 1),
+                    encode_abx(Op::LoadK, 2, 2),
+                    encode_abc(Op::HostCall, 3, 0, HostFn::MathClamp as u8),
+                    encode_abc(Op::Ret, 3, 0, 0),
+                ],
+            }],
+            fn_lookup: HashMap::from([("clamp_nan".to_string(), 0)]),
+            version: 1,
+        };
+        let mut vm = Vm::new_verified(module).expect("verified");
+        let res = vm.call("clamp_nan", &[]).expect("runs");
+        assert!(res.as_f64_unchecked().is_nan());
+
+        vm.set_host_colliders(vec![(42, [1.0, -1.0, -1.0], [3.0, 1.0, 1.0])]);
+        assert!(vm.cast_aabb_query([0.0, 0.0, 0.0], [f32::NAN, 0.0, 0.0], 0.0, 10.0).is_none());
+        assert!(vm.cast_aabb_query([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0], 0.0, 10.0).is_none());
+        assert!(vm.cast_aabb_query([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], 0.0, 10.0).is_none());
+        assert!(vm.cast_aabb_query([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], f32::NAN, 10.0).is_none());
+        assert_eq!(
+            vm.cast_aabb_query([0.0, 0.0, 0.0], [1.0e-7, 0.0, 0.0], 0.0, 10.0),
+            Some((42, 1.0))
+        );
+    }
+
+    #[test]
+    fn wave05_op_call_arity_oob_rejected_and_ret_void_clears_ret_reg() {
+        use crate::bytecode::{encode_abc, CompiledModule, FunctionProto, Op};
+        use crate::vm::{verify_module, VerifyError};
+
+        let bad_mod = CompiledModule {
+            functions: vec![
+                FunctionProto {
+                    name: "caller".into(),
+                    arity: 0,
+                    max_regs: 2,
+                    code: vec![
+                        encode_abc(Op::Call, 0, 1, 1),
+                        encode_abc(Op::RetVoid, 0, 0, 0),
+                    ],
+                },
+                FunctionProto {
+                    name: "callee".into(),
+                    arity: 3,
+                    max_regs: 3,
+                    code: vec![encode_abc(Op::RetVoid, 0, 0, 0)],
+                },
+            ],
+            constants: vec![],
+            string_constants: vec![],
+            fn_lookup: [("caller".into(), 0), ("callee".into(), 1)].into_iter().collect(),
+            version: 1,
+        };
+        assert!(matches!(verify_module(&bad_mod), Err(VerifyError::RegisterOutOfBounds { .. })));
+
+        let ok_mod = CompiledModule {
+            functions: vec![
+                FunctionProto {
+                    name: "main".into(),
+                    arity: 0,
+                    max_regs: 2,
+                    code: vec![
+                        encode_abc(Op::LoadK, 0, 0, 0),
+                        encode_abc(Op::Call, 0, 1, 1),
+                        encode_abc(Op::Ret, 0, 0, 0),
+                    ],
+                },
+                FunctionProto {
+                    name: "void_fn".into(),
+                    arity: 0,
+                    max_regs: 1,
+                    code: vec![encode_abc(Op::RetVoid, 0, 0, 0)],
+                },
+            ],
+            constants: vec![Value::from_i32(42)],
+            string_constants: vec![],
+            fn_lookup: [("main".into(), 0), ("void_fn".into(), 1)].into_iter().collect(),
+            version: 1,
+        };
+        let mut vm = Vm::new_verified(ok_mod).expect("ok_mod must verify");
+        vm.set_max_call_depth(0);
+        assert_eq!(vm.max_call_depth, 1);
+        vm.set_max_call_depth(100_000);
+        assert_eq!(vm.max_call_depth, 4096);
+        let res = vm.call("main", &[]).expect("main must succeed");
+        assert_eq!(res, Value::NIL, "OP_RET_VOID must clear caller ret_reg to NIL, got {res:?}");
+        assert_eq!(vm.function_arity("missing_fn"), None);
     }
 }
