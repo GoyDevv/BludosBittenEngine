@@ -251,7 +251,7 @@ impl<'a> BbpakArchive<'a> {
             return Err(BbpakError::TruncatedHeader(bytes.len()));
         }
 
-        let magic: [u8; 4] = bytes[0..4].try_into().expect("header slice is 4 bytes");
+        let magic: [u8; 4] = [bytes[0], bytes[1], bytes[2], bytes[3]];
         if magic != BBPAK_MAGIC {
             return Err(BbpakError::InvalidMagic(magic));
         }
@@ -287,6 +287,10 @@ impl<'a> BbpakArchive<'a> {
             });
         }
 
+        let max_possible_entries = toc_bytes.len() / TOC_ENTRY_FIXED_SIZE;
+        if entry_count > max_possible_entries {
+            return Err(BbpakError::TruncatedToc);
+        }
         let mut entries = Vec::with_capacity(entry_count);
         let mut lookup = HashMap::with_capacity(entry_count);
         let mut cursor = 0usize;
@@ -405,27 +409,29 @@ impl<'a> BbpakArchive<'a> {
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
-    u16::from_le_bytes(
-        bytes[offset..offset + 2]
-            .try_into()
-            .expect("2-byte slice for u16"),
-    )
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
 fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(
-        bytes[offset..offset + 4]
-            .try_into()
-            .expect("4-byte slice for u32"),
-    )
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
 }
 
 fn read_u64_le(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(
-        bytes[offset..offset + 8]
-            .try_into()
-            .expect("8-byte slice for u64"),
-    )
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
 }
 
 #[cfg(test)]
@@ -553,5 +559,19 @@ mod tests {
     fn fnv1a_64_matches_reference_vectors() {
         assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn bbpak_rejects_forged_u32_max_entry_count_without_oom() {
+        let mut bytes = Vec::with_capacity(HEADER_SIZE);
+        bytes.extend_from_slice(&BBPAK_MAGIC);
+        bytes.extend_from_slice(&BBPAK_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&(BBPAK_PAGE_SIZE as u32).to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        let empty_checksum = fnv1a_64(&[]);
+        bytes.extend_from_slice(&empty_checksum.to_le_bytes());
+        let err = BbpakArchive::from_bytes(&bytes).unwrap_err();
+        assert_eq!(err, BbpakError::TruncatedToc);
     }
 }
