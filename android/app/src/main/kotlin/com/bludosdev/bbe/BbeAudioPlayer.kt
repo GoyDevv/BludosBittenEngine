@@ -159,6 +159,7 @@ object BbeAudioPlayer {
     }
 
     fun pauseAll() {
+        pauseNativeStream()
         synchronized(lock) {
             paused = true
             for (track in activeTracks) {
@@ -177,6 +178,7 @@ object BbeAudioPlayer {
     }
 
     fun resumeAll() {
+        resumeNativeStream()
         synchronized(lock) {
             paused = false
             val scale = if (ducked) DUCK_VOLUME_SCALE else 1.0f
@@ -199,6 +201,7 @@ object BbeAudioPlayer {
     }
 
     fun stopAll() {
+        stopNativeStream()
         generation.incrementAndGet()
         val tracksToRelease: ArrayList<AudioTrack>
         val futuresToCancel: ArrayList<ScheduledFuture<*>>
@@ -495,5 +498,128 @@ object BbeAudioPlayer {
             out[i] = sample.toShort()
         }
         return out
+    }
+
+    // Real-time stereo PCM stream backed by Rust bbe_audio::AudioEngine via JNI.
+    private const val NATIVE_SAMPLE_RATE = 48000
+    private const val NATIVE_FRAMES_PER_BUFFER = 512
+
+    @Volatile
+    private var nativeStreamRunning = false
+
+    @Volatile
+    private var nativeStreamPaused = false
+
+    private var nativeStreamThread: Thread? = null
+    private var nativeStreamTrack: AudioTrack? = null
+
+    fun startNativeStream(sampleRate: Int = NATIVE_SAMPLE_RATE) {
+        synchronized(lock) {
+            if (nativeStreamRunning) return
+            val sr = sampleRate.coerceIn(16000, 96000)
+            BbeNativeBridge.audioInit(sr)
+            val minBytes = AudioTrack.getMinBufferSize(
+                sr,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(NATIVE_FRAMES_PER_BUFFER * 4)
+            val stereoFormat = AudioFormat.Builder()
+                .setSampleRate(sr)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                .build()
+            val trackBuilder = AudioTrack.Builder()
+                .setAudioAttributes(audioAttributes)
+                .setAudioFormat(stereoFormat)
+                .setBufferSizeInBytes(minBytes * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+            val track = trackBuilder.build()
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                track.release()
+                return
+            }
+            nativeStreamTrack = track
+            nativeStreamRunning = true
+            nativeStreamPaused = false
+            track.play()
+
+            val thread = Thread({
+                try {
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+                } catch (_: Throwable) {
+                }
+                val pcm = ShortArray(NATIVE_FRAMES_PER_BUFFER * 2)
+                while (nativeStreamRunning) {
+                    if (nativeStreamPaused) {
+                        try {
+                            Thread.sleep(10L)
+                        } catch (_: InterruptedException) {
+                            break
+                        }
+                        continue
+                    }
+                    val count = BbeNativeBridge.audioRenderPcm16(pcm)
+                    if (count > 0) {
+                        val written = track.write(pcm, 0, count, AudioTrack.WRITE_BLOCKING)
+                        if (written < 0) {
+                            break
+                        }
+                    }
+                }
+            }, "bbe-native-audio-stream").apply {
+                isDaemon = true
+            }
+            nativeStreamThread = thread
+            thread.start()
+        }
+    }
+
+    fun pauseNativeStream() {
+        nativeStreamPaused = true
+        try {
+            nativeStreamTrack?.pause()
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun resumeNativeStream() {
+        nativeStreamPaused = false
+        try {
+            if (nativeStreamRunning) {
+                nativeStreamTrack?.play()
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun stopNativeStream() {
+        val threadToJoin: Thread?
+        val trackToRelease: AudioTrack?
+        synchronized(lock) {
+            nativeStreamRunning = false
+            nativeStreamPaused = false
+            threadToJoin = nativeStreamThread
+            trackToRelease = nativeStreamTrack
+            nativeStreamThread = null
+            nativeStreamTrack = null
+        }
+        try {
+            trackToRelease?.pause()
+            trackToRelease?.flush()
+            trackToRelease?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            threadToJoin?.join(250L)
+        } catch (_: InterruptedException) {
+        }
+        try {
+            trackToRelease?.release()
+        } catch (_: Throwable) {
+        }
+        BbeNativeBridge.audioStopAll()
     }
 }

@@ -1,5 +1,6 @@
 #![deny(warnings)]
 
+pub mod audio_bridge;
 pub mod crash_guard;
 pub mod frame_status;
 pub mod input_queue;

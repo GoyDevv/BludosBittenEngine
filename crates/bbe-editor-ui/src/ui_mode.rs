@@ -134,6 +134,60 @@ fn load_device_frame_texture(
     Some(tex)
 }
 
+/// Registers an in-memory RGBA8 texture under `path` for `UiImageView` / `UiImageButton`.
+pub fn register_ui_image_rgba(
+    ctx: &egui::Context,
+    path: &str,
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+) -> Option<egui::TextureHandle> {
+    if width == 0 || height == 0 || rgba.len() != width.saturating_mul(height).saturating_mul(4) {
+        return None;
+    }
+    let id = Id::new(("bbe_ui_image_tex", path));
+    let color_img = egui::ColorImage::from_rgba_unmultiplied([width, height], rgba);
+    let tex = ctx.load_texture(
+        format!("bbe_ui_img:{path}"),
+        color_img,
+        egui::TextureOptions::LINEAR,
+    );
+    ctx.data_mut(|d| d.insert_temp::<Option<egui::TextureHandle>>(id, Some(tex.clone())));
+    Some(tex)
+}
+
+/// Clears any cached UI texture entry for `path` so it will reload on next paint.
+pub fn invalidate_ui_image_cache(ctx: &egui::Context, path: &str) {
+    let id = Id::new(("bbe_ui_image_tex", path));
+    ctx.data_mut(|d| d.remove::<Option<egui::TextureHandle>>(id));
+}
+
+fn load_ui_image_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let id = Id::new(("bbe_ui_image_tex", trimmed));
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return cached;
+    }
+    let loaded = std::fs::read(trimmed)
+        .ok()
+        .and_then(|bytes| image::load_from_memory(&bytes).ok())
+        .map(|img| {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            ctx.load_texture(
+                format!("bbe_ui_img:{trimmed}"),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+    ctx.data_mut(|d| d.insert_temp::<Option<egui::TextureHandle>>(id, loaded.clone()));
+    loaded
+}
+
 fn rgba_to_color32(rgba: [f32; 4], opacity: f32) -> Color32 {
     let r = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
     let g = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -561,35 +615,53 @@ fn paint_ui_element(
             );
         }
         NodeKind::UiImageView | NodeKind::UiImageButton => {
-            let tint = rgba_to_color32(ui_props.image_tint, op);
-            let fill = if bg.a() > 0 { bg } else { tint };
-            painter.rect_filled(rect, CornerRadius::same(cr), fill);
-            if stroke_w > 0.05 {
-                painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
+            let mut tint = rgba_to_color32(ui_props.image_tint, op);
+            if pressed {
+                tint = Color32::from_rgba_unmultiplied(
+                    tint.r().saturating_sub(28),
+                    tint.g().saturating_sub(28),
+                    tint.b().saturating_sub(28),
+                    tint.a(),
+                );
             }
-            let icon_glyph = if node_kind == NodeKind::UiImageButton {
-                icons::IMAGE
-            } else {
-                icons::IMAGE
-            };
-            let label = ui_props
+            let tex = ui_props
                 .image_path
                 .as_deref()
-                .and_then(|p| p.rsplit('/').next())
-                .unwrap_or(if node_kind == NodeKind::UiImageButton {
-                    "ImageButton"
-                } else {
-                    "ImageView"
-                });
-            let text_col = rgba_to_color32(ui_props.text_color, op);
-            let fsize = (12.0 * scale_factor).clamp(8.0, 22.0);
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                format!("{icon_glyph} {label}"),
-                FontId::proportional(fsize),
-                text_col,
-            );
+                .and_then(|path| load_ui_image_texture(painter.ctx(), path));
+            if let Some(tex) = tex {
+                if bg.a() > 0 {
+                    painter.rect_filled(rect, CornerRadius::same(cr), bg);
+                }
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                painter.image(tex.id(), rect, uv, tint);
+                if stroke_w > 0.05 {
+                    painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
+                }
+            } else {
+                let fill = if bg.a() > 0 { bg } else { tint };
+                painter.rect_filled(rect, CornerRadius::same(cr), fill);
+                if stroke_w > 0.05 {
+                    painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
+                }
+                let label = ui_props
+                    .image_path
+                    .as_deref()
+                    .and_then(|p| p.rsplit('/').next())
+                    .unwrap_or(if node_kind == NodeKind::UiImageButton {
+                        "ImageButton"
+                    } else {
+                        "ImageView"
+                    });
+                let text_col = rgba_to_color32(ui_props.text_color, op);
+                let fsize = (12.0 * scale_factor).clamp(8.0, 22.0);
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{} {label}", icons::IMAGE),
+                    FontId::proportional(fsize),
+                    text_col,
+                );
+            }
         }
         _ => {}
     }
@@ -1443,5 +1515,31 @@ pub fn render_playtest_gui_overlay(
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod ui_image_tests {
+    use super::*;
+
+    #[test]
+    fn ui_image_view_registers_caches_and_loads_real_png_textures() {
+        let ctx = egui::Context::default();
+        // 1. In-memory RGBA texture registration
+        let rgba = vec![255u8, 64, 32, 255, 32, 255, 64, 255, 64, 32, 255, 255, 255, 255, 255, 255];
+        let tex = register_ui_image_rgba(&ctx, "pak://hud/flashlight.png", 2, 2, &rgba)
+            .expect("register rgba");
+        let cached = load_ui_image_texture(&ctx, "pak://hud/flashlight.png").expect("cached");
+        assert_eq!(tex.id(), cached.id());
+
+        // 2. Real PNG file on disk
+        let tmp_path = std::env::temp_dir().join("bbe_ui_image_view_test.png");
+        let img = image::RgbaImage::from_raw(2, 2, rgba).expect("rgba image");
+        img.save(&tmp_path).expect("save png");
+        let path_str = tmp_path.to_string_lossy().to_string();
+        let disk_tex = load_ui_image_texture(&ctx, &path_str).expect("load png from disk");
+        assert_eq!(disk_tex.size(), [2, 2]);
+        invalidate_ui_image_cache(&ctx, &path_str);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

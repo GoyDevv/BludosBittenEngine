@@ -1,5 +1,6 @@
 #![deny(warnings)]
 
+pub mod desktop;
 pub mod export;
 pub mod gizmo;
 pub mod navmesh;
@@ -40,6 +41,7 @@ pub fn compute_spatial_volume(
     ((l * l + r * r) * 0.5).sqrt().clamp(0.0, 1.0)
 }
 pub use bbe_core::write_atomic_bytes;
+pub use desktop::{DesktopEvent, DesktopRunSummary, DesktopRunner, DesktopRunnerConfig, PlatformHost};
 pub use export::{ExportConfig, ExportError, ExportReport, export_project_bbpak};
 pub use gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,

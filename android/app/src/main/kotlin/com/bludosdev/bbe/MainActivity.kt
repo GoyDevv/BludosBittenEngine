@@ -109,6 +109,23 @@ object BbeNativeBridge {
     external fun studioOnMouseButton(xPx: Float, yPx: Float, button: Int, pressed: Boolean, buttonState: Int)
     external fun studioOnStylusEvent(action: Int, xPx: Float, yPx: Float, pressure: Float, tilt: Float, pointerId: Int)
     external fun studioSetPendingCrashDir(path: String)
+    external fun audioInit(sampleRate: Int): Boolean
+    external fun audioLoadClip(clipId: Int, bytes: ByteArray, isOgg: Boolean): Boolean
+    external fun audioPlayClip(
+        clipId: Int,
+        gain: Float,
+        pitch: Float,
+        looping: Boolean,
+        bus: Int,
+        isSpatial: Boolean,
+        x: Float,
+        y: Float,
+        z: Float
+    ): Long
+    external fun audioSetListener(px: Float, py: Float, pz: Float, fx: Float, fy: Float, fz: Float)
+    external fun audioSetReverbPreset(preset: Int)
+    external fun audioStopAll()
+    external fun audioRenderPcm16(outBuffer: ShortArray): Int
 }
 
 private sealed class ImportReadResult {
