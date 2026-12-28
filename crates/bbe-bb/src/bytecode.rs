@@ -159,6 +159,7 @@ pub enum HostFn {
     HotelGenerate = 91,
     CoopPlaceProp = 92,
     CoopSnapPhoto = 93,
+    QualitySetPreset = 94,
 }
 
 #[inline]

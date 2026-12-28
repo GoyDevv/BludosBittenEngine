@@ -132,6 +132,9 @@ object BbeNativeBridge {
     external fun coopStep(dtSec: Float): Int
     external fun coopStop()
     external fun hotelGenerateSummaryJson(seed: Long, floorCount: Int, roomsPerFloor: Int): String
+    external fun engineSetQualityPreset(presetId: Int): String
+    external fun engineSaveProfileJson(path: String, payloadJson: String): Boolean
+    external fun engineLoadProfileJson(path: String): String
 }
 
 private sealed class ImportReadResult {

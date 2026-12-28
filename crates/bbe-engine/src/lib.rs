@@ -1,16 +1,21 @@
 #![deny(warnings)]
 
+pub mod ai_fsm;
 pub mod coop_bridge;
 pub mod desktop;
 pub mod export;
 pub mod gizmo;
 pub mod hotel_gen;
+pub mod interaction;
+pub mod mobile_hud;
 pub mod navmesh;
 pub mod player;
 pub mod playtest;
 pub mod rig_cache;
+pub mod save_system;
 pub mod scene;
 
+pub use ai_fsm::{AiAgent, AiState, AiStepOutput, PerceptionConfig, TargetCandidate};
 pub use bbe_anim::solve_two_bone_ik_world_chain;
 pub use bbe_audio::{
     AudioBus, AudioListener, ReverbParams, ReverbPreset, RolloffMode, SpatialParams,
@@ -30,6 +35,12 @@ pub use hotel_gen::{
     RoomArchetype, StackablePropSpawn, check_peek_line_of_sight, ray_aabb_distance,
     verify_camera_evidence,
 };
+pub use interaction::{
+    ClimbState, ClimbableZone, GrabConfig, HeldPropState, InteractionController,
+};
+pub use mobile_hud::{
+    CrosshairMode, MobileHudState, SafeAreaInsets, TouchActionId, TouchButtonSlot,
+};
 pub use navmesh::{NavAgent, NavBakeConfig, NavCrowd, NavMesh, NavMeshStats, NavObstacleBox};
 pub use player::{PlayerError, PlayerManifest, StandalonePlayer};
 pub use playtest::{
@@ -37,6 +48,10 @@ pub use playtest::{
     TransformSnapshot, TriggerEvent, TriggerZoneConfig,
 };
 pub use rig_cache::{RigBoneInput, RigRuntimeCache};
+pub use save_system::{
+    MobileQualityPreset, QualitySettings, SAVE_SCHEMA_VERSION, SaveEnvelope, SaveError, fnv1a_64,
+    load_atomic_json, save_atomic_json,
+};
 pub use scene::{
     CelestialState, EnvironmentNode, MeshNode, NodeKind, PointLightNode, ResolvedDirectionalLight,
     SceneNode, SceneTree, SkyMode, SpotLightNode, SunLightNode,

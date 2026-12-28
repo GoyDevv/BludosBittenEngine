@@ -4,6 +4,7 @@ pub mod audio_bridge;
 pub mod crash_guard;
 pub mod frame_status;
 pub mod input_queue;
+pub mod engine_bridge;
 pub mod net_bridge;
 mod studio_host;
 pub use studio_host::*;
@@ -1780,6 +1781,9 @@ impl SharedEditorScene {
                 }
                 HostCommand::CoopSnapPhoto { floor_idx, cx, cy, cz, fx, fy, fz } => {
                     let _ = crate::net_bridge::snap_coop_photo(floor_idx, [cx, cy, cz], [fx, fy, fz]);
+                }
+                HostCommand::QualitySetPreset { preset_id } => {
+                    let _ = crate::engine_bridge::set_quality_preset(preset_id);
                 }
                 HostCommand::SetFov { node_id, fov_deg } => {
                     for (&nid, cam) in &mut self.camera_nodes {

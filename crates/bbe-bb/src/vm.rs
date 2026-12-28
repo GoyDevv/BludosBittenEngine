@@ -102,6 +102,7 @@ pub enum HostCommand {
     HotelGenerate { seed: u64, floors: u32, rooms_per_floor: u8 },
     CoopPlaceProp { prop_id: u32, x: f32, y: f32, z: f32 },
     CoopSnapPhoto { floor_idx: u32, cx: f32, cy: f32, cz: f32, fx: f32, fy: f32, fz: f32 },
+    QualitySetPreset { preset_id: u8 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -1607,6 +1608,12 @@ impl Vm {
                                 fx: f32_at(4),
                                 fy: f32_at(5),
                                 fz: f32_at(6),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::QualitySetPreset as u8 => {
+                            self.host_commands.push(HostCommand::QualitySetPreset {
+                                preset_id: id_u64.min(3) as u8,
                             });
                             *regs.add(base + a) = Value::NIL;
                         }
