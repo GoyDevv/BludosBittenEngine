@@ -128,6 +128,7 @@ object BbeNativeBridge {
     external fun audioRenderPcm16(outBuffer: ShortArray): Int
     external fun coopHostStart(bindAddr: String, hostName: String, hotelSeed: Long, maxPlayers: Int): String
     external fun coopJoin(hostAddr: String, joinCode: String, playerName: String): Boolean
+    external fun coopSendVoicePcm16(pcm: ShortArray, sampleRate: Int, x: Float, y: Float, z: Float, maxDist: Float, occlusion: Float): Boolean
     external fun coopStep(dtSec: Float): Int
     external fun coopStop()
     external fun hotelGenerateSummaryJson(seed: Long, floorCount: Int, roomsPerFloor: Int): String
@@ -823,10 +824,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if ((flags and BbeNativeBridge.FRAME_STATUS_FRAME_RENDERED) != 0) {
             if (!firstFrameRendered) {
                 firstFrameRendered = true
+                BbeAudioPlayer.startNativeStream()
                 runOnUiThread {
                     dismissStartupOverlay()
                 }
             }
+            BbeNativeBridge.coopStep(1f / 60f)
             if ((flags and BbeNativeBridge.FRAME_STATUS_ACTIVE_PROJECT_CHANGED) != 0) {
                 val activeProject = BbeNativeBridge.studioGetActiveProjectName()
                 if (activeProject != lastSyncedProjectName) {

@@ -4,22 +4,24 @@ use crate::hotel_gen::{
 };
 use bbe_audio::{AudioEngine, AudioListener};
 use bbe_core::spatial::Aabb;
-use bbe_core::Vec3;
+use bbe_core::{Quat, Vec3};
 use bbe_net::{
     ClientStatus, CoopClient, CoopHost, EntityState, GameEvent, NetTransport, PeerId,
     ProximityVoiceBridge, ReplicatedKind, VoicePacket,
 };
-use bbe_physics::PhysicsWorld;
+use bbe_physics::{BodyHandle, PhysicsWorld};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-/// Host-side co-op horror hotel runtime uniting deterministic hotel generation, physics,
-/// 1-4 player replication, prop sightline blocking, camera evidence scoring, and proximity voice.
+/// Host-side co-op horror hotel runtime uniting deterministic hotel generation, two-way Rapier
+/// physics synchronization, 1-4 player replication, prop sightline blocking, camera evidence
+/// scoring, and proximity voice routing.
 pub struct CoopHotelHost<T: NetTransport> {
     pub hotel: GeneratedHotel,
     pub host: CoopHost<T>,
     pub physics: PhysicsWorld,
     pub physics_handles: HotelPhysicsHandles,
+    pub prop_body_map: HashMap<u32, BodyHandle>,
     pub audio: AudioEngine,
     pub voice_bridge: ProximityVoiceBridge,
     pub prop_positions: HashMap<u32, [f32; 3]>,
@@ -38,6 +40,8 @@ impl<T: NetTransport> CoopHotelHost<T> {
         let hotel = GeneratedHotel::generate(config);
         let mut physics = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
         let physics_handles = hotel.populate_physics_world(&mut physics);
+        let prop_body_map: HashMap<u32, BodyHandle> =
+            physics_handles.prop_bodies.iter().copied().collect();
         let mut host = CoopHost::new(transport, host_name, seed, max_players);
 
         let mut prop_positions = HashMap::new();
@@ -64,6 +68,7 @@ impl<T: NetTransport> CoopHotelHost<T> {
             host,
             physics,
             physics_handles,
+            prop_body_map,
             audio,
             voice_bridge: ProximityVoiceBridge::new(),
             prop_positions,
@@ -76,7 +81,8 @@ impl<T: NetTransport> CoopHotelHost<T> {
         self.host.join_code()
     }
 
-    /// Moves/stacks a prop and replicates its new position to all connected peers.
+    /// Moves/stacks a prop in both Rapier physics and network replication, zeroing residual
+    /// velocity so stacked props settle cleanly.
     pub fn place_prop(
         &mut self,
         prop_id: u32,
@@ -86,6 +92,12 @@ impl<T: NetTransport> CoopHotelHost<T> {
     ) -> bool {
         if !self.prop_positions.contains_key(&prop_id) {
             return false;
+        }
+        if let Some(&body) = self.prop_body_map.get(&prop_id) {
+            self.physics
+                .set_body_position(body, Vec3::from_array(new_pos), Quat::IDENTITY);
+            self.physics.set_linear_velocity(body, Vec3::ZERO);
+            self.physics.set_angular_velocity(body, Vec3::ZERO);
         }
         self.prop_positions.insert(prop_id, new_pos);
         self.host.upsert_entity(EntityState {
@@ -174,9 +186,50 @@ impl<T: NetTransport> CoopHotelHost<T> {
         None
     }
 
-    /// Steps physics, networking, incoming client events, and proximity voice spatialization.
+    /// Steps physics, syncs dynamic prop transforms back to network replication, polls events,
+    /// and routes incoming proximity voice into the host's built-in `AudioEngine`.
     pub fn step(&mut self, dt_sec: f32, now_sec: f64) {
+        let packets = self.step_simulation_and_net(dt_sec, now_sec);
+        for pkt in packets {
+            let _ = self.voice_bridge.ingest_voice_packet(&mut self.audio, &pkt);
+        }
+    }
+
+    /// Steps simulation and networking, routing incoming proximity voice directly into an external
+    /// `AudioEngine` (such as Android's `GLOBAL_AUDIO` output mixer).
+    pub fn step_with_audio(
+        &mut self,
+        dt_sec: f32,
+        now_sec: f64,
+        external_audio: &mut AudioEngine,
+    ) {
+        let packets = self.step_simulation_and_net(dt_sec, now_sec);
+        for pkt in packets {
+            let _ = self.voice_bridge.ingest_voice_packet(external_audio, &pkt);
+        }
+    }
+
+    fn step_simulation_and_net(&mut self, dt_sec: f32, now_sec: f64) -> Vec<VoicePacket> {
         self.physics.step(dt_sec);
+
+        // Two-way physics -> network sync: read back dynamic Rapier prop transforms so falling
+        // or pushed props replicate cleanly to all 1-4 clients.
+        for (&prop_id, &body) in &self.prop_body_map {
+            if let Some(tf) = self.physics.body_transform(body) {
+                let pos = tf.position.to_array();
+                self.prop_positions.insert(prop_id, pos);
+                self.host.upsert_entity(EntityState {
+                    net_id: prop_id,
+                    kind: ReplicatedKind::StackableProp,
+                    position: pos,
+                    rotation_xyzw: tf.rotation.to_array(),
+                    velocity: tf.linear_velocity.to_array(),
+                    flags: 1,
+                    held_by: None,
+                });
+            }
+        }
+
         self.host.step(now_sec);
 
         for ev in self.host.drain_events() {
@@ -189,15 +242,19 @@ impl<T: NetTransport> CoopHotelHost<T> {
                     position,
                     ..
                 } => {
+                    if let Some(&body) = self.prop_body_map.get(&prop_net_id) {
+                        self.physics
+                            .set_body_position(body, Vec3::from_array(position), Quat::IDENTITY);
+                        self.physics.set_linear_velocity(body, Vec3::ZERO);
+                        self.physics.set_angular_velocity(body, Vec3::ZERO);
+                    }
                     self.prop_positions.insert(prop_net_id, position);
                 }
                 _ => {}
             }
         }
 
-        for pkt in self.host.drain_voice_packets() {
-            let _ = self.voice_bridge.ingest_voice_packet(&mut self.audio, &pkt);
-        }
+        self.host.drain_voice_packets()
     }
 }
 
@@ -238,6 +295,22 @@ impl<T: NetTransport> CoopHotelClient<T> {
     }
 
     pub fn step(&mut self, now_sec: f64) {
+        let packets = self.step_net(now_sec);
+        for pkt in packets {
+            let _ = self.voice_bridge.ingest_voice_packet(&mut self.audio, &pkt);
+        }
+    }
+
+    /// Steps client networking and routes incoming proximity voice directly into an external
+    /// `AudioEngine` (such as Android's `GLOBAL_AUDIO` output mixer).
+    pub fn step_with_audio(&mut self, now_sec: f64, external_audio: &mut AudioEngine) {
+        let packets = self.step_net(now_sec);
+        for pkt in packets {
+            let _ = self.voice_bridge.ingest_voice_packet(external_audio, &pkt);
+        }
+    }
+
+    fn step_net(&mut self, now_sec: f64) -> Vec<VoicePacket> {
         self.client.step(now_sec);
         if self.hotel.is_none() {
             if let ClientStatus::Connected { hotel_seed, .. } = self.client.status() {
@@ -253,9 +326,7 @@ impl<T: NetTransport> CoopHotelClient<T> {
                 }
             }
         }
-        for pkt in self.client.drain_voice_packets() {
-            let _ = self.voice_bridge.ingest_voice_packet(&mut self.audio, &pkt);
-        }
+        self.client.drain_voice_packets()
     }
 }
 
@@ -293,7 +364,8 @@ mod tests {
         // Client deterministically generated the exact same hotel from the replicated seed.
         assert_eq!(client_rt.hotel.as_ref(), Some(&host_rt.hotel));
 
-        // Stack a prop directly in the peeking entity's sightline and verify LOS is blocked.
+        // Stack a prop directly in the peeking entity's sightline and verify both Rapier body
+        // and sightline occlusion update.
         let anchor = host_rt.hotel.floors[0].peek_anchors[0].clone();
         let room = host_rt.hotel.floors[0]
             .rooms
@@ -308,6 +380,9 @@ mod tests {
 
         let t = hub.advance_time(0.05);
         assert!(host_rt.place_prop(prop_id, mid, PeerId::HOST, t));
+        let body_handle = host_rt.prop_body_map[&prop_id];
+        let body_tf = host_rt.physics.body_transform(body_handle).unwrap();
+        assert!((body_tf.position - Vec3::from_array(mid)).length() < 1e-4);
         assert!(!host_rt.can_entity_see_target(0, anchor.eye_pos, room.loft.peek_aperture_pos));
 
         // Snap a camera photo of floor 0 evidence and verify client receives the event.
@@ -336,6 +411,13 @@ mod tests {
 
         assert_eq!(client_rt.verified_evidence_ids.len(), 1);
         assert_eq!(host_rt.voice_bridge.packets_played(), 1);
-        assert_eq!(client_rt.client.entities().get(&prop_id).unwrap().position, mid);
+        // Prop falls slightly under gravity during the 3 physics steps and replicates its live Y!
+        let synced_pos = client_rt.client.entities().get(&prop_id).unwrap().position;
+        assert!(
+            synced_pos[1] < mid[1],
+            "two-way physics sync must replicate gravity fall from {} down to {}",
+            mid[1],
+            synced_pos[1]
+        );
     }
 }

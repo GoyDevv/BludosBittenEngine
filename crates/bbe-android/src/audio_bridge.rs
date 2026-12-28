@@ -8,6 +8,11 @@ use jni::sys::{jboolean, jfloat, jint, jlong};
 
 static GLOBAL_AUDIO: OnceLock<Mutex<AudioEngine>> = OnceLock::new();
 
+pub(crate) fn with_global_audio<R>(f: impl FnOnce(&mut AudioEngine) -> R) -> Option<R> {
+    let mut guard = audio_engine().lock().ok()?;
+    Some(f(&mut guard))
+}
+
 fn audio_engine() -> &'static Mutex<AudioEngine> {
     GLOBAL_AUDIO.get_or_init(|| Mutex::new(AudioEngine::new(48_000, 128)))
 }

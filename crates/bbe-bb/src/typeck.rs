@@ -203,6 +203,9 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("nav_remaining".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
     checker.fn_sigs.insert("physics_explosion".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("joint_set_motor".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("hotel_generate".into(), FnSig { params: vec![Ty::I32, Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("coop_place_prop".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("coop_snap_photo".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
 
     for item in &program.items {
         match item {

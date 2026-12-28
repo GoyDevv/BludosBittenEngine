@@ -156,6 +156,9 @@ pub enum HostFn {
     NavRemaining = 88,
     PhysicsExplosion = 89,
     JointSetMotor = 90,
+    HotelGenerate = 91,
+    CoopPlaceProp = 92,
+    CoopSnapPhoto = 93,
 }
 
 #[inline]

@@ -99,6 +99,9 @@ pub enum HostCommand {
     NavStop { node_id: u32 },
     PhysicsExplosion { x: f32, y: f32, z: f32, radius: f32, force: f32, lift: f32 },
     JointSetMotor { node_id: u32, target_vel: f32, max_force: f32 },
+    HotelGenerate { seed: u64, floors: u32, rooms_per_floor: u8 },
+    CoopPlaceProp { prop_id: u32, x: f32, y: f32, z: f32 },
+    CoopSnapPhoto { floor_idx: u32, cx: f32, cy: f32, cz: f32, fx: f32, fy: f32, fz: f32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -1570,6 +1573,43 @@ impl Vm {
                             });
                             *regs.add(base + a) = Value::NIL;
                         }
+                        x if x == HostFn::HotelGenerate as u8 => {
+                            let seed = id_u64;
+                            let floors = f32_at(1).max(1.0).min(20.0) as u32;
+                            let rooms_per_floor = f32_at(2).max(1.0).min(2.0) as u8;
+                            self.host_commands.push(HostCommand::HotelGenerate {
+                                seed,
+                                floors,
+                                rooms_per_floor,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::CoopPlaceProp as u8 => {
+                            let prop_id = id_u64.min(u32::MAX as u64) as u32;
+                            let px = f32_at(1);
+                            let py = f32_at(2);
+                            let pz = f32_at(3);
+                            self.host_commands.push(HostCommand::CoopPlaceProp {
+                                prop_id,
+                                x: if px.is_finite() { px } else { 0.0 },
+                                y: if py.is_finite() { py } else { 0.0 },
+                                z: if pz.is_finite() { pz } else { 0.0 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::CoopSnapPhoto as u8 => {
+                            let floor_idx = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::CoopSnapPhoto {
+                                floor_idx,
+                                cx: f32_at(1),
+                                cy: f32_at(2),
+                                cz: f32_at(3),
+                                fx: f32_at(4),
+                                fy: f32_at(5),
+                                fz: f32_at(6),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
                 },
@@ -2277,5 +2317,50 @@ fn bad_div(x: int) -> int {
         let (fn_name, line) = vm.last_error_location().expect("error location");
         assert_eq!(fn_name, "bad_div");
         assert_eq!(line, 4);
+    }
+
+    #[test]
+    fn bb_script_emits_hotel_and_coop_host_commands() {
+        let src = r#"
+on once {
+    hotel_generate(1337, 3, 2)
+    coop_place_prop(1001, 1.5, 2.0, -3.5)
+    coop_snap_photo(0, 0.0, 1.5, 0.0, 0.0, 0.0, -1.0)
+}
+"#;
+        let module = crate::compile_source(src).expect("compile hotel/coop script");
+        let mut vm = Vm::new(module);
+        vm.call("on_once", &[]).expect("run hotel/coop script");
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0],
+            super::HostCommand::HotelGenerate {
+                seed: 1337,
+                floors: 3,
+                rooms_per_floor: 2
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            super::HostCommand::CoopPlaceProp {
+                prop_id: 1001,
+                x: 1.5,
+                y: 2.0,
+                z: -3.5
+            }
+        );
+        assert_eq!(
+            cmds[2],
+            super::HostCommand::CoopSnapPhoto {
+                floor_idx: 0,
+                cx: 0.0,
+                cy: 1.5,
+                cz: 0.0,
+                fx: 0.0,
+                fy: 0.0,
+                fz: -1.0
+            }
+        );
     }
 }

@@ -3,9 +3,9 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use bbe_engine::{CoopHotelClient, CoopHotelHost, GeneratedHotel, HotelGenConfig};
-use bbe_net::{ClientStatus, UdpTransport};
+use bbe_net::{ClientStatus, PeerId, ProximityVoiceBridge, UdpTransport};
 use jni::EnvUnowned;
-use jni::objects::{JClass, JString};
+use jni::objects::{JClass, JShortArray, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong, jstring};
 
 enum ActiveCoopSession {
@@ -16,6 +16,7 @@ enum ActiveCoopSession {
 
 struct NetRuntimeState {
     started_at: Instant,
+    voice_seq: u16,
     session: ActiveCoopSession,
 }
 
@@ -25,6 +26,7 @@ fn net_state() -> &'static Mutex<NetRuntimeState> {
     GLOBAL_NET.get_or_init(|| {
         Mutex::new(NetRuntimeState {
             started_at: Instant::now(),
+            voice_seq: 0,
             session: ActiveCoopSession::None,
         })
     })
@@ -49,6 +51,7 @@ pub fn start_coop_host(
         return None;
     };
     guard.started_at = Instant::now();
+    guard.voice_seq = 0;
     guard.session = ActiveCoopSession::Host(Box::new(host));
     Some(code)
 }
@@ -73,11 +76,68 @@ pub fn start_coop_client(host_addr: &str, join_code: &str, player_name: &str) ->
         HotelGenConfig::default(),
         now_sec,
     );
+    guard.voice_seq = 0;
     guard.session = ActiveCoopSession::Client(Box::new(client));
     true
 }
 
-/// Steps the active co-op host or client session and returns the current player count (or 0 if idle).
+/// Encodes mono PCM16 microphone audio as mu-law and sends it over the active co-op session.
+#[allow(clippy::too_many_arguments)]
+pub fn send_coop_voice_pcm16(
+    mono_pcm: &[i16],
+    sample_rate: u32,
+    x: f32,
+    y: f32,
+    z: f32,
+    max_distance: f32,
+    occlusion: f32,
+) -> bool {
+    if mono_pcm.is_empty() || sample_rate == 0 {
+        return false;
+    }
+    let Ok(mut guard) = net_state().lock() else {
+        return false;
+    };
+    let now_sec = guard.started_at.elapsed().as_secs_f64();
+    guard.voice_seq = guard.voice_seq.wrapping_add(1);
+    let seq = guard.voice_seq;
+    match &mut guard.session {
+        ActiveCoopSession::None => false,
+        ActiveCoopSession::Host(host) => {
+            let pkt = ProximityVoiceBridge::build_voice_packet(
+                PeerId::HOST,
+                seq,
+                sample_rate,
+                mono_pcm,
+                [x, y, z],
+                max_distance,
+                occlusion,
+            );
+            host.host.send_host_voice(pkt, now_sec);
+            true
+        }
+        ActiveCoopSession::Client(client) => {
+            let speaker = match client.client.status() {
+                ClientStatus::Connected { peer_id, .. } => *peer_id,
+                _ => return false,
+            };
+            let pkt = ProximityVoiceBridge::build_voice_packet(
+                speaker,
+                seq,
+                sample_rate,
+                mono_pcm,
+                [x, y, z],
+                max_distance,
+                occlusion,
+            );
+            client.send_voice(pkt, now_sec);
+            true
+        }
+    }
+}
+
+/// Steps the active co-op host or client session, routing all incoming proximity voice directly
+/// into `audio_bridge::GLOBAL_AUDIO` so Android's `AudioTrack` stream plays teammate voices.
 pub fn step_coop_session(dt_sec: f32) -> i32 {
     let Ok(mut guard) = net_state().lock() else {
         return 0;
@@ -86,16 +146,59 @@ pub fn step_coop_session(dt_sec: f32) -> i32 {
     match &mut guard.session {
         ActiveCoopSession::None => 0,
         ActiveCoopSession::Host(host) => {
-            host.step(dt_sec.clamp(0.001, 0.1), now_sec);
-            host.host.player_count() as i32
+            let clamped = dt_sec.clamp(0.001, 0.1);
+            let count = crate::audio_bridge::with_global_audio(|audio| {
+                host.step_with_audio(clamped, now_sec, audio);
+                host.host.player_count() as i32
+            });
+            count.unwrap_or_else(|| {
+                host.step(clamped, now_sec);
+                host.host.player_count() as i32
+            })
         }
         ActiveCoopSession::Client(client) => {
-            client.step(now_sec);
-            match client.client.status() {
-                ClientStatus::Connected { .. } => client.client.players().len() as i32,
-                _ => 0,
-            }
+            let count = crate::audio_bridge::with_global_audio(|audio| {
+                client.step_with_audio(now_sec, audio);
+                match client.client.status() {
+                    ClientStatus::Connected { .. } => client.client.players().len() as i32,
+                    _ => 0,
+                }
+            });
+            count.unwrap_or_else(|| {
+                client.step(now_sec);
+                match client.client.status() {
+                    ClientStatus::Connected { .. } => client.client.players().len() as i32,
+                    _ => 0,
+                }
+            })
         }
+    }
+}
+
+
+/// Moves/stacks a prop on the active co-op host (updating Rapier physics & replicating to peers).
+pub fn place_coop_prop(prop_id: u32, pos: [f32; 3]) -> bool {
+    let Ok(mut guard) = net_state().lock() else {
+        return false;
+    };
+    let now_sec = guard.started_at.elapsed().as_secs_f64();
+    match &mut guard.session {
+        ActiveCoopSession::Host(host) => host.place_prop(prop_id, pos, PeerId::HOST, now_sec),
+        _ => false,
+    }
+}
+
+/// Evaluates camera photo evidence verification on the active co-op host.
+pub fn snap_coop_photo(floor_idx: u32, cam_pos: [f32; 3], cam_fwd: [f32; 3]) -> Option<(u32, u32)> {
+    let Ok(mut guard) = net_state().lock() else {
+        return None;
+    };
+    let now_sec = guard.started_at.elapsed().as_secs_f64();
+    match &mut guard.session {
+        ActiveCoopSession::Host(host) => {
+            host.snap_camera_photo(floor_idx, PeerId::HOST, cam_pos, cam_fwd, 65.0, now_sec)
+        }
+        _ => None,
     }
 }
 
@@ -176,6 +279,40 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_coopJoin<'local>(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_coopSendVoicePcm16<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pcm: JShortArray<'local>,
+    sample_rate: jint,
+    x: jfloat,
+    y: jfloat,
+    z: jfloat,
+    max_dist: jfloat,
+    occlusion: jfloat,
+) -> jboolean {
+    crate::crash_guard::run_guarded("BbeNativeBridge.coopSendVoicePcm16", false, || {
+        let outcome = unowned_env.with_env(|env| -> jni::errors::Result<jboolean> {
+            let len = pcm.len(env)?;
+            if len == 0 {
+                return Ok(false);
+            }
+            let mut buf = vec![0i16; len];
+            pcm.get_region(env, 0, &mut buf)?;
+            Ok(send_coop_voice_pcm16(
+                &buf,
+                sample_rate.max(8_000) as u32,
+                x,
+                y,
+                z,
+                max_dist,
+                occlusion,
+            ))
+        });
+        outcome.resolve::<jni::errors::LogErrorAndDefault>()
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_coopStep<'local>(
     _unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -221,13 +358,31 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_hotelGenerateSumma
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio_bridge::{init_native_audio, render_native_pcm_i16};
 
     #[test]
-    fn native_coop_host_starts_steps_and_generates_hotel_summary() {
+    fn native_coop_host_starts_steps_sends_voice_and_generates_hotel_summary() {
+        assert!(init_native_audio(48_000));
         let code = start_coop_host("127.0.0.1:0", "AndroidHost", 99_999, 4)
             .expect("UDP host bound");
         assert_eq!(code.len(), 6);
         assert_eq!(step_coop_session(1.0 / 60.0), 1);
+
+        // Sending host voice succeeds and doesn't panic.
+        assert!(send_coop_voice_pcm16(
+            &[1500; 320],
+            16_000,
+            1.0,
+            1.6,
+            0.0,
+            18.0,
+            0.0
+        ));
+
+        // Verify GLOBAL_AUDIO renders cleanly after stepping co-op with shared audio mixer.
+        let mut out = vec![0i16; 64];
+        assert_eq!(render_native_pcm_i16(&mut out), 64);
+
         stop_coop_session();
         assert_eq!(step_coop_session(1.0 / 60.0), 0);
 

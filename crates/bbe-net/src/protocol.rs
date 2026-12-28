@@ -291,6 +291,8 @@ pub enum NetMessage {
     WorldSnapshot {
         server_tick: u32,
         baseline_tick: u32,
+        #[serde(default)]
+        last_processed_input_tick: u32,
         entities: Vec<EntityDelta>,
         removed_net_ids: Vec<u32>,
     },
@@ -397,6 +399,7 @@ mod tests {
         let msg = NetMessage::WorldSnapshot {
             server_tick: 120,
             baseline_tick: 118,
+            last_processed_input_tick: 55,
             entities: vec![delta],
             removed_net_ids: vec![],
         };

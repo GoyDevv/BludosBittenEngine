@@ -973,6 +973,23 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn set_body_position(&mut self, body: BodyHandle, position: Vec3, rotation: Quat) -> bool {
+        let Some(rb) = self.inner.bodies.get_mut(body.0) else {
+            return false;
+        };
+        let rot = if rotation.length_squared() > 1e-12 {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        rb.set_position(
+            Pose::from_parts(to_rapier_vec(position), to_rapier_rot(rot)),
+            true,
+        );
+        self.queries_dirty = true;
+        true
+    }
+
     pub fn set_linear_velocity(&mut self, body: BodyHandle, velocity: Vec3) -> bool {
         if let Some(rb) = self.inner.bodies.get_mut(body.0) {
             rb.set_linvel(to_rapier_vec(velocity), true);

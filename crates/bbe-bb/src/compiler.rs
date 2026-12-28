@@ -912,7 +912,7 @@ impl<'a> FnCompiler<'a> {
                     | "set_var" | "get_var"
                     | "get_up_x" | "get_up_y" | "get_up_z"
                     | "get_scale_x" | "get_scale_y" | "get_scale_z"
-                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" | "nav_move_to" | "nav_stop" | "nav_remaining" | "physics_explosion" | "joint_set_motor" => {
+                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" | "nav_move_to" | "nav_stop" | "nav_remaining" | "physics_explosion" | "joint_set_motor" | "hotel_generate" | "coop_place_prop" | "coop_snap_photo" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -1005,6 +1005,9 @@ impl<'a> FnCompiler<'a> {
                             "nav_remaining" => HostFn::NavRemaining,
                             "physics_explosion" => HostFn::PhysicsExplosion,
                             "joint_set_motor" => HostFn::JointSetMotor,
+                            "hotel_generate" => HostFn::HotelGenerate,
+                            "coop_place_prop" => HostFn::CoopPlaceProp,
+                            "coop_snap_photo" => HostFn::CoopSnapPhoto,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,

@@ -5,7 +5,9 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.os.Build
 import java.util.ArrayDeque
 import java.util.IdentityHashMap
@@ -596,6 +598,7 @@ object BbeAudioPlayer {
     }
 
     fun stopNativeStream() {
+        stopMicCapture()
         val threadToJoin: Thread?
         val trackToRelease: AudioTrack?
         synchronized(lock) {
@@ -621,5 +624,101 @@ object BbeAudioPlayer {
         } catch (_: Throwable) {
         }
         BbeNativeBridge.audioStopAll()
+    }
+
+    @Volatile
+    private var micCaptureRunning = false
+    private var micCaptureThread: Thread? = null
+    private var micAudioRecord: AudioRecord? = null
+
+    @Volatile
+    var micWorldX: Float = 0f
+    @Volatile
+    var micWorldY: Float = 1.6f
+    @Volatile
+    var micWorldZ: Float = 0f
+    @Volatile
+    var micMaxDistance: Float = 18f
+    @Volatile
+    var micOcclusion: Float = 0f
+
+    fun startMicCapture(sampleRate: Int = 16000) {
+        synchronized(lock) {
+            if (micCaptureRunning) return
+            val sr = sampleRate.coerceIn(8000, 48000)
+            val frameSamples = (sr / 50).coerceAtLeast(160) // 20ms frame
+            val minBytes = AudioRecord.getMinBufferSize(
+                sr,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(frameSamples * 4)
+            val recorder = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    sr,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    minBytes * 2
+                )
+            } catch (_: SecurityException) {
+                return
+            } catch (_: Throwable) {
+                return
+            }
+            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                recorder.release()
+                return
+            }
+            micAudioRecord = recorder
+            micCaptureRunning = true
+            recorder.startRecording()
+
+            val thread = Thread({
+                val frame = ShortArray(frameSamples)
+                while (micCaptureRunning) {
+                    val read = recorder.read(frame, 0, frame.size)
+                    if (read > 0) {
+                        val slice = if (read == frame.size) frame else frame.copyOf(read)
+                        BbeNativeBridge.coopSendVoicePcm16(
+                            slice,
+                            sr,
+                            micWorldX,
+                            micWorldY,
+                            micWorldZ,
+                            micMaxDistance,
+                            micOcclusion
+                        )
+                    }
+                }
+            }, "bbe-coop-mic-capture").apply {
+                isDaemon = true
+            }
+            micCaptureThread = thread
+            thread.start()
+        }
+    }
+
+    fun stopMicCapture() {
+        val threadToJoin: Thread?
+        val recToRelease: AudioRecord?
+        synchronized(lock) {
+            micCaptureRunning = false
+            threadToJoin = micCaptureThread
+            recToRelease = micAudioRecord
+            micCaptureThread = null
+            micAudioRecord = null
+        }
+        try {
+            recToRelease?.stop()
+        } catch (_: Throwable) {
+        }
+        try {
+            threadToJoin?.join(250L)
+        } catch (_: InterruptedException) {
+        }
+        try {
+            recToRelease?.release()
+        } catch (_: Throwable) {
+        }
     }
 }

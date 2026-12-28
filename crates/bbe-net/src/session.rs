@@ -225,6 +225,7 @@ impl<T: NetTransport> CoopHost<T> {
                     Some(NetMessage::WorldSnapshot {
                         server_tick: self.server_tick,
                         baseline_tick,
+                        last_processed_input_tick: peer.last_input.tick,
                         entities: deltas,
                         removed_net_ids: removed_ids.clone(),
                     })
@@ -546,6 +547,92 @@ impl SnapshotInterpolator {
     }
 }
 
+
+/// Buffers unacknowledged local `PlayerInputState`s and reconciles predicted position
+/// against authoritative server snapshots (`last_processed_input_tick`).
+#[derive(Clone, Debug)]
+pub struct ClientPredictor {
+    predicted_pos: [f32; 3],
+    move_speed: f32,
+    pending_inputs: VecDeque<(PlayerInputState, f32)>,
+    last_reconciled_tick: u32,
+}
+
+impl Default for ClientPredictor {
+    fn default() -> Self {
+        Self::new([0.0, 0.0, 0.0], 4.5)
+    }
+}
+
+impl ClientPredictor {
+    pub fn new(initial_pos: [f32; 3], move_speed: f32) -> Self {
+        Self {
+            predicted_pos: initial_pos,
+            move_speed: move_speed.max(0.5),
+            pending_inputs: VecDeque::new(),
+            last_reconciled_tick: 0,
+        }
+    }
+
+    pub fn predicted_position(&self) -> [f32; 3] {
+        self.predicted_pos
+    }
+
+    pub fn pending_input_count(&self) -> usize {
+        self.pending_inputs.len()
+    }
+
+    pub fn apply_input(&mut self, input: PlayerInputState, dt_sec: f32) -> [f32; 3] {
+        let dt = dt_sec.clamp(0.0, 0.1);
+        self.predicted_pos = Self::integrate_step(self.predicted_pos, input, self.move_speed, dt);
+        self.pending_inputs.push_back((input, dt));
+        while self.pending_inputs.len() > 128 {
+            self.pending_inputs.pop_front();
+        }
+        self.predicted_pos
+    }
+
+    /// Reconciles local predicted state against an authoritative server position at `acked_tick`,
+    /// dropping acknowledged inputs and replaying any newer unacknowledged inputs.
+    pub fn reconcile(&mut self, authoritative_pos: [f32; 3], acked_tick: u32) -> [f32; 3] {
+        if acked_tick >= self.last_reconciled_tick {
+            self.last_reconciled_tick = acked_tick;
+            while let Some((front, _)) = self.pending_inputs.front() {
+                if front.tick <= acked_tick {
+                    self.pending_inputs.pop_front();
+                } else {
+                    break;
+                }
+            }
+            let mut pos = authoritative_pos;
+            for &(inp, dt) in &self.pending_inputs {
+                pos = Self::integrate_step(pos, inp, self.move_speed, dt);
+            }
+            self.predicted_pos = pos;
+        }
+        self.predicted_pos
+    }
+
+    fn integrate_step(pos: [f32; 3], input: PlayerInputState, base_speed: f32, dt: f32) -> [f32; 3] {
+        let speed_mult = if (input.buttons & PlayerInputState::BTN_SPRINT) != 0 {
+            1.45
+        } else if (input.buttons & PlayerInputState::BTN_CROUCH) != 0 {
+            0.55
+        } else {
+            1.0
+        };
+        let speed = base_speed * speed_mult;
+        let len_sq = input.move_x * input.move_x + input.move_z * input.move_z;
+        let (mx, mz) = if len_sq > 1.0 {
+            let inv = len_sq.sqrt().recip();
+            (input.move_x * inv, input.move_z * inv)
+        } else {
+            (input.move_x, input.move_z)
+        };
+        [pos[0] + mx * speed * dt, pos[1], pos[2] + mz * speed * dt]
+    }
+}
+
 /// Co-op client connecting to a `CoopHost` over UDP or loopback.
 pub struct CoopClient<T: NetTransport> {
     transport: T,
@@ -556,6 +643,7 @@ pub struct CoopClient<T: NetTransport> {
     entities: HashMap<u32, EntityState>,
     last_server_tick: u32,
     interpolator: SnapshotInterpolator,
+    predictor: ClientPredictor,
     incoming_events: Vec<GameEvent>,
     incoming_voice: Vec<VoicePacket>,
 }
@@ -577,6 +665,7 @@ impl<T: NetTransport> CoopClient<T> {
             entities: HashMap::new(),
             last_server_tick: 0,
             interpolator: SnapshotInterpolator::new(0.08),
+            predictor: ClientPredictor::default(),
             incoming_events: Vec::new(),
             incoming_voice: Vec::new(),
         };
@@ -617,6 +706,26 @@ impl<T: NetTransport> CoopClient<T> {
             NetMessage::PlayerInput(input),
             now_sec,
         );
+    }
+
+    /// Predicts local player movement immediately and sends the input to the host.
+    pub fn predict_and_send_input(
+        &mut self,
+        input: PlayerInputState,
+        dt_sec: f32,
+        now_sec: f64,
+    ) -> [f32; 3] {
+        let pos = self.predictor.apply_input(input, dt_sec);
+        self.send_input(input, now_sec);
+        pos
+    }
+
+    pub fn predicted_position(&self) -> [f32; 3] {
+        self.predictor.predicted_position()
+    }
+
+    pub fn pending_predicted_inputs(&self) -> usize {
+        self.predictor.pending_input_count()
     }
 
     pub fn send_event(&mut self, event: GameEvent, now_sec: f64) {
@@ -676,6 +785,7 @@ impl<T: NetTransport> CoopClient<T> {
                 }
                 NetMessage::WorldSnapshot {
                     server_tick,
+                    last_processed_input_tick,
                     entities,
                     removed_net_ids,
                     ..
@@ -705,6 +815,12 @@ impl<T: NetTransport> CoopClient<T> {
                         }
                         self.interpolator
                             .push_snapshot(now_sec, self.entities.clone());
+                        if let ClientStatus::Connected { peer_id, .. } = self.status {
+                            if let Some(self_ent) = self.entities.get(&(peer_id.0 as u32)) {
+                                self.predictor
+                                    .reconcile(self_ent.position, last_processed_input_tick);
+                            }
+                        }
                     }
                 }
                 NetMessage::GameEvent(ev) => {
@@ -840,5 +956,29 @@ mod tests {
         }
 
         assert!(matches!(client.status(), ClientStatus::Connected { .. }));
+    }
+
+    #[test]
+    fn client_side_prediction_reconciles_against_authoritative_snapshot() {
+        let mut pred = ClientPredictor::new([0.0, 0.0, 0.0], 4.0);
+        for tick in 1..=4 {
+            let inp = PlayerInputState {
+                tick,
+                move_x: 1.0,
+                move_z: 0.0,
+                yaw: 0.0,
+                pitch: 0.0,
+                buttons: 0,
+            };
+            pred.apply_input(inp, 0.05);
+        }
+        assert_eq!(pred.pending_input_count(), 4);
+        assert!((pred.predicted_position()[0] - 0.8).abs() < 1e-4);
+
+        // Server acknowledges tick 2 at x = 0.35 (slightly corrected by wall friction).
+        // Ticks 3 & 4 (0.4m) must replay on top of 0.35 -> 0.75.
+        let reconciled = pred.reconcile([0.35, 0.0, 0.0], 2);
+        assert_eq!(pred.pending_input_count(), 2);
+        assert!((reconciled[0] - 0.75).abs() < 1e-4);
     }
 }
