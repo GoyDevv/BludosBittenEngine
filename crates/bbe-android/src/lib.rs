@@ -4,6 +4,7 @@ pub mod audio_bridge;
 pub mod crash_guard;
 pub mod frame_status;
 pub mod input_queue;
+pub mod net_bridge;
 mod studio_host;
 pub use studio_host::*;
 

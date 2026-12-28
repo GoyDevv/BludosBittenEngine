@@ -126,6 +126,11 @@ object BbeNativeBridge {
     external fun audioSetReverbPreset(preset: Int)
     external fun audioStopAll()
     external fun audioRenderPcm16(outBuffer: ShortArray): Int
+    external fun coopHostStart(bindAddr: String, hostName: String, hotelSeed: Long, maxPlayers: Int): String
+    external fun coopJoin(hostAddr: String, joinCode: String, playerName: String): Boolean
+    external fun coopStep(dtSec: Float): Int
+    external fun coopStop()
+    external fun hotelGenerateSummaryJson(seed: Long, floorCount: Int, roomsPerFloor: Int): String
 }
 
 private sealed class ImportReadResult {
