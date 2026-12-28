@@ -6689,8 +6689,45 @@ impl StudioHost {
                         let mut pending_updates: Vec<(u32, [f32; 3], [f32; 3], [f32; 3])> =
                             Vec::with_capacity(self.multi_drag_targets.len());
                         for target in &self.multi_drag_targets {
+                            let (target_world_delta, mut sc) =
+                                if mode == GizmoMode::Scale && axis != bbe_engine::GizmoAxis::All {
+                                    // Per-side independent scaling (Roblox Studio style):
+                                    // evaluate against each target's start_local_scale so only the
+                                    // dragged face moves and the opposite face remains locked.
+                                    let (side_world_pos, _, side_scale) = drag_gizmo_oriented(
+                                        axis,
+                                        mode,
+                                        start_ray,
+                                        curr_ray,
+                                        start_origin,
+                                        start_origin,
+                                        [0.0, 0.0, 0.0],
+                                        target.start_local_scale,
+                                        gizmo_rot_deg,
+                                    );
+                                    (
+                                        [
+                                            side_world_pos[0] - start_origin[0],
+                                            side_world_pos[1] - start_origin[1],
+                                            side_world_pos[2] - start_origin[2],
+                                        ],
+                                        side_scale,
+                                    )
+                                } else {
+                                    (
+                                        world_delta,
+                                        [
+                                            (target.start_local_scale[0] * scale_factor_ref[0])
+                                                .max(0.05),
+                                            (target.start_local_scale[1] * scale_factor_ref[1])
+                                                .max(0.05),
+                                            (target.start_local_scale[2] * scale_factor_ref[2])
+                                                .max(0.05),
+                                        ],
+                                    )
+                                };
                             let local_delta = world_delta_to_local(
-                                world_delta,
+                                target_world_delta,
                                 target.parent_world_rot,
                                 target.parent_world_scale,
                             );
@@ -6712,11 +6749,6 @@ impl StudioHost {
                             } else {
                                 target.start_local_rot
                             };
-                            let mut sc = [
-                                (target.start_local_scale[0] * scale_factor_ref[0]).max(0.05),
-                                (target.start_local_scale[1] * scale_factor_ref[1]).max(0.05),
-                                (target.start_local_scale[2] * scale_factor_ref[2]).max(0.05),
-                            ];
                             if snap_on {
                                 super::snap_active_component(
                                     mode,

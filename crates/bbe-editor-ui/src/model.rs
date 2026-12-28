@@ -849,6 +849,12 @@ impl Default for MaterialProps {
     }
 }
 
+pub use bbe_engine::csg::CsgOperation;
+
+fn is_csg_none(op: &CsgOperation) -> bool {
+    *op == CsgOperation::None
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeshProps {
@@ -862,6 +868,8 @@ pub struct MeshProps {
     pub skeleton_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_csg_none")]
+    pub csg_op: CsgOperation,
 }
 
 impl Default for MeshProps {
@@ -873,6 +881,7 @@ impl Default for MeshProps {
             mesh_path: None,
             skeleton_id: None,
             skin_index: None,
+            csg_op: CsgOperation::None,
         }
     }
 }

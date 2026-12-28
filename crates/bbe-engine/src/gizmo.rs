@@ -45,6 +45,9 @@ pub enum GizmoAxis {
     XZ = 5,
     YZ = 6,
     All = 7,
+    NegX = 8,
+    NegY = 9,
+    NegZ = 10,
 }
 
 impl GizmoAxis {
@@ -57,6 +60,9 @@ impl GizmoAxis {
             5 => Self::XZ,
             6 => Self::YZ,
             7 => Self::All,
+            8 => Self::NegX,
+            9 => Self::NegY,
+            10 => Self::NegZ,
             _ => Self::None,
         }
     }
@@ -66,7 +72,31 @@ impl GizmoAxis {
             Self::X => Some(Vec3::X),
             Self::Y => Some(Vec3::Y),
             Self::Z => Some(Vec3::Z),
+            Self::NegX => Some(-Vec3::X),
+            Self::NegY => Some(-Vec3::Y),
+            Self::NegZ => Some(-Vec3::Z),
             Self::None | Self::XY | Self::XZ | Self::YZ | Self::All => None,
+        }
+    }
+
+    pub fn neg_counterpart(self) -> Self {
+        match self {
+            Self::X => Self::NegX,
+            Self::Y => Self::NegY,
+            Self::Z => Self::NegZ,
+            Self::NegX => Self::X,
+            Self::NegY => Self::Y,
+            Self::NegZ => Self::Z,
+            other => other,
+        }
+    }
+
+    pub fn component_index(self) -> Option<usize> {
+        match self {
+            Self::X | Self::NegX => Some(0),
+            Self::Y | Self::NegY => Some(1),
+            Self::Z | Self::NegZ => Some(2),
+            _ => None,
         }
     }
 
@@ -360,7 +390,11 @@ pub fn pick_gizmo_axis_oriented(
                     {
                         best_dist = dist;
                         best_t = t;
-                        best_axis = axis;
+                        best_axis = if sign < 0.0 {
+                            axis.neg_counterpart()
+                        } else {
+                            axis
+                        };
                     }
                 }
             }
@@ -791,7 +825,10 @@ pub fn drag_gizmo_oriented(
                     scale[1] = (scale[1] * factor).max(0.01);
                     scale[2] = (scale[2] * factor).max(0.01);
                 }
-            } else if let Some(unit) = axis.unit_vec() {
+            } else if let (Some(unit), Some(comp)) = (axis.unit_vec(), axis.component_index()) {
+                // Roblox Studio-style independent per-side scaling:
+                // Pulling any of the 6 side handles (+X/-X/+Y/-Y/+Z/-Z) grows or shrinks
+                // only that face while keeping the opposite face locked in world space.
                 let axis_vec = (basis_rot * unit).normalize_or_zero();
                 let plane_n = best_axis_plane_normal(axis_vec, curr_d);
                 if let (Some((_, p0)), Some((_, p1))) = (
@@ -799,13 +836,12 @@ pub fn drag_gizmo_oriented(
                     ray_plane_intersect(curr_o, curr_d, orig, plane_n),
                 ) {
                     let delta = (p1 - p0).dot(axis_vec);
-                    let factor = (1.0 + delta).max(0.01);
-                    match axis {
-                        GizmoAxis::X => scale[0] = (scale[0] * factor).max(0.01),
-                        GizmoAxis::Y => scale[1] = (scale[1] * factor).max(0.01),
-                        GizmoAxis::Z => scale[2] = (scale[2] * factor).max(0.01),
-                        _ => {}
-                    }
+                    let old_s = scale[comp];
+                    let new_s = (old_s + delta).max(0.05);
+                    let actual_delta = new_s - old_s;
+                    scale[comp] = new_s;
+                    let next_pos = Vec3::from_array(pos) + axis_vec * (actual_delta * 0.5);
+                    pos = next_pos.to_array();
                 }
             }
         }
@@ -1205,7 +1241,7 @@ mod tests {
 
         let prev_s = ray_toward(eye_z, Vec3::new(0.0, 0.0, 0.0));
         let curr_s = ray_toward(eye_z, Vec3::new(0.0, -2.0, 0.0));
-        let (_, _, clamped_scale) = drag_gizmo(
+        let (clamped_pos, _, clamped_scale) = drag_gizmo(
             GizmoAxis::Y,
             GizmoMode::Scale,
             prev_s,
@@ -1215,10 +1251,14 @@ mod tests {
             [0.0, 0.0, 0.0],
             [1.0, 1.0, 1.0],
         );
-        assert!((clamped_scale[1] - 0.01).abs() < 1e-5);
+        assert!((clamped_scale[1] - 0.05).abs() < 1e-5);
+        // Opposite (-Y) face stays pinned at -0.5: clamped_pos.y - clamped_scale.y * 0.5 == -0.5
+        assert!((clamped_pos[1] - clamped_scale[1] * 0.5 - (-0.5)).abs() < 1e-4);
 
+        // Pulling +Y handle up by +0.5 grows Y from 4.0 -> 4.5 and shifts center by +0.25
+        // so the bottom (-Y) face remains locked at -2.0.
         let curr_s_up = ray_toward(eye_z, Vec3::new(0.0, 0.5, 0.0));
-        let (_, _, prop_scale) = drag_gizmo(
+        let (up_pos, _, prop_scale) = drag_gizmo(
             GizmoAxis::Y,
             GizmoMode::Scale,
             prev_s,
@@ -1228,7 +1268,43 @@ mod tests {
             [0.0, 0.0, 0.0],
             [1.0, 4.0, 1.0],
         );
-        assert!((prop_scale[1] - 6.0).abs() < 1e-3);
+        assert!((prop_scale[1] - 4.5).abs() < 1e-3);
+        assert!((up_pos[1] - 0.25).abs() < 1e-3);
+        assert!((up_pos[1] - prop_scale[1] * 0.5 - (-2.0)).abs() < 1e-3);
+
+        // Pulling -X (red negative) handle outward to -1.5 must GROW X (not invert!)
+        // and keep the +X face locked at +0.5.
+        let prev_neg_x = ray_toward(eye_z, Vec3::new(-0.5, 0.0, 0.0));
+        let curr_neg_x = ray_toward(eye_z, Vec3::new(-1.5, 0.0, 0.0));
+        let (neg_x_pos, _, neg_x_scale) = drag_gizmo(
+            GizmoAxis::NegX,
+            GizmoMode::Scale,
+            prev_neg_x,
+            curr_neg_x,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        assert!((neg_x_scale[0] - 2.0).abs() < 1e-3, "pulling -X outward must grow X: {:?}", neg_x_scale);
+        assert!((neg_x_pos[0] - (-0.5)).abs() < 1e-3, "center must shift -0.5: {:?}", neg_x_pos);
+        assert!((neg_x_pos[0] + neg_x_scale[0] * 0.5 - 0.5).abs() < 1e-3, "+X face must stay locked");
+
+        // Picking the -X scale handle returns GizmoAxis::NegX, and +X returns GizmoAxis::X
+        let pick_neg_x = pick_gizmo_axis(
+            ray_toward(eye_z, Vec3::new(-0.7, 0.0, 0.0)),
+            [0.0, 0.0, 0.0],
+            1.0,
+            GizmoMode::Scale,
+        );
+        let pick_pos_x = pick_gizmo_axis(
+            ray_toward(eye_z, Vec3::new(0.7, 0.0, 0.0)),
+            [0.0, 0.0, 0.0],
+            1.0,
+            GizmoMode::Scale,
+        );
+        assert_eq!(pick_neg_x, GizmoAxis::NegX);
+        assert_eq!(pick_pos_x, GizmoAxis::X);
 
         let curr_all = ray_toward(eye_z, Vec3::new(0.5, 0.5, 0.0));
         let (_, _, all_scale) = drag_gizmo(

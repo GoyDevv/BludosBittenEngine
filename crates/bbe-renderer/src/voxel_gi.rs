@@ -27,19 +27,28 @@ const VOXEL_OFFSETS: [(i32, i32, i32); 6] = [
 
 const OPPOSITE_FACE: [usize; 6] = [1, 0, 3, 2, 5, 4];
 
+/// Five hemisphere directions used for real voxel-occluded sky visibility
+/// (straight up + 4 angled 45° sky rays so enclosed rooms truly block sky light).
+const SKY_VIS_DIRS: [Vec3; 5] = [
+    Vec3::new(0.0, 1.0, 0.0),
+    Vec3::new(0.57735026, 0.57735026, 0.57735026),
+    Vec3::new(-0.57735026, 0.57735026, 0.57735026),
+    Vec3::new(0.57735026, 0.57735026, -0.57735026),
+    Vec3::new(-0.57735026, 0.57735026, -0.57735026),
+];
+
 /// A single cell in the 3D Voxel GI radiance & opacity grid.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct VoxelCell {
     /// Geometric occupancy / opacity in `[0.0, 1.0]`. Values `>= 0.5` represent solid geometry
-    /// that occludes shadow rays and blocks light propagation through walls.
+    /// that occludes shadow rays, blocks sky visibility, and prevents light leaks through walls.
     pub opacity: f32,
     /// Average surface albedo of geometry intersecting this voxel.
     pub albedo: Vec3,
     /// Emissive radiance injected by emissive geometry in this voxel.
     pub emissive: Vec3,
     /// Directional radiance stored per axis-aligned face (`+X, -X, +Y, -Y, +Z, -Z`).
-    /// `faces[d]` represents radiance traveling in direction `VOXEL_DIRS[d]` leaving this voxel
-    /// (or equivalently, incoming radiance on a surface whose normal points in `-VOXEL_DIRS[d]`).
+    /// `faces[d]` represents radiance traveling in direction `VOXEL_DIRS[d]` leaving this voxel.
     pub faces: [Vec3; 6],
 }
 
@@ -61,16 +70,16 @@ impl VoxelCell {
     }
 }
 
-/// Real 3D Voxel Global Illumination volume.
+/// Complete 3D Voxel Cone-Traced Global Illumination (VXGI) volume.
 ///
-/// Pipeline:
-/// 1. Conservative AABB voxelization of scene surfaces (`opacity`, `albedo`, `emissive`).
-/// 2. Direct light injection (sun + local lights) with 3D voxel DDA shadow raymarching.
-/// 3. Sky visibility & sky radiance injection into open voxels.
-/// 4. Iterative 6-direction multi-bounce radiance propagation (blocked by solid voxels so
-///    light cannot leak through walls, reflecting off solid surfaces scaled by their albedo).
-/// 5. Fast 3D trilinear / directional irradiance queries, voxel cone tracing, and projection
-///    into the GPU `GiProbeVolume` L1 SH buffer.
+/// Pipeline (identical full math on every device — zero silent downgrades):
+/// 1. Tightly fit a `24 × 16 × 24` (9,216-voxel) 3D grid to the active scene bounds within `probe_range`.
+/// 2. Conservative AABB voxelization of scene surfaces (`opacity`, `albedo`, `emissive`).
+/// 3. Direct light injection (sun + local lights + emissives) with 3D DDA voxel shadow raymarching.
+/// 4. 5-ray hemisphere voxel sky visibility so enclosed rooms are genuinely dark inside.
+/// 5. Iterative 6-direction multi-bounce radiosity propagation (blocked by solid voxels).
+/// 6. 6-cone voxel cone tracing per GPU probe (`8 × 4 × 8` = 256 L1 SH probes), skipping probes
+///    trapped inside solid walls so walls never leak light.
 #[derive(Clone, Debug)]
 pub struct VoxelGiGrid {
     pub origin: Vec3,
@@ -143,6 +152,16 @@ impl VoxelGiGrid {
             let min_v = self.world_to_voxel_f(min_w);
             let max_v = self.world_to_voxel_f(max_w);
 
+            if max_v.x < 0.0
+                || max_v.y < 0.0
+                || max_v.z < 0.0
+                || min_v.x >= self.dims[0] as f32
+                || min_v.y >= self.dims[1] as f32
+                || min_v.z >= self.dims[2] as f32
+            {
+                continue;
+            }
+
             let x0 = (min_v.x.floor() as i32).clamp(0, self.dims[0] as i32 - 1) as usize;
             let y0 = (min_v.y.floor() as i32).clamp(0, self.dims[1] as i32 - 1) as usize;
             let z0 = (min_v.z.floor() as i32).clamp(0, self.dims[2] as i32 - 1) as usize;
@@ -153,17 +172,6 @@ impl VoxelGiGrid {
                 .clamp(0, self.dims[1] as i32 - 1) as usize;
             let z1 = ((max_v.z.ceil() as i32 - 1).max(min_v.z.floor() as i32))
                 .clamp(0, self.dims[2] as i32 - 1) as usize;
-
-            // Skip surfaces completely outside the voxel volume.
-            if max_v.x < 0.0
-                || max_v.y < 0.0
-                || max_v.z < 0.0
-                || min_v.x >= self.dims[0] as f32
-                || min_v.y >= self.dims[1] as f32
-                || min_v.z >= self.dims[2] as f32
-            {
-                continue;
-            }
 
             let albedo = surf.albedo.clamp(Vec3::ZERO, Vec3::ONE);
             let emissive = surf.emissive.max(Vec3::ZERO);
@@ -192,7 +200,7 @@ impl VoxelGiGrid {
     }
 
     /// 3D DDA voxel shadow raymarch. Returns `true` if a solid voxel occludes the ray
-    /// between `origin_voxel` (exclusive of the starting voxel) and `max_dist_world`.
+    /// between `start_world` (ignoring `start_voxel`) and `max_dist_world`.
     pub fn trace_shadow_ray(
         &self,
         start_world: Vec3,
@@ -205,8 +213,8 @@ impl VoxelGiGrid {
             return false;
         }
         let min_step = self.cell_size.x.min(self.cell_size.y).min(self.cell_size.z);
-        let step_dist = (min_step * 0.65).max(0.05);
-        let steps = ((max_dist_world / step_dist).ceil() as usize).min(48);
+        let step_dist = (min_step * 0.55).max(0.05);
+        let steps = ((max_dist_world / step_dist).ceil() as usize).min(64);
 
         let mut t = step_dist;
         for _ in 0..steps {
@@ -232,7 +240,7 @@ impl VoxelGiGrid {
         false
     }
 
-    /// Inject direct sunlight, local lights, emissive surfaces, and sky visibility into voxels.
+    /// Inject direct sunlight, local lights, emissive surfaces, and 5-ray hemisphere sky visibility.
     pub fn inject_direct_lighting(
         &mut self,
         gi: &LiveGlobalIlluminationParams,
@@ -242,10 +250,11 @@ impl VoxelGiGrid {
         lights: &[GiLightSample],
     ) {
         let sun_l = sun_dir.normalize_or_zero();
-        let sun_radiance = sun_color.max(Vec3::ZERO) * (gi.sun_bounce.max(0.0) * 1.85);
+        let sun_radiance = sun_color.max(Vec3::ZERO) * (gi.sun_bounce.max(0.0) * 2.6);
         let bounce_albedo_scale = gi.bounce_albedo.clamp(0.05, 1.0);
         let sky_strength = gi.sky_strength.max(0.0);
-        let ambient_fill = Vec3::from_array(gi.ambient_color).max(Vec3::ZERO) * gi.ambient.max(0.0);
+        let ambient_fill =
+            Vec3::from_array(gi.ambient_color).max(Vec3::ZERO) * (gi.ambient.max(0.0) * 0.25);
 
         let max_grid_diag = Vec3::new(
             self.dims[0] as f32 * self.cell_size.x,
@@ -254,15 +263,15 @@ impl VoxelGiGrid {
         )
         .length();
 
-        let sky_up = sky_sh.evaluate_irradiance(Vec3::Y).max(Vec3::ZERO) * 0.16 * sky_strength;
+        let sky_up = sky_sh.evaluate_irradiance(Vec3::Y).max(Vec3::ZERO) * 0.18 * sky_strength;
         let sky_horiz = (sky_sh.evaluate_irradiance(Vec3::X)
             + sky_sh.evaluate_irradiance(Vec3::NEG_X)
             + sky_sh.evaluate_irradiance(Vec3::Z)
             + sky_sh.evaluate_irradiance(Vec3::NEG_Z))
         .max(Vec3::ZERO)
-            * (0.25 * 0.16 * sky_strength);
+            * (0.25 * 0.18 * sky_strength);
         let sky_down =
-            sky_sh.evaluate_irradiance(Vec3::NEG_Y).max(Vec3::ZERO) * 0.16 * gi.ground_factor.max(0.0);
+            sky_sh.evaluate_irradiance(Vec3::NEG_Y).max(Vec3::ZERO) * 0.14 * gi.ground_factor.max(0.0);
 
         for z in 0..self.dims[2] {
             for y in 0..self.dims[1] {
@@ -275,42 +284,43 @@ impl VoxelGiGrid {
                         let surf_albedo = cell_copy.albedo * bounce_albedo_scale;
                         let mut faces = [Vec3::ZERO; 6];
 
-                        // Emissive geometry radiates from all exposed faces.
+                        // Emissive geometry radiates strongly from all exposed faces.
                         if cell_copy.emissive.length_squared() > 1e-6 {
                             for f in &mut faces {
-                                *f += cell_copy.emissive;
+                                *f += cell_copy.emissive * 1.4;
                             }
                         }
 
                         // Direct sun bounce onto each exposed face of this solid voxel.
                         if sun_radiance.length_squared() > 1e-6 && sun_l.y > 0.01 {
-                            let sun_occluded = self.trace_shadow_ray(
-                                pos + sun_l * (self.cell_size.y * 0.55),
-                                sun_l,
-                                max_grid_diag,
-                                (x as i32, y as i32, z as i32),
-                            );
-                            if !sun_occluded {
-                                for (dir_idx, &face_n) in VOXEL_DIRS.iter().enumerate() {
-                                    let ndl = face_n.dot(sun_l).max(0.0);
-                                    if ndl > 0.0 {
-                                        // Check if this face is exposed to an open voxel or boundary.
-                                        let (ox, oy, oz) = VOXEL_OFFSETS[dir_idx];
-                                        let nx = x as i32 + ox;
-                                        let ny = y as i32 + oy;
-                                        let nz = z as i32 + oz;
-                                        let exposed = !self.in_bounds(nx, ny, nz)
-                                            || !self.cells[self.index(
-                                                nx as usize,
-                                                ny as usize,
-                                                nz as usize,
-                                            )]
-                                            .is_solid();
-                                        if exposed {
-                                            faces[dir_idx] +=
-                                                sun_radiance * surf_albedo * (ndl * 0.95);
-                                        }
-                                    }
+                            for (dir_idx, &face_n) in VOXEL_DIRS.iter().enumerate() {
+                                let ndl = face_n.dot(sun_l).max(0.0);
+                                if ndl <= 0.0 {
+                                    continue;
+                                }
+                                let (ox, oy, oz) = VOXEL_OFFSETS[dir_idx];
+                                let nx = x as i32 + ox;
+                                let ny = y as i32 + oy;
+                                let nz = z as i32 + oz;
+                                let exposed = !self.in_bounds(nx, ny, nz)
+                                    || !self.cells[self.index(
+                                        nx as usize,
+                                        ny as usize,
+                                        nz as usize,
+                                    )]
+                                    .is_solid();
+                                if !exposed {
+                                    continue;
+                                }
+                                let face_origin = pos + face_n * (self.cell_size * 0.55);
+                                let sun_occluded = self.trace_shadow_ray(
+                                    face_origin,
+                                    sun_l,
+                                    max_grid_diag,
+                                    (x as i32, y as i32, z as i32),
+                                );
+                                if !sun_occluded {
+                                    faces[dir_idx] += sun_radiance * surf_albedo * ndl;
                                 }
                             }
                         }
@@ -328,7 +338,7 @@ impl VoxelGiGrid {
                             let dist = dist_sq.sqrt().max(0.1);
                             let l_dir = to_l / dist;
                             let occluded = self.trace_shadow_ray(
-                                pos + l_dir * (self.cell_size.x.min(self.cell_size.z) * 0.5),
+                                pos + l_dir * (self.cell_size.x.min(self.cell_size.z) * 0.55),
                                 l_dir,
                                 dist,
                                 (x as i32, y as i32, z as i32),
@@ -339,7 +349,7 @@ impl VoxelGiGrid {
                             let r2 = dist_sq / (l.range * l.range).max(1e-4);
                             let win = (1.0 - r2 * r2).max(0.0);
                             let atten = (win * win) / (dist_sq + 1.0);
-                            let l_rad = l.color.max(Vec3::ZERO) * (l.intensity * atten * 2.2);
+                            let l_rad = l.color.max(Vec3::ZERO) * (l.intensity * atten * 2.8);
                             for (dir_idx, &face_n) in VOXEL_DIRS.iter().enumerate() {
                                 let ndl = face_n.dot(l_dir).max(0.0);
                                 if ndl > 0.0 {
@@ -350,24 +360,31 @@ impl VoxelGiGrid {
 
                         self.cells[idx].faces = faces;
                     } else {
-                        // Open air voxel: inject sky visibility if unoccluded upward.
-                        let sky_blocked = self.trace_shadow_ray(
-                            pos,
-                            Vec3::Y,
-                            max_grid_diag,
-                            (x as i32, y as i32, z as i32),
-                        );
-                        let sky_vis = if sky_blocked { 0.12 } else { 1.0 };
-                        let mut faces = [ambient_fill; 6];
-                        // Radiance traveling DOWN (-Y, face index 3) comes from sky above.
-                        faces[3] += sky_up * sky_vis;
-                        // Radiance traveling horizontally comes from horizon sky.
-                        faces[0] += sky_horiz * sky_vis;
-                        faces[1] += sky_horiz * sky_vis;
-                        faces[4] += sky_horiz * sky_vis;
-                        faces[5] += sky_horiz * sky_vis;
-                        // Radiance traveling UP (+Y, face index 2) gets subtle ground bounce.
-                        faces[2] += sky_down * sky_vis;
+                        // Open air voxel: real 5-ray hemisphere sky visibility.
+                        // Inside a sealed room, 0 of 5 rays escape -> sky_vis == 0.0 (truly dark!).
+                        let mut open_rays = 0u32;
+                        for &sdir in &SKY_VIS_DIRS {
+                            if !self.trace_shadow_ray(
+                                pos,
+                                sdir,
+                                max_grid_diag,
+                                (x as i32, y as i32, z as i32),
+                            ) {
+                                open_rays += 1;
+                            }
+                        }
+                        let sky_vis = (open_rays as f32) * 0.2;
+                        // Subtle interior ambient floor scales with sky visibility so sealed dark rooms stay dark.
+                        let base_fill = ambient_fill * (0.15 + 0.85 * sky_vis);
+                        let mut faces = [base_fill; 6];
+                        if sky_vis > 0.0 {
+                            faces[3] += sky_up * sky_vis;
+                            faces[0] += sky_horiz * sky_vis;
+                            faces[1] += sky_horiz * sky_vis;
+                            faces[4] += sky_horiz * sky_vis;
+                            faces[5] += sky_horiz * sky_vis;
+                            faces[2] += sky_down * sky_vis;
+                        }
                         self.cells[idx].faces = faces;
                     }
                 }
@@ -375,13 +392,13 @@ impl VoxelGiGrid {
         }
     }
 
-    /// Iterative 6-direction radiance propagation across the 3D voxel grid.
+    /// Iterative 6-direction radiosity propagation across the 3D voxel grid.
     ///
     /// - Empty voxels transmit radiance forward and scatter sideways smoothly.
-    /// - Solid voxels **block** transmission through them (preventing light leaks through walls)
+    /// - Solid voxels **strictly block** transmission (preventing light leaks through walls)
     ///   and reflect incoming radiance back out of the hit face scaled by `albedo * bounce_strength`.
     pub fn propagate(&mut self, iterations: usize, bounce_strength: f32) {
-        let bounce = bounce_strength.clamp(0.0, 1.5);
+        let bounce = bounce_strength.clamp(0.0, 2.0);
         let mut next_faces = vec![[Vec3::ZERO; 6]; self.cells.len()];
 
         for _ in 0..iterations {
@@ -393,9 +410,6 @@ impl VoxelGiGrid {
                         let mut accum = cell.faces;
 
                         if cell.is_solid() {
-                            // Solid voxels reflect incoming light from adjacent open voxels
-                            // back out along each exposed face (multi-bounce color bleeding),
-                            // while NEVER letting light pass through to the opposite side.
                             for dir_idx in 0..6 {
                                 let (ox, oy, oz) = VOXEL_OFFSETS[dir_idx];
                                 let nx = x as i32 + ox;
@@ -412,8 +426,10 @@ impl VoxelGiGrid {
                                 if !n_cell.is_solid() {
                                     let opp = OPPOSITE_FACE[dir_idx];
                                     let incoming = n_cell.faces[opp];
-                                    accum[dir_idx] = accum[dir_idx]
-                                        .max(cell.faces[dir_idx] + incoming * cell.albedo * (bounce * 0.45));
+                                    accum[dir_idx] = accum[dir_idx].max(
+                                        cell.faces[dir_idx]
+                                            + incoming * cell.albedo * (bounce * 0.65),
+                                    );
                                 }
                             }
                             next_faces[idx] = accum;
@@ -422,7 +438,6 @@ impl VoxelGiGrid {
 
                         // Open voxel: gather directional radiance from the 6 neighbors.
                         for dir_idx in 0..6 {
-                            // Light traveling in `VOXEL_DIRS[dir_idx]` arrives from the neighbor in `-VOXEL_DIRS[dir_idx]`.
                             let src_dir = OPPOSITE_FACE[dir_idx];
                             let (ox, oy, oz) = VOXEL_OFFSETS[src_dir];
                             let nx = x as i32 + ox;
@@ -434,19 +449,17 @@ impl VoxelGiGrid {
                             let n_cell =
                                 self.cells[self.index(nx as usize, ny as usize, nz as usize)];
                             let incoming = n_cell.faces[dir_idx];
-                            // Forward propagation with gentle distance attenuation.
                             let forward_gain = if n_cell.is_solid() {
-                                0.85 * bounce.max(0.35)
+                                0.92 * bounce.max(0.35)
                             } else {
-                                0.72
+                                0.78
                             };
                             accum[dir_idx] = accum[dir_idx].max(incoming * forward_gain);
 
-                            // Sideways diffuse scatter into the 4 orthogonal directions.
                             let side_gain = if n_cell.is_solid() {
-                                0.35 * bounce.max(0.25)
+                                0.42 * bounce.max(0.25)
                             } else {
-                                0.22
+                                0.24
                             };
                             for orth in 0..6 {
                                 if orth != dir_idx && orth != src_dir {
@@ -471,8 +484,6 @@ impl VoxelGiGrid {
     pub fn sample_irradiance(&self, world_pos: Vec3, normal: Vec3) -> Vec3 {
         let n = normal.normalize_or_zero();
         let min_cell = self.cell_size.x.min(self.cell_size.y).min(self.cell_size.z);
-        // Bias half a voxel along the surface normal so we sample the open air voxel
-        // directly in front of the surface, avoiding self-occlusion.
         let sample_pos = world_pos + n * (min_cell * 0.65);
         let vf = self.world_to_voxel_f(sample_pos) - Vec3::splat(0.5);
         let max_x = (self.dims[0] as f32 - 1.0).max(0.0);
@@ -489,11 +500,9 @@ impl VoxelGiGrid {
         let fy = gy - by as f32;
         let fz = gz - bz as f32;
 
-        // Cosine weights for incoming light arriving along `-VOXEL_DIRS[d]` onto `normal`.
         let mut dir_weights = [0.0f32; 6];
         let mut dir_w_sum = 0.0f32;
         for (i, &d) in VOXEL_DIRS.iter().enumerate() {
-            // Light traveling in direction `d` strikes a surface with normal `n` when `dot(-d, n) > 0`.
             let w = (-d.dot(n)).max(0.0);
             dir_weights[i] = w;
             dir_w_sum += w;
@@ -515,8 +524,7 @@ impl VoxelGiGrid {
                     let px = (bx + dx).min(self.dims[0] - 1);
                     let wx = if dx == 1 { fx } else { 1.0 - fx };
                     let cell = &self.cells[self.index(px, py, pz)];
-                    // Prefer open voxels over solid interior voxels to eliminate wall light leaks.
-                    let open_w = if cell.is_solid() { 0.05 } else { 1.0 };
+                    let open_w = if cell.is_solid() { 0.02 } else { 1.0 };
                     let w = wx * wy * wz * open_w;
                     if w <= 1e-5 {
                         continue;
@@ -547,7 +555,7 @@ impl VoxelGiGrid {
             return (Vec3::ZERO, 0.0);
         }
         let min_cell = self.cell_size.x.min(self.cell_size.y).min(self.cell_size.z);
-        let mut t = min_cell * 0.75;
+        let mut t = min_cell * 0.65;
         let mut accum_rad = Vec3::ZERO;
         let mut accum_occ = 0.0f32;
 
@@ -561,7 +569,6 @@ impl VoxelGiGrid {
                 break;
             }
             let cell = &self.cells[self.index(vx as usize, vy as usize, vz as usize)];
-            // Pick the face pointing back toward the cone origin.
             let mut face_rad = Vec3::ZERO;
             let mut fw_sum = 0.0f32;
             for (i, &vd) in VOXEL_DIRS.iter().enumerate() {
@@ -574,19 +581,19 @@ impl VoxelGiGrid {
             if fw_sum > 1e-5 {
                 face_rad /= fw_sum;
             }
-            let step_occ = if cell.is_solid() { 0.85 } else { 0.08 };
+            let step_occ = if cell.is_solid() { 0.88 } else { 0.06 };
             let remaining = 1.0 - accum_occ;
             accum_rad += face_rad * (remaining * step_occ);
             accum_occ += remaining * step_occ;
 
             let diameter = (2.0 * cone_tan * t).max(min_cell);
-            t += diameter * 0.6;
+            t += diameter * 0.55;
         }
 
         (accum_rad, accum_occ.clamp(0.0, 1.0))
     }
 
-    /// Build and solve a complete 3D Voxel GI volume for the active scene.
+    /// Build and solve a tightly scene-fitted 24×16×24 3D Voxel GI volume.
     pub fn build_and_solve(
         gi: &LiveGlobalIlluminationParams,
         sky_sh: &ShL2,
@@ -597,32 +604,61 @@ impl VoxelGiGrid {
         lights: &[GiLightSample],
     ) -> Self {
         let range = gi.probe_range.clamp(6.0, 64.0);
-        let dims = [16usize, 8usize, 16usize];
-        let half_xz = range;
-        let half_y = (range * 0.45).clamp(4.0, 20.0);
-        let origin = Vec3::new(
-            focus_center.x - half_xz,
-            focus_center.y - half_y * 0.35,
-            focus_center.z - half_xz,
-        );
+        let dims = [24usize, 16usize, 24usize];
+
+        // Tightly fit the voxel volume to actual scene geometry within `probe_range`
+        // so rooms get fine ~0.5m–1.0m voxels instead of wasting 90% of the grid on empty space.
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        let max_clamp_min = focus_center - Vec3::new(range, range * 0.6, range);
+        let max_clamp_max = focus_center + Vec3::new(range, range * 0.6, range);
+        let mut any_surf = false;
+
+        for s in surfaces {
+            let smin = (s.position - s.half_extents).max(max_clamp_min);
+            let smax = (s.position + s.half_extents).min(max_clamp_max);
+            if smin.x <= smax.x && smin.y <= smax.y && smin.z <= smax.z {
+                bmin = bmin.min(smin);
+                bmax = bmax.max(smax);
+                any_surf = true;
+            }
+        }
+
+        let (origin, span) = if any_surf {
+            let pad = Vec3::new(1.5, 1.2, 1.5);
+            let pmin = bmin - pad;
+            let pmax = bmax + pad;
+            let raw_span = pmax - pmin;
+            let span = Vec3::new(
+                raw_span.x.clamp(8.0, range * 2.0),
+                raw_span.y.clamp(5.0, range * 1.2),
+                raw_span.z.clamp(8.0, range * 2.0),
+            );
+            let center = (pmin + pmax) * 0.5;
+            (center - span * 0.5, span)
+        } else {
+            let span = Vec3::new(range * 1.5, (range * 0.75).clamp(6.0, 24.0), range * 1.5);
+            (focus_center - Vec3::new(span.x * 0.5, span.y * 0.35, span.z * 0.5), span)
+        };
+
         let cell_size = Vec3::new(
-            (half_xz * 2.0) / dims[0] as f32,
-            (half_y * 2.0) / dims[1] as f32,
-            (half_xz * 2.0) / dims[2] as f32,
+            span.x / dims[0] as f32,
+            span.y / dims[1] as f32,
+            span.z / dims[2] as f32,
         );
 
         let mut grid = Self::new(origin, cell_size, dims);
         grid.voxelize_surfaces(surfaces);
         grid.inject_direct_lighting(gi, sky_sh, sun_dir, sun_color, lights);
-        let iterations = if gi.multi_bounce { 4 } else { 2 };
+        let iterations = if gi.multi_bounce { 5 } else { 2 };
         grid.propagate(iterations, gi.bounce_strength);
         grid
     }
 
     /// Project the solved 3D Voxel GI radiance field into the 256-probe GPU L1 SH `GiProbeVolume`
-    /// so the Vulkan PBR shader renders real voxel-bounced GI with trilinear directional blending.
+    /// using real 6-cone voxel cone tracing per probe, and marking probes buried inside solid
+    /// walls as invalid (`meta[0] = 0.0`) so walls never leak light.
     pub fn to_probe_volume(&self, gi: &LiveGlobalIlluminationParams, sky_sh: &ShL2) -> GiProbeVolume {
-        // 8 x 4 x 8 = 256 probes (exact fit for MAX_GI_PROBES = 256).
         let p_dims = [8u32, 4u32, 8u32];
         let total = (p_dims[0] * p_dims[1] * p_dims[2]) as usize;
         debug_assert!(total <= MAX_GI_PROBES);
@@ -637,6 +673,7 @@ impl VoxelGiGrid {
             world_size.y / (p_dims[1] - 1) as f32,
             world_size.z / (p_dims[2] - 1) as f32,
         );
+        let cone_max_dist = world_size.length() * 0.45;
 
         let mut probes = vec![GiProbeL1::default(); total];
 
@@ -649,16 +686,54 @@ impl VoxelGiGrid {
                             py as f32 * p_cell.y,
                             pz as f32 * p_cell.z,
                         );
-                    // Project 6-direction voxel irradiance at this probe into L1 SH basis
-                    // `(1.0, n.y, n.z, n.x)` matching `pbr_shader.rs::sample_gi_probe_volume`.
+
+                    // Check if this probe sits strictly inside a solid voxel surrounded by solids.
+                    let vf = self.world_to_voxel_f(world_pos);
+                    let vx = (vf.x.floor() as i32).clamp(0, self.dims[0] as i32 - 1);
+                    let vy = (vf.y.floor() as i32).clamp(0, self.dims[1] as i32 - 1);
+                    let vz = (vf.z.floor() as i32).clamp(0, self.dims[2] as i32 - 1);
+                    let in_solid = self.cells[self.index(vx as usize, vy as usize, vz as usize)].is_solid();
+                    let mut buried = in_solid;
+                    if in_solid {
+                        for &(ox, oy, oz) in &VOXEL_OFFSETS {
+                            if self.in_bounds(vx + ox, vy + oy, vz + oz)
+                                && !self.cells[self.index(
+                                    (vx + ox) as usize,
+                                    (vy + oy) as usize,
+                                    (vz + oz) as usize,
+                                )]
+                                .is_solid()
+                            {
+                                buried = false;
+                                break;
+                            }
+                        }
+                    }
+
+                    let idx = (pz * p_dims[1] as usize + py) * p_dims[0] as usize + px;
+                    if buried {
+                        probes[idx] = GiProbeL1 {
+                            sh_r: [0.0; 4],
+                            sh_g: [0.0; 4],
+                            sh_b: [0.0; 4],
+                            meta: [0.0, 0.0, 0.0, 0.0],
+                        };
+                        continue;
+                    }
+
+                    // 6-cone voxel cone tracing blended with local voxel irradiance for crisp
+                    // directional contrast, real dark interior corners, and vivid color bounce.
                     let mut sh_r = [0.0f32; 4];
                     let mut sh_g = [0.0f32; 4];
                     let mut sh_b = [0.0f32; 4];
 
                     for &n in &VOXEL_DIRS {
-                        let irr = self.sample_irradiance(world_pos, n);
+                        let local_irr = self.sample_irradiance(world_pos, n);
+                        let (cone_rad, cone_occ) = self.trace_cone(world_pos, n, 0.577, cone_max_dist);
+                        // Combine near-field voxel radiosity with cone-traced far-field + ambient occlusion.
+                        let irr = local_irr * (1.0 - cone_occ * 0.45) + cone_rad * 0.85;
                         let c0 = 1.0 / 6.0;
-                        let c1 = 0.5;
+                        let c1 = 0.75;
                         sh_r[0] += irr.x * c0;
                         sh_g[0] += irr.y * c0;
                         sh_b[0] += irr.z * c0;
@@ -676,7 +751,6 @@ impl VoxelGiGrid {
                         sh_b[3] += irr.z * n.x * c1;
                     }
 
-                    let idx = (pz * p_dims[1] as usize + py) * p_dims[0] as usize + px;
                     probes[idx] = GiProbeL1 {
                         sh_r,
                         sh_g,
@@ -687,7 +761,6 @@ impl VoxelGiGrid {
             }
         }
 
-        // Compute center SH for fallback/sky tinting.
         let center_pos = self.origin + world_size * 0.5;
         let mut center_sh = *sky_sh;
         let center_irr = self.sample_irradiance(center_pos, Vec3::Y);
@@ -719,7 +792,6 @@ mod tests {
         gi.sky_strength = 0.0;
         gi.ambient = 0.0;
 
-        // Sunlit bright red floor at y = 0.
         let red_floor = GiSurfaceSample {
             position: Vec3::new(0.0, -0.5, 0.0),
             half_extents: Vec3::new(6.0, 0.5, 6.0),
@@ -736,12 +808,83 @@ mod tests {
             &[],
         );
 
-        // Downward-facing underside of a ceiling/cube at y = 1.5 should receive warm red bounce.
         let irr = grid.sample_irradiance(Vec3::new(0.0, 1.5, 0.0), Vec3::NEG_Y);
         assert!(
             irr.x > irr.y * 2.0 && irr.x > 0.05,
             "expected strong red color bleeding from sunlit red floor, got {:?}",
             irr
+        );
+    }
+
+    #[test]
+    fn voxel_gi_enclosed_room_blocks_sky_light_and_stays_dark() {
+        let mut gi = LiveGlobalIlluminationParams::default();
+        gi.enabled = true;
+        gi.intensity = 1.0;
+        gi.sky_strength = 1.0;
+        gi.sun_bounce = 1.0;
+        gi.ambient = 0.0;
+
+        let sky = ShL2::project_environment(|_| Vec3::new(0.8, 0.9, 1.0), 256);
+        let surfaces = vec![
+            // Floor
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                half_extents: Vec3::new(4.0, 0.4, 4.0),
+                albedo: Vec3::splat(0.7),
+                emissive: Vec3::ZERO,
+            },
+            // Roof
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 4.0, 0.0),
+                half_extents: Vec3::new(4.0, 0.4, 4.0),
+                albedo: Vec3::splat(0.7),
+                emissive: Vec3::ZERO,
+            },
+            // 4 Walls
+            GiSurfaceSample {
+                position: Vec3::new(4.0, 2.0, 0.0),
+                half_extents: Vec3::new(0.4, 2.2, 4.0),
+                albedo: Vec3::splat(0.7),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(-4.0, 2.0, 0.0),
+                half_extents: Vec3::new(0.4, 2.2, 4.0),
+                albedo: Vec3::splat(0.7),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 2.0, 4.0),
+                half_extents: Vec3::new(4.0, 2.2, 0.4),
+                albedo: Vec3::splat(0.7),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 2.0, -4.0),
+                half_extents: Vec3::new(4.0, 2.2, 0.4),
+                albedo: Vec3::splat(0.7),
+                emissive: Vec3::ZERO,
+            },
+        ];
+
+        let grid = VoxelGiGrid::build_and_solve(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::Y,
+            Vec3::ONE,
+            &surfaces,
+            &[],
+        );
+
+        let inside = grid.sample_irradiance(Vec3::new(0.0, 2.0, 0.0), Vec3::Y);
+        let outside = grid.sample_irradiance(Vec3::new(0.0, 5.2, 0.0), Vec3::Y);
+        assert!(
+            inside.length() < outside.length() * 0.15,
+            "sealed room interior must stay dark vs outdoor sky: inside={:?}, outside={:?}",
+            inside,
+            outside
         );
     }
 
@@ -755,17 +898,15 @@ mod tests {
         gi.sun_bounce = 0.0;
         gi.ambient = 0.0;
 
-        // Thick opaque dividing wall along X = 0.
         let wall = GiSurfaceSample {
             position: Vec3::new(0.0, 2.0, 0.0),
-            half_extents: Vec3::new(1.5, 6.0, 10.0),
+            half_extents: Vec3::new(1.0, 5.0, 8.0),
             albedo: Vec3::splat(0.5),
             emissive: Vec3::ZERO,
         };
-        // Bright emissive block on the +X side of the wall.
         let emitter = GiSurfaceSample {
-            position: Vec3::new(3.5, 2.0, 0.0),
-            half_extents: Vec3::new(1.0, 1.0, 1.0),
+            position: Vec3::new(2.8, 2.0, 0.0),
+            half_extents: Vec3::new(0.8, 0.8, 0.8),
             albedo: Vec3::ONE,
             emissive: Vec3::new(0.0, 5.0, 0.0),
         };
@@ -780,15 +921,15 @@ mod tests {
             &[],
         );
 
-        let lit_side = grid.sample_irradiance(Vec3::new(2.0, 2.0, 0.0), Vec3::X);
-        let dark_side = grid.sample_irradiance(Vec3::new(-3.0, 2.0, 0.0), Vec3::X);
+        let lit_side = grid.sample_irradiance(Vec3::new(1.5, 2.0, 0.0), Vec3::X);
+        let dark_side = grid.sample_irradiance(Vec3::new(-2.2, 2.0, 0.0), Vec3::X);
         assert!(
             lit_side.y > 0.2,
             "lit side should receive strong green emissive bounce, got {:?}",
             lit_side
         );
         assert!(
-            dark_side.y < lit_side.y * 0.25,
+            dark_side.y < lit_side.y * 0.2,
             "solid wall must block direct light leaking: lit={:?} dark={:?}",
             lit_side,
             dark_side

@@ -194,9 +194,9 @@ pub(crate) fn snap_active_component(
     let r_step = rotate_snap_deg.max(0.1);
     let s_step = scale_snap.max(0.01);
     let axes: &[usize] = match axis {
-        GizmoAxis::X => &[0],
-        GizmoAxis::Y => &[1],
-        GizmoAxis::Z => &[2],
+        GizmoAxis::X | GizmoAxis::NegX => &[0],
+        GizmoAxis::Y | GizmoAxis::NegY => &[1],
+        GizmoAxis::Z | GizmoAxis::NegZ => &[2],
         GizmoAxis::XY => &[0, 1],
         GizmoAxis::XZ => &[0, 2],
         GizmoAxis::YZ => &[1, 2],

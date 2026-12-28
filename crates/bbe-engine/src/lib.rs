@@ -2,6 +2,7 @@
 
 pub mod ai_fsm;
 pub mod coop_bridge;
+pub mod csg;
 pub mod desktop;
 pub mod export;
 pub mod gizmo;
@@ -23,6 +24,7 @@ pub use bbe_audio::{
 };
 pub use bbe_core::write_atomic_bytes;
 pub use coop_bridge::{CoopHotelClient, CoopHotelHost};
+pub use csg::{CsgMesh, CsgOperation, CsgPlane, CsgPolygon, CsgVertex};
 pub use desktop::{DesktopEvent, DesktopRunSummary, DesktopRunner, DesktopRunnerConfig, PlatformHost};
 pub use export::{ExportConfig, ExportError, ExportReport, export_project_bbpak};
 pub use gizmo::{

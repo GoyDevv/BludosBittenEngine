@@ -2509,6 +2509,241 @@ impl BbeStudioUi {
         }
     }
 
+    fn build_csg_mesh_for_node(
+        &self,
+        node_id: u32,
+        ref_inv_translation: glam::Mat4,
+        project_dir: Option<&std::path::Path>,
+    ) -> Option<bbe_engine::csg::CsgMesh> {
+        let node = self.scene.node_by_id(node_id)?;
+        if !node.kind.is_3d_mesh() {
+            return None;
+        }
+        let world_tf = self.scene.world_transform(node_id);
+        let q = bbe_engine::gizmo::euler_yxz_deg_to_quat(world_tf.rotation_deg);
+        let world_mat = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::from_array(world_tf.scale),
+            q,
+            glam::Vec3::from_array(world_tf.position),
+        );
+        let local_mat = ref_inv_translation * world_mat;
+
+        if let Some(rel) = node.mesh.mesh_path.as_deref() {
+            let base = rel.split('#').next().unwrap_or(rel);
+            let abs = if std::path::Path::new(base).is_absolute() {
+                std::path::PathBuf::from(base)
+            } else if let Some(dir) = project_dir {
+                dir.join(base)
+            } else {
+                std::path::PathBuf::from(base)
+            };
+            if let Ok(text) = std::fs::read_to_string(&abs) {
+                let mesh = bbe_engine::csg::CsgMesh::from_obj_str(&text, local_mat);
+                if !mesh.is_empty() {
+                    return Some(mesh);
+                }
+            }
+        }
+
+        let mesh = match node.kind {
+            NodeKind::Cube | NodeKind::Mesh3D => bbe_engine::csg::CsgMesh::cube(local_mat),
+            NodeKind::Sphere => bbe_engine::csg::CsgMesh::sphere(local_mat, 16, 12),
+            NodeKind::Cylinder => bbe_engine::csg::CsgMesh::cylinder(local_mat, 20),
+            NodeKind::Capsule => bbe_engine::csg::CsgMesh::capsule(local_mat, 16, 6),
+            NodeKind::Plane => bbe_engine::csg::CsgMesh::plane(local_mat),
+            _ => return None,
+        };
+        Some(mesh)
+    }
+
+    /// Evaluates CSG boolean operations (`Union`, `Subtract`, `Intersect`) on `primary_id`
+    /// with either its CSG child meshes (Godot workflow) or other multi-selected meshes
+    /// (Roblox Union workflow), bakes the result to a standalone `.obj` file under
+    /// `<project>/assets/models/`, assigns it to `primary_id`, and removes the consumed
+    /// operand nodes so the baked object is completely independent (undoable).
+    pub fn apply_csg_and_bake(
+        &mut self,
+        primary_id: u32,
+        forced_op: Option<crate::model::CsgOperation>,
+    ) -> Result<String, String> {
+        use crate::model::{ColliderShapeKind, CsgOperation};
+
+        let Some(primary_node) = self.scene.node_by_id(primary_id).cloned() else {
+            return Err("Target mesh node not found.".to_string());
+        };
+        if !primary_node.kind.is_3d_mesh() {
+            return Err("CSG requires a 3D mesh node.".to_string());
+        }
+        if self.scene.is_effectively_locked(primary_id) {
+            return Err("Cannot apply CSG to a locked node.".to_string());
+        }
+
+        // Collect (operand_id, operation) pairs:
+        // 1. If multi-selected 3D meshes exist (2+), use the other selected 3D meshes.
+        // 2. Otherwise use direct 3D mesh children (filtering by csg_op != None when forced_op is None).
+        let mut operands: Vec<(u32, CsgOperation)> = Vec::new();
+        let multi_meshes: Vec<u32> = self
+            .scene
+            .selected_ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                id != primary_id
+                    && !self.scene.is_effectively_locked(id)
+                    && self
+                        .scene
+                        .node_by_id(id)
+                        .is_some_and(|n| n.kind.is_3d_mesh())
+            })
+            .collect();
+
+        if !multi_meshes.is_empty() {
+            for id in multi_meshes {
+                let op = forced_op.unwrap_or_else(|| {
+                    let node_op = self
+                        .scene
+                        .node_by_id(id)
+                        .map(|n| n.mesh.csg_op)
+                        .unwrap_or(CsgOperation::None);
+                    if node_op == CsgOperation::None {
+                        CsgOperation::Union
+                    } else {
+                        node_op
+                    }
+                });
+                operands.push((id, op));
+            }
+        } else {
+            let child_meshes: Vec<(u32, CsgOperation)> = self
+                .scene
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.parent_id == Some(primary_id)
+                        && n.kind.is_3d_mesh()
+                        && !self.scene.is_effectively_locked(n.id)
+                })
+                .filter_map(|n| {
+                    let op = forced_op.unwrap_or(n.mesh.csg_op);
+                    if op == CsgOperation::None {
+                        None
+                    } else {
+                        Some((n.id, op))
+                    }
+                })
+                .collect();
+            operands.extend(child_meshes);
+        }
+
+        if operands.is_empty() {
+            return Err(
+                "Select 2+ meshes or set CSG Operation (Union/Subtract/Intersect) on child meshes first."
+                    .to_string(),
+            );
+        }
+
+        let project_dir = self
+            .active_project
+            .as_deref()
+            .map(|p| self.storage.project_dir(p))
+            .unwrap_or_else(|| self.storage.root().to_path_buf());
+
+        let primary_world = self.scene.world_transform(primary_id);
+        let ref_origin = glam::Vec3::from_array(primary_world.position);
+        let ref_inv_translation = glam::Mat4::from_translation(-ref_origin);
+
+        let mut acc = self
+            .build_csg_mesh_for_node(primary_id, ref_inv_translation, Some(&project_dir))
+            .ok_or_else(|| "Failed to build base mesh for CSG.".to_string())?;
+
+        for &(op_id, op) in &operands {
+            let Some(rhs) =
+                self.build_csg_mesh_for_node(op_id, ref_inv_translation, Some(&project_dir))
+            else {
+                continue;
+            };
+            acc = acc.apply_op(op, &rhs);
+        }
+
+        let tri_count = acc.triangle_count();
+        if tri_count == 0 {
+            return Err("CSG result is empty (volumes did not overlap or fully subtracted).".to_string());
+        }
+
+        let models_dir = project_dir.join("assets").join("models");
+        std::fs::create_dir_all(&models_dir)
+            .map_err(|e| format!("Failed to create assets/models directory: {e}"))?;
+
+        let slug: String = primary_node
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let slug = if slug.is_empty() {
+            "csg_mesh".to_string()
+        } else {
+            slug
+        };
+        let stamp = self.scene_revision.wrapping_add(1);
+        let file_name = format!("csg_{slug}_{primary_id}_{stamp}.obj");
+        let rel_path = format!("assets/models/{file_name}");
+        let abs_path = models_dir.join(&file_name);
+        let obj_text = acc.to_obj_string(&slug);
+        std::fs::write(&abs_path, obj_text.as_bytes())
+            .map_err(|e| format!("Failed to write baked CSG OBJ: {e}"))?;
+
+        let snapshot = self.scene.clone();
+        self.undo_stack.push(snapshot);
+
+        // Compute parent-local position so node remains at `ref_origin` with identity rot & scale.
+        let local_pos = if let Some(pid) = primary_node.parent_id {
+            let p_tf = self.scene.world_transform(pid);
+            let pq = bbe_engine::gizmo::euler_yxz_deg_to_quat(p_tf.rotation_deg);
+            let p_mat = glam::Mat4::from_scale_rotation_translation(
+                glam::Vec3::from_array(p_tf.scale),
+                pq,
+                glam::Vec3::from_array(p_tf.position),
+            );
+            p_mat.inverse().transform_point3(ref_origin).to_array()
+        } else {
+            ref_origin.to_array()
+        };
+
+        if let Some(node) = self.scene.node_by_id_mut(primary_id) {
+            node.kind = NodeKind::Mesh3D;
+            node.mesh.mesh_path = Some(rel_path.clone());
+            node.mesh.csg_op = CsgOperation::None;
+            node.collider.shape = ColliderShapeKind::Model;
+            node.transform.position = local_pos;
+            node.transform.rotation_deg = [0.0, 0.0, 0.0];
+            node.transform.scale = [1.0, 1.0, 1.0];
+        }
+
+        // Remove all consumed operand nodes so the baked mesh is 100% standalone.
+        for &(op_id, _) in &operands {
+            self.scene.delete_node(op_id);
+        }
+
+        self.scene.clear_multi_select();
+        self.explorer_state.multi_selected_ids.clear();
+        self.explorer_state.multi_select_mode = false;
+        self.selected_node_id = Some(primary_id);
+        self.scene.selected_id = Some(primary_id);
+        self.dirty = true;
+        self.bump_scene_revision();
+        self.log_info(format!(
+            "Baked standalone CSG mesh ({tri_count} tris, {} operand(s) merged) -> {rel_path}",
+            operands.len()
+        ));
+        Ok(rel_path)
+    }
+
     pub fn delete_node_by_id(&mut self, id: u32) {
         if self
             .scene
@@ -9220,4 +9455,66 @@ mod wave4b_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn csg_godot_child_subtract_and_roblox_multiselect_union_bake_standalone() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_csg_bake_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut studio = BbeStudioUi::new(dir.clone());
+        let env_id = studio.scene.nodes[0].id;
+
+        // 1. Godot-style CSG hierarchy: wall Cube + child door Cube with Subtract
+        let wall_id = studio.scene.add_node(NodeKind::Cube, Some(env_id));
+        if let Some(w) = studio.scene.node_by_id_mut(wall_id) {
+            w.name = "Wall".to_string();
+            w.transform.position = [2.0, 1.5, 0.0];
+            w.transform.scale = [4.0, 3.0, 0.4];
+        }
+        let door_id = studio.scene.add_node(NodeKind::Cube, Some(wall_id));
+        if let Some(d) = studio.scene.node_by_id_mut(door_id) {
+            d.transform.position = [0.0, -0.15, 0.0];
+            d.transform.scale = [0.3, 0.65, 2.5];
+            d.mesh.csg_op = crate::model::CsgOperation::Subtract;
+        }
+
+        let rel_path = studio
+            .apply_csg_and_bake(wall_id, None)
+            .expect("Godot CSG child subtract bake should succeed");
+        assert!(rel_path.starts_with("assets/models/csg_Wall_"));
+        assert!(dir.join(&rel_path).exists(), "baked .obj must exist on disk");
+        // Child operand must be deleted so Wall is completely standalone
+        assert!(studio.scene.node_by_id(door_id).is_none());
+        let wall = studio.scene.node_by_id(wall_id).expect("wall node kept");
+        assert_eq!(wall.kind, NodeKind::Mesh3D);
+        assert_eq!(wall.mesh.mesh_path.as_deref(), Some(rel_path.as_str()));
+        assert_eq!(wall.transform.scale, [1.0, 1.0, 1.0]);
+        assert_eq!(wall.collider.shape, crate::model::ColliderShapeKind::Model);
+
+        // Undo must restore both Wall and DoorCut
+        studio.undo();
+        assert!(studio.scene.node_by_id(door_id).is_some());
+
+        // 2. Roblox-style Multi-Select Union & Bake
+        let a_id = studio.scene.add_node(NodeKind::Cube, Some(env_id));
+        let b_id = studio.scene.add_node(NodeKind::Cube, Some(env_id));
+        if let Some(b) = studio.scene.node_by_id_mut(b_id) {
+            b.transform.position = [0.5, 0.0, 0.0];
+        }
+        studio.scene.selected_ids = vec![a_id, b_id];
+        let union_rel = studio
+            .apply_csg_and_bake(a_id, Some(crate::model::CsgOperation::Union))
+            .expect("Roblox multi-select union bake should succeed");
+        assert!(dir.join(&union_rel).exists());
+        assert!(studio.scene.node_by_id(b_id).is_none(), "merged operand must be removed");
+        assert_eq!(
+            studio.scene.node_by_id(a_id).and_then(|n| n.mesh.mesh_path.as_deref()),
+            Some(union_rel.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

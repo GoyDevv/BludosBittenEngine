@@ -1,7 +1,7 @@
 use crate::color_picker::{ColorTarget, rgb_to_color32};
 use crate::icons;
 use crate::model::{
-    AnimationClipEntry, AreaLightShape, BodyType3D, CharacterColliderShape, ColliderShapeKind, CullMode, Joint3DKind,
+    AnimationClipEntry, AreaLightShape, BodyType3D, CharacterColliderShape, ColliderShapeKind, CsgOperation, CullMode, Joint3DKind,
     MaterialProps, NodeKind, OccluderShapeKind, PostProcessSettings, ShadingMode, TextureChannel,
     TextureFilterMode, TextureWrapMode,
 };
@@ -658,6 +658,17 @@ pub fn render_properties_card_with_all_assets(
                 let mut pending_reparent: Option<u32> = None;
                 let mut pending_attach_bone: Option<(u32, bool)> = None;
                 let mut pending_detach_bone = false;
+                let mut pending_csg_bake: Option<(u32, Option<CsgOperation>)> = None;
+                let csg_child_count: usize = studio
+                    .scene
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.parent_id == Some(sel_id)
+                            && n.kind.is_3d_mesh()
+                            && n.mesh.csg_op != CsgOperation::None
+                    })
+                    .count();
                 let mut activate_camera_id: Option<u32> = None;
                 let mut add_anim_clip = false;
                 let mut delete_anim_clip_id: Option<String> = None;
@@ -2254,6 +2265,66 @@ pub fn render_properties_card_with_all_assets(
                                                             node.mesh.skin_index =
                                                                 if val < 0 { None } else { Some(val as usize) };
                                                             t.mark_discrete();
+                                                        }
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "CSG")
+                                                    || matches_filter(&filter, "Union")
+                                                    || matches_filter(&filter, "Subtract")
+                                                    || matches_filter(&filter, "Intersect")
+                                                    || matches_filter(&filter, "Bake")
+                                                {
+                                                    kv_row(ui, split_x, "CSG Operation", |ui| {
+                                                        ComboBox::from_id_salt(("mesh_csg_op", sel_id))
+                                                            .selected_text(node.mesh.csg_op.display_name())
+                                                            .width(ui.available_width().max(80.0))
+                                                            .show_ui(ui, |ui| {
+                                                                for op in CsgOperation::ALL {
+                                                                    if ui
+                                                                        .selectable_value(
+                                                                            &mut node.mesh.csg_op,
+                                                                            op,
+                                                                            op.display_name(),
+                                                                        )
+                                                                        .changed()
+                                                                    {
+                                                                        t.mark_discrete();
+                                                                    }
+                                                                }
+                                                            });
+                                                    });
+                                                    kv_row(ui, split_x, "CSG Bake", |ui| {
+                                                        let label = if csg_child_count > 0 {
+                                                            format!("Bake Standalone ({csg_child_count} CSG)")
+                                                        } else {
+                                                            "Bake CSG to Mesh".to_string()
+                                                        };
+                                                        let btn = ui.add_enabled(
+                                                            csg_child_count > 0,
+                                                            Button::new(
+                                                                RichText::new(label)
+                                                                    .size(9.5)
+                                                                    .color(if csg_child_count > 0 {
+                                                                        Palette::BG_DEEP
+                                                                    } else {
+                                                                        Palette::TEXT_MUTED
+                                                                    }),
+                                                            )
+                                                            .fill(if csg_child_count > 0 {
+                                                                Palette::TEXT_PRIMARY
+                                                            } else {
+                                                                Palette::BG_SURFACE
+                                                            })
+                                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                            .corner_radius(CornerRadius::same(4)),
+                                                        );
+                                                        if btn
+                                                            .on_hover_text(
+                                                                "Parent child meshes with CSG Operation (Union/Subtract/Intersect) under this mesh, then bake into a standalone .obj object.",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pending_csg_bake = Some((sel_id, None));
                                                         }
                                                     });
                                                 }
@@ -4532,6 +4603,11 @@ pub fn render_properties_card_with_all_assets(
                             studio.bump_scene_revision();
                             studio.log_info(format!("Detached node #{sel_id} from bone"));
                         }
+                    }
+                }
+                if let Some((target_id, forced_op)) = pending_csg_bake {
+                    if let Err(err) = studio.apply_csg_and_bake(target_id, forced_op) {
+                        studio.log_warn(format!("CSG Bake: {err}"));
                     }
                 }
                 if let Some((title, target, rgb)) = pending_color_picker {
@@ -7736,6 +7812,58 @@ fn render_multi_select_properties(
                 .is_some_and(|n| n.kind.is_3d_mesh())
         })
         .collect();
+
+    if mesh_ids.len() >= 2 {
+        let mut multi_csg_op: Option<CsgOperation> = None;
+        Frame::new()
+            .fill(Palette::BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::symmetric(7, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(format!("CSG / Union ({} meshes -> Bake Standalone)", mesh_ids.len()))
+                        .size(9.5)
+                        .strong()
+                        .color(Palette::TEXT_PRIMARY),
+                );
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (label, op) in [
+                        ("Union", CsgOperation::Union),
+                        ("Subtract", CsgOperation::Subtract),
+                        ("Intersect", CsgOperation::Intersect),
+                    ] {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(label)
+                                        .size(9.5)
+                                        .color(Palette::BG_DEEP),
+                                )
+                                .fill(Palette::TEXT_PRIMARY)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(4)),
+                            )
+                            .clicked()
+                        {
+                            multi_csg_op = Some(op);
+                        }
+                    }
+                });
+            });
+        ui.add_space(4.0);
+        if let Some(op) = multi_csg_op {
+            let primary_id = mesh_ids[0];
+            if let Err(err) = studio.apply_csg_and_bake(primary_id, Some(op)) {
+                studio.log_warn(format!("CSG {}: {err}", op.display_name()));
+            }
+            ui.ctx().request_repaint();
+            return;
+        }
+    }
 
     let mut track = EditTrack::default();
     ScrollArea::vertical()
