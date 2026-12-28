@@ -1784,10 +1784,17 @@ impl SharedEditorScene {
                 }
                 HostCommand::QualitySetPreset { preset_id } => {
                     let _ = crate::engine_bridge::set_quality_preset(preset_id);
-                    let q = bbe_engine::MobileQualityPreset::from_u8(preset_id).settings();
+                    let preset = bbe_engine::MobileQualityPreset::from_u8(preset_id);
+                    let q = preset.settings();
                     self.params.render_scale = q.render_scale;
                     self.params.shadow_distance = q.shadow_distance;
                     self.params.max_lights = u32::from(q.max_dynamic_lights);
+                    self.params.dynamic_resolution_enabled = matches!(
+                        preset,
+                        bbe_engine::MobileQualityPreset::LowEndMobile
+                            | bbe_engine::MobileQualityPreset::BalancedMobile
+                    );
+                    self.params.dynamic_resolution_target_fps = q.target_fps;
                 }
                 HostCommand::SetFov { node_id, fov_deg } => {
                     for (&nid, cam) in &mut self.camera_nodes {
