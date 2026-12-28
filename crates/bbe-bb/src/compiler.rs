@@ -9,14 +9,36 @@ use crate::typeck::{Ty, TypedInfo, check};
 use crate::value::Value;
 use std::collections::HashMap;
 
+fn compute_line_starts(src: &str) -> Vec<u32> {
+    let mut starts = vec![0u32];
+    for (i, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            starts.push((i + 1) as u32);
+        }
+    }
+    starts
+}
+
+fn line_for_offset(line_starts: &[u32], offset: u32) -> u32 {
+    match line_starts.binary_search(&offset) {
+        Ok(idx) => (idx + 1) as u32,
+        Err(idx) => idx.max(1) as u32,
+    }
+}
+
 pub fn compile_source(src: &str) -> Result<CompiledModule, Vec<Diagnostic>> {
     let tokens = lex(src);
     let program = parse(src, &tokens)?;
     let typed = check(&program)?;
-    compile_program(&program, &typed)
+    let line_starts = compute_line_starts(src);
+    compile_program(&program, &typed, &line_starts)
 }
 
-fn compile_program(program: &Program, typed: &TypedInfo) -> Result<CompiledModule, Vec<Diagnostic>> {
+fn compile_program(
+    program: &Program,
+    typed: &TypedInfo,
+    line_starts: &[u32],
+) -> Result<CompiledModule, Vec<Diagnostic>> {
     let mut constants = Vec::new();
     let mut string_constants = Vec::new();
     let mut fn_lookup = HashMap::new();
@@ -38,7 +60,9 @@ fn compile_program(program: &Program, typed: &TypedInfo) -> Result<CompiledModul
             constants: &mut constants,
             string_constants: &mut string_constants,
             fn_lookup: &fn_lookup,
+            line_starts,
             code: Vec::new(),
+            lines: Vec::new(),
             scopes: vec![HashMap::new()],
             next_reg: 0,
             max_reg: 0,
@@ -52,11 +76,13 @@ fn compile_program(program: &Program, typed: &TypedInfo) -> Result<CompiledModul
                 "function register count overflow",
             )]
         })?;
+        fc.sync_lines(f.span);
         functions.push(FunctionProto {
             name: f.name.clone(),
             arity,
             max_regs: fc.max_reg.max(min_regs),
             code: fc.code,
+            lines: fc.lines,
         });
     }
 
@@ -74,13 +100,22 @@ struct FnCompiler<'a> {
     constants: &'a mut Vec<Value>,
     string_constants: &'a mut Vec<String>,
     fn_lookup: &'a HashMap<String, u16>,
+    line_starts: &'a [u32],
     code: Vec<u32>,
+    lines: Vec<u32>,
     scopes: Vec<HashMap<String, u8>>,
     next_reg: u8,
     max_reg: u8,
 }
 
 impl<'a> FnCompiler<'a> {
+    fn sync_lines(&mut self, span: Span) {
+        if self.lines.len() < self.code.len() {
+            let line = line_for_offset(self.line_starts, span.start);
+            self.lines.resize(self.code.len(), line);
+        }
+    }
+
     fn alloc_reg(&mut self, span: Span) -> Result<u8, Diagnostic> {
         let r = self.next_reg;
         self.next_reg = self
@@ -384,6 +419,12 @@ impl<'a> FnCompiler<'a> {
     }
 
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
+        let res = self.compile_stmt_inner(stmt);
+        self.sync_lines(stmt.span);
+        res
+    }
+
+    fn compile_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
         match &stmt.kind {
             StmtKind::Let { name, init, .. } => {
                 let dst = self.alloc_reg(stmt.span)?;
@@ -801,6 +842,42 @@ impl<'a> FnCompiler<'a> {
                         })?;
                         let a = self.compile_expr_temp(arg0)?;
                         self.code.push(encode_abc(Op::ListLen, dst, a, 0));
+                    }
+                    "list_push" => {
+                        let (Some(arg0), Some(arg1)) = (args.first(), args.get(1)) else {
+                            return Err(Diagnostic::error(
+                                expr.span,
+                                "`list_push` requires 2 arguments",
+                            ));
+                        };
+                        let a = self.compile_expr_temp(arg0)?;
+                        let b = self.compile_expr_temp(arg1)?;
+                        self.code.push(encode_abc(Op::ListPush, a, b, 0));
+                    }
+                    "list_pop" => {
+                        let arg0 = args.first().ok_or_else(|| {
+                            Diagnostic::error(expr.span, "`list_pop` requires 1 argument")
+                        })?;
+                        let a = self.compile_expr_temp(arg0)?;
+                        self.code.push(encode_abc(Op::ListPop, dst, a, 0));
+                    }
+                    "str_len" => {
+                        let arg0 = args.first().ok_or_else(|| {
+                            Diagnostic::error(expr.span, "`str_len` requires 1 argument")
+                        })?;
+                        let a = self.compile_expr_temp(arg0)?;
+                        self.code.push(encode_abc(Op::StrLen, dst, a, 0));
+                    }
+                    "str_concat" => {
+                        let (Some(arg0), Some(arg1)) = (args.first(), args.get(1)) else {
+                            return Err(Diagnostic::error(
+                                expr.span,
+                                "`str_concat` requires 2 arguments",
+                            ));
+                        };
+                        let a = self.compile_expr_temp(arg0)?;
+                        let b = self.compile_expr_temp(arg1)?;
+                        self.code.push(encode_abc(Op::StrConcat, dst, a, b));
                     }
                     "sin" => {
                         let arg0 = args.first().ok_or_else(|| {

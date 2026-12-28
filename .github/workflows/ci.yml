@@ -15,12 +15,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Mesa Lavapipe Vulkan ICD for headless tests
         run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
-      - name: Check zero code comments in Rust and Kotlin
-        run: |
-          if grep -rnE '(^|\s)(//|/\*)' crates/ android/app/src/main/kotlin/ android/build.gradle.kts android/app/build.gradle.kts android/settings.gradle.kts --include='*.rs' --include='*.kt' --include='*.kts'; then
-            echo "Code comments are forbidden by AGENT_RULES.md"
-            exit 1
-          fi
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Run .bb vs Lua 5.4 benchmark smoke

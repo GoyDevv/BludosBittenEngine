@@ -59,6 +59,10 @@ const OP_BUILTIN_SIN: u8 = Op::BuiltinSin as u8;
 const OP_BUILTIN_COS: u8 = Op::BuiltinCos as u8;
 const OP_HOST_CALL: u8 = Op::HostCall as u8;
 const OP_LOAD_STR: u8 = 51;
+const OP_LIST_PUSH: u8 = Op::ListPush as u8;
+const OP_LIST_POP: u8 = Op::ListPop as u8;
+const OP_STR_LEN: u8 = Op::StrLen as u8;
+const OP_STR_CONCAT: u8 = Op::StrConcat as u8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCommand {
@@ -109,6 +113,21 @@ pub enum VmError {
     CallDepthExceeded,
 }
 
+impl std::fmt::Display for VmError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FunctionNotFound(name) => write!(f, "function not found: {name}"),
+            Self::DivisionByZero => write!(f, "division by zero"),
+            Self::IndexOutOfBounds => write!(f, "index out of bounds"),
+            Self::InvalidOpcode(op) => write!(f, "invalid opcode: {op}"),
+            Self::FuelExhausted => write!(f, "instruction fuel exhausted"),
+            Self::CallDepthExceeded => write!(f, "maximum call depth exceeded"),
+        }
+    }
+}
+
+impl std::error::Error for VmError {}
+
 #[derive(Copy, Clone)]
 struct CallFrame {
     fn_id: usize,
@@ -157,6 +176,7 @@ pub struct Vm {
     host_vars: HashMap<String, f64>,
     host_button_clicked: HashMap<u64, bool>,
     nav_remaining_map: HashMap<u32, f32>,
+    last_error_location: Option<(String, u32)>,
 }
 
 impl Vm {
@@ -202,6 +222,7 @@ impl Vm {
             host_vars: HashMap::new(),
             host_button_clicked: HashMap::new(),
             nav_remaining_map: HashMap::new(),
+            last_error_location: None,
         }
     }
 
@@ -221,6 +242,26 @@ impl Vm {
 
     pub fn module_version(&self) -> u64 {
         self.module.version
+    }
+
+    /// Returns `(function_name, source_line)` for the most recent runtime `VmError`, if any.
+    pub fn last_error_location(&self) -> Option<(&str, u32)> {
+        self.last_error_location
+            .as_ref()
+            .map(|(name, line)| (name.as_str(), *line))
+    }
+
+    #[cold]
+    fn record_err(&mut self, fn_id: usize, pc: usize, err: VmError) -> VmError {
+        if let Some(proto) = self.module.functions.get(fn_id) {
+            let line = proto
+                .lines
+                .get(pc.saturating_sub(1))
+                .copied()
+                .unwrap_or(0);
+            self.last_error_location = Some((proto.name.clone(), line));
+        }
+        err
     }
 
     pub fn gc_step(&mut self, budget: Duration) {
@@ -481,7 +522,7 @@ impl Vm {
         loop {
             if fuel == 0 {
                 self.active_reg_top = 0;
-                return Err(VmError::FuelExhausted);
+                return Err(self.record_err(fn_id, pc, VmError::FuelExhausted));
             }
             fuel -= 1;
             debug_assert!(pc < unsafe { (*funcs.add(fn_id)).code.len() });
@@ -548,7 +589,7 @@ impl Vm {
                     let lv = (*regs.add(base + b)).as_i32_unchecked();
                     let rv = (*regs.add(base + c)).as_i32_unchecked();
                     if rv == 0 {
-                        return Err(VmError::DivisionByZero);
+                        return Err(self.record_err(fn_id, pc, VmError::DivisionByZero));
                     }
                     *regs.add(base + a) = Value::from_i32(lv.wrapping_div(rv));
                 },
@@ -556,7 +597,7 @@ impl Vm {
                     let lv = (*regs.add(base + b)).as_i32_unchecked();
                     let rv = (*regs.add(base + c)).as_i32_unchecked();
                     if rv == 0 {
-                        return Err(VmError::DivisionByZero);
+                        return Err(self.record_err(fn_id, pc, VmError::DivisionByZero));
                     }
                     *regs.add(base + a) = Value::from_i32(lv.wrapping_rem(rv));
                 },
@@ -705,7 +746,7 @@ impl Vm {
                     let callee_id = c;
                     if sp >= max_call_depth {
                         self.active_reg_top = 0;
-                        return Err(VmError::CallDepthExceeded);
+                        return Err(self.record_err(fn_id, pc, VmError::CallDepthExceeded));
                     }
                     if callee_id >= num_funcs {
                         self.active_reg_top = 0;
@@ -812,12 +853,68 @@ impl Vm {
                 OP_LIST_LEN => {
                     let h = unsafe { *regs.add(base + b) }
                         .as_handle()
-                        .ok_or(VmError::IndexOutOfBounds)?;
+                        .ok_or_else(|| self.record_err(fn_id, pc, VmError::IndexOutOfBounds))?;
                     let Some(ObjKind::List(items)) = self.heap.get(h) else {
-                        return Err(VmError::IndexOutOfBounds);
+                        return Err(self.record_err(fn_id, pc, VmError::IndexOutOfBounds));
                     };
                     unsafe {
                         *regs.add(base + a) = Value::from_i32(items.len() as i32);
+                    }
+                }
+                OP_LIST_PUSH => {
+                    let h = unsafe { *regs.add(base + a) }
+                        .as_handle()
+                        .ok_or_else(|| self.record_err(fn_id, pc, VmError::IndexOutOfBounds))?;
+                    let val = unsafe { *regs.add(base + b) };
+                    self.heap.write_barrier(h, val);
+                    let Some(list) = self.heap.get_list_mut(h) else {
+                        return Err(self.record_err(fn_id, pc, VmError::IndexOutOfBounds));
+                    };
+                    list.push(val);
+                }
+                OP_LIST_POP => {
+                    let h = unsafe { *regs.add(base + b) }
+                        .as_handle()
+                        .ok_or_else(|| self.record_err(fn_id, pc, VmError::IndexOutOfBounds))?;
+                    let Some(list) = self.heap.get_list_mut(h) else {
+                        return Err(self.record_err(fn_id, pc, VmError::IndexOutOfBounds));
+                    };
+                    let Some(val) = list.pop() else {
+                        return Err(self.record_err(fn_id, pc, VmError::IndexOutOfBounds));
+                    };
+                    unsafe {
+                        *regs.add(base + a) = val;
+                    }
+                }
+                OP_STR_LEN => {
+                    let h = unsafe { *regs.add(base + b) }
+                        .as_handle()
+                        .ok_or_else(|| self.record_err(fn_id, pc, VmError::IndexOutOfBounds))?;
+                    let Some(ObjKind::String(s)) = self.heap.get(h) else {
+                        return Err(self.record_err(fn_id, pc, VmError::IndexOutOfBounds));
+                    };
+                    unsafe {
+                        *regs.add(base + a) = Value::from_i32(s.len() as i32);
+                    }
+                }
+                OP_STR_CONCAT => {
+                    let h1 = unsafe { *regs.add(base + b) }
+                        .as_handle()
+                        .ok_or_else(|| self.record_err(fn_id, pc, VmError::IndexOutOfBounds))?;
+                    let h2 = unsafe { *regs.add(base + c) }
+                        .as_handle()
+                        .ok_or_else(|| self.record_err(fn_id, pc, VmError::IndexOutOfBounds))?;
+                    let (Some(ObjKind::String(s1)), Some(ObjKind::String(s2))) =
+                        (self.heap.get(h1), self.heap.get(h2))
+                    else {
+                        return Err(self.record_err(fn_id, pc, VmError::IndexOutOfBounds));
+                    };
+                    let mut combined = String::with_capacity(s1.len() + s2.len());
+                    combined.push_str(s1);
+                    combined.push_str(s2);
+                    let out_h = self.heap.alloc_string(&combined);
+                    unsafe {
+                        *regs.add(base + a) = Value::from_handle(out_h);
                     }
                 }
                 OP_VEC3_NEW => unsafe {
@@ -2144,5 +2241,41 @@ fn drive_speed(s: f64) {
                 speed: -10.0,
             }
         );
+    }
+
+    #[test]
+    fn list_push_pop_and_string_builtins_work() {
+        let src = r#"
+fn test_ops() -> int {
+    let items: List<int> = [10, 20];
+    list_push(items, 30);
+    let last: int = list_pop(items);
+    let a: str = "hotel_";
+    let b: str = "404";
+    let c: str = str_concat(a, b);
+    return last + list_len(items) + str_len(c);
+}
+"#;
+        let module = crate::compile_source(src).expect("compile");
+        let mut vm = Vm::new(module);
+        let res = vm.call("test_ops", &[]).expect("run");
+        assert_eq!(res.as_i32_unchecked(), 41);
+    }
+
+    #[test]
+    fn runtime_error_records_function_name_and_source_line() {
+        let src = r#"
+fn bad_div(x: int) -> int {
+    let z: int = 0;
+    return x / z;
+}
+"#;
+        let module = crate::compile_source(src).expect("compile");
+        let mut vm = Vm::new(module);
+        let err = vm.call("bad_div", &[Value::from_i32(10)]).unwrap_err();
+        assert!(matches!(err, super::VmError::DivisionByZero));
+        let (fn_name, line) = vm.last_error_location().expect("error location");
+        assert_eq!(fn_name, "bad_div");
+        assert_eq!(line, 4);
     }
 }

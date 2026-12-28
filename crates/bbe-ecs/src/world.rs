@@ -56,6 +56,7 @@ pub struct World {
     component_registry: HashMap<TypeId, ComponentMeta>,
     next_component_id: u16,
     world_tick: u32,
+    alive_count: usize,
 }
 
 impl Default for World {
@@ -83,6 +84,7 @@ impl World {
             component_registry: HashMap::new(),
             next_component_id: 0,
             world_tick: 1,
+            alive_count: 0,
         }
     }
 
@@ -141,6 +143,7 @@ impl World {
         meta.row = row;
         let entity = Entity::new(index, meta.generation);
         self.archetypes[0].entities.push(entity);
+        self.alive_count += 1;
         entity
     }
 
@@ -170,6 +173,7 @@ impl World {
         slot.alive = false;
         slot.generation = slot.generation.wrapping_add(1).max(1);
         self.free_indices.push(entity.index);
+        self.alive_count = self.alive_count.saturating_sub(1);
         true
     }
 
@@ -241,6 +245,103 @@ impl World {
         ent_meta.archetype_id = dst_arch_id as u32;
         ent_meta.row = new_row;
         true
+    }
+
+
+    pub fn remove<T: Component>(&mut self, entity: Entity) -> Option<T> {
+        if !self.is_alive(entity) {
+            return None;
+        }
+        let comp_id = self.component_registry.get(&TypeId::of::<T>())?.id;
+        let meta = self.entities[entity.index as usize];
+        let src_arch_id = meta.archetype_id as usize;
+        let src_row = meta.row as usize;
+        if !self.archetypes[src_arch_id].bitset.contains(comp_id.0) {
+            return None;
+        }
+
+        let mut new_bitset = self.archetypes[src_arch_id].bitset;
+        new_bitset.clear(comp_id.0);
+        let dst_arch_id = self.get_or_create_archetype_without(new_bitset, src_arch_id, comp_id);
+        let tick = self.world_tick;
+
+        let (src_arch, dst_arch) = if src_arch_id < dst_arch_id {
+            let (left, right) = self.archetypes.split_at_mut(dst_arch_id);
+            (&mut left[src_arch_id], &mut right[0])
+        } else {
+            let (left, right) = self.archetypes.split_at_mut(src_arch_id);
+            (&mut right[0], &mut left[dst_arch_id])
+        };
+
+        src_arch.entities.swap_remove(src_row);
+        if src_row < src_arch.entities.len() {
+            let moved = src_arch.entities[src_row];
+            self.entities[moved.index as usize].row = src_row as u32;
+        }
+
+        let new_row = dst_arch.entities.len() as u32;
+        dst_arch.entities.push(entity);
+
+        let mut removed: Option<T> = None;
+        for (src_col_idx, &cid) in src_arch.component_ids.iter().enumerate() {
+            if cid == comp_id {
+                unsafe {
+                    let ptr = src_arch.columns[src_col_idx].get_ptr(src_row) as *const T;
+                    let val = std::ptr::read(ptr);
+                    // Move tail into src_row without dropping the value we just read out.
+                    let mut sink = src_arch.columns[src_col_idx].clone_empty();
+                    src_arch.columns[src_col_idx].swap_remove_move_to(src_row, &mut sink, tick);
+                    // Prevent double-drop of the moved-out element in sink.
+                    std::mem::forget(sink);
+                    removed = Some(val);
+                }
+            } else {
+                let dst_col_idx = dst_arch.column_index(cid).unwrap();
+                unsafe {
+                    src_arch.columns[src_col_idx].swap_remove_move_to(
+                        src_row,
+                        &mut dst_arch.columns[dst_col_idx],
+                        tick,
+                    );
+                }
+            }
+        }
+
+        let ent_meta = &mut self.entities[entity.index as usize];
+        ent_meta.archetype_id = dst_arch_id as u32;
+        ent_meta.row = new_row;
+        removed
+    }
+
+    fn get_or_create_archetype_without(
+        &mut self,
+        bitset: ComponentBitset,
+        src_arch_id: usize,
+        removed_id: ComponentId,
+    ) -> usize {
+        if let Some(&id) = self.archetype_lookup.get(&bitset) {
+            return id as usize;
+        }
+        let ids: Vec<ComponentId> = self.archetypes[src_arch_id]
+            .component_ids
+            .iter()
+            .copied()
+            .filter(|&cid| cid != removed_id)
+            .collect();
+        let mut columns = Vec::with_capacity(ids.len());
+        for &cid in &ids {
+            let src_idx = self.archetypes[src_arch_id].column_index(cid).unwrap();
+            columns.push(self.archetypes[src_arch_id].columns[src_idx].clone_empty());
+        }
+        let new_id = self.archetypes.len() as u32;
+        self.archetypes.push(Archetype {
+            bitset,
+            component_ids: ids,
+            columns,
+            entities: Vec::new(),
+        });
+        self.archetype_lookup.insert(bitset, new_id);
+        new_id as usize
     }
 
     pub fn get<T: Component>(&self, entity: Entity) -> Option<&T> {
@@ -336,7 +437,7 @@ impl World {
     }
 
     pub fn entity_count(&self) -> usize {
-        self.entities.iter().filter(|m| m.alive).count()
+        self.alive_count
     }
 
     fn get_or_create_archetype<T: Component>(
@@ -406,6 +507,19 @@ impl CommandBuffer {
     pub fn insert<T: Component>(&mut self, entity: Entity, component: T) {
         self.push(move |w| {
             w.insert(entity, component);
+        });
+    }
+
+    pub fn remove<T: Component>(&mut self, entity: Entity) {
+        self.push(move |w| {
+            let _ = w.remove::<T>(entity);
+        });
+    }
+
+    pub fn spawn_with<T: Component>(&mut self, component: T) {
+        self.push(move |w| {
+            let e = w.spawn();
+            w.insert(e, component);
         });
     }
 

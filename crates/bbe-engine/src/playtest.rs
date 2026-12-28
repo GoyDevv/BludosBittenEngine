@@ -3,7 +3,8 @@ use std::time::Duration;
 use bbe_bb::bytecode::CompiledModule;
 use bbe_bb::heap::ObjKind;
 use bbe_bb::{Diagnostic, HostCommand, LineIndex, Value, Vm, VmError, compile_source};
-use bbe_core::{Quat, Vec3};
+use bbe_core::{FixedTimestep, LogLevel, Quat, Vec3, log_event};
+use bbe_input::{InputState, KeyCode};
 use bbe_physics::{BodyHandle, CharacterMoveConfig, CharacterShapeDesc, ColliderDesc, ColliderShape, JointDesc, JointDescKind, PhysicsWorld, RigidBodyDesc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +268,8 @@ struct NodeScriptRuntime {
     on_touch_up: Option<(u16, u8)>,
     on_click: Option<(u16, u8)>,
     on_joystick: Option<(u16, u8)>,
+    on_collision: Option<(u16, u8)>,
+    faulted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -293,7 +296,9 @@ pub struct PlaytestTickOutput {
     pub body_updates: Vec<BodyTransformUpdate>,
     pub host_commands: Vec<HostCommand>,
     pub trigger_events: Vec<TriggerEvent>,
+    pub collision_events: Vec<(u64, u64, bool)>,
     pub anim_requests: Vec<PlaytestAnimRequest>,
+    pub script_errors: Vec<String>,
 }
 
 pub type PlaytestRuntime = PlaytestSession;
@@ -337,6 +342,9 @@ pub struct PlaytestSession {
     active_overlaps: HashSet<(u64, u64)>,
     fired_one_shots: HashSet<u64>,
     node_scripts: Vec<NodeScriptRuntime>,
+    on_collision: Option<(u16, u8)>,
+    input: InputState,
+    fixed_clock: FixedTimestep,
 }
 
 impl PlaytestSession {
@@ -382,6 +390,7 @@ impl PlaytestSession {
         let on_trigger = lookup_hook(&module, "on_trigger");
         let on_trigger_stay = lookup_hook(&module, "on_trigger_stay");
         let on_trigger_exit = lookup_hook(&module, "on_trigger_exit");
+        let on_collision = lookup_hook(&module, "on_collision");
         let main_fn = lookup_hook(&module, "main");
 
         let mut vm = Vm::new(module.clone());
@@ -506,6 +515,7 @@ impl PlaytestSession {
                             push_force: snap.physics.character_push_force.clamp(0.0, 200.0),
                             collision_layer: layer_mask,
                             collision_mask: snap.physics.collision_mask,
+                            autostep_dynamic_bodies: true,
                         },
                         on_floor: false,
                         on_wall: false,
@@ -601,6 +611,9 @@ impl PlaytestSession {
             active_overlaps: HashSet::new(),
             fired_one_shots: HashSet::new(),
             node_scripts: Vec::new(),
+            on_collision,
+            input: InputState::new(),
+            fixed_clock: FixedTimestep::new(1.0 / 60.0, 8),
         })
     }
 
@@ -843,6 +856,134 @@ impl PlaytestSession {
         }
     }
 
+    pub fn input(&self) -> &InputState {
+        &self.input
+    }
+
+    pub fn input_mut(&mut self) -> &mut InputState {
+        &mut self.input
+    }
+
+    pub fn set_key(&mut self, key: KeyCode, pressed: bool) {
+        self.input.keyboard.set_key(key, pressed);
+    }
+
+    pub fn set_mouse_delta(&mut self, dx: f32, dy: f32) {
+        self.input.mouse.push_relative_delta(dx, dy);
+    }
+
+    pub fn set_pointer_locked(&mut self, locked: bool) {
+        self.input.mouse.pointer_locked = locked;
+    }
+
+    pub fn mouse_look_delta(&self) -> (f32, f32) {
+        self.input.mouse.look_delta().into()
+    }
+
+    /// Synchronizes `InputState` (keyboard/mouse/gamepad/action map) into the script VMs.
+    pub fn sync_input_to_vms(&mut self) {
+        self.input.sync_mapped_actions();
+        let mut ix = 0.0f32;
+        let mut iy = 0.0f32;
+        if self.input.keyboard.is_pressed(KeyCode::A)
+            || self.input.keyboard.is_pressed(KeyCode::ArrowLeft)
+        {
+            ix -= 1.0;
+        }
+        if self.input.keyboard.is_pressed(KeyCode::D)
+            || self.input.keyboard.is_pressed(KeyCode::ArrowRight)
+        {
+            ix += 1.0;
+        }
+        if self.input.keyboard.is_pressed(KeyCode::W)
+            || self.input.keyboard.is_pressed(KeyCode::ArrowUp)
+        {
+            iy += 1.0;
+        }
+        if self.input.keyboard.is_pressed(KeyCode::S)
+            || self.input.keyboard.is_pressed(KeyCode::ArrowDown)
+        {
+            iy -= 1.0;
+        }
+        {
+            let ls = self.input.gamepad.left_stick();
+            if ls.x.abs() > 0.05 {
+                ix = (ix + ls.x).clamp(-1.0, 1.0);
+            }
+            if ls.y.abs() > 0.05 {
+                iy = (iy + ls.y).clamp(-1.0, 1.0);
+            }
+        }
+        let mut mask = 0u64;
+        if self.input.keyboard.is_pressed(KeyCode::Space) {
+            mask |= 1 << 0;
+        }
+        if self.input.keyboard.is_pressed(KeyCode::LeftShift) {
+            mask |= 1 << 1;
+        }
+        if self.input.keyboard.is_pressed(KeyCode::E) {
+            mask |= 1 << 2;
+        }
+        if self.input.keyboard.is_pressed(KeyCode::F) {
+            mask |= 1 << 3;
+        }
+        if self.input.keyboard.is_pressed(KeyCode::LeftControl)
+            || self.input.keyboard.is_pressed(KeyCode::C)
+        {
+            mask |= 1 << 4;
+        }
+        if ix != 0.0 || iy != 0.0 || mask != 0 {
+            self.set_input(ix, iy, mask);
+        }
+    }
+
+    /// Hot-reloads the main scene script without restarting physics or resetting node state.
+    pub fn hot_reload_main_script(&mut self, new_source: &str) -> Result<u64, String> {
+        let new_module = compile_source(new_source)
+            .map_err(|diags| format_diagnostics(new_source, &diags))?;
+        self.on_once = lookup_hook(&new_module, "on_once")
+            .or_else(|| lookup_hook(&new_module, "on_start"));
+        self.on_repeat = lookup_hook(&new_module, "on_repeat");
+        self.on_update = lookup_hook(&new_module, "on_update");
+        self.on_fixed_update = lookup_hook(&new_module, "on_fixed_update");
+        self.on_trigger = lookup_hook(&new_module, "on_trigger");
+        self.on_trigger_stay = lookup_hook(&new_module, "on_trigger_stay");
+        self.on_trigger_exit = lookup_hook(&new_module, "on_trigger_exit");
+        self.on_collision = lookup_hook(&new_module, "on_collision");
+        self.main_fn = lookup_hook(&new_module, "main");
+        self.module = new_module.clone();
+        self.vm.hot_reload(new_module);
+        Ok(self.vm.module_version())
+    }
+
+    /// Hot-reloads a node's attached script in place and clears any prior fault state.
+    pub fn hot_reload_node_script(
+        &mut self,
+        node_id: u64,
+        new_source: &str,
+    ) -> Result<u64, String> {
+        let new_module = compile_source(new_source)
+            .map_err(|diags| format!("Node #{node_id}: {}", format_diagnostics(new_source, &diags)))?;
+        let Some(ns) = self.node_scripts.iter_mut().find(|n| n.node_id == node_id) else {
+            return Err(format!("Node #{node_id} has no attached script to hot-reload"));
+        };
+        ns.on_repeat = lookup_hook(&new_module, "on_repeat");
+        ns.on_update = lookup_hook(&new_module, "on_update");
+        ns.on_fixed_update = lookup_hook(&new_module, "on_fixed_update");
+        ns.on_trigger = lookup_hook(&new_module, "on_trigger");
+        ns.on_trigger_stay = lookup_hook(&new_module, "on_trigger_stay");
+        ns.on_trigger_exit = lookup_hook(&new_module, "on_trigger_exit");
+        ns.on_touch_down = lookup_hook(&new_module, "on_touch_down");
+        ns.on_touch_drag = lookup_hook(&new_module, "on_touch_drag");
+        ns.on_touch_up = lookup_hook(&new_module, "on_touch_up");
+        ns.on_click = lookup_hook(&new_module, "on_click");
+        ns.on_joystick = lookup_hook(&new_module, "on_joystick");
+        ns.on_collision = lookup_hook(&new_module, "on_collision");
+        ns.faulted = false;
+        ns.vm.hot_reload(new_module);
+        Ok(ns.vm.module_version())
+    }
+
     pub fn attach_node_scripts(&mut self, scripts: Vec<NodeScriptAttachment>) -> Result<(), String> {
         self.node_scripts.clear();
         for att in scripts {
@@ -863,6 +1004,7 @@ impl PlaytestSession {
             let on_touch_up = lookup_hook(&module, "on_touch_up");
             let on_click = lookup_hook(&module, "on_click");
             let on_joystick = lookup_hook(&module, "on_joystick");
+            let on_collision = lookup_hook(&module, "on_collision");
             let mut vm = Vm::new(module);
             vm.set_elapsed_secs(self.elapsed_secs);
             vm.set_host_self_id(att.node_id);
@@ -907,6 +1049,8 @@ impl PlaytestSession {
                 on_touch_up,
                 on_click,
                 on_joystick,
+                on_collision,
+                faulted: false,
             });
         }
         Ok(())
@@ -1275,7 +1419,9 @@ impl PlaytestSession {
                 body_updates: Vec::new(),
                 host_commands: Vec::new(),
                 trigger_events: Vec::new(),
+                collision_events: Vec::new(),
                 anim_requests: Vec::new(),
+                script_errors: Vec::new(),
             });
         }
         if self.state != PlaytestState::Running {
@@ -1294,6 +1440,12 @@ impl PlaytestSession {
 
         let mut host_commands = std::mem::take(&mut self.pending_commands);
         self.apply_commands_to_state_and_physics(&host_commands);
+
+        self.sync_input_to_vms();
+        let mut script_errors: Vec<String> = Vec::new();
+        let mut collision_events: Vec<(u64, u64, bool)> = Vec::new();
+        let mut fixed_substeps: u32 = 0;
+        let mut fixed_substep_dt: f32 = 1.0 / 60.0;
 
         let mut trigger_events = Vec::new();
         let mut trigger_exit_events = Vec::new();
@@ -1314,6 +1466,8 @@ impl PlaytestSession {
             }
             let mut sim_time = self.elapsed_secs;
             self.physics.step_with_callback(phys_dt, |world, sub_dt| {
+                fixed_substeps += 1;
+                fixed_substep_dt = sub_dt;
                 sim_time += sub_dt;
                 for &(node_id, handle) in physics_bodies {
                     if character_bodies.contains_key(&node_id) {
@@ -1471,6 +1625,10 @@ impl PlaytestSession {
                     }
                 }
             }
+            collision_events = self.physics.drain_collision_events();
+        } else if clamped_dt > 0.0 {
+            fixed_substeps = self.fixed_clock.step(clamped_dt, |_| {});
+            fixed_substep_dt = self.fixed_clock.fixed_dt();
         }
 
         let tick_hook = if let Some((id, arity)) = self.on_repeat {
@@ -1521,18 +1679,16 @@ impl PlaytestSession {
         };
 
         if let Some((id, arity)) = self.on_fixed_update {
-            match arity {
-                0 => {
-                    self.vm
-                        .call_id(id, &[])
-                        .map_err(|err| format_vm_error("on_fixed_update", err))?;
+            let steps = fixed_substeps.max(if clamped_dt > 0.0 { 1 } else { 0 });
+            for _ in 0..steps {
+                let res = match arity {
+                    0 => self.vm.call_id(id, &[]),
+                    1 => self.vm.call_id(id, &[Value::from_f64(f64::from(fixed_substep_dt))]),
+                    _ => Ok(Value::NIL),
+                };
+                if let Err(err) = res {
+                    return Err(format_vm_error_with_loc(&self.vm, "on_fixed_update", err));
                 }
-                1 => {
-                    self.vm
-                        .call_id(id, &[Value::from_f64(f64::from(clamped_dt))])
-                        .map_err(|err| format_vm_error("on_fixed_update", err))?;
-                }
-                _ => {}
             }
         }
         let frame_cmd_start = host_commands.len();
@@ -1550,6 +1706,9 @@ impl PlaytestSession {
         }
         self.vm.set_host_colliders(collider_aabbs.clone());
         for ns in &mut self.node_scripts {
+            if ns.faulted {
+                continue;
+            }
             ns.vm.set_host_colliders(collider_aabbs.clone());
             for (&nid, &pos) in &self.node_positions {
                 ns.vm.set_host_position(nid, pos);
@@ -1564,21 +1723,70 @@ impl PlaytestSession {
                 }
             }
             if let Some((id, arity)) = ns.on_fixed_update {
-                match arity {
-                    0 => {
-                        ns.vm.call_id(id, &[])
-                            .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error("on_fixed_update", err)))?;
+                let steps = fixed_substeps.max(if clamped_dt > 0.0 { 1 } else { 0 });
+                for _ in 0..steps {
+                    let res = match arity {
+                        0 => ns.vm.call_id(id, &[]),
+                        1 => ns.vm.call_id(id, &[Value::from_f64(f64::from(fixed_substep_dt))]),
+                        _ => Ok(Value::NIL),
+                    };
+                    if let Err(err) = res {
+                        let msg = format!(
+                            "Node #{}: {}",
+                            ns.node_id,
+                            format_vm_error_with_loc(&ns.vm, "on_fixed_update", err)
+                        );
+                        log_event(LogLevel::Error, "playtest", &msg);
+                        script_errors.push(msg);
+                        ns.faulted = true;
+                        break;
                     }
-                    1 => {
-                        ns.vm.call_id(id, &[Value::from_f64(f64::from(clamped_dt))])
-                            .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error("on_fixed_update", err)))?;
-                    }
-                    _ => {}
                 }
                 self.cmd_scratch.clear();
                 ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
                 for cmd in self.cmd_scratch.drain(..) {
                     host_commands.push(retarget_node_cmd(cmd, ns.node_id));
+                }
+                if ns.faulted {
+                    continue;
+                }
+            }
+            if let Some((id, arity)) = ns.on_collision {
+                for &(node_a, other_id, started) in &collision_events {
+                    if node_a != ns.node_id {
+                        continue;
+                    }
+                    let res = match arity {
+                        0 => ns.vm.call_id(id, &[]),
+                        1 => ns.vm.call_id(id, &[Value::from_f64(other_id as f64)]),
+                        2 => ns.vm.call_id(
+                            id,
+                            &[
+                                Value::from_f64(other_id as f64),
+                                Value::from_f64(if started { 1.0 } else { 0.0 }),
+                            ],
+                        ),
+                        _ => Ok(Value::NIL),
+                    };
+                    if let Err(err) = res {
+                        let msg = format!(
+                            "Node #{}: {}",
+                            ns.node_id,
+                            format_vm_error_with_loc(&ns.vm, "on_collision", err)
+                        );
+                        log_event(LogLevel::Error, "playtest", &msg);
+                        script_errors.push(msg);
+                        ns.faulted = true;
+                        break;
+                    }
+                }
+                self.cmd_scratch.clear();
+                ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
+                for cmd in self.cmd_scratch.drain(..) {
+                    host_commands.push(retarget_node_cmd(cmd, ns.node_id));
+                }
+                if ns.faulted {
+                    continue;
                 }
             }
             let hook = if let Some((id, a)) = ns.on_repeat {
@@ -1589,26 +1797,27 @@ impl PlaytestSession {
                 None
             };
             if let Some((hook_name, id, arity)) = hook {
-                match arity {
-                    0 => {
-                        ns.vm.call_id(id, &[])
-                            .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error(hook_name, err)))?;
-                    }
-                    1 => {
-                        ns.vm.call_id(id, &[Value::from_f64(f64::from(clamped_dt))])
-                            .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error(hook_name, err)))?;
-                    }
-                    2 => {
-                        ns.vm.call_id(
-                            id,
-                            &[
-                                Value::from_f64(f64::from(clamped_dt)),
-                                Value::from_f64(f64::from(self.elapsed_secs)),
-                            ],
-                        )
-                        .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error(hook_name, err)))?;
-                    }
-                    _ => {}
+                let res = match arity {
+                    0 => ns.vm.call_id(id, &[]),
+                    1 => ns.vm.call_id(id, &[Value::from_f64(f64::from(clamped_dt))]),
+                    2 => ns.vm.call_id(
+                        id,
+                        &[
+                            Value::from_f64(f64::from(clamped_dt)),
+                            Value::from_f64(f64::from(self.elapsed_secs)),
+                        ],
+                    ),
+                    _ => Ok(Value::NIL),
+                };
+                if let Err(err) = res {
+                    let msg = format!(
+                        "Node #{}: {}",
+                        ns.node_id,
+                        format_vm_error_with_loc(&ns.vm, hook_name, err)
+                    );
+                    log_event(LogLevel::Error, "playtest", &msg);
+                    script_errors.push(msg);
+                    ns.faulted = true;
                 }
                 self.cmd_scratch.clear();
                 ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
@@ -2108,6 +2317,7 @@ impl PlaytestSession {
         for ns in &mut self.node_scripts {
             ns.vm.clear_host_button_clicks();
         }
+        self.input.begin_frame();
         Ok(PlaytestTickOutput {
             script_result,
             elapsed_secs: self.elapsed_secs,
@@ -2115,7 +2325,9 @@ impl PlaytestSession {
             body_updates,
             host_commands,
             trigger_events,
+            collision_events,
             anim_requests,
+            script_errors,
         })
     }
 
@@ -2480,6 +2692,16 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
 fn lookup_hook(module: &CompiledModule, name: &str) -> Option<(u16, u8)> {
     let &id = module.fn_lookup.get(name)?;
     Some((id, module.functions[id as usize].arity))
+}
+
+fn format_vm_error_with_loc(vm: &Vm, entry: &str, err: VmError) -> String {
+    let base = format_vm_error(entry, err);
+    if let Some((fn_name, line)) = vm.last_error_location() {
+        if line > 0 {
+            return format!("{base} (in `{fn_name}` at line {line})");
+        }
+    }
+    base
 }
 
 fn format_vm_error(entry: &str, err: VmError) -> String {

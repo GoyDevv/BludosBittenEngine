@@ -3,6 +3,7 @@
 pub mod export;
 pub mod gizmo;
 pub mod navmesh;
+pub mod player;
 pub mod playtest;
 pub mod rig_cache;
 pub mod scene;
@@ -44,6 +45,7 @@ pub use gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
     pick_gizmo_axis, pick_scene_node,
 };
+pub use player::{PlayerError, PlayerManifest, StandalonePlayer};
 pub use playtest::{
     NodeScriptAttachment, PlaytestAnimRequest, PlaytestSession, PlaytestState, PlaytestTickOutput,
     TransformSnapshot, TriggerEvent, TriggerZoneConfig,
