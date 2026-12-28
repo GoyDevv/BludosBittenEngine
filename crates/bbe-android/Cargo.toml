@@ -10,10 +10,12 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bbe-assets = { workspace = true }
+bbe-audio = { workspace = true }
 bbe-bb = { workspace = true }
 bbe-core = { workspace = true }
 bbe-editor-ui = { workspace = true }
 bbe-engine = { workspace = true }
+bbe-net = { workspace = true }
 bbe-physics = { workspace = true }
 bbe-renderer = { workspace = true }
 egui = { workspace = true }

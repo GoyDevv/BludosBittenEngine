@@ -125,10 +125,12 @@ name = "bbe-android"
 version = "0.1.0"
 dependencies = [
  "bbe-assets",
+ "bbe-audio",
  "bbe-bb",
  "bbe-core",
  "bbe-editor-ui",
  "bbe-engine",
+ "bbe-net",
  "bbe-physics",
  "bbe-renderer",
  "egui",
@@ -222,8 +224,11 @@ dependencies = [
  "bbe-core",
  "bbe-ecs",
  "bbe-input",
+ "bbe-net",
  "bbe-physics",
  "bbe-renderer",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -231,6 +236,16 @@ name = "bbe-input"
 version = "0.1.0"
 dependencies = [
  "bbe-core",
+]
+
+[[package]]
+name = "bbe-net"
+version = "0.1.0"
+dependencies = [
+ "bbe-audio",
+ "bbe-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

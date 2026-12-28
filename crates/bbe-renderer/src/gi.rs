@@ -493,7 +493,7 @@ pub struct LiveGlobalIlluminationParams {
 impl Default for LiveGlobalIlluminationParams {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             intensity: 1.0,
             bounce_strength: 0.75,
             multi_bounce: true,
@@ -1088,35 +1088,136 @@ pub fn solve_world_gi_volume(
     surfaces: &[GiSurfaceSample],
     lights: &[GiLightSample],
 ) -> GiProbeVolume {
-    let dims = [6u32, 4u32, 6u32];
-    let range = gi.probe_range.clamp(6.0, 64.0);
-    let cell_xz = (range / (dims[0] as f32 - 1.0)).max(0.5);
-    let cell_y = ((range * 0.55) / (dims[1] as f32 - 1.0)).max(0.5);
-    let cell_size = Vec3::new(cell_xz, cell_y, cell_xz);
-    let snap = Vec3::new(
-        (focus_center.x / cell_xz).round() * cell_xz,
-        (focus_center.y / cell_y).round() * cell_y,
-        (focus_center.z / cell_xz).round() * cell_xz,
-    );
-    let half_span = Vec3::new(
-        cell_xz * (dims[0] as f32 - 1.0) * 0.5,
-        cell_y * (dims[1] as f32 - 1.0) * 0.35,
-        cell_xz * (dims[2] as f32 - 1.0) * 0.5,
-    );
-    let origin = snap - half_span;
-
-    solve_world_gi_volume_with_grid(
+    if !gi.enabled || gi.intensity <= 1e-4 {
+        return GiProbeVolume {
+            center_sh: *sky_sh,
+            ..GiProbeVolume::default()
+        };
+    }
+    let voxel_grid = crate::voxel_gi::VoxelGiGrid::build_and_solve(
         gi,
         sky_sh,
-        origin,
-        cell_size,
-        dims,
-        32,
+        focus_center,
         sun_dir,
         sun_color,
         surfaces,
         lights,
-    )
+    );
+    voxel_grid.to_probe_volume(gi, sky_sh)
+}
+
+
+/// Dirty-gated cache for the 3D Voxel GI probe volume so static scenes pay 0.00 ms CPU
+/// per frame and only re-voxelize/re-propagate when GI parameters, sun/sky, lights, or
+/// scene geometry actually change.
+#[derive(Clone, Debug, Default)]
+pub struct GiVolumeCache {
+    last_hash: u64,
+    generation: u64,
+    cached: Option<GiProbeVolume>,
+}
+
+impl GiVolumeCache {
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn compute_hash(
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        lights: &[GiLightSample],
+    ) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        let mix_f = |h: &mut u64, f: f32| {
+            // Quantize to ~1e-3 so tiny floating jitter does not force a rebuild.
+            mix(h, (f * 1000.0).round() as i64 as u64);
+        };
+        mix(&mut h, gi.enabled as u64);
+        mix(&mut h, gi.multi_bounce as u64);
+        mix_f(&mut h, gi.intensity);
+        mix_f(&mut h, gi.bounce_strength);
+        mix_f(&mut h, gi.sky_strength);
+        mix_f(&mut h, gi.sun_bounce);
+        mix_f(&mut h, gi.ground_factor);
+        mix_f(&mut h, gi.bounce_albedo);
+        mix_f(&mut h, gi.ambient);
+        for c in gi.ambient_color {
+            mix_f(&mut h, c);
+        }
+        mix_f(&mut h, gi.probe_range);
+        // Quantize focus_center to 0.5m cells so small camera nudges don't re-voxelize every frame.
+        mix(&mut h, (focus_center.x * 2.0).round() as i64 as u64);
+        mix(&mut h, (focus_center.y * 2.0).round() as i64 as u64);
+        mix(&mut h, (focus_center.z * 2.0).round() as i64 as u64);
+        mix_f(&mut h, sun_dir.x);
+        mix_f(&mut h, sun_dir.y);
+        mix_f(&mut h, sun_dir.z);
+        mix_f(&mut h, sun_color.x);
+        mix_f(&mut h, sun_color.y);
+        mix_f(&mut h, sun_color.z);
+        for c in &sky_sh.coeffs {
+            mix_f(&mut h, c.x);
+            mix_f(&mut h, c.y);
+            mix_f(&mut h, c.z);
+        }
+        mix(&mut h, surfaces.len() as u64);
+        for s in surfaces {
+            mix_f(&mut h, s.position.x);
+            mix_f(&mut h, s.position.y);
+            mix_f(&mut h, s.position.z);
+            mix_f(&mut h, s.half_extents.x);
+            mix_f(&mut h, s.half_extents.y);
+            mix_f(&mut h, s.half_extents.z);
+            mix_f(&mut h, s.albedo.x);
+            mix_f(&mut h, s.albedo.y);
+            mix_f(&mut h, s.albedo.z);
+            mix_f(&mut h, s.emissive.x);
+            mix_f(&mut h, s.emissive.y);
+            mix_f(&mut h, s.emissive.z);
+        }
+        mix(&mut h, lights.len() as u64);
+        for l in lights {
+            mix_f(&mut h, l.position.x);
+            mix_f(&mut h, l.position.y);
+            mix_f(&mut h, l.position.z);
+            mix_f(&mut h, l.color.x);
+            mix_f(&mut h, l.color.y);
+            mix_f(&mut h, l.color.z);
+            mix_f(&mut h, l.intensity);
+            mix_f(&mut h, l.range);
+        }
+        h
+    }
+
+    pub fn solve_or_reuse(
+        &mut self,
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        lights: &[GiLightSample],
+    ) -> (&GiProbeVolume, bool) {
+        let hash = Self::compute_hash(gi, sky_sh, focus_center, sun_dir, sun_color, surfaces, lights);
+        if self.cached.is_some() && self.last_hash == hash {
+            return (self.cached.as_ref().unwrap(), false);
+        }
+        let vol = solve_world_gi_volume(gi, sky_sh, focus_center, sun_dir, sun_color, surfaces, lights);
+        self.last_hash = hash;
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.cached = Some(vol);
+        (self.cached.as_ref().unwrap(), true)
+    }
 }
 
 pub fn solve_world_gi_sh(

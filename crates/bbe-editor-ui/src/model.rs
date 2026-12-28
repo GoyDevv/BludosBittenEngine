@@ -3552,7 +3552,7 @@ pub struct GlobalIlluminationSettings {
 impl Default for GlobalIlluminationSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             intensity: 1.0,
             bounce_strength: 0.75,
             multi_bounce: true,

@@ -11,6 +11,7 @@ members = [
     "crates/bbe-assets",
     "crates/bbe-anim",
     "crates/bbe-input",
+    "crates/bbe-net",
     "crates/bbe-engine",
     "crates/bbe-editor-ui",
     "crates/bbe-android",
@@ -41,6 +42,7 @@ bbe-audio = { path = "crates/bbe-audio" }
 bbe-assets = { path = "crates/bbe-assets" }
 bbe-anim = { path = "crates/bbe-anim" }
 bbe-input = { path = "crates/bbe-input" }
+bbe-net = { path = "crates/bbe-net" }
 bbe-engine = { path = "crates/bbe-engine" }
 bbe-editor-ui = { path = "crates/bbe-editor-ui" }
 

@@ -45,6 +45,8 @@ pub struct CharacterMoveConfig {
     pub collision_mask: u32,
     pub character_mass: f32,
     pub push_force: f32,
+    /// Allow the character controller to step up onto dynamic rigid bodies (e.g. stacked props/crates).
+    pub autostep_dynamic_bodies: bool,
 }
 
 impl Default for CharacterMoveConfig {
@@ -62,6 +64,7 @@ impl Default for CharacterMoveConfig {
             collision_mask: u32::MAX,
             character_mass: 70.0,
             push_force: 8.0,
+            autostep_dynamic_bodies: true,
         }
     }
 }
@@ -389,6 +392,8 @@ pub struct ColliderDesc {
     pub local_offset: Vec3,
     pub collision_layer: u32,
     pub collision_mask: u32,
+    /// When true, solid (non-sensor) contacts emit collision events drained via `drain_collision_events`.
+    pub enable_collision_events: bool,
 }
 
 impl ColliderDesc {
@@ -403,6 +408,7 @@ impl ColliderDesc {
             local_offset: Vec3::ZERO,
             collision_layer: 1,
             collision_mask: 0xFFFF_FFFF,
+            enable_collision_events: true,
         }
     }
 
@@ -487,6 +493,8 @@ pub struct PhysicsWorld {
     body_to_node: HashMap<RigidBodyHandle, u64>,
     collider_to_body: HashMap<ColliderHandle, RigidBodyHandle>,
     sensor_colliders: HashSet<ColliderHandle>,
+    pending_sensor_events: Vec<(u64, u64, bool)>,
+    pending_collision_events: Vec<(u64, u64, bool)>,
     breakable_joints: Vec<(ImpulseJointHandle, RigidBodyHandle, RigidBodyHandle, f32)>,
 }
 
@@ -524,6 +532,8 @@ impl PhysicsWorld {
             body_to_node: HashMap::new(),
             collider_to_body: HashMap::new(),
             sensor_colliders: HashSet::new(),
+            pending_sensor_events: Vec::new(),
+            pending_collision_events: Vec::new(),
             breakable_joints: Vec::new(),
         }
     }
@@ -819,6 +829,12 @@ impl PhysicsWorld {
             builder = builder
                 .active_events(ActiveEvents::COLLISION_EVENTS)
                 .active_collision_types(ActiveCollisionTypes::all());
+        } else if desc.enable_collision_events {
+            builder = builder
+                .active_events(ActiveEvents::COLLISION_EVENTS)
+                .active_collision_types(
+                    ActiveCollisionTypes::default() | ActiveCollisionTypes::KINEMATIC_FIXED,
+                );
         }
         let handle = self
             .inner
@@ -888,8 +904,7 @@ impl PhysicsWorld {
         true
     }
 
-    pub fn drain_sensor_events(&mut self) -> Vec<(u64, u64, bool)> {
-        let mut out = Vec::new();
+    fn flush_raw_events(&mut self) {
         while let Ok(ev) = self.collision_rx.try_recv() {
             let (h1, h2, flags, started) = match ev {
                 CollisionEvent::Started(h1, h2, flags) => (h1, h2, flags, true),
@@ -897,9 +912,6 @@ impl PhysicsWorld {
             };
             let s1 = self.sensor_colliders.contains(&h1);
             let s2 = self.sensor_colliders.contains(&h2);
-            if !flags.contains(CollisionEventFlags::SENSOR) && !s1 && !s2 {
-                continue;
-            }
             let n1 = self
                 .collider_to_body
                 .get(&h1)
@@ -910,21 +922,38 @@ impl PhysicsWorld {
                 .get(&h2)
                 .and_then(|rb| self.body_to_node.get(rb))
                 .copied();
-            if let (Some(id1), Some(id2)) = (n1, n2) {
-                if id1 == id2 {
-                    continue;
-                }
+            let (Some(id1), Some(id2)) = (n1, n2) else {
+                continue;
+            };
+            if id1 == id2 {
+                continue;
+            }
+            if flags.contains(CollisionEventFlags::SENSOR) || s1 || s2 {
                 if s1 && !s2 {
-                    out.push((id1, id2, started));
+                    self.pending_sensor_events.push((id1, id2, started));
                 } else if s2 && !s1 {
-                    out.push((id2, id1, started));
+                    self.pending_sensor_events.push((id2, id1, started));
                 } else if s1 && s2 {
-                    out.push((id1, id2, started));
-                    out.push((id2, id1, started));
+                    self.pending_sensor_events.push((id1, id2, started));
+                    self.pending_sensor_events.push((id2, id1, started));
                 }
+            } else {
+                // Solid contact: notify both nodes so either script can react via `on_collision`.
+                self.pending_collision_events.push((id1, id2, started));
+                self.pending_collision_events.push((id2, id1, started));
             }
         }
-        out
+    }
+
+    pub fn drain_sensor_events(&mut self) -> Vec<(u64, u64, bool)> {
+        self.flush_raw_events();
+        std::mem::take(&mut self.pending_sensor_events)
+    }
+
+    /// Drains solid (non-sensor) collision start/stop events as `(node_id, other_node_id, started)`.
+    pub fn drain_collision_events(&mut self) -> Vec<(u64, u64, bool)> {
+        self.flush_raw_events();
+        std::mem::take(&mut self.pending_collision_events)
     }
 
     pub fn set_kinematic_position(
@@ -942,6 +971,23 @@ impl PhysicsWorld {
         } else {
             false
         }
+    }
+
+    pub fn set_body_position(&mut self, body: BodyHandle, position: Vec3, rotation: Quat) -> bool {
+        let Some(rb) = self.inner.bodies.get_mut(body.0) else {
+            return false;
+        };
+        let rot = if rotation.length_squared() > 1e-12 {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        rb.set_position(
+            Pose::from_parts(to_rapier_vec(position), to_rapier_rot(rot)),
+            true,
+        );
+        self.queries_dirty = true;
+        true
     }
 
     pub fn set_linear_velocity(&mut self, body: BodyHandle, velocity: Vec3) -> bool {
@@ -1247,6 +1293,66 @@ impl PhysicsWorld {
         ))
     }
 
+    /// Multi-hit raycast returning all intersecting colliders sorted by ascending distance.
+    pub fn raycast_all(
+        &mut self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        exclude_node_id: Option<u64>,
+        collision_mask: u32,
+        exclude_sensors: bool,
+    ) -> Vec<(RaycastHit, Option<u64>)> {
+        if !origin.is_finite() || !direction.is_finite() || !max_distance.is_finite() || max_distance <= 0.0 {
+            return Vec::new();
+        }
+        let Some(dir_norm) = direction.try_normalize() else {
+            return Vec::new();
+        };
+        self.sync_queries();
+        let ray = Ray::new(to_rapier_vec(origin), to_rapier_vec(dir_norm));
+        let mut filter = QueryFilter::default().groups(InteractionGroups::new(
+            Group::ALL,
+            Group::from_bits_truncate(collision_mask),
+            InteractionTestMode::And,
+        ));
+        if exclude_sensors {
+            filter = filter.exclude_sensors();
+        }
+        if let Some(ex_id) = exclude_node_id {
+            if let Some(bh) = self.node_to_body.get(&ex_id) {
+                filter = filter.exclude_rigid_body(bh.0);
+            }
+        }
+        let queries = self.inner.query_pipeline_with_filter(filter);
+        let mut hits = Vec::new();
+        for (collider_handle, _collider, intersection) in
+            queries.intersect_ray(ray, max_distance, true)
+        {
+            let parent_body = self
+                .inner
+                .colliders
+                .get(collider_handle)
+                .and_then(|c| c.parent())
+                .map(BodyHandle);
+            let hit_node = parent_body.and_then(|bh| self.body_to_node.get(&bh.0).copied());
+            let distance = intersection.time_of_impact;
+            let point = origin + dir_norm * distance;
+            hits.push((
+                RaycastHit {
+                    body: parent_body,
+                    collider: ColliderId(collider_handle),
+                    distance,
+                    point,
+                    normal: from_rapier_vec(intersection.normal),
+                },
+                hit_node,
+            ));
+        }
+        hits.sort_by(|a, b| a.0.distance.total_cmp(&b.0.distance));
+        hits
+    }
+
     pub fn cast_sphere(
         &mut self,
         origin: Vec3,
@@ -1354,7 +1460,7 @@ impl PhysicsWorld {
                 Some(CharacterAutostep {
                     max_height: CharacterLength::Absolute(config.step_height.clamp(0.01, 2.0)),
                     min_width: CharacterLength::Absolute(0.12),
-                    include_dynamic_bodies: false,
+                    include_dynamic_bodies: config.autostep_dynamic_bodies,
                 })
             } else {
                 None
@@ -3450,5 +3556,89 @@ mod tests {
         }
         let (rv, rt) = compute_simplified_hull(&tilted_roof, 256).expect("tilted roof hull");
         assert!(rv.len() >= 4 && !rt.is_empty());
+    }
+
+    #[test]
+    fn solid_collision_events_are_drained_separately_from_sensors() {
+        let mut world = PhysicsWorld::default();
+        let (floor, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(10.0, 0.5, 10.0)),
+        );
+        world.bind_node_id(10, floor);
+
+        let (crate_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 1.2, 0.0)),
+            ColliderDesc::cuboid(Vec3::splat(0.5)),
+        );
+        world.bind_node_id(20, crate_body);
+
+        let mut saw_contact = false;
+        for _ in 0..40 {
+            world.step(1.0 / 60.0);
+            let sensors = world.drain_sensor_events();
+            assert!(sensors.is_empty());
+            for (a, b, started) in world.drain_collision_events() {
+                if started && ((a == 20 && b == 10) || (a == 10 && b == 20)) {
+                    saw_contact = true;
+                }
+            }
+        }
+        assert!(saw_contact, "falling dynamic crate must emit solid collision event with floor");
+    }
+
+    #[test]
+    fn raycast_all_returns_multiple_hits_sorted_by_distance() {
+        let mut world = PhysicsWorld::default();
+        let (b1, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 4.0)),
+            ColliderDesc::cuboid(Vec3::splat(0.5)),
+        );
+        world.bind_node_id(101, b1);
+
+        let (b2, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 8.0)),
+            ColliderDesc::cuboid(Vec3::splat(0.5)),
+        );
+        world.bind_node_id(102, b2);
+
+        let hits = world.raycast_all(Vec3::ZERO, Vec3::Z, 20.0, None, u32::MAX, true);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].1, Some(101));
+        assert_eq!(hits[1].1, Some(102));
+        assert!(hits[0].0.distance < hits[1].0.distance);
+    }
+
+    #[test]
+    fn character_can_autostep_onto_dynamic_prop_when_enabled() {
+        let mut world = PhysicsWorld::default();
+        world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(20.0, 0.5, 20.0)),
+        );
+        // Heavy dynamic step-box (height 0.24m, below default 0.35m step_height)
+        let mut prop_col = ColliderDesc::cuboid(Vec3::new(0.8, 0.12, 0.8));
+        prop_col.mass_override = Some(500.0);
+        prop_col.friction = 1.0;
+        world.add_body_with_collider(RigidBodyDesc::dynamic(Vec3::new(1.2, 0.12, 0.0)), prop_col);
+
+        let (char_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::kinematic_position(Vec3::new(0.0, 0.9, 0.0)),
+            ColliderDesc::capsule_y(0.55, 0.35),
+        );
+        let cfg = CharacterMoveConfig {
+            autostep_dynamic_bodies: true,
+            push_force: 0.0,
+            ..Default::default()
+        };
+        for _ in 0..30 {
+            let _ = world.move_character(char_body, 1.0 / 60.0, Vec3::new(0.06, -0.02, 0.0), &cfg);
+            world.step(1.0 / 60.0);
+        }
+        let end_y = world.body_transform(char_body).unwrap().position.y;
+        assert!(
+            end_y > 1.05,
+            "character should autostep onto dynamic prop (end_y={end_y})"
+        );
     }
 }

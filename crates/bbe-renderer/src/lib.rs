@@ -1,6 +1,8 @@
 #![deny(warnings)]
 
+pub mod batching;
 pub mod csm;
+pub mod dynamic_res;
 pub mod egui_pass;
 pub mod gi;
 pub use gi::LiveGlobalIlluminationParams;
@@ -17,12 +19,16 @@ pub mod spatial_bvh;
 pub mod shader;
 pub mod skybox;
 pub mod texture_cache;
+pub mod voxel_gi;
 pub mod vulkan;
 pub mod vulkan_live;
 
+pub use batching::{BatchInstance, CullAndBatchStats, DrawBatch, InstanceBatchKey, PassBucket, build_culled_instance_batches, object_bounding_sphere};
 pub use csm::compute_camera_following_shadow_matrix;
+pub use dynamic_res::DynamicResolutionScaler;
 pub use egui_pass::{EGUI_WGSL, EguiVulkanPass};
 pub use gi::{DFG_LUT_SIZE, DfgLut, IrradianceProbeGrid, ShL2};
+pub use voxel_gi::{VOXEL_DIRS, VoxelCell, VoxelGiGrid};
 pub use gizmo_mesh::{
     GIZMO_AXIS_ALL, GIZMO_AXIS_NONE, GIZMO_AXIS_X, GIZMO_AXIS_XY, GIZMO_AXIS_XZ, GIZMO_AXIS_Y,
     GIZMO_AXIS_YZ, GIZMO_AXIS_Z, GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo,

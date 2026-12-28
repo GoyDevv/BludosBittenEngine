@@ -328,7 +328,10 @@ fn fs_shadow_alpha(in: ShadowAlphaVsOut) {
     let flag_bits = u32(max(in.flags, 0.0) + 0.5);
     let has_uv = (flag_bits & 2u) != 0u;
     let n_geom = normalize(in.world_normal);
-    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    var base_uv = in.uv;
+    if (!has_uv) {
+        base_uv = compute_surface_uv(in.world_pos, n_geom);
+    }
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
     let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
     let sampled_a = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset).a;
@@ -826,7 +829,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     var mat_uv = vec2<f32>(0.0, 0.0);
     var lod_bias_offset = 0.0;
     if (any_tex) {
-        let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+        var base_uv = in.uv;
+        if (!has_uv) {
+            base_uv = compute_surface_uv(in.world_pos, n_geom);
+        }
         mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
         lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
     }
@@ -944,7 +950,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    let irradiance = select(eval_sh_irradiance(n) * 0.16, sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
+    var irradiance: vec3<f32>;
+    if (scene.gi_grid_cell_size_enabled.w > 0.5) {
+        irradiance = sample_gi_probe_volume(in.world_pos, n);
+    } else {
+        irradiance = eval_sh_irradiance(n) * 0.16;
+    }
     let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
     let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
     let gf_x2 = gf_x * gf_x;
@@ -1291,6 +1302,7 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     let origin = scene.gi_grid_origin_inv_x.xyz;
     let cell = max(scene.gi_grid_cell_size_enabled.xyz, vec3<f32>(1e-4));
+    let inv_cell = vec3<f32>(1.0) / cell;
     let dims = vec3<u32>(
         max(u32(scene.gi_grid_dims_intensity.x + 0.5), 1u),
         max(u32(scene.gi_grid_dims_intensity.y + 0.5), 1u),
@@ -1299,30 +1311,43 @@ fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> 
     let max_idx = vec3<i32>(dims) - vec3<i32>(1);
     let min_cell = min(cell.x, min(cell.y, cell.z));
     let biased_pos = world_pos + normal * (min_cell * 0.25);
-    let grid_f = clamp((biased_pos - origin) / cell, vec3<f32>(0.0), vec3<f32>(max_idx));
+    let grid_f = clamp((biased_pos - origin) * inv_cell, vec3<f32>(0.0), vec3<f32>(max_idx));
     let base = vec3<i32>(floor(grid_f));
     let frac = grid_f - vec3<f32>(base);
     let basis = vec4<f32>(1.0, normal.y, normal.z, normal.x);
     var acc = vec3<f32>(0.0);
     var w_sum = 0.0;
     for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
-        let pz = min(base.z + dz, max_idx.z);
         let wz = select(1.0 - frac.z, frac.z, dz == 1);
+        if (wz <= 1e-4) {
+            continue;
+        }
+        let pz = min(base.z + dz, max_idx.z);
+        let pz_off = u32(pz) * dims.y;
         for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
-            let py = min(base.y + dy, max_idx.y);
             let wy = select(1.0 - frac.y, frac.y, dy == 1);
+            let wyz = wy * wz;
+            if (wyz <= 1e-4) {
+                continue;
+            }
+            let py = min(base.y + dy, max_idx.y);
+            let pyz_off = (pz_off + u32(py)) * dims.x;
             for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
-                let px = min(base.x + dx, max_idx.x);
                 let wx = select(1.0 - frac.x, frac.x, dx == 1);
-                let idx = (u32(pz) * dims.y + u32(py)) * dims.x + u32(px);
+                let w_tri = wx * wyz;
+                if (w_tri <= 1e-4) {
+                    continue;
+                }
+                let px = min(base.x + dx, max_idx.x);
+                let idx = pyz_off + u32(px);
                 let p = gi_volume.probes[min(idx, 255u)];
                 if (p.flags.x < 0.5) {
                     continue;
                 }
-                let p_pos = origin + vec3<f32>(f32(px), f32(py), f32(pz)) * cell;
-                let to_probe = normalize(p_pos - world_pos + vec3<f32>(0.0, 1e-5, 0.0));
-                let w_dir = max(0.0, (dot(to_probe, normal) + 1.0) * 0.5);
-                let w = wx * wy * wz * (w_dir * w_dir + 0.001);
+                let d_vec = origin + vec3<f32>(f32(px), f32(py), f32(pz)) * cell - world_pos;
+                let inv_len = inverseSqrt(max(dot(d_vec, d_vec), 1e-10));
+                let w_dir = max(0.0, (dot(d_vec * inv_len, normal) + 1.0) * 0.5);
+                let w = w_tri * (w_dir * w_dir + 0.001);
                 let irr = max(vec3<f32>(
                     dot(p.sh_r, basis),
                     dot(p.sh_g, basis),
@@ -1525,7 +1550,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let n_in_sq = dot(in.normal, in.normal);
     let n_in = select(vec3<f32>(0.0, 1.0, 0.0), in.normal * inverseSqrt(max(n_in_sq, 1e-12)), n_in_sq > 1e-12);
     let n_geom = select(-n_in, n_in, effective_front_facing);
-    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    var base_uv = in.uv;
+    if (!has_uv) {
+        base_uv = compute_surface_uv(in.world_pos, n_geom);
+    }
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
     let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
 
@@ -2038,7 +2066,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    var irradiance = select(eval_sh_irradiance(n) * 0.16, sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
+    var irradiance: vec3<f32>;
+    if (scene.gi_grid_cell_size_enabled.w > 0.5) {
+        irradiance = sample_gi_probe_volume(in.world_pos, n);
+    } else {
+        irradiance = eval_sh_irradiance(n) * 0.16;
+    }
     let base_irradiance = irradiance;
     let probe_count = min(scene.probe_counts.x, 8u);
     if (probe_count > 0u) {
@@ -2336,7 +2369,10 @@ fn fs_outline_alpha(in: OutlineAlphaVsOut) -> @location(0) vec4<f32> {
     let flag_bits = u32(max(in.flags, 0.0) + 0.5);
     let has_uv = (flag_bits & 2u) != 0u;
     let n_geom = normalize(in.world_normal);
-    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    var base_uv = in.uv;
+    if (!has_uv) {
+        base_uv = compute_surface_uv(in.world_pos, n_geom);
+    }
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
     let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
     let alpha_scale = material.albedo_tint.a * material.alpha_params.x;
@@ -2804,6 +2840,7 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     let origin = scene.gi_grid_origin_inv_x.xyz;
     let cell = max(scene.gi_grid_cell_size_enabled.xyz, vec3<f32>(1e-4));
+    let inv_cell = vec3<f32>(1.0) / cell;
     let dims = vec3<u32>(
         max(u32(scene.gi_grid_dims_intensity.x + 0.5), 1u),
         max(u32(scene.gi_grid_dims_intensity.y + 0.5), 1u),
@@ -2812,30 +2849,43 @@ fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> 
     let max_idx = vec3<i32>(dims) - vec3<i32>(1);
     let min_cell = min(cell.x, min(cell.y, cell.z));
     let biased_pos = world_pos + normal * (min_cell * 0.25);
-    let grid_f = clamp((biased_pos - origin) / cell, vec3<f32>(0.0), vec3<f32>(max_idx));
+    let grid_f = clamp((biased_pos - origin) * inv_cell, vec3<f32>(0.0), vec3<f32>(max_idx));
     let base = vec3<i32>(floor(grid_f));
     let frac = grid_f - vec3<f32>(base);
     let basis = vec4<f32>(1.0, normal.y, normal.z, normal.x);
     var acc = vec3<f32>(0.0);
     var w_sum = 0.0;
     for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
-        let pz = min(base.z + dz, max_idx.z);
         let wz = select(1.0 - frac.z, frac.z, dz == 1);
+        if (wz <= 1e-4) {
+            continue;
+        }
+        let pz = min(base.z + dz, max_idx.z);
+        let pz_off = u32(pz) * dims.y;
         for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
-            let py = min(base.y + dy, max_idx.y);
             let wy = select(1.0 - frac.y, frac.y, dy == 1);
+            let wyz = wy * wz;
+            if (wyz <= 1e-4) {
+                continue;
+            }
+            let py = min(base.y + dy, max_idx.y);
+            let pyz_off = (pz_off + u32(py)) * dims.x;
             for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
-                let px = min(base.x + dx, max_idx.x);
                 let wx = select(1.0 - frac.x, frac.x, dx == 1);
-                let idx = (u32(pz) * dims.y + u32(py)) * dims.x + u32(px);
+                let w_tri = wx * wyz;
+                if (w_tri <= 1e-4) {
+                    continue;
+                }
+                let px = min(base.x + dx, max_idx.x);
+                let idx = pyz_off + u32(px);
                 let p = gi_volume.probes[min(idx, 255u)];
                 if (p.flags.x < 0.5) {
                     continue;
                 }
-                let p_pos = origin + vec3<f32>(f32(px), f32(py), f32(pz)) * cell;
-                let to_probe = normalize(p_pos - world_pos + vec3<f32>(0.0, 1e-5, 0.0));
-                let w_dir = max(0.0, (dot(to_probe, normal) + 1.0) * 0.5);
-                let w = wx * wy * wz * (w_dir * w_dir + 0.001);
+                let d_vec = origin + vec3<f32>(f32(px), f32(py), f32(pz)) * cell - world_pos;
+                let inv_len = inverseSqrt(max(dot(d_vec, d_vec), 1e-10));
+                let w_dir = max(0.0, (dot(d_vec * inv_len, normal) + 1.0) * 0.5);
+                let w = w_tri * (w_dir * w_dir + 0.001);
                 let irr = max(vec3<f32>(
                     dot(p.sh_r, basis),
                     dot(p.sh_g, basis),
@@ -3038,7 +3088,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let n_in_sq = dot(in.normal, in.normal);
     let n_in = select(vec3<f32>(0.0, 1.0, 0.0), in.normal * inverseSqrt(max(n_in_sq, 1e-12)), n_in_sq > 1e-12);
     let n_geom = select(-n_in, n_in, effective_front_facing);
-    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    var base_uv = in.uv;
+    if (!has_uv) {
+        base_uv = compute_surface_uv(in.world_pos, n_geom);
+    }
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
     let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
 
@@ -3537,7 +3590,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    var irradiance = select(eval_sh_irradiance(n) * 0.16, sample_gi_probe_volume(in.world_pos, n), scene.gi_grid_cell_size_enabled.w > 0.5);
+    var irradiance: vec3<f32>;
+    if (scene.gi_grid_cell_size_enabled.w > 0.5) {
+        irradiance = sample_gi_probe_volume(in.world_pos, n);
+    } else {
+        irradiance = eval_sh_irradiance(n) * 0.16;
+    }
     let base_irradiance = irradiance;
     let probe_count = min(scene.probe_counts.x, 8u);
     if (probe_count > 0u) {
@@ -4087,7 +4145,10 @@ fn fs_shadow_alpha(in: ShadowAlphaVsOut) {
     let flag_bits = u32(max(in.flags, 0.0) + 0.5);
     let has_uv = (flag_bits & 2u) != 0u;
     let n_geom = normalize(in.world_normal);
-    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    var base_uv = in.uv;
+    if (!has_uv) {
+        base_uv = compute_surface_uv(in.world_pos, n_geom);
+    }
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
     let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
     let sampled_a = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset).a;
@@ -4366,7 +4427,10 @@ fn fs_outline_alpha(in: OutlineAlphaVsOut) -> @location(0) vec4<f32> {
     let flag_bits = u32(max(in.flags, 0.0) + 0.5);
     let has_uv = (flag_bits & 2u) != 0u;
     let n_geom = normalize(in.world_normal);
-    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    var base_uv = in.uv;
+    if (!has_uv) {
+        base_uv = compute_surface_uv(in.world_pos, n_geom);
+    }
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
     let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
     let alpha_scale = material.albedo_tint.a * material.alpha_params.x;

@@ -1,5 +1,8 @@
 #![deny(warnings)]
 
+pub mod runtime;
+pub use runtime::AudioEngine;
+
 use bbe_core::Vec3;
 use hound::{SampleFormat, WavReader};
 use lewton::inside_ogg::OggStreamReader;
@@ -680,6 +683,10 @@ pub enum AudioCommand {
     SetDopplerFactor(f32),
     SetReverb(ReverbParams),
     SetSoftLimiter(bool),
+    SetVoicePriority {
+        voice_id: VoiceId,
+        priority: u8,
+    },
 }
 
 pub struct AudioCommandProducer {
@@ -816,6 +823,10 @@ impl AudioCommandProducer {
         self.try_send(AudioCommand::SetSoftLimiter(enabled))
     }
 
+    pub fn set_voice_priority(&mut self, voice_id: VoiceId, priority: u8) -> Result<(), AudioError> {
+        self.try_send(AudioCommand::SetVoicePriority { voice_id, priority })
+    }
+
     pub fn slots_available(&self) -> usize {
         self.producer.slots()
     }
@@ -830,6 +841,7 @@ impl Drop for AudioCommandProducer {
 struct ActiveVoice {
     id: VoiceId,
     order: u64,
+    priority: u8,
     clip: Arc<AudioClip>,
     frame_cursor: f64,
     gain: f32,
@@ -962,7 +974,7 @@ impl AudioMixer {
                     .voices
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, v)| v.order)
+                    .min_by_key(|(_, v)| (v.priority, v.order))
                 {
                     let evicted = self.voices.swap_remove(evict_idx);
                     self.retire_clip(evicted.clip);
@@ -970,9 +982,15 @@ impl AudioMixer {
             }
             let order = self.next_voice_order;
             self.next_voice_order = self.next_voice_order.wrapping_add(1);
+            let default_priority = match bus {
+                AudioBus::Music | AudioBus::Ambient => 192,
+                AudioBus::Voice => 160,
+                AudioBus::Sfx => 64,
+            };
             self.voices.push(ActiveVoice {
                 id: voice_id,
                 order,
+                priority: default_priority,
                 clip,
                 frame_cursor: 0.0,
                 gain: sanitize_gain(gain),
@@ -1082,6 +1100,11 @@ impl AudioMixer {
                 }
                 AudioCommand::SetSoftLimiter(enabled) => {
                     self.soft_limiter = enabled;
+                }
+                AudioCommand::SetVoicePriority { voice_id, priority } => {
+                    if let Some(voice) = self.voices.iter_mut().find(|v| v.id == voice_id) {
+                        voice.priority = priority;
+                    }
                 }
             }
         }

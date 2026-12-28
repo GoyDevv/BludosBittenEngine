@@ -930,6 +930,8 @@ pub struct LiveSceneParams {
     pub camera_locked_to_selection: bool,
     pub focus_lerp_speed: f32,
     pub render_scale: f32,
+    pub dynamic_resolution_enabled: bool,
+    pub dynamic_resolution_target_fps: u16,
     pub shadow_bias: f32,
     pub shadow_distance: f32,
     pub shadow_resolution: u32,
@@ -1076,6 +1078,8 @@ impl PartialEq for LiveSceneParams {
             && self.camera_locked_to_selection == other.camera_locked_to_selection
             && self.focus_lerp_speed == other.focus_lerp_speed
             && self.render_scale == other.render_scale
+            && self.dynamic_resolution_enabled == other.dynamic_resolution_enabled
+            && self.dynamic_resolution_target_fps == other.dynamic_resolution_target_fps
             && self.shadow_bias == other.shadow_bias
             && self.shadow_distance == other.shadow_distance
             && self.shadow_resolution == other.shadow_resolution
@@ -1219,6 +1223,8 @@ impl Default for LiveSceneParams {
             camera_locked_to_selection: false,
             focus_lerp_speed: 10.0,
             render_scale: 1.0,
+            dynamic_resolution_enabled: false,
+            dynamic_resolution_target_fps: 60,
             shadow_bias: 0.0001,
             shadow_distance: 24.0,
             shadow_resolution: SHADOW_SIZE,
@@ -2437,6 +2443,11 @@ pub struct VulkanLiveRenderer {
     bone_palette_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
     gi_probe_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
     gi_probes_scratch: Vec<crate::gi::GiProbeL1>,
+    gi_cache: crate::gi::GiVolumeCache,
+    gi_probe_buf_gen: [u64; FRAMES_IN_FLIGHT],
+    dynamic_res_scaler: crate::dynamic_res::DynamicResolutionScaler,
+    last_render_frame_instant: Option<Instant>,
+    last_cull_batch_stats: crate::batching::CullAndBatchStats,
     scene_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     local_shadow_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     atmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
@@ -5386,6 +5397,16 @@ impl VulkanLiveRenderer {
             bone_palette_bufs,
             gi_probe_bufs,
             gi_probes_scratch: Vec::with_capacity(crate::gi::MAX_GI_PROBES),
+            gi_cache: crate::gi::GiVolumeCache::default(),
+            gi_probe_buf_gen: [0; FRAMES_IN_FLIGHT],
+            dynamic_res_scaler: crate::dynamic_res::DynamicResolutionScaler::new(
+                initial_params.dynamic_resolution_target_fps.max(24),
+                0.60,
+                init_render_scale,
+                init_render_scale,
+            ),
+            last_render_frame_instant: None,
+            last_cull_batch_stats: crate::batching::CullAndBatchStats::default(),
             scene_ubos,
             local_shadow_ubos,
             atmo_ubos,
@@ -5505,6 +5526,41 @@ impl VulkanLiveRenderer {
             pending_material_diag: Vec::new(),
             quirks,
         })
+    }
+
+    pub fn last_cull_batch_stats(&self) -> crate::batching::CullAndBatchStats {
+        self.last_cull_batch_stats
+    }
+
+    pub fn current_dynamic_resolution_scale(&self) -> f32 {
+        if self.params.dynamic_resolution_enabled {
+            self.dynamic_res_scaler.current_scale()
+        } else {
+            effective_render_scale(self.params.render_scale, &self.quirks)
+        }
+    }
+
+    /// Computes frustum-culled, front-to-back instanced draw batches for the active scene
+    /// and updates `last_cull_batch_stats`.
+    pub fn compute_scene_instance_batches(&mut self) -> Vec<crate::batching::DrawBatch> {
+        let aspect = match resolve_viewport_3d(self.params.viewport_rect_px, self.logical_extent) {
+            Some((v, _)) => v.width.max(1.0) / v.height.max(1.0),
+            None => (self.logical_extent.width.max(1) as f32)
+                / (self.logical_extent.height.max(1) as f32),
+        };
+        let view_proj = self.params.view_proj_matrix(aspect);
+        let frustum = bbe_core::spatial::Frustum::from_view_proj(bbe_core::Mat4::from_cols_array_2d(&view_proj));
+        let cam_pos = self.params.camera_position();
+        let max_dist = self.params.shadow_distance.max(120.0) * 2.0;
+        let (batches, stats) = crate::batching::build_culled_instance_batches(
+            &self.params.objects,
+            &frustum,
+            cam_pos,
+            max_dist,
+            1.0,
+        );
+        self.last_cull_batch_stats = stats;
+        batches
     }
 
     pub fn last_frame_timings(&self) -> FrameTimings {
@@ -5775,6 +5831,8 @@ impl VulkanLiveRenderer {
             self.params.camera_locked_to_selection = params.camera_locked_to_selection;
             self.params.focus_lerp_speed = params.focus_lerp_speed;
             self.params.render_scale = params.render_scale;
+            self.params.dynamic_resolution_enabled = params.dynamic_resolution_enabled;
+            self.params.dynamic_resolution_target_fps = params.dynamic_resolution_target_fps;
             self.params.shadow_bias = params.shadow_bias;
             self.params.shadow_distance = params.shadow_distance;
             self.params.shadow_resolution = params.shadow_resolution;
@@ -6673,8 +6731,28 @@ impl VulkanLiveRenderer {
             self.outline_dirty = false;
         }
 
+        let now_frame = Instant::now();
+        let measured_frame_ms = self
+            .last_render_frame_instant
+            .map(|prev| now_frame.saturating_duration_since(prev).as_secs_f32() * 1000.0)
+            .unwrap_or(0.0);
+        self.last_render_frame_instant = Some(now_frame);
+
         let viewport_3d = resolve_viewport_3d(self.params.viewport_rect_px, self.logical_extent);
-        let eff_render_scale = effective_render_scale(self.params.render_scale, &self.quirks);
+        let base_render_scale = effective_render_scale(self.params.render_scale, &self.quirks);
+        let eff_render_scale = if self.params.dynamic_resolution_enabled {
+            self.dynamic_res_scaler.set_target(
+                self.params.dynamic_resolution_target_fps,
+                base_render_scale,
+            );
+            if measured_frame_ms > 0.0 {
+                self.dynamic_res_scaler.record_frame_ms(measured_frame_ms)
+            } else {
+                self.dynamic_res_scaler.current_scale()
+            }
+        } else {
+            base_render_scale
+        };
         let desired_hdr_extent =
             compute_hdr_extent(viewport_3d, self.logical_extent, eff_render_scale);
         if desired_hdr_extent != self.hdr_extent {
@@ -6873,6 +6951,7 @@ impl VulkanLiveRenderer {
                 &mut self.scratch_scored_lights,
                 &mut self.scratch_partitioned_lights,
                 Some(&mut self.gi_probes_scratch),
+                Some(&mut self.gi_cache),
             );
         if !self.scratch_local_shadow_jobs.is_empty() && self.local_shadow_img.is_none() {
             self.ensure_local_shadow_atlas()?;
@@ -6912,13 +6991,15 @@ impl VulkanLiveRenderer {
             &self.scene_ubos[fi],
             std::slice::from_ref(&scene_u),
         )?;
-        if !self.gi_probes_scratch.is_empty() {
+        let gi_gen = self.gi_cache.generation();
+        if !self.gi_probes_scratch.is_empty() && self.gi_probe_buf_gen[fi] != gi_gen {
             let count = self.gi_probes_scratch.len().min(crate::gi::MAX_GI_PROBES);
             write_buffer_data(
                 &self.device,
                 &self.gi_probe_bufs[fi],
                 &self.gi_probes_scratch[..count],
             )?;
+            self.gi_probe_buf_gen[fi] = gi_gen;
         }
         write_buffer_data(
             &self.device,
@@ -12686,6 +12767,7 @@ fn build_uniforms_with_local_shadows(
         &mut scored_lights,
         &mut partitioned,
         None,
+        None,
     );
     (scene_u, atmo_u, local_shadow_u, local_shadow_jobs)
 }
@@ -12705,6 +12787,7 @@ fn build_uniforms_with_local_shadows_into(
     scored_lights: &mut Vec<(usize, f32)>,
     partitioned: &mut Vec<usize>,
     out_gi_probes: Option<&mut Vec<crate::gi::GiProbeL1>>,
+    gi_cache: Option<&mut crate::gi::GiVolumeCache>,
 ) -> (
     SceneUniform,
     AtmosphereUniform,
@@ -12773,24 +12856,44 @@ fn build_uniforms_with_local_shadows_into(
                     });
                 }
             }
-            let vol = crate::gi::solve_world_gi_volume(
-                &params.env_gi,
-                sky_sh,
-                focus_center,
-                light_dir,
-                cel.active_light_color,
-                &gi_surfs,
-                &gi_lights,
-            );
-            if let Some(dst) = out_gi_probes {
-                dst.clear();
-                dst.extend_from_slice(&vol.probes);
-            }
+            let (center_sh, origin, cell_size, dims, intensity) = if let Some(cache) = gi_cache {
+                let (vol, rebuilt) = cache.solve_or_reuse(
+                    &params.env_gi,
+                    sky_sh,
+                    focus_center,
+                    light_dir,
+                    cel.active_light_color,
+                    &gi_surfs,
+                    &gi_lights,
+                );
+                if rebuilt {
+                    if let Some(dst) = out_gi_probes {
+                        dst.clear();
+                        dst.extend_from_slice(&vol.probes);
+                    }
+                }
+                (vol.center_sh, vol.origin, vol.cell_size, vol.dims, vol.intensity)
+            } else {
+                let vol = crate::gi::solve_world_gi_volume(
+                    &params.env_gi,
+                    sky_sh,
+                    focus_center,
+                    light_dir,
+                    cel.active_light_color,
+                    &gi_surfs,
+                    &gi_lights,
+                );
+                if let Some(dst) = out_gi_probes {
+                    dst.clear();
+                    dst.extend_from_slice(&vol.probes);
+                }
+                (vol.center_sh, vol.origin, vol.cell_size, vol.dims, vol.intensity)
+            };
             (
-                vol.center_sh,
-                [vol.origin.x, vol.origin.y, vol.origin.z, 1.0 / vol.cell_size.x.max(1e-4)],
-                [vol.cell_size.x, vol.cell_size.y, vol.cell_size.z, 1.0],
-                [vol.dims[0] as f32, vol.dims[1] as f32, vol.dims[2] as f32, vol.intensity],
+                center_sh,
+                [origin.x, origin.y, origin.z, 1.0 / cell_size.x.max(1e-4)],
+                [cell_size.x, cell_size.y, cell_size.z, 1.0],
+                [dims[0] as f32, dims[1] as f32, dims[2] as f32, intensity],
             )
         } else {
             if let Some(dst) = out_gi_probes {
@@ -19499,6 +19602,7 @@ mod tests {
             &mut scored,
             &mut partitioned,
             None,
+            None,
         );
         assert!(scene_low.sun_dir[3].abs() < 1e-6);
 
@@ -19515,6 +19619,7 @@ mod tests {
             &mut jobs,
             &mut scored,
             &mut partitioned,
+            None,
             None,
         );
         assert!((scene_low.camera_pos[3] / scene_high.camera_pos[3] - 2.0).abs() < 1e-4);
@@ -19589,6 +19694,7 @@ mod tests {
             &mut jobs,
             &mut scored,
             &mut partitioned,
+            None,
             None,
         );
         let vu = super::build_volumetric_uniform(

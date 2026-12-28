@@ -1,5 +1,8 @@
 #![deny(warnings)]
 
+pub mod mapping;
+pub use mapping::{ActionMap, InputBinding, InputBuffer, KeyCode, KeyboardState, MouseButton, MouseState};
+
 use bbe_core::Vec2;
 
 pub const MAX_TOUCHES: usize = 10;
@@ -421,6 +424,10 @@ pub struct InputState {
     pub look_stick: VirtualStick,
     pub actions: ActionState,
     pub gamepad: GamepadState,
+    pub keyboard: KeyboardState,
+    pub mouse: MouseState,
+    pub action_map: ActionMap,
+    pub buffer: InputBuffer,
 }
 
 impl Default for InputState {
@@ -431,6 +438,10 @@ impl Default for InputState {
             look_stick: VirtualStick::new(120.0, 0.12),
             actions: ActionState::new(),
             gamepad: GamepadState::default(),
+            keyboard: KeyboardState::default(),
+            mouse: MouseState::default(),
+            action_map: ActionMap::new(),
+            buffer: InputBuffer::default(),
         }
     }
 }
@@ -444,6 +455,24 @@ impl InputState {
         self.touches.begin_frame();
         self.actions.begin_frame();
         self.gamepad.begin_frame();
+        self.keyboard.begin_frame();
+        self.mouse.begin_frame();
+    }
+
+    pub fn sync_mapped_actions(&mut self) {
+        self.action_map
+            .sync_actions(&self.keyboard, &self.mouse, &self.gamepad, &mut self.actions);
+    }
+
+    pub fn clear(&mut self) {
+        self.touches = TouchTracker::new();
+        self.move_stick = VirtualStick::new(120.0, 0.12);
+        self.look_stick = VirtualStick::new(120.0, 0.12);
+        self.actions = ActionState::new();
+        self.gamepad = GamepadState::default();
+        self.keyboard.clear();
+        self.mouse.clear();
+        self.buffer.clear();
     }
 }
 

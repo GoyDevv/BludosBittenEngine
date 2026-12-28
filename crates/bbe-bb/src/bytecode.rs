@@ -56,6 +56,10 @@ pub enum Op {
     BuiltinCos = 49,
     HostCall = 50,
     LoadStr = 51,
+    ListPush = 52,
+    ListPop = 53,
+    StrLen = 54,
+    StrConcat = 55,
 }
 
 #[repr(u8)]
@@ -152,6 +156,10 @@ pub enum HostFn {
     NavRemaining = 88,
     PhysicsExplosion = 89,
     JointSetMotor = 90,
+    HotelGenerate = 91,
+    CoopPlaceProp = 92,
+    CoopSnapPhoto = 93,
+    QualitySetPreset = 94,
 }
 
 #[inline]
@@ -205,6 +213,8 @@ pub struct FunctionProto {
     pub arity: u8,
     pub max_regs: u8,
     pub code: Vec<u32>,
+    /// 1-indexed source line number for each bytecode instruction in `code`.
+    pub lines: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]

@@ -82,6 +82,34 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
             ret: Ty::I32,
         },
     );
+    checker.fn_sigs.insert(
+        "list_push".into(),
+        FnSig {
+            params: vec![Ty::List(Box::new(Ty::F64)), Ty::F64],
+            ret: Ty::Void,
+        },
+    );
+    checker.fn_sigs.insert(
+        "list_pop".into(),
+        FnSig {
+            params: vec![Ty::List(Box::new(Ty::F64))],
+            ret: Ty::F64,
+        },
+    );
+    checker.fn_sigs.insert(
+        "str_len".into(),
+        FnSig {
+            params: vec![Ty::Str],
+            ret: Ty::I32,
+        },
+    );
+    checker.fn_sigs.insert(
+        "str_concat".into(),
+        FnSig {
+            params: vec![Ty::Str, Ty::Str],
+            ret: Ty::Str,
+        },
+    );
     checker.fn_sigs.insert("sin".into(), FnSig { params: vec![Ty::F64], ret: Ty::F64 });
     checker.fn_sigs.insert("cos".into(), FnSig { params: vec![Ty::F64], ret: Ty::F64 });
     checker.fn_sigs.insert("move".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
@@ -175,6 +203,10 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("nav_remaining".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
     checker.fn_sigs.insert("physics_explosion".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("joint_set_motor".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("hotel_generate".into(), FnSig { params: vec![Ty::I32, Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("coop_place_prop".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("coop_snap_photo".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("quality_set_preset".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
 
     for item in &program.items {
         match item {
@@ -569,6 +601,38 @@ impl Checker {
                                 ));
                             }
                             sig.ret
+                        } else if name == "list_push" && arg_tys.len() == 2 {
+                            match &arg_tys[0] {
+                                Ty::List(elem_ty) => {
+                                    if **elem_ty != arg_tys[1] {
+                                        self.diags.push(Diagnostic::error(
+                                            args[1].span,
+                                            format!(
+                                                "list_push element type mismatch: expected {:?}, found {:?}",
+                                                elem_ty, arg_tys[1]
+                                            ),
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    self.diags.push(Diagnostic::error(
+                                        args[0].span,
+                                        "list_push expects a List<T> as first argument",
+                                    ));
+                                }
+                            }
+                            Ty::Void
+                        } else if name == "list_pop" && arg_tys.len() == 1 {
+                            match &arg_tys[0] {
+                                Ty::List(elem_ty) => (**elem_ty).clone(),
+                                _ => {
+                                    self.diags.push(Diagnostic::error(
+                                        args[0].span,
+                                        "list_pop expects a List<T>",
+                                    ));
+                                    Ty::Nil
+                                }
+                            }
                         } else if sig.params.len() != arg_tys.len() {
                             self.diags.push(Diagnostic::error(
                                 expr.span,

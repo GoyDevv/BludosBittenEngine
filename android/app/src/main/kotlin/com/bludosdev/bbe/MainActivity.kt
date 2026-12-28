@@ -109,6 +109,32 @@ object BbeNativeBridge {
     external fun studioOnMouseButton(xPx: Float, yPx: Float, button: Int, pressed: Boolean, buttonState: Int)
     external fun studioOnStylusEvent(action: Int, xPx: Float, yPx: Float, pressure: Float, tilt: Float, pointerId: Int)
     external fun studioSetPendingCrashDir(path: String)
+    external fun audioInit(sampleRate: Int): Boolean
+    external fun audioLoadClip(clipId: Int, bytes: ByteArray, isOgg: Boolean): Boolean
+    external fun audioPlayClip(
+        clipId: Int,
+        gain: Float,
+        pitch: Float,
+        looping: Boolean,
+        bus: Int,
+        isSpatial: Boolean,
+        x: Float,
+        y: Float,
+        z: Float
+    ): Long
+    external fun audioSetListener(px: Float, py: Float, pz: Float, fx: Float, fy: Float, fz: Float)
+    external fun audioSetReverbPreset(preset: Int)
+    external fun audioStopAll()
+    external fun audioRenderPcm16(outBuffer: ShortArray): Int
+    external fun coopHostStart(bindAddr: String, hostName: String, hotelSeed: Long, maxPlayers: Int): String
+    external fun coopJoin(hostAddr: String, joinCode: String, playerName: String): Boolean
+    external fun coopSendVoicePcm16(pcm: ShortArray, sampleRate: Int, x: Float, y: Float, z: Float, maxDist: Float, occlusion: Float): Boolean
+    external fun coopStep(dtSec: Float): Int
+    external fun coopStop()
+    external fun hotelGenerateSummaryJson(seed: Long, floorCount: Int, roomsPerFloor: Int): String
+    external fun engineSetQualityPreset(presetId: Int): String
+    external fun engineSaveProfileJson(path: String, payloadJson: String): Boolean
+    external fun engineLoadProfileJson(path: String): String
 }
 
 private sealed class ImportReadResult {
@@ -801,10 +827,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         if ((flags and BbeNativeBridge.FRAME_STATUS_FRAME_RENDERED) != 0) {
             if (!firstFrameRendered) {
                 firstFrameRendered = true
+                BbeAudioPlayer.startNativeStream()
                 runOnUiThread {
                     dismissStartupOverlay()
                 }
             }
+            BbeNativeBridge.coopStep(1f / 60f)
             if ((flags and BbeNativeBridge.FRAME_STATUS_ACTIVE_PROJECT_CHANGED) != 0) {
                 val activeProject = BbeNativeBridge.studioGetActiveProjectName()
                 if (activeProject != lastSyncedProjectName) {

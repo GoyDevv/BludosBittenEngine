@@ -1,16 +1,60 @@
 #![deny(warnings)]
 
+pub mod ai_fsm;
+pub mod coop_bridge;
+pub mod desktop;
 pub mod export;
 pub mod gizmo;
+pub mod hotel_gen;
+pub mod interaction;
+pub mod mobile_hud;
 pub mod navmesh;
+pub mod player;
 pub mod playtest;
 pub mod rig_cache;
+pub mod save_system;
 pub mod scene;
 
+pub use ai_fsm::{AiAgent, AiState, AiStepOutput, PerceptionConfig, TargetCandidate};
 pub use bbe_anim::solve_two_bone_ik_world_chain;
 pub use bbe_audio::{
     AudioBus, AudioListener, ReverbParams, ReverbPreset, RolloffMode, SpatialParams,
     compute_doppler_pitch, compute_spatial_gains,
+};
+pub use bbe_core::write_atomic_bytes;
+pub use coop_bridge::{CoopHotelClient, CoopHotelHost};
+pub use desktop::{DesktopEvent, DesktopRunSummary, DesktopRunner, DesktopRunnerConfig, PlatformHost};
+pub use export::{ExportConfig, ExportError, ExportReport, export_project_bbpak};
+pub use gizmo::{
+    CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
+    pick_gizmo_axis, pick_scene_node,
+};
+pub use hotel_gen::{
+    BoxGeometry, EntityPeekAnchor, EvidenceKind, EvidenceSpawn, GeneratedHotel, HotelFloor,
+    HotelGenConfig, HotelPhysicsHandles, HotelRoom, LoftHidingSpot, LootSpawn, PropKind,
+    RoomArchetype, StackablePropSpawn, check_peek_line_of_sight, ray_aabb_distance,
+    verify_camera_evidence,
+};
+pub use interaction::{
+    ClimbState, ClimbableZone, GrabConfig, HeldPropState, InteractionController,
+};
+pub use mobile_hud::{
+    CrosshairMode, MobileHudState, SafeAreaInsets, TouchActionId, TouchButtonSlot,
+};
+pub use navmesh::{NavAgent, NavBakeConfig, NavCrowd, NavMesh, NavMeshStats, NavObstacleBox};
+pub use player::{PlayerError, PlayerManifest, StandalonePlayer};
+pub use playtest::{
+    NodeScriptAttachment, PlaytestAnimRequest, PlaytestSession, PlaytestState, PlaytestTickOutput,
+    TransformSnapshot, TriggerEvent, TriggerZoneConfig,
+};
+pub use rig_cache::{RigBoneInput, RigRuntimeCache};
+pub use save_system::{
+    MobileQualityPreset, QualitySettings, SAVE_SCHEMA_VERSION, SaveEnvelope, SaveError, fnv1a_64,
+    load_atomic_json, save_atomic_json,
+};
+pub use scene::{
+    CelestialState, EnvironmentNode, MeshNode, NodeKind, PointLightNode, ResolvedDirectionalLight,
+    SceneNode, SceneTree, SkyMode, SpotLightNode, SunLightNode,
 };
 
 pub fn compute_spatial_volume(
@@ -38,19 +82,3 @@ pub fn compute_spatial_volume(
     let (l, r) = compute_spatial_gains(&listener, &sp);
     ((l * l + r * r) * 0.5).sqrt().clamp(0.0, 1.0)
 }
-pub use bbe_core::write_atomic_bytes;
-pub use export::{ExportConfig, ExportError, ExportReport, export_project_bbpak};
-pub use gizmo::{
-    CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
-    pick_gizmo_axis, pick_scene_node,
-};
-pub use playtest::{
-    NodeScriptAttachment, PlaytestAnimRequest, PlaytestSession, PlaytestState, PlaytestTickOutput,
-    TransformSnapshot, TriggerEvent, TriggerZoneConfig,
-};
-pub use navmesh::{NavAgent, NavBakeConfig, NavCrowd, NavMesh, NavMeshStats, NavObstacleBox};
-pub use rig_cache::{RigBoneInput, RigRuntimeCache};
-pub use scene::{
-    CelestialState, EnvironmentNode, MeshNode, NodeKind, PointLightNode, ResolvedDirectionalLight,
-    SceneNode, SceneTree, SkyMode, SpotLightNode, SunLightNode,
-};

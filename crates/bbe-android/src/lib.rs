@@ -1,8 +1,11 @@
 #![deny(warnings)]
 
+pub mod audio_bridge;
 pub mod crash_guard;
 pub mod frame_status;
 pub mod input_queue;
+pub mod engine_bridge;
+pub mod net_bridge;
 mod studio_host;
 pub use studio_host::*;
 
@@ -1770,6 +1773,29 @@ impl SharedEditorScene {
                 | HostCommand::NavStop { .. }
                 | HostCommand::PhysicsExplosion { .. }
                 | HostCommand::JointSetMotor { .. } => {}
+                HostCommand::HotelGenerate { seed, floors, rooms_per_floor } => {
+                    let _ = crate::net_bridge::generate_hotel_summary_json(seed, floors, rooms_per_floor);
+                }
+                HostCommand::CoopPlaceProp { prop_id, x, y, z } => {
+                    let _ = crate::net_bridge::place_coop_prop(prop_id, [x, y, z]);
+                }
+                HostCommand::CoopSnapPhoto { floor_idx, cx, cy, cz, fx, fy, fz } => {
+                    let _ = crate::net_bridge::snap_coop_photo(floor_idx, [cx, cy, cz], [fx, fy, fz]);
+                }
+                HostCommand::QualitySetPreset { preset_id } => {
+                    let _ = crate::engine_bridge::set_quality_preset(preset_id);
+                    let preset = bbe_engine::MobileQualityPreset::from_u8(preset_id);
+                    let q = preset.settings();
+                    self.params.render_scale = q.render_scale;
+                    self.params.shadow_distance = q.shadow_distance;
+                    self.params.max_lights = u32::from(q.max_dynamic_lights);
+                    self.params.dynamic_resolution_enabled = matches!(
+                        preset,
+                        bbe_engine::MobileQualityPreset::LowEndMobile
+                            | bbe_engine::MobileQualityPreset::BalancedMobile
+                    );
+                    self.params.dynamic_resolution_target_fps = q.target_fps;
+                }
                 HostCommand::SetFov { node_id, fov_deg } => {
                     for (&nid, cam) in &mut self.camera_nodes {
                         if node_id == 0 || nid == u64::from(node_id) {

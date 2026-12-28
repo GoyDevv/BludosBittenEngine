@@ -137,6 +137,7 @@ pub struct JobSystem {
     handles: Vec<JoinHandle<()>>,
     inline_threshold: usize,
     perf_threads: usize,
+    background_threads: usize,
 }
 
 impl JobSystem {
@@ -195,11 +196,33 @@ impl JobSystem {
             handles,
             inline_threshold: config.inline_threshold,
             perf_threads: config.perf_threads,
+            background_threads: config.background_threads,
         }
     }
 
+    pub fn background_thread_count(&self) -> usize {
+        self.background_threads
+    }
+
     pub fn spawn(&self, priority: TaskPriority, job: impl FnOnce() + Send + 'static) {
-        let boxed: JobFn = Box::new(job);
+        let guarded = move || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                crate::logging::log_event(
+                    crate::logging::LogLevel::Error,
+                    "jobs",
+                    "spawned job panicked and was isolated from worker thread",
+                );
+            }
+        };
+        let has_workers = match priority {
+            TaskPriority::PerfBarrier => self.perf_threads > 0,
+            TaskPriority::BackgroundAsync => self.background_threads > 0,
+        };
+        if !has_workers {
+            guarded();
+            return;
+        }
+        let boxed: JobFn = Box::new(guarded);
         let lane = match priority {
             TaskPriority::PerfBarrier => {
                 self.shared.perf_injector.push(boxed);
