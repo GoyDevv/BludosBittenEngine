@@ -1631,6 +1631,47 @@ impl PlaytestSession {
             fixed_substep_dt = self.fixed_clock.fixed_dt();
         }
 
+        let use_rapier_raycast = self.physics.collider_count() > 0;
+        let collider_aabbs: Vec<(u64, [f32; 3], [f32; 3])> = if use_rapier_raycast {
+            self.physics.sync_query_pipeline();
+            Vec::new()
+        } else {
+            let mut aabbs = Vec::with_capacity(self.node_positions.len());
+            for (&nid, &pos) in &self.node_positions {
+                let sc = self.node_scales.get(&nid).copied().unwrap_or([1.0; 3]);
+                let hx = (sc[0].abs() * 0.5).max(0.05);
+                let hy = (sc[1].abs() * 0.5).max(0.05);
+                let hz = (sc[2].abs() * 0.5).max(0.05);
+                aabbs.push((
+                    nid,
+                    [pos[0] - hx, pos[1] - hy, pos[2] - hz],
+                    [pos[0] + hx, pos[1] + hy, pos[2] + hz],
+                ));
+            }
+            self.vm.set_host_colliders(aabbs.clone());
+            aabbs
+        };
+        let physics_ref = &self.physics;
+        let rapier_cast = |origin: [f32; 3], dir: [f32; 3], radius: f32, max_dist: f32| -> Option<(u64, f32)> {
+            let o = Vec3::from_array(origin);
+            let d = Vec3::from_array(dir);
+            if radius > 0.0 {
+                let hit = physics_ref.cast_sphere_synced(o, d, radius, max_dist, None, 0xFFFF_FFFF)?;
+                Some((hit.node_id.unwrap_or(0), hit.distance))
+            } else {
+                let hit = physics_ref.raycast_filtered(o, d, max_dist, true, 0xFFFF_FFFF, 0xFFFF_FFFF, true)?;
+                let nid = hit.body.and_then(|bh| physics_ref.body_node_id(bh)).unwrap_or(0);
+                Some((nid, hit.distance))
+            }
+        };
+        let call_vm = |vm: &mut Vm, id: u16, args: &[Value]| -> Result<Value, VmError> {
+            if use_rapier_raycast {
+                vm.call_id_with_raycast(id, args, &rapier_cast)
+            } else {
+                vm.call_id(id, args)
+            }
+        };
+
         let tick_hook = if let Some((id, arity)) = self.on_repeat {
             Some(("on_repeat", id, arity))
         } else if let Some((id, arity)) = self.on_update {
@@ -1642,25 +1683,23 @@ impl PlaytestSession {
         let value = if let Some((hook_name, id, arity)) = tick_hook {
             match arity {
                 0 => Some(
-                    self.vm
-                        .call_id(id, &[])
+                    call_vm(&mut self.vm, id, &[])
                         .map_err(|err| format_vm_error(hook_name, err))?,
                 ),
                 1 => Some(
-                    self.vm
-                        .call_id(id, &[Value::from_f64(f64::from(clamped_dt))])
+                    call_vm(&mut self.vm, id, &[Value::from_f64(f64::from(clamped_dt))])
                         .map_err(|err| format_vm_error(hook_name, err))?,
                 ),
                 2 => Some(
-                    self.vm
-                        .call_id(
-                            id,
-                            &[
-                                Value::from_f64(f64::from(clamped_dt)),
-                                Value::from_f64(f64::from(self.elapsed_secs)),
-                            ],
-                        )
-                        .map_err(|err| format_vm_error(hook_name, err))?,
+                    call_vm(
+                        &mut self.vm,
+                        id,
+                        &[
+                            Value::from_f64(f64::from(clamped_dt)),
+                            Value::from_f64(f64::from(self.elapsed_secs)),
+                        ],
+                    )
+                    .map_err(|err| format_vm_error(hook_name, err))?,
                 ),
                 other => {
                     return Err(format!(
@@ -1670,8 +1709,7 @@ impl PlaytestSession {
             }
         } else if let Some((id, 0)) = self.main_fn {
             Some(
-                self.vm
-                    .call_id(id, &[])
+                call_vm(&mut self.vm, id, &[])
                     .map_err(|err| format_vm_error("main", err))?,
             )
         } else {
@@ -1682,12 +1720,41 @@ impl PlaytestSession {
             let steps = fixed_substeps.max(if clamped_dt > 0.0 { 1 } else { 0 });
             for _ in 0..steps {
                 let res = match arity {
-                    0 => self.vm.call_id(id, &[]),
-                    1 => self.vm.call_id(id, &[Value::from_f64(f64::from(fixed_substep_dt))]),
+                    0 => call_vm(&mut self.vm, id, &[]),
+                    1 => call_vm(&mut self.vm, id, &[Value::from_f64(f64::from(fixed_substep_dt))]),
                     _ => Ok(Value::NIL),
                 };
                 if let Err(err) = res {
                     return Err(format_vm_error_with_loc(&self.vm, "on_fixed_update", err));
+                }
+            }
+        }
+        if let Some((id, arity)) = self.on_collision {
+            for &(node_a, other_id, started) in &collision_events {
+                let res = match arity {
+                    0 => call_vm(&mut self.vm, id, &[]),
+                    1 => call_vm(&mut self.vm, id, &[Value::from_f64(other_id as f64)]),
+                    2 => call_vm(
+                        &mut self.vm,
+                        id,
+                        &[
+                            Value::from_f64(node_a as f64),
+                            Value::from_f64(other_id as f64),
+                        ],
+                    ),
+                    3 => call_vm(
+                        &mut self.vm,
+                        id,
+                        &[
+                            Value::from_f64(node_a as f64),
+                            Value::from_f64(other_id as f64),
+                            Value::from_f64(if started { 1.0 } else { 0.0 }),
+                        ],
+                    ),
+                    _ => Ok(Value::NIL),
+                };
+                if let Err(err) = res {
+                    return Err(format_vm_error_with_loc(&self.vm, "on_collision", err));
                 }
             }
         }
@@ -1696,20 +1763,13 @@ impl PlaytestSession {
         self.vm.drain_host_commands_into(&mut self.cmd_scratch);
         host_commands.extend(self.cmd_scratch.drain(..));
 
-        let mut collider_aabbs: Vec<(u64, [f32; 3], [f32; 3])> = Vec::with_capacity(self.node_positions.len());
-        for (&nid, &pos) in &self.node_positions {
-            let sc = self.node_scales.get(&nid).copied().unwrap_or([1.0; 3]);
-            let hx = (sc[0].abs() * 0.5).max(0.05);
-            let hy = (sc[1].abs() * 0.5).max(0.05);
-            let hz = (sc[2].abs() * 0.5).max(0.05);
-            collider_aabbs.push((nid, [pos[0] - hx, pos[1] - hy, pos[2] - hz], [pos[0] + hx, pos[1] + hy, pos[2] + hz]));
-        }
-        self.vm.set_host_colliders(collider_aabbs.clone());
         for ns in &mut self.node_scripts {
             if ns.faulted {
                 continue;
             }
-            ns.vm.set_host_colliders(collider_aabbs.clone());
+            if !use_rapier_raycast {
+                ns.vm.set_host_colliders(collider_aabbs.clone());
+            }
             for (&nid, &pos) in &self.node_positions {
                 ns.vm.set_host_position(nid, pos);
                 if nid == ns.node_id {
@@ -1726,8 +1786,8 @@ impl PlaytestSession {
                 let steps = fixed_substeps.max(if clamped_dt > 0.0 { 1 } else { 0 });
                 for _ in 0..steps {
                     let res = match arity {
-                        0 => ns.vm.call_id(id, &[]),
-                        1 => ns.vm.call_id(id, &[Value::from_f64(f64::from(fixed_substep_dt))]),
+                        0 => call_vm(&mut ns.vm, id, &[]),
+                        1 => call_vm(&mut ns.vm, id, &[Value::from_f64(f64::from(fixed_substep_dt))]),
                         _ => Ok(Value::NIL),
                     };
                     if let Err(err) = res {
@@ -1757,9 +1817,10 @@ impl PlaytestSession {
                         continue;
                     }
                     let res = match arity {
-                        0 => ns.vm.call_id(id, &[]),
-                        1 => ns.vm.call_id(id, &[Value::from_f64(other_id as f64)]),
-                        2 => ns.vm.call_id(
+                        0 => call_vm(&mut ns.vm, id, &[]),
+                        1 => call_vm(&mut ns.vm, id, &[Value::from_f64(other_id as f64)]),
+                        2 => call_vm(
+                            &mut ns.vm,
                             id,
                             &[
                                 Value::from_f64(other_id as f64),
@@ -1798,9 +1859,10 @@ impl PlaytestSession {
             };
             if let Some((hook_name, id, arity)) = hook {
                 let res = match arity {
-                    0 => ns.vm.call_id(id, &[]),
-                    1 => ns.vm.call_id(id, &[Value::from_f64(f64::from(clamped_dt))]),
-                    2 => ns.vm.call_id(
+                    0 => call_vm(&mut ns.vm, id, &[]),
+                    1 => call_vm(&mut ns.vm, id, &[Value::from_f64(f64::from(clamped_dt))]),
+                    2 => call_vm(
+                        &mut ns.vm,
                         id,
                         &[
                             Value::from_f64(f64::from(clamped_dt)),
@@ -2685,6 +2747,22 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::SetUiText { id: 0, text } => HostCommand::SetUiText { id: owner_id, text },
         HostCommand::SetUiColor { id: 0, rgba } => HostCommand::SetUiColor { id: owner_id, rgba },
         HostCommand::SetUiPos { id: 0, x, y } => HostCommand::SetUiPos { id: owner_id, x, y },
+        HostCommand::SetLightEnabled { node_id: 0, enabled } => HostCommand::SetLightEnabled {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            enabled,
+        },
+        HostCommand::SetLightIntensity { node_id: 0, intensity } => HostCommand::SetLightIntensity {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            intensity,
+        },
+        HostCommand::SetLightColor { node_id: 0, color } => HostCommand::SetLightColor {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            color,
+        },
+        HostCommand::SetLightRange { node_id: 0, range } => HostCommand::SetLightRange {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            range,
+        },
         other => other,
     }
 }
@@ -4174,4 +4252,115 @@ on once {
             "wind placed below static floor should be occluded: x={x_final}"
         );
     }
+    #[test]
+    fn main_script_on_collision_and_rapier_raycast_and_light_retarget_work() {
+        let main_script = r#"
+fn on_update(dt: f64) {
+    let hit_id = raycast_node(0.0, 1.0, 5.0, 0.0, 0.0, -1.0, 20.0)
+    let hit_d = raycast_dist(0.0, 1.0, 5.0, 0.0, 0.0, -1.0, 20.0)
+    if hit_id == 11 { set_var("ray_node", 11.0) }
+    set_var("ray_dist", hit_d)
+}
+fn on_collision(a: f64, b: f64, started: f64) {
+    if started > 0.5 {
+        set_var("col_a", a)
+        set_var("col_b", b)
+    }
+}
+"#;
+        let light_node_script = r#"
+fn on_update(dt: f64) {
+    set_light_enabled(0, 0)
+    set_light_intensity(0, 2.25)
+}
+"#;
+        // Node 10: static ground floor at y = 0
+        let mut floor_phys = PhysicsBodyConfig::default();
+        floor_phys.enabled = true;
+        floor_phys.body_type = 1;
+        floor_phys.collider_enabled = true;
+        floor_phys.collider_shape = 1;
+        floor_phys.shape_kind = 0;
+
+        // Node 11: dynamic falling cube at y = 1.0 (will collide with floor 10)
+        let mut box_phys = PhysicsBodyConfig::default();
+        box_phys.enabled = true;
+        box_phys.body_type = 0;
+        box_phys.collider_enabled = true;
+        box_phys.collider_shape = 1;
+        box_phys.shape_kind = 0;
+
+        // Node 12: sensor right in front of the raycast origin (z = 3.0) — must be IGNORED by Rapier raycast!
+        let mut sensor_phys = PhysicsBodyConfig::default();
+        sensor_phys.enabled = true;
+        sensor_phys.body_type = 1;
+        sensor_phys.collider_enabled = true;
+        sensor_phys.collider_shape = 1;
+        sensor_phys.is_sensor = true;
+
+        let snaps = vec![
+            TransformSnapshot {
+                id: 10,
+                position: [0.0, -0.5, 0.0],
+                rotation_deg: [0.0; 3],
+                scale: [20.0, 1.0, 20.0],
+                physics: floor_phys,
+            },
+            TransformSnapshot {
+                id: 11,
+                position: [0.0, 1.0, 0.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0, 1.0, 1.0],
+                physics: box_phys,
+            },
+            TransformSnapshot {
+                id: 12,
+                position: [0.0, 1.0, 3.0],
+                rotation_deg: [0.0; 3],
+                scale: [2.0, 2.0, 0.5],
+                physics: sensor_phys,
+            },
+            TransformSnapshot {
+                id: 42,
+                position: [0.0, 3.0, 0.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0, 1.0, 1.0],
+                physics: PhysicsBodyConfig::default(),
+            },
+        ];
+
+        let mut session = PlaytestSession::start(main_script, snaps).unwrap();
+        session
+            .attach_node_scripts(vec![NodeScriptAttachment {
+                node_id: 42,
+                source: light_node_script.to_string(),
+            }])
+            .unwrap();
+
+        let mut saw_light_retarget = false;
+        let mut saw_ray_hit_11 = false;
+        let mut saw_main_collision = false;
+
+        for _ in 0..45 {
+            let out = session.step(1.0 / 60.0).unwrap();
+            for cmd in &out.host_commands {
+                if *cmd == (HostCommand::SetLightEnabled { node_id: 42, enabled: false }) {
+                    saw_light_retarget = true;
+                }
+                if let HostCommand::SetVar { key, value } = cmd {
+                    if key == "ray_node" && (value - 11.0).abs() < 0.01 {
+                        saw_ray_hit_11 = true;
+                    }
+                    if key == "col_a" && (*value == 10.0 || *value == 11.0) {
+                        saw_main_collision = true;
+                    }
+                }
+            }
+        }
+
+        assert!(saw_light_retarget, "node script set_light_enabled(0, 0) must retarget to owner node 42");
+        assert!(saw_ray_hit_11, "Rapier raycast must skip sensor node 12 and hit solid box node 11");
+        assert!(saw_main_collision, "main script on_collision must fire when dynamic cube hits floor");
+    }
+
 }

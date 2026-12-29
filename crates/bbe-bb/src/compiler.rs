@@ -912,7 +912,7 @@ impl<'a> FnCompiler<'a> {
                     | "set_var" | "get_var"
                     | "get_up_x" | "get_up_y" | "get_up_z"
                     | "get_scale_x" | "get_scale_y" | "get_scale_z"
-                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" | "nav_move_to" | "nav_stop" | "nav_remaining" | "physics_explosion" | "joint_set_motor" | "hotel_generate" | "coop_place_prop" | "coop_snap_photo" | "quality_set_preset" => {
+                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" | "nav_move_to" | "nav_stop" | "nav_remaining" | "physics_explosion" | "joint_set_motor" | "hotel_generate" | "coop_place_prop" | "coop_snap_photo" | "quality_set_preset" | "set_light_enabled" | "set_light_intensity" | "set_light_color" | "set_light_range" | "restart_scene" | "stop_sound" | "play_sound_3d" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -1009,6 +1009,13 @@ impl<'a> FnCompiler<'a> {
                             "coop_place_prop" => HostFn::CoopPlaceProp,
                             "coop_snap_photo" => HostFn::CoopSnapPhoto,
                             "quality_set_preset" => HostFn::QualitySetPreset,
+                            "set_light_enabled" => HostFn::SetLightEnabled,
+                            "set_light_intensity" => HostFn::SetLightIntensity,
+                            "set_light_color" => HostFn::SetLightColor,
+                            "set_light_range" => HostFn::SetLightRange,
+                            "restart_scene" => HostFn::RestartScene,
+                            "stop_sound" => HostFn::StopSound,
+                            "play_sound_3d" => HostFn::PlaySound3d,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,

@@ -103,7 +103,16 @@ pub enum HostCommand {
     CoopPlaceProp { prop_id: u32, x: f32, y: f32, z: f32 },
     CoopSnapPhoto { floor_idx: u32, cx: f32, cy: f32, cz: f32, fx: f32, fy: f32, fz: f32 },
     QualitySetPreset { preset_id: u8 },
+    SetLightEnabled { node_id: u32, enabled: bool },
+    SetLightIntensity { node_id: u32, intensity: f32 },
+    SetLightColor { node_id: u32, color: [f32; 3] },
+    SetLightRange { node_id: u32, range: f32 },
+    RestartScene,
+    StopSound { id: u64 },
+    PlaySound3d { id: u64, pos: [f32; 3], volume: f32 },
 }
+
+pub type HostRaycastFn<'a> = &'a dyn Fn([f32; 3], [f32; 3], f32, f32) -> Option<(u64, f32)>;
 
 const REG_FRAME_GUARD: usize = 512;
 
@@ -476,6 +485,24 @@ impl Vm {
     }
 
     pub fn call_id(&mut self, fn_id: u16, args: &[Value]) -> Result<Value, VmError> {
+        self.call_id_inner(fn_id, args, None)
+    }
+
+    pub fn call_id_with_raycast(
+        &mut self,
+        fn_id: u16,
+        args: &[Value],
+        host_raycast: HostRaycastFn<'_>,
+    ) -> Result<Value, VmError> {
+        self.call_id_inner(fn_id, args, Some(host_raycast))
+    }
+
+    fn call_id_inner(
+        &mut self,
+        fn_id: u16,
+        args: &[Value],
+        host_raycast: Option<HostRaycastFn<'_>>,
+    ) -> Result<Value, VmError> {
         let idx = fn_id as usize;
         if idx >= self.module.functions.len() {
             return Err(VmError::IndexOutOfBounds);
@@ -493,7 +520,7 @@ impl Vm {
         }
         let entry_regs = (self.module.functions[idx].max_regs as usize).max(args.len());
         self.active_reg_top = entry_regs;
-        let res = self.run_loop(idx);
+        let res = self.run_loop(idx, host_raycast);
         self.active_reg_top = 0;
         res
     }
@@ -505,7 +532,11 @@ impl Vm {
         self.call_id(fn_id, args)
     }
 
-    fn run_loop(&mut self, entry_fn_id: usize) -> Result<Value, VmError> {
+    fn run_loop(
+        &mut self,
+        entry_fn_id: usize,
+        host_raycast: Option<HostRaycastFn<'_>>,
+    ) -> Result<Value, VmError> {
         let funcs = self.module.functions.as_ptr();
         let consts = self.module.constants.as_ptr();
         let mut regs = self.regs.as_mut_ptr();
@@ -1310,18 +1341,22 @@ impl Vm {
                             let origin = [f32_at(0), f32_at(1), f32_at(2)];
                             let dir = [f32_at(3), f32_at(4), f32_at(5)];
                             let max_dist = f32_at(6);
-                            let dist = self
-                                .cast_aabb_query(origin, dir, 0.0, max_dist)
-                                .map(|(_, d)| f64::from(d))
-                                .unwrap_or(-1.0);
+                            let hit = match host_raycast {
+                                Some(cb) => cb(origin, dir, 0.0, max_dist),
+                                None => self.cast_aabb_query(origin, dir, 0.0, max_dist),
+                            };
+                            let dist = hit.map(|(_, d)| f64::from(d)).unwrap_or(-1.0);
                             *regs.add(base + a) = Value::from_f64(dist);
                         }
                         x if x == HostFn::RaycastNode as u8 => {
                             let origin = [f32_at(0), f32_at(1), f32_at(2)];
                             let dir = [f32_at(3), f32_at(4), f32_at(5)];
                             let max_dist = f32_at(6);
-                            let hit_id = self
-                                .cast_aabb_query(origin, dir, 0.0, max_dist)
+                            let hit = match host_raycast {
+                                Some(cb) => cb(origin, dir, 0.0, max_dist),
+                                None => self.cast_aabb_query(origin, dir, 0.0, max_dist),
+                            };
+                            let hit_id = hit
                                 .map(|(nid, _)| nid.min(i32::MAX as u64) as i32)
                                 .unwrap_or(0);
                             *regs.add(base + a) = Value::from_i32(hit_id);
@@ -1331,10 +1366,11 @@ impl Vm {
                             let dir = [f32_at(3), f32_at(4), f32_at(5)];
                             let radius = f32_at(6);
                             let max_dist = f32_at(7);
-                            let dist = self
-                                .cast_aabb_query(origin, dir, radius, max_dist)
-                                .map(|(_, d)| f64::from(d))
-                                .unwrap_or(-1.0);
+                            let hit = match host_raycast {
+                                Some(cb) => cb(origin, dir, radius.max(0.001), max_dist),
+                                None => self.cast_aabb_query(origin, dir, radius, max_dist),
+                            };
+                            let dist = hit.map(|(_, d)| f64::from(d)).unwrap_or(-1.0);
                             *regs.add(base + a) = Value::from_f64(dist);
                         }
                         x if x == HostFn::GetRotX as u8 => {
@@ -1614,6 +1650,67 @@ impl Vm {
                         x if x == HostFn::QualitySetPreset as u8 => {
                             self.host_commands.push(HostCommand::QualitySetPreset {
                                 preset_id: id_u64.min(3) as u8,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetLightEnabled as u8 => {
+                            self.host_commands.push(HostCommand::SetLightEnabled {
+                                node_id: id_u64.min(u32::MAX as u64) as u32,
+                                enabled: f32_at(1) != 0.0,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetLightIntensity as u8 => {
+                            let intensity = f32_at(1);
+                            self.host_commands.push(HostCommand::SetLightIntensity {
+                                node_id: id_u64.min(u32::MAX as u64) as u32,
+                                intensity: if intensity.is_finite() { intensity.max(0.0) } else { 0.0 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetLightColor as u8 => {
+                            let r = f32_at(1);
+                            let g = f32_at(2);
+                            let b = f32_at(3);
+                            self.host_commands.push(HostCommand::SetLightColor {
+                                node_id: id_u64.min(u32::MAX as u64) as u32,
+                                color: [
+                                    if r.is_finite() { r.clamp(0.0, 4.0) } else { 1.0 },
+                                    if g.is_finite() { g.clamp(0.0, 4.0) } else { 1.0 },
+                                    if b.is_finite() { b.clamp(0.0, 4.0) } else { 1.0 },
+                                ],
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetLightRange as u8 => {
+                            let range = f32_at(1);
+                            self.host_commands.push(HostCommand::SetLightRange {
+                                node_id: id_u64.min(u32::MAX as u64) as u32,
+                                range: if range.is_finite() { range.max(0.1) } else { 10.0 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::RestartScene as u8 => {
+                            self.host_commands.push(HostCommand::RestartScene);
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::StopSound as u8 => {
+                            self.host_commands.push(HostCommand::StopSound { id: id_u64 });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::PlaySound3d as u8 => {
+                            let px = f32_at(1);
+                            let py = f32_at(2);
+                            let pz = f32_at(3);
+                            let vol = f32_at(4);
+                            self.host_commands.push(HostCommand::PlaySound3d {
+                                id: id_u64,
+                                pos: [
+                                    if px.is_finite() { px } else { 0.0 },
+                                    if py.is_finite() { py } else { 0.0 },
+                                    if pz.is_finite() { pz } else { 0.0 },
+                                ],
+                                volume: if vol.is_finite() { vol.clamp(0.0, 2.0) } else { 1.0 },
                             });
                             *regs.add(base + a) = Value::NIL;
                         }
@@ -2324,6 +2421,33 @@ fn bad_div(x: int) -> int {
         let (fn_name, line) = vm.last_error_location().expect("error location");
         assert_eq!(fn_name, "bad_div");
         assert_eq!(line, 4);
+    }
+
+    #[test]
+    fn bb_light_audio_and_restart_host_commands_compile_and_emit() {
+        let src = r#"
+fn main() {
+    set_light_enabled(7, 0)
+    set_light_intensity(7, 3.5)
+    set_light_color(7, 1.0, 0.2, 0.1)
+    set_light_range(7, 18.0)
+    play_sound_3d(4, 1.0, 2.0, -3.0, 0.75)
+    stop_sound(0)
+    restart_scene()
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.call("main", &[]).unwrap();
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 7);
+        assert_eq!(cmds[0], super::HostCommand::SetLightEnabled { node_id: 7, enabled: false });
+        assert_eq!(cmds[1], super::HostCommand::SetLightIntensity { node_id: 7, intensity: 3.5 });
+        assert_eq!(cmds[2], super::HostCommand::SetLightColor { node_id: 7, color: [1.0, 0.2, 0.1] });
+        assert_eq!(cmds[3], super::HostCommand::SetLightRange { node_id: 7, range: 18.0 });
+        assert_eq!(cmds[4], super::HostCommand::PlaySound3d { id: 4, pos: [1.0, 2.0, -3.0], volume: 0.75 });
+        assert_eq!(cmds[5], super::HostCommand::StopSound { id: 0 });
+        assert_eq!(cmds[6], super::HostCommand::RestartScene);
     }
 
     #[test]

@@ -1809,8 +1809,15 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "spherecast_dist"
             | "emit_particles"
             | "play_sound"
+            | "play_sound_3d"
+            | "stop_sound"
             | "load_scene"
+            | "restart_scene"
             | "set_visible"
+            | "set_light_enabled"
+            | "set_light_intensity"
+            | "set_light_color"
+            | "set_light_range"
             | "play_anim"
             | "stop_anim"
             | "set_anim_speed"
@@ -2320,6 +2327,13 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         ("rad_to_deg(rad)", "rad_to_deg(", "Convert radians to degrees"),
         ("sign(x)", "sign(", "Returns -1, 0, or 1"),
         ("rand()", "rand()", "Random float in [0, 1)"),
+        ("set_light_enabled(id, on)", "set_light_enabled(", "Enable (1) or disable (0) a light node"),
+        ("set_light_intensity(id, val)", "set_light_intensity(", "Set light intensity (flicker / dimmer)"),
+        ("set_light_color(id, r, g, b)", "set_light_color(", "Set light RGB color"),
+        ("set_light_range(id, range)", "set_light_range(", "Set point/spot light range"),
+        ("restart_scene()", "restart_scene()", "Reload and restart the current scene"),
+        ("stop_sound(id)", "stop_sound(", "Stop active audio (0 = stop all)"),
+        ("play_sound_3d(id, x, y, z, vol)", "play_sound_3d(", "Play a spatial 3D sound at world XYZ"),
     ];
     for &(sig, ins, doc) in BUILTINS {
         let split_at = sig.find('(').unwrap_or(sig.len());

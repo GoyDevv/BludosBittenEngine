@@ -332,6 +332,14 @@ struct Tilemap2DCollider {
     collision_enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum LightUpdateEvent {
+    Enabled { node_id: u32, enabled: bool },
+    Intensity { node_id: u32, intensity: f32 },
+    Color { node_id: u32, color: [f32; 3] },
+    Range { node_id: u32, range: f32 },
+}
+
 struct SharedEditorScene {
     params: LiveSceneParams,
     aspect: f32,
@@ -353,7 +361,9 @@ struct SharedEditorScene {
     pending_ui_updates: Vec<UiUpdateEvent>,
     pending_particle_bursts: Vec<(u32, u32)>,
     pending_scene_loads: Vec<u32>,
+    pending_restart_scene: bool,
     pending_visibility_updates: Vec<(u32, bool)>,
+    pending_light_updates: Vec<LightUpdateEvent>,
     node_metadata: Vec<(u64, String, Option<u64>)>,
     joints: Vec<JointSceneConfig>,
     water_volumes: Vec<WaterVolumeConfig>,
@@ -406,7 +416,9 @@ impl Default for SharedEditorScene {
             pending_ui_updates: Vec::new(),
             pending_particle_bursts: Vec::new(),
             pending_scene_loads: Vec::new(),
+            pending_restart_scene: false,
             pending_visibility_updates: Vec::new(),
+            pending_light_updates: Vec::new(),
             node_metadata: Vec::new(),
             joints: Vec::new(),
             water_volumes: Vec::new(),
@@ -998,6 +1010,14 @@ impl SharedEditorScene {
         std::mem::take(&mut self.pending_scene_loads)
     }
 
+    fn take_pending_restart_scene(&mut self) -> bool {
+        std::mem::take(&mut self.pending_restart_scene)
+    }
+
+    fn drain_light_updates(&mut self) -> Vec<LightUpdateEvent> {
+        std::mem::take(&mut self.pending_light_updates)
+    }
+
     pub fn dispatch_ui_joystick(&mut self, node_id: u64, x: f32, y: f32) {
         let cmds = match self.playtest.as_mut() {
             Some(session) => match session.set_ui_joystick(node_id, x, y) {
@@ -1477,7 +1497,9 @@ impl SharedEditorScene {
                     self.pending_ui_updates.clear();
                     self.pending_particle_bursts.clear();
                     self.pending_scene_loads.clear();
+                    self.pending_restart_scene = false;
                     self.pending_visibility_updates.clear();
+                    self.pending_light_updates.clear();
                     let (listener_pos, listener_fwd) = self.audio_listener_pose.unwrap_or_else(|| {
                         let p = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
                         (p, [0.0, 0.0, -1.0])
@@ -1535,7 +1557,9 @@ impl SharedEditorScene {
             self.pending_ui_updates.clear();
             self.pending_particle_bursts.clear();
             self.pending_scene_loads.clear();
+            self.pending_restart_scene = false;
             self.pending_visibility_updates.clear();
+            self.pending_light_updates.clear();
             self.input_x = 0.0;
             self.input_y = 0.0;
             self.input_pressed_mask = 0;
@@ -1795,6 +1819,54 @@ impl SharedEditorScene {
                             | bbe_engine::MobileQualityPreset::BalancedMobile
                     );
                     self.params.dynamic_resolution_target_fps = q.target_fps;
+                }
+                HostCommand::SetLightEnabled { node_id, enabled } => {
+                    self.pending_light_updates.push(LightUpdateEvent::Enabled { node_id, enabled });
+                }
+                HostCommand::SetLightIntensity { node_id, intensity } => {
+                    self.pending_light_updates.push(LightUpdateEvent::Intensity { node_id, intensity });
+                }
+                HostCommand::SetLightColor { node_id, color } => {
+                    self.pending_light_updates.push(LightUpdateEvent::Color { node_id, color });
+                }
+                HostCommand::SetLightRange { node_id, range } => {
+                    self.pending_light_updates.push(LightUpdateEvent::Range { node_id, range });
+                }
+                HostCommand::RestartScene => {
+                    self.pending_restart_scene = true;
+                }
+                HostCommand::StopSound { .. } => {
+                    crate::audio_bridge::stop_all_native_audio();
+                }
+                HostCommand::PlaySound3d { id: sound_id, pos, volume: base_vol } => {
+                    let (listener_pos, listener_fwd) = self.audio_listener_pose.unwrap_or_else(|| {
+                        let p = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
+                        (p, [0.0, 0.0, -1.0])
+                    });
+                    let src = self
+                        .audio_sources
+                        .get(&(sound_id as u64))
+                        .copied()
+                        .filter(|a| a.enabled);
+                    let (min_d, max_d, rolloff, blend, pitch, looping) = match src {
+                        Some(a) => (a.min_distance, a.max_distance, a.rolloff_mode, a.spatial_blend.max(0.5), a.pitch, a.looping),
+                        None => (1.5, 32.0, 1u8, 1.0, 1.0, false),
+                    };
+                    let spatial_mult = bbe_engine::compute_spatial_volume(
+                        listener_pos,
+                        listener_fwd,
+                        pos,
+                        min_d,
+                        max_d,
+                        rolloff,
+                        blend,
+                    );
+                    self.pending_audio_cues.push(AudioCueEvent {
+                        sound_id: sound_id as u32,
+                        volume: (base_vol * spatial_mult).clamp(0.0, 1.0),
+                        pitch,
+                        looping,
+                    });
                 }
                 HostCommand::SetFov { node_id, fov_deg } => {
                     for (&nid, cam) in &mut self.camera_nodes {

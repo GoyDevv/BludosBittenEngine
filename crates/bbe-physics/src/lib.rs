@@ -1155,6 +1155,14 @@ impl PhysicsWorld {
         Some(rb.mass())
     }
 
+    pub fn body_node_id(&self, body: BodyHandle) -> Option<u64> {
+        self.body_to_node.get(&body.0).copied()
+    }
+
+    pub fn sync_query_pipeline(&mut self) {
+        self.sync_queries();
+    }
+
     pub fn raycast(
         &self,
         origin: Vec3,
@@ -1362,6 +1370,26 @@ impl PhysicsWorld {
         exclude_node_id: Option<u64>,
         collision_mask: u32,
     ) -> Option<ShapeCastHitInfo> {
+        self.sync_queries();
+        self.cast_sphere_synced(
+            origin,
+            direction,
+            radius,
+            max_distance,
+            exclude_node_id,
+            collision_mask,
+        )
+    }
+
+    pub fn cast_sphere_synced(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        radius: f32,
+        max_distance: f32,
+        exclude_node_id: Option<u64>,
+        collision_mask: u32,
+    ) -> Option<ShapeCastHitInfo> {
         if !origin.is_finite() || !direction.is_finite() {
             return None;
         }
@@ -1370,7 +1398,6 @@ impl PhysicsWorld {
         if !max_distance.is_finite() || max_distance <= 0.0 {
             return None;
         }
-        self.sync_queries();
         let shape = SharedShape::ball(rad);
         let pose = Pose::from_translation(to_rapier_vec(origin));
         let vel = to_rapier_vec(dir_norm);

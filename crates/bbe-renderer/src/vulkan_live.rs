@@ -2469,7 +2469,7 @@ pub struct VulkanLiveRenderer {
     custom_postfx_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
     custom_postfx_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     hdr_color_custom_fb: vk::Framebuffer,
-    compiled_custom_postfx: HashMap<String, (String, Option<vk::Pipeline>)>,
+    compiled_custom_postfx: HashMap<(usize, String), (String, Option<vk::Pipeline>)>,
     dfg_img: ImageAlloc,
     sky_env_img: ImageAlloc,
     voxel_gi_img: ImageAlloc,
@@ -4090,7 +4090,7 @@ impl VulkanLiveRenderer {
                 .binding(3)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                 .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
         ];
         let custom_postfx_ds_layout = unsafe {
             device
@@ -6888,52 +6888,79 @@ impl VulkanLiveRenderer {
             .iter()
             .any(|p| p.enabled && !p.wgsl.trim().is_empty());
         if any_custom_postfx {
-            for spec in &self.params.custom_postfx {
+            for (slot_idx, spec) in self.params.custom_postfx.iter().enumerate() {
                 if !spec.enabled || spec.wgsl.trim().is_empty() {
                     continue;
                 }
-                let needs_compile = match self.compiled_custom_postfx.get(&spec.name) {
+                let pass_key = (slot_idx, spec.name.clone());
+                let needs_compile = match self.compiled_custom_postfx.get(&pass_key) {
                     Some((prev_src, _)) => prev_src != &spec.wgsl,
                     None => true,
                 };
                 if needs_compile {
-                    let built = validate_custom_postfx_wgsl(spec).ok().and_then(|compiled| {
-                        let module = create_shader_module(&self.device, &compiled.spirv).ok()?;
-                        let pipe = create_fullscreen_pipeline(
-                            &self.device,
-                            self.pipeline_cache,
-                            self.custom_postfx_rp,
-                            self.custom_postfx_pipeline_layout,
-                            module,
-                            c"vs_custom_postfx",
-                            c"fs_custom_postfx",
-                            false,
-                        )
-                        .ok();
-                        unsafe {
-                            self.device.destroy_shader_module(module, None);
+                    let built = match validate_custom_postfx_wgsl(spec) {
+                        Ok(compiled) => match create_shader_module(&self.device, &compiled.spirv) {
+                            Ok(module) => {
+                                let pipe_res = create_fullscreen_pipeline(
+                                    &self.device,
+                                    self.pipeline_cache,
+                                    self.custom_postfx_rp,
+                                    self.custom_postfx_pipeline_layout,
+                                    module,
+                                    c"vs_custom_postfx",
+                                    c"fs_custom_postfx",
+                                    false,
+                                );
+                                unsafe {
+                                    self.device.destroy_shader_module(module, None);
+                                }
+                                match pipe_res {
+                                    Ok(pipe) => Some(pipe),
+                                    Err(err) => {
+                                        self.pending_material_diag.push(format!(
+                                            "[CustomPostFX '{}' #{}] pipeline error: {err:?}",
+                                            spec.name, slot_idx
+                                        ));
+                                        None
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                self.pending_material_diag.push(format!(
+                                    "[CustomPostFX '{}' #{}] SPIR-V module error: {err:?}",
+                                    spec.name, slot_idx
+                                ));
+                                None
+                            }
+                        },
+                        Err(err) => {
+                            self.pending_material_diag.push(format!(
+                                "[CustomPostFX '{}' #{}] WGSL error: {err}",
+                                spec.name, slot_idx
+                            ));
+                            None
                         }
-                        pipe
-                    });
+                    };
                     if let Some((_, Some(old_pipe))) = self
                         .compiled_custom_postfx
-                        .insert(spec.name.clone(), (spec.wgsl.clone(), built))
+                        .insert(pass_key, (spec.wgsl.clone(), built))
                     {
                         let retire = self.frame_counter.saturating_add(FRAMES_IN_FLIGHT as u64 + 1);
                         self.deferred_pipeline_destroy.push((retire, old_pipe));
                     }
                 }
             }
-            let active_names: std::collections::HashSet<&str> = self
+            let active_keys: std::collections::HashSet<(usize, &str)> = self
                 .params
                 .custom_postfx
                 .iter()
-                .map(|p| p.name.as_str())
+                .enumerate()
+                .map(|(idx, p)| (idx, p.name.as_str()))
                 .collect();
-            let stale_keys: Vec<String> = self
+            let stale_keys: Vec<(usize, String)> = self
                 .compiled_custom_postfx
                 .keys()
-                .filter(|k| !active_names.contains(k.as_str()))
+                .filter(|(idx, name)| !active_keys.contains(&(*idx, name.as_str())))
                 .cloned()
                 .collect();
             if !stale_keys.is_empty() {
@@ -6944,14 +6971,19 @@ impl VulkanLiveRenderer {
                     }
                 }
             }
-            let has_compiled_pass = self.params.custom_postfx.iter().any(|p| {
-                p.enabled
-                    && self
-                        .compiled_custom_postfx
-                        .get(&p.name)
-                        .and_then(|(_, pipe)| *pipe)
-                        .is_some()
-            });
+            let has_compiled_pass = self
+                .params
+                .custom_postfx
+                .iter()
+                .enumerate()
+                .any(|(slot_idx, p)| {
+                    p.enabled
+                        && self
+                            .compiled_custom_postfx
+                            .get(&(slot_idx, p.name.clone()))
+                            .and_then(|(_, pipe)| *pipe)
+                            .is_some()
+                });
             if has_compiled_pass && self.hdr_b_img.is_none() {
                 let img_b = create_image(
                     &self.instance,
@@ -7171,11 +7203,11 @@ impl VulkanLiveRenderer {
         let run_gi = false;
         let has_active_custom_postfx = self.hdr_b_img.is_some()
             && self.hdr_b_fb.is_some()
-            && self.params.custom_postfx.iter().any(|p| {
+            && self.params.custom_postfx.iter().enumerate().any(|(slot_idx, p)| {
                 p.enabled
                     && self
                         .compiled_custom_postfx
-                        .get(&p.name)
+                        .get(&(slot_idx, p.name.clone()))
                         .and_then(|(_, pipe)| *pipe)
                         .is_some()
             });
@@ -10413,11 +10445,11 @@ impl VulkanLiveRenderer {
             if let (Some(hdr_b_img), Some(hdr_b_fb)) = (self.hdr_b_img.as_ref(), self.hdr_b_fb) {
                 let mut active_custom = [(vk::Pipeline::null(), [0.0f32; 16]); 8];
                 let mut pass_count = 0usize;
-                for p in &self.params.custom_postfx {
+                for (slot_idx, p) in self.params.custom_postfx.iter().enumerate() {
                     if !p.enabled || pass_count >= 8 {
                         continue;
                     }
-                    if let Some((_, Some(pipe))) = self.compiled_custom_postfx.get(&p.name) {
+                    if let Some((_, Some(pipe))) = self.compiled_custom_postfx.get(&(slot_idx, p.name.clone())) {
                         active_custom[pass_count] = (*pipe, p.params);
                         pass_count += 1;
                     }

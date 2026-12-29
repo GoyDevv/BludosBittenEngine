@@ -207,6 +207,13 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("coop_place_prop".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("coop_snap_photo".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("quality_set_preset".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("set_light_enabled".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("set_light_intensity".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_light_color".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_light_range".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("restart_scene".into(), FnSig { params: vec![], ret: Ty::Void });
+    checker.fn_sigs.insert("stop_sound".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("play_sound_3d".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
 
     for item in &program.items {
         match item {

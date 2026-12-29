@@ -160,6 +160,13 @@ pub enum HostFn {
     CoopPlaceProp = 92,
     CoopSnapPhoto = 93,
     QualitySetPreset = 94,
+    SetLightEnabled = 95,
+    SetLightIntensity = 96,
+    SetLightColor = 97,
+    SetLightRange = 98,
+    RestartScene = 99,
+    StopSound = 100,
+    PlaySound3d = 101,
 }
 
 #[inline]

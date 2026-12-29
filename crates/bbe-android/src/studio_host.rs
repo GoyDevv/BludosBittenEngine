@@ -7479,6 +7479,49 @@ impl StudioHost {
                 }
             }
         }
+        for ev in scene.drain_light_updates() {
+            match ev {
+                super::LightUpdateEvent::Enabled { node_id, enabled } => {
+                    if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+                        node.light.enabled = enabled;
+                    }
+                }
+                super::LightUpdateEvent::Intensity { node_id, intensity } => {
+                    if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+                        node.light.intensity = intensity.max(0.0);
+                    }
+                }
+                super::LightUpdateEvent::Color { node_id, color } => {
+                    if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+                        node.light.color = color;
+                    }
+                }
+                super::LightUpdateEvent::Range { node_id, range } => {
+                    if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+                        node.light.range = range.max(0.1);
+                    }
+                }
+            }
+        }
+        if scene.take_pending_restart_scene() {
+            if let Some(proj) = self.ui.active_project.clone() {
+                let name = self.ui.active_scene_name.clone();
+                if let Ok(doc) = self.ui.storage.load_scene(&proj, &name) {
+                    self.ui.scene = doc;
+                    self.revalidate_selected_node();
+                }
+            }
+            let _ = scene.set_playtest_mode(false, "");
+            self.sync_scene_metadata_for_playtest(scene);
+            let script = self.ui.scene.main_script.clone();
+            let msg = scene.set_playtest_mode(true, &script);
+            if !msg.starts_with("OK:") {
+                self.ui.log_error(msg);
+            } else {
+                self.ui.log_info("Restarted current scene".to_string());
+            }
+            return;
+        }
         for scene_idx in scene.drain_scene_loads() {
             if let Some(proj) = self.ui.active_project.clone() {
                 let scenes = self.ui.storage.list_scenes(&proj);
