@@ -2664,6 +2664,7 @@ impl StudioHost {
         } else {
             self.ui.file_browser.clear_clipboard();
         }
+        self.ui.project_root_dir = Some(fm.root().to_path_buf());
         self.ui.available_textures = fm.list_all_textures();
         self.ui.available_meshes = fm.list_all_meshes();
         self.ui.available_audio = fm.list_all_audio();
@@ -4180,6 +4181,7 @@ impl StudioHost {
             }
         }
         params.highlight_selected = !self.ui.playtest_running
+            && !self.ui.game_mode_active
             && !self.ui.is_animator_active()
             && self.ui.settings.highlight_selected_outline;
         params.selected_has_collider = self
@@ -5858,18 +5860,19 @@ impl StudioHost {
     }
 
     fn sync_gizmo_selection_state(&self, params: &mut LiveSceneParams) {
-        let movable_ids = if self.ui.playtest_running {
+        let hide_gizmo = self.ui.playtest_running || self.ui.game_mode_active;
+        let movable_ids = if hide_gizmo {
             Vec::new()
         } else {
             self.top_level_selected_movable_ids()
         };
-        params.gizmo_mode = if self.ui.playtest_running || movable_ids.is_empty() {
+        params.gizmo_mode = if hide_gizmo || movable_ids.is_empty() {
             0
         } else {
             self.ui.gizmo_mode.as_u32()
         };
         params.snap_enabled = self.ui.snap_enabled;
-        params.selected_node_id = if self.ui.playtest_running || movable_ids.is_empty() {
+        params.selected_node_id = if hide_gizmo || movable_ids.is_empty() {
             None
         } else {
             movable_ids.first().map(|&id| id as u64)
@@ -8967,6 +8970,31 @@ impl StudioHost {
                     scene.params.gpu_profiler_enabled = self.ui.show_stats;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
+                    if !self.ui.playtest_running {
+                        scene.params.active_camera_override = if self.ui.game_mode_active {
+                            self.ui.active_camera_3d().map(|cam| {
+                                let wt = self.ui.scene.world_transform(cam.id);
+                                let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {
+                                    Some(cam.camera.clear_color)
+                                } else {
+                                    None
+                                };
+                                bbe_renderer::PlaytestCameraOverride {
+                                    position: wt.position,
+                                    rotation_deg: wt.rotation_deg,
+                                    fov_deg: cam.camera.fov_deg,
+                                    near_clip: cam.camera.near_clip,
+                                    far_clip: cam.camera.far_clip,
+                                    cull_mask: cam.camera.cull_mask,
+                                    orthographic: cam.camera.orthographic,
+                                    ortho_size: cam.camera.ortho_size,
+                                    clear_color,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                    }
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                     let mut rp = scene.render_params();
                     rp.viewport_rect_px = frame_out.viewport_rect_px;
@@ -8978,6 +9006,7 @@ impl StudioHost {
                         self.sync_selection_highlight(&mut scene.params);
                     } else {
                         scene.params.highlight_selected = !self.ui.playtest_running
+                            && !self.ui.game_mode_active
                             && !self.ui.is_animator_active()
                             && self.ui.settings.highlight_selected_outline;
                     }
@@ -8998,6 +9027,31 @@ impl StudioHost {
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                     self.append_wind_scale_box_wireframe(&mut scene.params);
                     self.update_volumetric_wind_and_phases(&mut scene.params);
+                    if !self.ui.playtest_running {
+                        scene.params.active_camera_override = if self.ui.game_mode_active {
+                            self.ui.active_camera_3d().map(|cam| {
+                                let wt = self.ui.scene.world_transform(cam.id);
+                                let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {
+                                    Some(cam.camera.clear_color)
+                                } else {
+                                    None
+                                };
+                                bbe_renderer::PlaytestCameraOverride {
+                                    position: wt.position,
+                                    rotation_deg: wt.rotation_deg,
+                                    fov_deg: cam.camera.fov_deg,
+                                    near_clip: cam.camera.near_clip,
+                                    far_clip: cam.camera.far_clip,
+                                    cull_mask: cam.camera.cull_mask,
+                                    orthographic: cam.camera.orthographic,
+                                    ortho_size: cam.camera.ortho_size,
+                                    clear_color,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                    }
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                     self.update_cached_render_params_fast(&scene.params, frame_out.viewport_rect_px);
                     if bone_attached_moved {

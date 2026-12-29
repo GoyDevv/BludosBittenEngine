@@ -385,6 +385,10 @@ pub struct BbeStudioUi {
     pub shader_mode_active: bool,
     pub shader_studio: crate::shader_studio::ShaderStudioState,
     pub ui_mode_active: bool,
+    pub game_mode_active: bool,
+    pub ui_anim_preview_active: bool,
+    pub ui_anim_preview_time: f32,
+    pub project_root_dir: Option<std::path::PathBuf>,
     pub ui_gizmo_mode: crate::ui_mode::UiGizmoMode,
     pub ui_snap_grid: bool,
     pub ui_device_preset_idx: usize,
@@ -582,6 +586,10 @@ impl BbeStudioUi {
             shader_mode_active: false,
             shader_studio: crate::shader_studio::ShaderStudioState::default(),
             ui_mode_active: false,
+            game_mode_active: false,
+            ui_anim_preview_active: false,
+            ui_anim_preview_time: 0.0,
+            project_root_dir: None,
             ui_gizmo_mode: crate::ui_mode::UiGizmoMode::Move,
             ui_snap_grid: false,
             ui_device_preset_idx: 0,
@@ -723,7 +731,7 @@ impl BbeStudioUi {
             }],
             playtest_running: false,
             playtest_paused: false,
-            playtest_window_mode: PlaytestWindowMode::Fullscreen,
+            playtest_window_mode: PlaytestWindowMode::Windowed,
             playtest_window_rect: Rect::from_min_size(pos2(260.0, 72.0), vec2(560.0, 340.0)),
             playtest_2d_elapsed: 0.0,
             canvas_2d_pan: Vec2::ZERO,
@@ -1234,6 +1242,7 @@ impl BbeStudioUi {
         self.reset_camera_focus_lock();
         self.playtest_running = false;
         self.playtest_paused = false;
+        self.playtest_window_mode = PlaytestWindowMode::Windowed;
         self.undo_stack.clear();
         self.undo_stack.set_max_steps(self.settings.undo_history_limit.clamp(10, 500) as usize);
         self.undo_stack.mark_saved();
@@ -2841,7 +2850,11 @@ impl BbeStudioUi {
         self.using_multitouch_backend = false;
         self.playtest_running = true;
         self.playtest_paused = false;
-        self.playtest_window_mode = PlaytestWindowMode::Fullscreen;
+        self.game_mode_active = true;
+        self.ui_mode_active = false;
+        self.shader_mode_active = false;
+        self.script_mode_active = false;
+        self.playtest_window_mode = PlaytestWindowMode::Windowed;
         self.playtest_2d_elapsed = 0.0;
         self.joystick_axis = [0.0, 0.0];
         self.pressed_ui_buttons.clear();
@@ -4598,7 +4611,7 @@ impl BbeStudioUi {
             };
         }
 
-        if self.playtest_running && self.playtest_window_mode == PlaytestWindowMode::Fullscreen {
+        if (self.playtest_running || self.game_mode_active) && self.playtest_window_mode == PlaytestWindowMode::Fullscreen {
             let vp = render_fullscreen_playtest(self, ctx, screen_px, &mut actions);
             return StudioFrameOutput {
                 viewport_rect_px: vp,
@@ -4800,7 +4813,18 @@ impl BbeStudioUi {
                     match self.workspace_mode {
                         WorkspaceMode::Mode3D => {
                             center_vp_px = Some(rect_to_px(vp_rect, screen_px, pixels_per_point));
-                            if !self.playtest_running {
+                            if self.playtest_running {
+                                if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                                    render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
+                                }
+                            } else if self.game_mode_active {
+                                crate::playtest::render_docked_game_preview_overlay(
+                                    self,
+                                    ui,
+                                    vp_rect,
+                                    &mut actions,
+                                );
+                            } else {
                                 render_3d_viewport_overlay(
                                     self,
                                     ui,
@@ -4811,8 +4835,6 @@ impl BbeStudioUi {
                                     camera_pitch,
                                     &mut actions,
                                 );
-                            } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
-                                render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
                             }
                         }
                         WorkspaceMode::Mode2D => {
@@ -6673,15 +6695,15 @@ impl BbeStudioUi {
                                 let shader_active = self.shader_mode_active;
                                 let script_active = !shader_active && self.script_mode_active;
                                 let ui_active = !shader_active && !script_active && self.ui_mode_active;
-                                let model_active = !shader_active && !script_active && !ui_active && self.top_ribbon_tab == 1;
-                                let home_active = !shader_active && !script_active && !ui_active && !model_active;
+                                let game_active = !shader_active && !script_active && !ui_active && (self.game_mode_active || self.playtest_running);
+                                let home_active = !shader_active && !script_active && !ui_active && !game_active;
 
                                 for (idx, lbl, active) in [
                                     (0u8, "Home", home_active),
-                                    (1, "Model", model_active),
-                                    (2, "UI", ui_active),
-                                    (3, "Script", script_active),
-                                    (4, "Shader", shader_active),
+                                    (1, "UI", ui_active),
+                                    (2, "Game", game_active),
+                                    (3, "Shader", shader_active),
+                                    (4, "Script", script_active),
                                 ] {
                                     if ui
                                         .add(
@@ -6708,76 +6730,78 @@ impl BbeStudioUi {
                                                 self.script_mode_active = false;
                                                 self.shader_mode_active = false;
                                                 self.ui_mode_active = false;
+                                                self.game_mode_active = false;
+                                                self.playtest_window_mode = PlaytestWindowMode::Windowed;
                                                 self.top_ribbon_tab = 0;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                             }
                                             1 => {
                                                 self.script_mode_active = false;
                                                 self.shader_mode_active = false;
-                                                self.ui_mode_active = false;
-                                                self.top_ribbon_tab = 1;
-                                                self.workspace_mode = WorkspaceMode::Mode3D;
-                                                if let Some(zone) =
-                                                    self.dock.find_panel_zone(DockPanelId::Files)
-                                                {
-                                                    if let Some(group) = self.dock.group_mut(zone) {
-                                                        group.active = DockPanelId::Files;
-                                                    }
-                                                    match zone {
-                                                        DockZone::LeftTop | DockZone::LeftBottom => {
-                                                            self.explorer_minimized = false;
-                                                        }
-                                                        DockZone::RightTop | DockZone::RightBottom => {
-                                                            self.properties_minimized = false;
-                                                        }
-                                                        DockZone::Bottom => {
-                                                            self.set_bottom_expanded(true);
-                                                        }
-                                                    }
-                                                } else {
-                                                    self.restore_panel(DockPanelId::Files);
-                                                    if self
-                                                        .dock
-                                                        .find_panel_zone(DockPanelId::Files)
-                                                        .is_none()
-                                                    {
-                                                        self.bottom_tab = BottomTab::Assets;
-                                                        self.set_bottom_expanded(true);
-                                                    }
-                                                }
+                                                self.game_mode_active = false;
+                                                self.ui_mode_active = !self.ui_mode_active;
+                                                self.top_ribbon_tab = if self.ui_mode_active { 1 } else { 0 };
                                             }
                                             2 => {
                                                 self.script_mode_active = false;
                                                 self.shader_mode_active = false;
-                                                self.ui_mode_active = !self.ui_mode_active;
-                                                self.top_ribbon_tab = if self.ui_mode_active {
-                                                    2
-                                                } else {
-                                                    0
-                                                };
+                                                self.ui_mode_active = false;
+                                                self.game_mode_active = true;
+                                                self.playtest_window_mode = PlaytestWindowMode::Windowed;
+                                                self.ui_anim_preview_time = 0.0;
+                                                self.top_ribbon_tab = 2;
+                                                self.bump_scene_revision();
                                             }
                                             3 => {
                                                 self.ui_mode_active = false;
-                                                self.shader_mode_active = false;
-                                                self.shader_mode_active = false;
-                        self.script_mode_active = !self.script_mode_active;
-                                                self.top_ribbon_tab = if self.script_mode_active {
-                                                    3
-                                                } else {
-                                                    0
-                                                };
+                                                self.game_mode_active = false;
+                                                self.script_mode_active = false;
+                                                self.shader_mode_active = !self.shader_mode_active;
+                                                self.top_ribbon_tab = if self.shader_mode_active { 3 } else { 0 };
                                             }
                                             4 => {
                                                 self.ui_mode_active = false;
-                                                self.script_mode_active = false;
-                                                self.shader_mode_active = !self.shader_mode_active;
-                                                self.top_ribbon_tab = if self.shader_mode_active {
-                                                    4
-                                                } else {
-                                                    0
-                                                };
+                                                self.game_mode_active = false;
+                                                self.shader_mode_active = false;
+                                                self.script_mode_active = !self.script_mode_active;
+                                                self.top_ribbon_tab = if self.script_mode_active { 4 } else { 0 };
                                             }
                                             _ => {}
+                                        }
+                                    }
+                                    if idx == 2 {
+                                        let is_fs = game_active
+                                            && self.playtest_window_mode == PlaytestWindowMode::Fullscreen;
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(icons::MAXIMIZE_2)
+                                                        .size(10.0)
+                                                        .color(if is_fs || game_active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            Palette::TEXT_MUTED
+                                                        }),
+                                                )
+                                                .fill(if is_fs {
+                                                    Palette::ACCENT
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                })
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(18.0, pill_inner_h)),
+                                            )
+                                            .on_hover_text("Fullscreen Game View")
+                                            .clicked()
+                                        {
+                                            self.script_mode_active = false;
+                                            self.shader_mode_active = false;
+                                            self.ui_mode_active = false;
+                                            self.game_mode_active = true;
+                                            self.top_ribbon_tab = 2;
+                                            self.playtest_window_mode = PlaytestWindowMode::Fullscreen;
+                                            self.bump_scene_revision();
                                         }
                                     }
                                 }

@@ -56,6 +56,10 @@ pub enum NodeKind {
     UiJoyStick,
     UiImageView,
     UiImageButton,
+    UiProgressBar,
+    UiSlider,
+    UiToggle,
+    UiPanel,
 }
 
 impl NodeKind {
@@ -108,6 +112,10 @@ impl NodeKind {
             Self::UiJoyStick => "JoyStick",
             Self::UiImageView => "ImageView",
             Self::UiImageButton => "ImageButton",
+            Self::UiProgressBar => "ProgressBar",
+            Self::UiSlider => "Slider",
+            Self::UiToggle => "Toggle",
+            Self::UiPanel => "Panel",
         }
     }
 
@@ -160,6 +168,10 @@ impl NodeKind {
             Self::UiJoyStick => "JOY",
             Self::UiImageView => "IMG",
             Self::UiImageButton => "IBT",
+            Self::UiProgressBar => "BAR",
+            Self::UiSlider => "SLD",
+            Self::UiToggle => "TGL",
+            Self::UiPanel => "PNL",
         }
     }
 
@@ -190,6 +202,10 @@ impl NodeKind {
                 | Self::UiJoyStick
                 | Self::UiImageView
                 | Self::UiImageButton
+                | Self::UiProgressBar
+                | Self::UiSlider
+                | Self::UiToggle
+                | Self::UiPanel
         )
     }
 
@@ -202,6 +218,10 @@ impl NodeKind {
                 | Self::UiJoyStick
                 | Self::UiImageView
                 | Self::UiImageButton
+                | Self::UiProgressBar
+                | Self::UiSlider
+                | Self::UiToggle
+                | Self::UiPanel
         )
     }
 
@@ -2725,6 +2745,83 @@ fn default_ui_pivot() -> f32 {
     0.5
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiAnimKind {
+    #[default]
+    None,
+    FadeIn,
+    FadeOut,
+    Pulse,
+    SlideInLeft,
+    SlideInRight,
+    SlideInTop,
+    SlideInBottom,
+    Bounce,
+    Shake,
+    ScalePop,
+}
+
+impl UiAnimKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::FadeIn => "Fade In",
+            Self::FadeOut => "Fade Out",
+            Self::Pulse => "Pulse",
+            Self::SlideInLeft => "Slide In Left",
+            Self::SlideInRight => "Slide In Right",
+            Self::SlideInTop => "Slide In Top",
+            Self::SlideInBottom => "Slide In Bottom",
+            Self::Bounce => "Bounce",
+            Self::Shake => "Shake",
+            Self::ScalePop => "Scale Pop",
+        }
+    }
+
+    pub fn all() -> &'static [UiAnimKind] {
+        &[
+            Self::None,
+            Self::FadeIn,
+            Self::FadeOut,
+            Self::Pulse,
+            Self::SlideInLeft,
+            Self::SlideInRight,
+            Self::SlideInTop,
+            Self::SlideInBottom,
+            Self::Bounce,
+            Self::Shake,
+            Self::ScalePop,
+        ]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiAnimationProps {
+    pub kind: UiAnimKind,
+    pub duration: f32,
+    pub delay: f32,
+    pub intensity: f32,
+    pub looping: bool,
+    pub auto_play: bool,
+    /// 0=Linear, 1=EaseIn, 2=EaseOut, 3=EaseInOut, 4=Bounce
+    pub ease: u8,
+}
+
+impl Default for UiAnimationProps {
+    fn default() -> Self {
+        Self {
+            kind: UiAnimKind::None,
+            duration: 0.6,
+            delay: 0.0,
+            intensity: 1.0,
+            looping: false,
+            auto_play: true,
+            ease: 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiElementProps {
@@ -2759,6 +2856,17 @@ pub struct UiElementProps {
     pub joystick_knob_radius: f32,
     pub joystick_deadzone: f32,
     pub joystick_knob_color: [f32; 4],
+    /// 0 = Stretch, 1 = Contain (Keep Aspect), 2 = Cover
+    pub image_fit: u8,
+    pub hover_tint: [f32; 4],
+    pub pressed_tint: [f32; 4],
+    pub progress: f32,
+    pub min_value: f32,
+    pub max_value: f32,
+    pub checked: bool,
+    pub fill_color: [f32; 4],
+    pub show_value_text: bool,
+    pub animation: UiAnimationProps,
 }
 
 impl Default for UiElementProps {
@@ -2793,6 +2901,16 @@ impl Default for UiElementProps {
             joystick_knob_radius: 28.0,
             joystick_deadzone: 0.08,
             joystick_knob_color: [1.0, 1.0, 1.0, 0.95],
+            image_fit: 1,
+            hover_tint: [1.0, 1.0, 1.0, 1.0],
+            pressed_tint: [0.78, 0.82, 0.88, 1.0],
+            progress: 0.75,
+            min_value: 0.0,
+            max_value: 1.0,
+            checked: true,
+            fill_color: [0.22, 0.74, 0.44, 1.0],
+            show_value_text: true,
+            animation: UiAnimationProps::default(),
         }
     }
 }
@@ -3242,6 +3360,56 @@ impl SceneNode {
                 node.ui.corner_radius = 12.0;
                 node.ui.stroke_width = 1.5;
                 node.ui.stroke_color = [0.0, 0.0, 0.0, 0.35];
+            }
+            NodeKind::UiProgressBar => {
+                node.ui.width = 220.0;
+                node.ui.height = 24.0;
+                node.ui.bg_color = [0.10, 0.12, 0.16, 0.88];
+                node.ui.fill_color = [0.22, 0.78, 0.42, 1.0];
+                node.ui.corner_radius = 6.0;
+                node.ui.progress = 0.75;
+                node.ui.text = "HP".to_owned();
+                node.ui.text_color = [1.0, 1.0, 1.0, 1.0];
+                node.ui.font_size = 12.0;
+                node.ui.interactive = false;
+            }
+            NodeKind::UiSlider => {
+                node.ui.width = 220.0;
+                node.ui.height = 32.0;
+                node.ui.bg_color = [0.14, 0.16, 0.22, 0.90];
+                node.ui.fill_color = [0.30, 0.62, 0.98, 1.0];
+                node.ui.corner_radius = 10.0;
+                node.ui.progress = 0.5;
+                node.ui.min_value = 0.0;
+                node.ui.max_value = 100.0;
+                node.ui.text = "Volume".to_owned();
+                node.ui.text_color = [0.95, 0.96, 0.98, 1.0];
+                node.ui.font_size = 12.0;
+                node.ui.interactive = true;
+            }
+            NodeKind::UiToggle => {
+                node.ui.width = 180.0;
+                node.ui.height = 36.0;
+                node.ui.bg_color = [0.18, 0.20, 0.26, 0.92];
+                node.ui.fill_color = [0.24, 0.76, 0.46, 1.0];
+                node.ui.corner_radius = 14.0;
+                node.ui.checked = true;
+                node.ui.text = "Option".to_owned();
+                node.ui.text_color = [0.95, 0.96, 0.98, 1.0];
+                node.ui.font_size = 13.0;
+                node.ui.interactive = true;
+            }
+            NodeKind::UiPanel => {
+                node.ui.width = 320.0;
+                node.ui.height = 220.0;
+                node.ui.bg_color = [0.08, 0.10, 0.14, 0.86];
+                node.ui.stroke_width = 1.5;
+                node.ui.stroke_color = [0.45, 0.52, 0.68, 0.45];
+                node.ui.corner_radius = 12.0;
+                node.ui.text = "Panel".to_owned();
+                node.ui.text_color = [0.92, 0.94, 0.98, 1.0];
+                node.ui.font_size = 14.0;
+                node.ui.interactive = false;
             }
             NodeKind::Decal => {
                 node.transform.position = [0.0, 0.05, 0.0];

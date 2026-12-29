@@ -907,8 +907,15 @@ pub fn render_properties_card_with_all_assets(
                             | NodeKind::UiTextButton
                             | NodeKind::UiJoyStick
                             | NodeKind::UiImageView
-                            | NodeKind::UiImageButton => {
+                            | NodeKind::UiImageButton
+                            | NodeKind::UiProgressBar
+                            | NodeKind::UiSlider
+                            | NodeKind::UiToggle
+                            | NodeKind::UiPanel => {
                                 let ui_kind = kind;
+                                let project_root = studio.project_root_dir.clone();
+                                let anim_preview_running = studio.ui_anim_preview_active;
+                                let mut toggle_anim_preview = false;
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
                                     track.merge(section_bar(
                                         ui,
@@ -1040,7 +1047,7 @@ pub fn render_properties_card_with_all_assets(
                                             t
                                         },
                                     ));
-                                    if matches!(ui_kind, NodeKind::UiTextView | NodeKind::UiTextButton) {
+                                    if matches!(ui_kind, NodeKind::UiTextView | NodeKind::UiTextButton | NodeKind::UiImageButton | NodeKind::UiToggle | NodeKind::UiPanel) {
                                         track.merge(section_bar(
                                             ui,
                                             "prop_sec_ui_text",
@@ -1085,6 +1092,151 @@ pub fn render_properties_card_with_all_assets(
                                             true,
                                             |ui| {
                                                 let mut t = EditTrack::default();
+                                                // Live PNG thumbnail preview + filename & dimensions badge
+                                                let cur_path = node.ui.image_path.clone().unwrap_or_default();
+                                                let preview_tex = if !cur_path.trim().is_empty() {
+                                                    crate::ui_mode::load_ui_image_texture_in_project(
+                                                        ui.ctx(),
+                                                        &cur_path,
+                                                        project_root.as_deref(),
+                                                    )
+                                                } else {
+                                                    None
+                                                };
+                                                Frame::new()
+                                                    .fill(Color32::from_rgb(16, 18, 24))
+                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                    .corner_radius(CornerRadius::same(6))
+                                                    .inner_margin(Margin::same(6))
+                                                    .show(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            let thumb_sz = vec2(56.0, 56.0);
+                                                            let (thumb_rect, _) = ui.allocate_exact_size(thumb_sz, Sense::hover());
+                                                            let p = ui.painter_at(thumb_rect);
+                                                            // Checkerboard backdrop for transparent PNGs
+                                                            let cell = 8.0_f32;
+                                                            let cols = (thumb_rect.width() / cell).ceil() as i32;
+                                                            let rows = (thumb_rect.height() / cell).ceil() as i32;
+                                                            for ry in 0..rows {
+                                                                for rx in 0..cols {
+                                                                    let c = if (rx + ry) % 2 == 0 {
+                                                                        Color32::from_rgb(38, 42, 52)
+                                                                    } else {
+                                                                        Color32::from_rgb(26, 29, 36)
+                                                                    };
+                                                                    let cr = Rect::from_min_size(
+                                                                        pos2(thumb_rect.left() + rx as f32 * cell, thumb_rect.top() + ry as f32 * cell),
+                                                                        vec2(cell, cell),
+                                                                    ).intersect(thumb_rect);
+                                                                    p.rect_filled(cr, CornerRadius::ZERO, c);
+                                                                }
+                                                            }
+                                                            if let Some(ref tex) = preview_tex {
+                                                                let [tw, th] = tex.size();
+                                                                let asp = (tw.max(1) as f32) / (th.max(1) as f32);
+                                                                let draw_sz = if asp >= 1.0 {
+                                                                    vec2(thumb_rect.width(), thumb_rect.width() / asp)
+                                                                } else {
+                                                                    vec2(thumb_rect.height() * asp, thumb_rect.height())
+                                                                };
+                                                                let draw_r = Rect::from_center_size(thumb_rect.center(), draw_sz);
+                                                                p.image(
+                                                                    tex.id(),
+                                                                    draw_r,
+                                                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                                                                    Color32::WHITE,
+                                                                );
+                                                            } else {
+                                                                p.text(
+                                                                    thumb_rect.center(),
+                                                                    Align2::CENTER_CENTER,
+                                                                    icons::IMAGE,
+                                                                    FontId::proportional(20.0),
+                                                                    Palette::TEXT_MUTED,
+                                                                );
+                                                            }
+                                                            p.rect_stroke(thumb_rect, CornerRadius::same(4), Stroke::new(1.0_f32, Palette::BORDER), egui::StrokeKind::Inside);
+
+                                                            ui.vertical(|ui| {
+                                                                let fname = cur_path
+                                                                    .rsplit(|c| c == '/' || c == '\\')
+                                                                    .next()
+                                                                    .filter(|s| !s.is_empty())
+                                                                    .unwrap_or("No PNG selected");
+                                                                ui.label(
+                                                                    RichText::new(fname)
+                                                                        .size(11.0)
+                                                                        .strong()
+                                                                        .color(if preview_tex.is_some() {
+                                                                            Color32::WHITE
+                                                                        } else {
+                                                                            Palette::TEXT_MUTED
+                                                                        }),
+                                                                );
+                                                                if let Some(ref tex) = preview_tex {
+                                                                    let [tw, th] = tex.size();
+                                                                    ui.label(
+                                                                        RichText::new(format!("{tw} × {th} px  ·  PNG/Image loaded"))
+                                                                            .size(9.5)
+                                                                            .color(Palette::SUCCESS),
+                                                                    );
+                                                                } else if !cur_path.trim().is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new("Image file not found on disk")
+                                                                            .size(9.5)
+                                                                            .color(Palette::WARNING),
+                                                                    );
+                                                                } else {
+                                                                    ui.label(
+                                                                        RichText::new("Pick a project PNG below")
+                                                                            .size(9.5)
+                                                                            .color(Palette::TEXT_MUTED),
+                                                                    );
+                                                                }
+                                                            });
+                                                        });
+                                                    });
+
+                                                kv_row(ui, split_x, "Project PNG", |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        let selected_lbl = if cur_path.trim().is_empty() {
+                                                            "Choose PNG...".to_string()
+                                                        } else {
+                                                            cur_path
+                                                                .rsplit(|c| c == '/' || c == '\\')
+                                                                .next()
+                                                                .unwrap_or(&cur_path)
+                                                                .to_string()
+                                                        };
+                                                        egui::ComboBox::from_id_salt(("ui_img_picker", sel_id))
+                                                            .selected_text(selected_lbl)
+                                                            .width((ui.available_width() - 32.0).max(90.0))
+                                                            .show_ui(ui, |ui| {
+                                                                if ui.selectable_label(node.ui.image_path.is_none(), "(None)").clicked() {
+                                                                    node.ui.image_path = None;
+                                                                    t.mark_discrete();
+                                                                }
+                                                                for tex_path in available_textures {
+                                                                    let is_sel = node.ui.image_path.as_deref() == Some(tex_path.as_str());
+                                                                    if ui.selectable_label(is_sel, tex_path).clicked() {
+                                                                        node.ui.image_path = Some(tex_path.clone());
+                                                                        crate::ui_mode::invalidate_ui_image_cache(ui.ctx(), tex_path);
+                                                                        t.mark_discrete();
+                                                                    }
+                                                                }
+                                                            });
+                                                        if !cur_path.is_empty()
+                                                            && ui
+                                                                .small_button(icons::X)
+                                                                .on_hover_text("Clear Image")
+                                                                .clicked()
+                                                        {
+                                                            node.ui.image_path = None;
+                                                            t.mark_discrete();
+                                                        }
+                                                    });
+                                                });
+
                                                 let mut path_buf = node.ui.image_path.clone().unwrap_or_default();
                                                 kv_row(ui, split_x, "Image Path", |ui| {
                                                     if ui.text_edit_singleline(&mut path_buf).changed() {
@@ -1096,11 +1248,33 @@ pub fn render_properties_card_with_all_assets(
                                                         t.mark_discrete();
                                                     }
                                                 });
+                                                kv_row(ui, split_x, "Fit Mode", |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        for (fit_idx, fit_lbl) in [(0u8, "Stretch"), (1, "Contain"), (2, "Cover")] {
+                                                            if ui.selectable_label(node.ui.image_fit == fit_idx, fit_lbl).clicked() {
+                                                                node.ui.image_fit = fit_idx;
+                                                                t.mark_discrete();
+                                                            }
+                                                        }
+                                                    });
+                                                });
                                                 kv_row(ui, split_x, "Image Tint", |ui| {
                                                     if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.image_tint).changed() {
                                                         t.mark_discrete();
                                                     }
                                                 });
+                                                if ui_kind == NodeKind::UiImageButton {
+                                                    kv_row(ui, split_x, "Hover Tint", |ui| {
+                                                        if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.hover_tint).changed() {
+                                                            t.mark_discrete();
+                                                        }
+                                                    });
+                                                    kv_row(ui, split_x, "Pressed Tint", |ui| {
+                                                        if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.pressed_tint).changed() {
+                                                            t.mark_discrete();
+                                                        }
+                                                    });
+                                                }
                                                 t
                                             },
                                         ));
@@ -1137,6 +1311,174 @@ pub fn render_properties_card_with_all_assets(
                                             },
                                         ));
                                     }
+                                    if ui_kind == NodeKind::UiProgressBar {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_ui_progress",
+                                            "Progress Bar",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                kv_row(ui, split_x, "Progress", |ui| {
+                                                    if ui.add(egui::Slider::new(&mut node.ui.progress, 0.0..=1.0)).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Fill Color", |ui| {
+                                                    if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.fill_color).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                if kv_checkbox_row(ui, split_x, "Show % Label", &mut node.ui.show_value_text) {
+                                                    t.mark_discrete();
+                                                }
+                                                t
+                                            },
+                                        ));
+                                    }
+                                    if ui_kind == NodeKind::UiSlider {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_ui_slider",
+                                            "Slider",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                kv_row(ui, split_x, "Min / Max", |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        let rmin = ui.add(egui::DragValue::new(&mut node.ui.min_value).speed(0.1).prefix("Min: "));
+                                                        let rmax = ui.add(egui::DragValue::new(&mut node.ui.max_value).speed(0.1).prefix("Max: "));
+                                                        if rmin.changed() || rmax.changed() {
+                                                            if node.ui.max_value <= node.ui.min_value + 0.001 {
+                                                                node.ui.max_value = node.ui.min_value + 0.001;
+                                                            }
+                                                            node.ui.progress = node.ui.progress.clamp(node.ui.min_value, node.ui.max_value);
+                                                            t.mark_discrete();
+                                                        }
+                                                    });
+                                                });
+                                                let lo = node.ui.min_value;
+                                                let hi = node.ui.max_value.max(lo + 0.001);
+                                                kv_row(ui, split_x, "Value", |ui| {
+                                                    if ui.add(egui::Slider::new(&mut node.ui.progress, lo..=hi)).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Fill Color", |ui| {
+                                                    if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.fill_color).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                if kv_checkbox_row(ui, split_x, "Show Value", &mut node.ui.show_value_text) {
+                                                    t.mark_discrete();
+                                                }
+                                                t
+                                            },
+                                        ));
+                                    }
+                                    if ui_kind == NodeKind::UiToggle {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_ui_toggle",
+                                            "Toggle",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                if kv_checkbox_row(ui, split_x, "Checked", &mut node.ui.checked) {
+                                                    t.mark_discrete();
+                                                }
+                                                kv_row(ui, split_x, "Active Color", |ui| {
+                                                    if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.fill_color).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                t
+                                            },
+                                        ));
+                                    }
+                                    track.merge(section_bar(
+                                        ui,
+                                        "prop_sec_ui_animation",
+                                        "UI Animation",
+                                        true,
+                                        |ui| {
+                                            let mut t = EditTrack::default();
+                                            kv_row(ui, split_x, "Preset", |ui| {
+                                                egui::ComboBox::from_id_salt(("ui_anim_kind", sel_id))
+                                                    .selected_text(node.ui.animation.kind.display_name())
+                                                    .width(ui.available_width().max(100.0))
+                                                    .show_ui(ui, |ui| {
+                                                        for &ak in crate::model::UiAnimKind::all() {
+                                                            if ui.selectable_label(node.ui.animation.kind == ak, ak.display_name()).clicked() {
+                                                                node.ui.animation.kind = ak;
+                                                                t.mark_discrete();
+                                                            }
+                                                        }
+                                                    });
+                                            });
+                                            if node.ui.animation.kind != crate::model::UiAnimKind::None {
+                                                kv_row(ui, split_x, "Duration (s)", |ui| {
+                                                    if ui.add(egui::DragValue::new(&mut node.ui.animation.duration).speed(0.05).range(0.05..=20.0)).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Delay (s)", |ui| {
+                                                    if ui.add(egui::DragValue::new(&mut node.ui.animation.delay).speed(0.05).range(0.0..=10.0)).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Intensity", |ui| {
+                                                    if ui.add(egui::Slider::new(&mut node.ui.animation.intensity, 0.1..=3.0)).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Easing", |ui| {
+                                                    let ease_names = ["Linear", "Ease In", "Ease Out", "Ease In-Out", "Bounce"];
+                                                    let cur_e = ease_names.get(node.ui.animation.ease as usize).copied().unwrap_or("Ease In-Out");
+                                                    egui::ComboBox::from_id_salt(("ui_anim_ease", sel_id))
+                                                        .selected_text(cur_e)
+                                                        .width(ui.available_width().max(100.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for (idx, lbl) in ease_names.iter().enumerate() {
+                                                                if ui.selectable_label(node.ui.animation.ease == idx as u8, *lbl).clicked() {
+                                                                    node.ui.animation.ease = idx as u8;
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                });
+                                                if kv_checkbox_row(ui, split_x, "Loop", &mut node.ui.animation.looping) {
+                                                    t.mark_discrete();
+                                                }
+                                                if kv_checkbox_row(ui, split_x, "Auto-Play", &mut node.ui.animation.auto_play) {
+                                                    t.mark_discrete();
+                                                }
+                                                kv_row(ui, split_x, "Preview", |ui| {
+                                                    let lbl = if anim_preview_running {
+                                                        format!("{} Stop Preview", icons::SQUARE)
+                                                    } else {
+                                                        format!("{} Preview Anim", icons::PLAY)
+                                                    };
+                                                    if ui
+                                                        .add(
+                                                            Button::new(
+                                                                RichText::new(lbl).size(10.5).color(if anim_preview_running {
+                                                                    Palette::DANGER
+                                                                } else {
+                                                                    Palette::SUCCESS
+                                                                }),
+                                                            )
+                                                            .min_size(vec2(110.0, 22.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        toggle_anim_preview = true;
+                                                    }
+                                                });
+                                            }
+                                            t
+                                        },
+                                    ));
                                     track.merge(render_identity_section(
                                         ui,
                                         split_x,
@@ -1148,6 +1490,10 @@ pub fn render_properties_card_with_all_assets(
                                         &mut open_script,
                                         &mut open_save_prefab,
                                     ));
+                                }
+                                if toggle_anim_preview {
+                                    studio.ui_anim_preview_active = !studio.ui_anim_preview_active;
+                                    studio.ui_anim_preview_time = 0.0;
                                 }
                             }
                             NodeKind::Sprite2D | NodeKind::Camera2D => {
@@ -1428,6 +1774,56 @@ pub fn render_properties_card_with_all_assets(
                                     .nodes
                                     .iter()
                                     .any(|n| n.parent_id == Some(sel_id) && n.kind.is_3d_mesh());
+                                let cam_preview_snapshot = if kind == NodeKind::Camera {
+                                    let cam_wt = studio.scene.world_transform(sel_id);
+                                    let mut objs: Vec<([f32; 3], [f32; 3], Color32, bool)> = Vec::new();
+                                    for sn in &studio.scene.nodes {
+                                        if sn.id == sel_id || !sn.visible {
+                                            continue;
+                                        }
+                                        if sn.kind.is_3d_mesh()
+                                            || matches!(
+                                                sn.kind,
+                                                NodeKind::PointLight
+                                                    | NodeKind::SpotLight
+                                                    | NodeKind::DirectionalLight
+                                                    | NodeKind::TriggerZone
+                                                    | NodeKind::ParticleEmitter
+                                            )
+                                        {
+                                            let wt = studio.scene.world_transform(sn.id);
+                                            let is_light = matches!(
+                                                sn.kind,
+                                                NodeKind::PointLight
+                                                    | NodeKind::SpotLight
+                                                    | NodeKind::DirectionalLight
+                                            );
+                                            let c = if is_light {
+                                                let col = sn.light.color;
+                                                Color32::from_rgb(
+                                                    (col[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                                    (col[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                                    (col[2].clamp(0.0, 1.0) * 255.0) as u8,
+                                                )
+                                            } else if sn.kind == NodeKind::TriggerZone {
+                                                Color32::from_rgb(80, 220, 140)
+                                            } else {
+                                                let col = sn.material.base_color;
+                                                Color32::from_rgb(
+                                                    (col[0].clamp(0.0, 1.0) * 255.0) as u8,
+                                                    (col[1].clamp(0.0, 1.0) * 255.0) as u8,
+                                                    (col[2].clamp(0.0, 1.0) * 255.0) as u8,
+                                                )
+                                            };
+                                            let is_sphere = is_light
+                                                || matches!(sn.kind, NodeKind::Sphere | NodeKind::Capsule);
+                                            objs.push((wt.position, wt.scale, c, is_sphere));
+                                        }
+                                    }
+                                    Some((cam_wt.position, cam_wt.rotation_deg, objs))
+                                } else {
+                                    None
+                                };
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
                                     if kind.is_3d_mesh() {
                                         track.merge(section_bar(
@@ -3261,6 +3657,16 @@ pub fn render_properties_card_with_all_assets(
                                             true,
                                             |ui| {
                                                 let mut t = EditTrack::default();
+                                                if let Some((cam_pos, cam_rot_deg, ref preview_objs)) = cam_preview_snapshot {
+                                                    render_camera3d_perspective_preview(
+                                                        ui,
+                                                        cam_pos,
+                                                        cam_rot_deg,
+                                                        &node.camera,
+                                                        preview_objs,
+                                                    );
+                                                    ui.add_space(4.0);
+                                                }
                                                 if matches_filter(&filter, "Active") {
                                                     if kv_checkbox_row(
                                                         ui,
@@ -9312,4 +9718,241 @@ mod tests {
         sanitize_scale_component(&mut nan);
         assert!((nan - 1.0).abs() < 1e-6);
     }
+}
+
+
+/// Real-time 16:9 Camera3D Perspective/Orthographic viewfinder preview inside the Properties panel.
+fn render_camera3d_perspective_preview(
+    ui: &mut egui::Ui,
+    cam_pos: [f32; 3],
+    cam_rot_deg: [f32; 3],
+    cam: &crate::model::CameraProps,
+    scene_objs: &[([f32; 3], [f32; 3], Color32, bool)],
+) {
+    let avail_w = ui.available_width().max(140.0);
+    let preview_h = (avail_w * 9.0 / 16.0).clamp(96.0, 152.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(avail_w, preview_h), Sense::hover());
+    let p = ui.painter_at(rect);
+
+    // Background clear color
+    let bg = Color32::from_rgb(
+        (cam.clear_color[0].clamp(0.0, 1.0) * 255.0) as u8,
+        (cam.clear_color[1].clamp(0.0, 1.0) * 255.0) as u8,
+        (cam.clear_color[2].clamp(0.0, 1.0) * 255.0) as u8,
+    );
+    p.rect_filled(rect, CornerRadius::same(6), bg);
+
+    // Build camera basis (YXZ Euler, right-handed, looking down -Z) matching PlaytestCameraOverride
+    let pitch = cam_rot_deg[0].to_radians();
+    let yaw = cam_rot_deg[1].to_radians();
+    let roll = cam_rot_deg[2].to_radians();
+    let (sy, cy) = yaw.sin_cos();
+    let (sp, cp) = pitch.sin_cos();
+    let (sr, cr) = roll.sin_cos();
+    // R = Ry(yaw) * Rx(pitch) * Rz(roll)
+    let right = [
+        cy * cr + sy * sp * sr,
+        cp * sr,
+        -sy * cr + cy * sp * sr,
+    ];
+    let up = [
+        -cy * sr + sy * sp * cr,
+        cp * cr,
+        sy * sr + cy * sp * cr,
+    ];
+    let forward = [
+        -sy * cp,
+        sp,
+        -cy * cp,
+    ];
+
+    let aspect = (rect.width() / rect.height().max(1.0)).max(0.2);
+    let near = cam.near_clip.clamp(0.01, 10.0);
+    let far = cam.far_clip.clamp(0.5, 5000.0).max(near + 0.1);
+    let tan_half_fov = (cam.fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan().max(0.05);
+    let ortho_half_h = cam.ortho_size.clamp(0.1, 200.0);
+    let ortho_half_w = ortho_half_h * aspect;
+
+    let to_cam = |w: [f32; 3]| -> [f32; 3] {
+        let d = [w[0] - cam_pos[0], w[1] - cam_pos[1], w[2] - cam_pos[2]];
+        let cx = d[0] * right[0] + d[1] * right[1] + d[2] * right[2];
+        let cy_v = d[0] * up[0] + d[1] * up[1] + d[2] * up[2];
+        let cz = d[0] * forward[0] + d[1] * forward[1] + d[2] * forward[2];
+        [cx, cy_v, cz]
+    };
+
+    let project_cam = |c: [f32; 3]| -> Option<egui::Pos2> {
+        if c[2] < near || c[2] > far {
+            return None;
+        }
+        let (ndc_x, ndc_y) = if cam.orthographic {
+            (c[0] / ortho_half_w, c[1] / ortho_half_h)
+        } else {
+            let denom_y = c[2] * tan_half_fov;
+            let denom_x = denom_y * aspect;
+            (c[0] / denom_x, c[1] / denom_y)
+        };
+        let sx = rect.center().x + ndc_x * (rect.width() * 0.5);
+        let sy_p = rect.center().y - ndc_y * (rect.height() * 0.5);
+        Some(pos2(sx, sy_p))
+    };
+
+    // Subtle ground horizon tint when horizon is visible
+    let horizon_y = rect.center().y + (forward[1] / tan_half_fov) * (rect.height() * 0.5);
+    if horizon_y < rect.bottom() {
+        let ground_top = horizon_y.clamp(rect.top(), rect.bottom());
+        let ground_rect = Rect::from_min_max(pos2(rect.left(), ground_top), rect.max);
+        p.rect_filled(
+            ground_rect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(12, 16, 22, 72),
+        );
+    }
+
+    // Draw world Y=0 ground grid lines
+    let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(140, 170, 210, 42));
+    let axis_x_stroke = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(239, 68, 68, 120));
+    let axis_z_stroke = Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(59, 130, 246, 120));
+    let draw_clipped_seg = |a_w: [f32; 3], b_w: [f32; 3], stroke: Stroke| {
+        let mut a = to_cam(a_w);
+        let mut b = to_cam(b_w);
+        if a[2] < near && b[2] < near {
+            return;
+        }
+        if a[2] < near {
+            let t = (near - a[2]) / (b[2] - a[2]).max(1e-5);
+            a = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, near];
+        } else if b[2] < near {
+            let t = (near - b[2]) / (a[2] - b[2]).max(1e-5);
+            b = [b[0] + (a[0] - b[0]) * t, b[1] + (a[1] - b[1]) * t, near];
+        }
+        if let (Some(pa), Some(pb)) = (project_cam(a), project_cam(b)) {
+            p.line_segment([pa, pb], stroke);
+        }
+    };
+    let grid_extent = 12;
+    let step = 2.0_f32;
+    for i in -6..=6 {
+        let v = i as f32 * step;
+        let st_x = if i == 0 { axis_x_stroke } else { grid_stroke };
+        let st_z = if i == 0 { axis_z_stroke } else { grid_stroke };
+        draw_clipped_seg([-(grid_extent as f32), 0.0, v], [grid_extent as f32, 0.0, v], st_x);
+        draw_clipped_seg([v, 0.0, -(grid_extent as f32)], [v, 0.0, grid_extent as f32], st_z);
+    }
+
+    // Sort 3D scene objects back-to-front by camera depth and project wireframe/shaded bounds
+    let mut sorted: Vec<(f32, [f32; 3], [f32; 3], Color32, bool)> = scene_objs
+        .iter()
+        .filter_map(|&(pos, scl, col, is_sph)| {
+            let c = to_cam(pos);
+            if c[2] >= near * 0.5 && c[2] <= far {
+                Some((c[2], pos, scl, col, is_sph))
+            } else {
+                None
+            }
+        })
+        .collect();
+    sorted.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    const BOX_EDGES: [(usize, usize); 12] = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+
+    for (depth, pos, scl, col, is_sphere) in sorted {
+        let hx = (scl[0].abs() * 0.5).max(0.15);
+        let hy = (scl[1].abs() * 0.5).max(0.15);
+        let hz = (scl[2].abs() * 0.5).max(0.15);
+        if is_sphere {
+            if let Some(center_2d) = project_cam(to_cam(pos)) {
+                let rad_world = hx.max(hy).max(hz);
+                let rad_px = if cam.orthographic {
+                    (rad_world / ortho_half_h) * (rect.height() * 0.5)
+                } else {
+                    (rad_world / (depth.max(near) * tan_half_fov)) * (rect.height() * 0.5)
+                }
+                .clamp(2.5, rect.height() * 0.45);
+                let fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 150);
+                p.circle_filled(center_2d, rad_px, fill);
+                p.circle_stroke(center_2d, rad_px, Stroke::new(1.1_f32, col));
+            }
+        } else {
+            let corners = [
+                [pos[0] - hx, pos[1] - hy, pos[2] - hz],
+                [pos[0] + hx, pos[1] - hy, pos[2] - hz],
+                [pos[0] + hx, pos[1] + hy, pos[2] - hz],
+                [pos[0] - hx, pos[1] + hy, pos[2] - hz],
+                [pos[0] - hx, pos[1] - hy, pos[2] + hz],
+                [pos[0] + hx, pos[1] - hy, pos[2] + hz],
+                [pos[0] + hx, pos[1] + hy, pos[2] + hz],
+                [pos[0] - hx, pos[1] + hy, pos[2] + hz],
+            ];
+            let proj_pts: [Option<egui::Pos2>; 8] = std::array::from_fn(|i| project_cam(to_cam(corners[i])));
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut valid = 0usize;
+            for pt in proj_pts.iter().flatten() {
+                min_x = min_x.min(pt.x);
+                max_x = max_x.max(pt.x);
+                min_y = min_y.min(pt.y);
+                max_y = max_y.max(pt.y);
+                valid += 1;
+            }
+            if valid >= 3 {
+                let bb = Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y));
+                p.rect_filled(
+                    bb,
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 72),
+                );
+            }
+            let edge_stroke = Stroke::new(1.1_f32, col);
+            for (i0, i1) in BOX_EDGES {
+                if let (Some(a), Some(b)) = (proj_pts[i0], proj_pts[i1]) {
+                    p.line_segment([a, b], edge_stroke);
+                }
+            }
+        }
+    }
+
+    // Rule-of-thirds faint viewfinder guides
+    let guide_col = Color32::from_rgba_unmultiplied(255, 255, 255, 22);
+    for frac in [1.0 / 3.0, 2.0 / 3.0] {
+        let gx = rect.left() + rect.width() * frac;
+        let gy = rect.top() + rect.height() * frac;
+        p.line_segment([pos2(gx, rect.top()), pos2(gx, rect.bottom())], Stroke::new(0.8_f32, guide_col));
+        p.line_segment([pos2(rect.left(), gy), pos2(rect.right(), gy)], Stroke::new(0.8_f32, guide_col));
+    }
+
+    // Top-left projection badge & top-right Active badge
+    let mode_lbl = if cam.orthographic {
+        format!("ORTHO  {:.1}", cam.ortho_size)
+    } else {
+        format!("PERSP  {:.0}°", cam.fov_deg)
+    };
+    let badge_r = Rect::from_min_size(pos2(rect.left() + 6.0, rect.top() + 5.0), vec2(84.0, 16.0));
+    p.rect_filled(badge_r, CornerRadius::same(4), Color32::from_rgba_unmultiplied(10, 12, 18, 195));
+    p.text(
+        badge_r.center(),
+        Align2::CENTER_CENTER,
+        mode_lbl,
+        FontId::monospace(9.0),
+        Color32::from_rgb(220, 232, 248),
+    );
+    if cam.is_active {
+        let act_r = Rect::from_min_size(pos2(rect.right() - 54.0, rect.top() + 5.0), vec2(48.0, 16.0));
+        p.rect_filled(act_r, CornerRadius::same(4), Color32::from_rgba_unmultiplied(16, 185, 129, 210));
+        p.text(
+            act_r.center(),
+            Align2::CENTER_CENTER,
+            "ACTIVE",
+            FontId::monospace(8.5),
+            Color32::BLACK,
+        );
+    }
+
+    p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, Palette::BORDER_BRIGHT), egui::StrokeKind::Inside);
 }
