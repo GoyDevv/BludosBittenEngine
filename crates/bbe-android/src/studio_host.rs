@@ -5994,10 +5994,56 @@ impl StudioHost {
                     scene.node_scripts.push((nid, src));
                 }
             }
-            if node.kind == NodeKind::Node3D
+            if (node.has_character_body || node.kind == NodeKind::CharacterBody3D)
+                && self.ui.scene.is_effectively_visible(node.id)
+            {
+                let wt = self.ui.scene.world_transform(node.id);
+                if !node.kind.is_3d_mesh() {
+                    scene.non_mesh_physics_transforms.insert(
+                        nid,
+                        (wt.position, wt.rotation_deg, wt.scale),
+                    );
+                }
+                let cb_shape = match node.character_body.collider_shape {
+                    bbe_editor_ui::CharacterColliderShape::Capsule => 0u8,
+                    bbe_editor_ui::CharacterColliderShape::Sphere => 1u8,
+                    bbe_editor_ui::CharacterColliderShape::Cylinder => 2u8,
+                };
+                scene.set_node_physics_config(
+                    nid,
+                    bbe_engine::playtest::PhysicsBodyConfig {
+                        enabled: true,
+                        is_static: false,
+                        body_type: 2,
+                        mass: 70.0,
+                        gravity_scale: node.character_body.gravity_scale,
+                        collision_layer: node.collider.collision_layer,
+                        collision_mask: node.collider.collision_mask
+                            & self
+                                .ui
+                                .project_settings
+                                .collision_matrix_mask_for_layer(node.collider.collision_layer),
+                        is_character_body: true,
+                        character_shape: cb_shape,
+                        character_radius: node.character_body.capsule_radius,
+                        character_height: node.character_body.capsule_height,
+                        character_offset: node.character_body.collider_offset,
+                        character_slope_limit_deg: node.character_body.max_slope_deg,
+                        character_step_height: node.character_body.step_height,
+                        character_snap_distance: if node.character_body.ground_snap { 0.25 } else { 0.0 },
+                        character_skin_width: 0.02,
+                        character_push_force: node.character_body.push_force,
+                        ..Default::default()
+                    },
+                );
+            } else if !node.kind.is_3d_mesh()
+                && !node.kind.is_2d()
+                && !node.kind.is_ui_node()
+                && node.kind != NodeKind::TriggerZone
                 && (node.physics.enabled || node.collider.enabled)
                 && self.ui.scene.is_effectively_visible(node.id)
                 && !self.has_ancestor_with_enabled_model_collider(node.id)
+                && !self.has_character_body_ancestor(node.id)
             {
                 let body_type = if !node.physics.enabled {
                     1u8
@@ -6125,47 +6171,8 @@ impl StudioHost {
                         ..Default::default()
                     },
                 );
-            } else if node.has_character_body {
-                let wt = self.ui.scene.world_transform(node.id);
-                if !node.kind.is_3d_mesh() {
-                    scene.non_mesh_physics_transforms.insert(
-                        nid,
-                        (wt.position, wt.rotation_deg, wt.scale),
-                    );
-                }
-                let cb_shape = match node.character_body.collider_shape {
-                    bbe_editor_ui::CharacterColliderShape::Capsule => 0u8,
-                    bbe_editor_ui::CharacterColliderShape::Sphere => 1u8,
-                    bbe_editor_ui::CharacterColliderShape::Cylinder => 2u8,
-                };
-                scene.set_node_physics_config(
-                    nid,
-                    bbe_engine::playtest::PhysicsBodyConfig {
-                        enabled: true,
-                        is_static: false,
-                        body_type: 2,
-                        mass: 70.0,
-                        gravity_scale: node.character_body.gravity_scale,
-                        collision_layer: node.collider.collision_layer,
-                        collision_mask: node.collider.collision_mask
-                            & self
-                                .ui
-                                .project_settings
-                                .collision_matrix_mask_for_layer(node.collider.collision_layer),
-                        is_character_body: true,
-                        character_shape: cb_shape,
-                        character_radius: node.character_body.capsule_radius,
-                        character_height: node.character_body.capsule_height,
-                        character_offset: node.character_body.collider_offset,
-                        character_slope_limit_deg: node.character_body.max_slope_deg,
-                        character_step_height: node.character_body.step_height,
-                        character_snap_distance: if node.character_body.ground_snap { 0.25 } else { 0.0 },
-                        character_skin_width: 0.02,
-                        character_push_force: node.character_body.push_force,
-                        ..Default::default()
-                    },
-                );
             } else if node.kind.is_3d_mesh()
+                && self.ui.scene.is_effectively_visible(node.id)
                 && (node.physics.enabled || node.collider.enabled)
                 && !self.has_ancestor_with_enabled_model_collider(node.id)
                 && !self.has_character_body_ancestor(node.id)
@@ -6945,6 +6952,25 @@ impl StudioHost {
                         self.clear_playtest_runtime_state(scene);
                         self.restore_playtest_editor_state();
                     } else {
+                        scene.params.active_camera_override = self.ui.active_camera_3d().map(|cam| {
+                            let wt = self.ui.scene.world_transform(cam.id);
+                            let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {
+                                Some(cam.camera.clear_color)
+                            } else {
+                                None
+                            };
+                            bbe_renderer::PlaytestCameraOverride {
+                                position: wt.position,
+                                rotation_deg: wt.rotation_deg,
+                                fov_deg: cam.camera.fov_deg,
+                                near_clip: cam.camera.near_clip,
+                                far_clip: cam.camera.far_clip,
+                                cull_mask: cam.camera.cull_mask,
+                                orthographic: cam.camera.orthographic,
+                                ortho_size: cam.camera.ortho_size,
+                                clear_color,
+                            }
+                        });
                         self.cached_render_params_valid = false;
                         self.last_synced_revision = self.ui.scene_revision;
                         self.last_frame = Instant::now();
@@ -12542,4 +12568,70 @@ f 5 7 8
         }
         assert!(undo_steps <= 4, "aggressive trim must cap undo stack to <= 4, got {undo_steps}");
     }
+    #[test]
+    fn tier_b_playtest_camera_frame0_and_all_physics_node_kinds_sync() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+
+        // 1. Add a Camera3D with custom FOV & position
+        let cam_id = host.ui.scene.add_node(NodeKind::Camera, None);
+        if let Some(cam) = host.ui.scene.node_by_id_mut(cam_id) {
+            cam.transform.position = [1.5, 2.2, 4.0];
+            cam.camera.fov_deg = 78.0;
+            cam.camera.is_active = true;
+        }
+
+        // 2. Add a Node3D with BOTH has_character_body=true AND collider.enabled=true
+        let player_id = host.ui.scene.add_node(NodeKind::Node3D, None);
+        if let Some(p) = host.ui.scene.node_by_id_mut(player_id) {
+            p.has_character_body = true;
+            p.collider.enabled = true;
+        }
+
+        // 3. Add a physics-enabled PointLight (non-Node3D, non-mesh 3D node)
+        let lantern_id = host.ui.scene.add_node(NodeKind::PointLight, None);
+        if let Some(l) = host.ui.scene.node_by_id_mut(lantern_id) {
+            l.physics.enabled = true;
+            l.collider.enabled = true;
+        }
+
+        // 4. Add a hidden Cube with physics enabled (must NOT spawn ghost Rapier body)
+        let hidden_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(h) = host.ui.scene.node_by_id_mut(hidden_id) {
+            h.visible = false;
+            h.physics.enabled = true;
+            h.collider.enabled = true;
+        }
+
+        host.sync_scene_metadata_for_playtest(&mut scene);
+
+        // Player must be registered as a CharacterBody, NOT swallowed by Node3D rigidbody branch
+        let player_cfg = scene
+            .physics_configs
+            .get(&u64::from(player_id))
+            .expect("player physics config");
+        assert!(player_cfg.is_character_body, "Node3D with has_character_body must register as CharacterBody");
+
+        // Physics-enabled PointLight must be registered
+        assert!(
+            scene.physics_configs.contains_key(&u64::from(lantern_id)),
+            "physics-enabled non-mesh 3D node (PointLight) must register"
+        );
+
+        // Hidden cube must NOT register a ghost physics body
+        assert!(
+            !scene.physics_configs.contains_key(&u64::from(hidden_id)),
+            "hidden mesh must not register invisible ghost physics body"
+        );
+
+        // Camera FOV sync on apply_playtest_outputs
+        let msg = scene.set_playtest_mode(true, "");
+        assert!(msg.starts_with("OK:"), "playtest failed to start: {msg}");
+        let rp = scene.render_params();
+        let cam_ov = rp.active_camera_override.expect("active camera override");
+        assert!((cam_ov.fov_deg - 78.0).abs() < 0.01, "initial camera FOV must reach render_params on frame 0");
+        assert!((cam_ov.position[0] - 1.5).abs() < 0.01);
+        let _ = scene.set_playtest_mode(false, "");
+    }
+
 }
