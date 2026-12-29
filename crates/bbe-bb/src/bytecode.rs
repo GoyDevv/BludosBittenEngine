@@ -179,6 +179,7 @@ pub enum HostFn {
     ActionStrength = 111,
     IsKeyDown = 112,
     IsKeyJustPressed = 113,
+    NavAddLink = 114,
 }
 
 #[inline]

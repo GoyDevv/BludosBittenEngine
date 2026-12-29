@@ -43,7 +43,7 @@ pub use interaction::{
 pub use mobile_hud::{
     CrosshairMode, MobileHudState, SafeAreaInsets, TouchActionId, TouchButtonSlot,
 };
-pub use navmesh::{NavAgent, NavBakeConfig, NavCrowd, NavMesh, NavMeshStats, NavObstacleBox};
+pub use navmesh::{OffMeshLink, NavAgent, NavBakeConfig, NavCrowd, NavMesh, NavMeshStats, NavObstacleBox};
 pub use player::{PlayerError, PlayerManifest, StandalonePlayer};
 pub use playtest::{
     NodeScriptAttachment, PlaytestAnimRequest, PlaytestSession, PlaytestState, PlaytestTickOutput,

@@ -116,6 +116,7 @@ pub enum HostCommand {
     AiRegister { node_id: u32, view_range: f32, hear_range: f32 },
     AiNotifySound { pos: [f32; 3], loudness: f32 },
     AiSetPeek { node_id: u32, target: [f32; 3] },
+    NavAddLink { start: [f32; 3], end: [f32; 3], bidirectional: bool },
 }
 
 pub type HostRaycastFn<'a> = &'a dyn Fn([f32; 3], [f32; 3], f32, f32) -> Option<(u64, f32)>;
@@ -1836,6 +1837,15 @@ impl Vm {
                             };
                             let jp = self.host_keys_just_pressed.contains(&key);
                             *regs.add(base + a) = Value::from_f64(if jp { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::NavAddLink as u8 => {
+                            let bidir = f32_at(6) != 0.0;
+                            self.host_commands.push(HostCommand::NavAddLink {
+                                start: [f32_at(0), f32_at(1), f32_at(2)],
+                                end: [f32_at(3), f32_at(4), f32_at(5)],
+                                bidirectional: bidir,
+                            });
+                            *regs.add(base + a) = Value::NIL;
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }

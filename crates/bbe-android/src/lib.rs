@@ -1862,7 +1862,8 @@ impl SharedEditorScene {
                 | HostCommand::ReleaseProp { .. }
                 | HostCommand::AiRegister { .. }
                 | HostCommand::AiNotifySound { .. }
-                | HostCommand::AiSetPeek { .. } => {}
+                | HostCommand::AiSetPeek { .. }
+                | HostCommand::NavAddLink { .. } => {}
                 HostCommand::HotelGenerate { seed, floors, rooms_per_floor } => {
                     let _ = crate::net_bridge::generate_hotel_summary_json(seed, floors, rooms_per_floor);
                 }

@@ -56,7 +56,27 @@ pub struct NavMesh {
     pub rows: usize,
     pub heights: Vec<f32>,
     pub walkable: Vec<bool>,
+    pub base_walkable: Vec<bool>,
     pub walkable_count: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OffMeshLink {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub bidirectional: bool,
+    pub cost_scale: f32,
+}
+
+impl OffMeshLink {
+    pub fn new(start: Vec3, end: Vec3, bidirectional: bool) -> Self {
+        Self {
+            start,
+            end,
+            bidirectional,
+            cost_scale: 1.0,
+        }
+    }
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -170,6 +190,7 @@ impl NavMesh {
             cols,
             rows,
             heights,
+            base_walkable: walkable.clone(),
             walkable,
             walkable_count,
         }
@@ -317,6 +338,49 @@ impl NavMesh {
                 return false;
             }
         }
+    }
+
+    pub fn contains_point_3d(&self, pos: Vec3, y_margin: f32) -> bool {
+        let max_x = self.bounds_min_x + self.cols as f32 * self.cell_size;
+        let max_z = self.bounds_min_z + self.rows as f32 * self.cell_size;
+        pos.x >= self.bounds_min_x - self.cell_size
+            && pos.x <= max_x + self.cell_size
+            && pos.z >= self.bounds_min_z - self.cell_size
+            && pos.z <= max_z + self.cell_size
+            && pos.y >= self.bounds_min_y - y_margin
+            && pos.y <= self.bounds_max_y + y_margin
+    }
+
+    pub fn apply_dynamic_obstacles(&mut self, obstacles: &[NavObstacleBox], agent_radius: f32) {
+        self.walkable.copy_from_slice(&self.base_walkable);
+        if !obstacles.is_empty() {
+            let pad = agent_radius.max(0.0);
+            for r in 0..self.rows {
+                for c in 0..self.cols {
+                    let idx = r * self.cols + c;
+                    if !self.walkable[idx] {
+                        continue;
+                    }
+                    let wx = self.bounds_min_x + (c as f32 + 0.5) * self.cell_size;
+                    let wz = self.bounds_min_z + (r as f32 + 0.5) * self.cell_size;
+                    let wy = self.heights[idx];
+                    for obs in obstacles {
+                        let hx = obs.half_extents[0].abs() + pad;
+                        let hy = obs.half_extents[1].abs();
+                        let hz = obs.half_extents[2].abs() + pad;
+                        if (wx - obs.center[0]).abs() <= hx
+                            && (wz - obs.center[2]).abs() <= hz
+                            && wy <= obs.center[1] + hy + 0.25
+                            && wy + 1.6 >= obs.center[1] - hy
+                        {
+                            self.walkable[idx] = false;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.walkable_count = self.walkable.iter().filter(|&&w| w).count();
     }
 
     pub fn find_path(&self, start: Vec3, goal: Vec3) -> Option<Vec<Vec3>> {
@@ -476,6 +540,7 @@ impl NavAgent {
 #[derive(Clone, Debug, Default)]
 pub struct NavCrowd {
     navmeshes: Vec<NavMesh>,
+    off_mesh_links: Vec<OffMeshLink>,
     agents: std::collections::HashMap<u32, NavAgent>,
 }
 
@@ -488,8 +553,159 @@ impl NavCrowd {
         self.navmeshes = navmeshes;
     }
 
+    pub fn navmeshes(&self) -> &[NavMesh] {
+        &self.navmeshes
+    }
+
+    pub fn add_off_mesh_link(&mut self, link: OffMeshLink) {
+        self.off_mesh_links.push(link);
+    }
+
+    pub fn clear_off_mesh_links(&mut self) {
+        self.off_mesh_links.clear();
+    }
+
+    pub fn set_dynamic_obstacles(&mut self, obstacles: &[NavObstacleBox], agent_radius: f32) {
+        for nm in &mut self.navmeshes {
+            nm.apply_dynamic_obstacles(obstacles, agent_radius);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.agents.clear();
+    }
+
+    fn volume_index_for(&self, pos: Vec3) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, nm) in self.navmeshes.iter().enumerate() {
+            if !nm.contains_point_3d(pos, 2.0) {
+                continue;
+            }
+            if let Some(cell) = nm.nearest_walkable_cell(pos, 16) {
+                let cpos = nm.cell_center(cell.0, cell.1);
+                let dy = (cpos.y - pos.y).abs();
+                let dist = (cpos - pos).length() + dy * 2.0;
+                if best.is_none_or(|(_, d)| dist < d) {
+                    best = Some((i, dist));
+                }
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Multi-volume pathfinder supporting stacked floors connected by OffMeshLinks.
+    pub fn find_path_multi(&self, start: Vec3, goal: Vec3) -> Option<Vec<Vec3>> {
+        if self.navmeshes.is_empty() {
+            return None;
+        }
+        let start_vol = self.volume_index_for(start);
+        let goal_vol = self.volume_index_for(goal);
+
+        if let (Some(sv), Some(gv)) = (start_vol, goal_vol) {
+            if sv == gv {
+                if let Some(p) = self.navmeshes[sv].find_path(start, goal) {
+                    return Some(p);
+                }
+            }
+        }
+
+        if let (Some(sv), Some(gv)) = (start_vol, goal_vol) {
+            if !self.off_mesh_links.is_empty() {
+                let mut edges: Vec<(usize, usize, Vec3, Vec3, f32)> = Vec::new();
+                for link in &self.off_mesh_links {
+                    if let (Some(a), Some(b)) =
+                        (self.volume_index_for(link.start), self.volume_index_for(link.end))
+                    {
+                        let len = (link.end - link.start).length().max(0.25) * link.cost_scale.max(0.1);
+                        edges.push((a, b, link.start, link.end, len));
+                        if link.bidirectional {
+                            edges.push((b, a, link.end, link.start, len));
+                        }
+                    }
+                }
+                let n = self.navmeshes.len();
+                let mut dist = vec![f32::INFINITY; n];
+                let mut prev_edge: Vec<Option<usize>> = vec![None; n];
+                let mut visited = vec![false; n];
+                dist[sv] = 0.0;
+
+                for _ in 0..n {
+                    let mut u = None;
+                    let mut best_d = f32::INFINITY;
+                    for i in 0..n {
+                        if !visited[i] && dist[i] < best_d {
+                            best_d = dist[i];
+                            u = Some(i);
+                        }
+                    }
+                    let Some(u) = u else { break };
+                    if u == gv {
+                        break;
+                    }
+                    visited[u] = true;
+                    for (ei, &(from_v, to_v, _, _, cost)) in edges.iter().enumerate() {
+                        if from_v == u && !visited[to_v] {
+                            let nd = dist[u] + cost;
+                            if nd < dist[to_v] {
+                                dist[to_v] = nd;
+                                prev_edge[to_v] = Some(ei);
+                            }
+                        }
+                    }
+                }
+
+                if dist[gv].is_finite() {
+                    let mut chain = Vec::new();
+                    let mut cur = gv;
+                    while cur != sv {
+                        let Some(ei) = prev_edge[cur] else { break };
+                        chain.push(ei);
+                        cur = edges[ei].0;
+                    }
+                    chain.reverse();
+
+                    let mut full_path: Vec<Vec3> = Vec::new();
+                    let mut cur_pos = start;
+                    let mut cur_vol = sv;
+                    let mut ok = true;
+                    for ei in chain {
+                        let (_, next_vol, entry, exit, _) = edges[ei];
+                        if let Some(seg) = self.navmeshes[cur_vol].find_path(cur_pos, entry) {
+                            for pt in seg {
+                                if full_path.last().is_none_or(|p| (*p - pt).length_squared() > 1e-4) {
+                                    full_path.push(pt);
+                                }
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                        full_path.push(exit);
+                        cur_pos = exit;
+                        cur_vol = next_vol;
+                    }
+                    if ok {
+                        if let Some(seg) = self.navmeshes[cur_vol].find_path(cur_pos, goal) {
+                            for pt in seg {
+                                if full_path.last().is_none_or(|p| (*p - pt).length_squared() > 1e-4) {
+                                    full_path.push(pt);
+                                }
+                            }
+                            if !full_path.is_empty() {
+                                return Some(full_path);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for nm in &self.navmeshes {
+            if let Some(p) = nm.find_path(start, goal) {
+                return Some(p);
+            }
+        }
+        None
     }
 
     pub fn set_agent_target(
@@ -500,13 +716,7 @@ impl NavCrowd {
         speed: f32,
         radius: f32,
     ) -> bool {
-        let mut path = None;
-        for nm in &self.navmeshes {
-            if let Some(p) = nm.find_path(start, goal) {
-                path = Some(p);
-                break;
-            }
-        }
+        let path = self.find_path_multi(start, goal);
         let resolved_path = match path {
             Some(p) if !p.is_empty() => p,
             _ => vec![goal],
@@ -776,4 +986,55 @@ mod tests {
         assert!(crowd.is_arrived(1));
         assert!(crowd.remaining_distance(1) < 0.3);
     }
+    #[test]
+    fn multi_floor_off_mesh_link_and_dynamic_barricade_reroute() {
+        let f1 = NavMesh::bake(
+            NavBakeConfig {
+                origin: [0.0, 0.0, 0.0],
+                bounds_size: [10.0, 2.0, 10.0],
+                cell_size: 0.5,
+                ..NavBakeConfig::default()
+            },
+            &[],
+            |_x, _z| (0.0, [0.0, 1.0, 0.0]),
+        );
+        let f2 = NavMesh::bake(
+            NavBakeConfig {
+                origin: [0.0, 4.0, 0.0],
+                bounds_size: [10.0, 2.0, 10.0],
+                cell_size: 0.5,
+                ..NavBakeConfig::default()
+            },
+            &[],
+            |_x, _z| (4.0, [0.0, 1.0, 0.0]),
+        );
+        let mut crowd = NavCrowd::new();
+        crowd.set_navmeshes(vec![f1, f2]);
+        crowd.add_off_mesh_link(OffMeshLink::new(
+            Vec3::new(0.0, 0.0, 3.0),
+            Vec3::new(0.0, 4.0, 3.0),
+            true,
+        ));
+
+        let path = crowd
+            .find_path_multi(Vec3::new(-3.0, 0.0, 0.0), Vec3::new(3.0, 4.0, 0.0))
+            .expect("multi-floor path across OffMeshLink");
+        assert!(path.len() >= 3);
+        assert!((path.first().unwrap().y - 0.0).abs() < 0.6);
+        assert!((path.last().unwrap().y - 4.0).abs() < 0.6);
+
+        let before_walkable = crowd.navmeshes()[0].walkable_count;
+        crowd.set_dynamic_obstacles(
+            &[NavObstacleBox {
+                center: [0.0, 0.5, 0.0],
+                half_extents: [0.6, 1.0, 2.0],
+                is_water: false,
+            }],
+            0.25,
+        );
+        assert!(crowd.navmeshes()[0].walkable_count < before_walkable);
+        crowd.set_dynamic_obstacles(&[], 0.25);
+        assert_eq!(crowd.navmeshes()[0].walkable_count, before_walkable);
+    }
+
 }

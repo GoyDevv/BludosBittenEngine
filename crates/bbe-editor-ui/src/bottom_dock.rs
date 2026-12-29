@@ -1830,6 +1830,7 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "action_strength"
             | "is_key_down"
             | "is_key_just_pressed"
+            | "nav_add_link"
             | "play_anim"
             | "stop_anim"
             | "set_anim_speed"
@@ -2358,6 +2359,7 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         ("action_strength(name)", "action_strength(", "Analog/digital strength (0..1) of Input Map action"),
         ("is_key_down(key)", "is_key_down(", "1.0 while key or gamepad button is held"),
         ("is_key_just_pressed(key)", "is_key_just_pressed(", "1.0 on frame key or gamepad button is pressed"),
+        ("nav_add_link(x1,y1,z1,x2,y2,z2,bidir)", "nav_add_link(", "Add off-mesh NavMesh link (stairs/doors/floors)"),
     ];
     for &(sig, ins, doc) in BUILTINS {
         let split_at = sig.find('(').unwrap_or(sig.len());

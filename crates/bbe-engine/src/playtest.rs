@@ -724,6 +724,14 @@ impl PlaytestSession {
         self.nav_crowd.set_navmeshes(navmeshes);
     }
 
+    pub fn add_off_mesh_link(&mut self, link: crate::navmesh::OffMeshLink) {
+        self.nav_crowd.add_off_mesh_link(link);
+    }
+
+    pub fn set_nav_dynamic_obstacles(&mut self, obstacles: &[crate::navmesh::NavObstacleBox], radius: f32) {
+        self.nav_crowd.set_dynamic_obstacles(obstacles, radius);
+    }
+
     pub fn set_wind_zones(&mut self, winds: Vec<WindZoneConfig>) {
         self.wind_zones = winds;
     }
@@ -2478,6 +2486,13 @@ impl PlaytestSession {
                 HostCommand::NavStop { node_id } => {
                     self.nav_crowd.stop_agent(*node_id);
                 }
+                HostCommand::NavAddLink { start, end, bidirectional } => {
+                    self.nav_crowd.add_off_mesh_link(crate::navmesh::OffMeshLink::new(
+                        Vec3::from_array(*start),
+                        Vec3::from_array(*end),
+                        *bidirectional,
+                    ));
+                }
                 HostCommand::PhysicsExplosion { x, y, z, radius, force, lift } => {
                     let _ = self.physics.apply_explosion_impulse(
                         Vec3::new(*x, *y, *z),
@@ -2580,7 +2595,7 @@ impl PlaytestSession {
             ai_ids.sort_unstable();
             for ai_id in ai_ids {
                 if let Some(agent) = self.ai_agents.get_mut(&ai_id) {
-                    let out = agent.step(clamped_dt, &targets, &occluders, &[], None);
+                    let out = agent.step_with_crowd(clamped_dt, &targets, &occluders, &[], &self.nav_crowd);
                     let lvl = out.alert_level;
                     let agent_pos = agent.position;
                     self.node_positions.insert(ai_id, agent_pos);

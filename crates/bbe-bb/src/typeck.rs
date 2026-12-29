@@ -226,6 +226,7 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("action_strength".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
     checker.fn_sigs.insert("is_key_down".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
     checker.fn_sigs.insert("is_key_just_pressed".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("nav_add_link".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::I32], ret: Ty::Void });
 
     for item in &program.items {
         match item {
