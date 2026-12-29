@@ -508,6 +508,169 @@ pub fn mcp_tool_definitions() -> Value {
             "name": "save_scene",
             "description": "Save the active scene immediately to disk.",
             "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "get_engine_docs",
+            "description": "Get complete BludosBittenEngine documentation including the full .bb script language specification, all ~110 built-in host functions, NodeKinds, model importing, and real-time animation guides.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "enum": ["all", "bb_script", "nodes", "animation", "workflow"] }
+                }
+            }
+        },
+        {
+            "name": "import_asset_base64",
+            "description": "Upload any binary asset (.glb, .gltf, .obj, .fbx, .png, .jpg, .wav, .ogg, .bbpak) directly as base64 into the active project. Set auto_import_model=true for 3D models to immediately parse meshes/textures/skeletons/animations and spawn them into the live scene.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative destination path inside active project, e.g. models/monster.glb or textures/btn.png" },
+                    "base64_data": { "type": "string", "description": "Base64-encoded file bytes" },
+                    "auto_import_model": { "type": "boolean", "description": "If true and path is a 3D model (.glb/.gltf/.obj/.fbx), immediately run the full engine model importer and spawn into the live scene" }
+                },
+                "required": ["path", "base64_data"]
+            }
+        },
+        {
+            "name": "import_3d_model",
+            "description": "Run BludosBittenEngine's full 3D model importer on a .glb/.gltf/.obj/.fbx file in the active project (or copy from an absolute path into models/) to extract PBR textures, Skeleton3D/Bone3D, AnimationPlayer clips, and spawn nodes into the live scene.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Relative path inside project (e.g. models/hero.glb) or absolute path on device" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
+            "name": "get_import_status",
+            "description": "Check live progress of an active or recently finished 3D model import job.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "create_animation_clip",
+            "description": "Enable AnimationPlayer on a node and create (or select) a named keyframe animation clip in real time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer", "description": "Node ID that owns the AnimationPlayer" },
+                    "clip_name": { "type": "string" },
+                    "duration_secs": { "type": "number" },
+                    "fps": { "type": "integer" },
+                    "looping": { "type": "boolean" }
+                },
+                "required": ["node_id", "clip_name"]
+            }
+        },
+        {
+            "name": "add_animation_keyframe",
+            "description": "Add or update a keyframe (position, rotation_deg, scale, easing) for a target node on an animation clip track and refresh the live pose.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "player_node_id": { "type": "integer" },
+                    "clip_name": { "type": "string" },
+                    "target_node_id": { "type": "integer", "description": "Scene node to animate (defaults to player_node_id)" },
+                    "frame": { "type": "integer" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "scale": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "easing": { "type": "string", "enum": ["Linear", "EaseIn", "EaseOut", "EaseInOut", "Step"] }
+                },
+                "required": ["player_node_id", "clip_name", "frame"]
+            }
+        },
+        {
+            "name": "play_animation",
+            "description": "Play an animation clip live in the Studio viewport in real time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "player_node_id": { "type": "integer" },
+                    "clip_name": { "type": "string" },
+                    "speed": { "type": "number" },
+                    "looping": { "type": "boolean" }
+                },
+                "required": ["player_node_id"]
+            }
+        },
+        {
+            "name": "stop_animation",
+            "description": "Stop/pause live animation playback.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+        },
+        {
+            "name": "scrub_animation",
+            "description": "Jump to an exact frame or time_secs on an AnimationPlayer, evaluate and apply the pose immediately to the live scene, and return the resulting node transforms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "player_node_id": { "type": "integer" },
+                    "clip_name": { "type": "string" },
+                    "frame": { "type": "number" },
+                    "time_secs": { "type": "number" }
+                },
+                "required": ["player_node_id"]
+            }
+        },
+        {
+            "name": "get_animation_state",
+            "description": "Inspect all clips, tracks, keyframe counts, active clip, current frame, and playing state on an AnimationPlayer node.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "player_node_id": { "type": "integer" } }
+            }
+        },
+        {
+            "name": "observe_live_scene",
+            "description": "Watch the running engine in real time: returns active camera pose & FOV, every node's live transform/visibility, UI node values/animations, animation playback frame, playtest state, FPS, and recent console output.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "log_limit": { "type": "integer" } }
+            }
+        },
+        {
+            "name": "step_and_observe",
+            "description": "Advance live animation playback or playtest forward by N frames and return sampled node transforms, animation frame, and any new console output so the AI can watch motion & scripts work in real time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["animation", "playtest"] },
+                    "frames": { "type": "integer", "description": "Number of frames to advance (1..120, default 10)" },
+                    "player_node_id": { "type": "integer" },
+                    "watch_node_ids": { "type": "array", "items": { "type": "integer" } }
+                },
+                "required": ["mode"]
+            }
+        },
+        {
+            "name": "manage_project_scene",
+            "description": "Create or open a project, or list/switch scenes in the active project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["create_project", "open_project", "list_scenes", "switch_scene"] },
+                    "name": { "type": "string" },
+                    "template": { "type": "string" }
+                },
+                "required": ["action"]
+            }
+        },
+        {
+            "name": "set_light_and_environment",
+            "description": "Update Light properties (color, intensity, range, cast_shadows) on a light node in real time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "color": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "intensity": { "type": "number" },
+                    "range": { "type": "number" },
+                    "cast_shadows": { "type": "boolean" }
+                },
+                "required": ["node_id"]
+            }
         }
     ])
 }
@@ -524,6 +687,42 @@ pub fn deep_merge_json(target: &mut Value, patch: &Value) {
             *t = p.clone();
         }
     }
+}
+
+/// Pure-Rust RFC 4648 base64 decoder (ignores ASCII whitespace and optional `data:...;base64,` prefix).
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim();
+    let payload = if let Some((_, rhs)) = trimmed.split_once(";base64,") {
+        rhs
+    } else {
+        trimmed
+    };
+    let mut out = Vec::with_capacity((payload.len() * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for b in payload.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return Err(format!("Invalid base64 byte: 0x{b:02x}")),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }
 
 /// Handles a single MCP JSON-RPC 2.0 request object, dispatching `tools/call` over `req_tx`.
@@ -558,7 +757,8 @@ pub fn handle_mcp_jsonrpc(
                 "serverInfo": {
                     "name": "BludosBittenEngine",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": crate::mcp_docs::MCP_INITIALIZE_INSTRUCTIONS
             }
         })),
         "ping" => Some(json!({
@@ -595,12 +795,56 @@ pub fn handle_mcp_jsonrpc(
                         "name": "Engine Status",
                         "mimeType": "application/json",
                         "description": "Live FPS, Vulkan backend, workspace mode, and active project status"
+                    },
+                    {
+                        "uri": "bbe://docs/bb-script-reference",
+                        "name": ".bb Script Language Complete Reference",
+                        "mimeType": "text/markdown",
+                        "description": "Full .bb language syntax, types (f64/i32/bool/str), all lifecycle & UI hooks, and all ~110 built-in host functions"
+                    },
+                    {
+                        "uri": "bbe://docs/node-kinds-and-properties",
+                        "name": "NodeKinds & Live Property Editing Guide",
+                        "mimeType": "text/markdown",
+                        "description": "Every 3D/2D/UI/Light/Camera/FX NodeKind and how to inspect/patch any property in real time"
+                    },
+                    {
+                        "uri": "bbe://docs/animation-and-import-guide",
+                        "name": "3D Model Import & Real-Time Animation Guide",
+                        "mimeType": "text/markdown",
+                        "description": "How to upload/import .glb/.gltf/.obj/.fbx/.png/.wav assets, create keyframe clips, play/scrub animations, and watch live telemetry"
+                    },
+                    {
+                        "uri": "bbe://docs/mcp-workflow",
+                        "name": "Recommended Real-Time AI Workflow",
+                        "mimeType": "text/markdown",
+                        "description": "End-to-end verification, live playtest observation, and saving workflow"
                     }
                 ]
             }
         })),
         "resources/read" => {
             let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
+            let static_doc = match uri {
+                "bbe://docs/bb-script-reference" => Some(crate::mcp_docs::DOC_BB_SCRIPT_REFERENCE),
+                "bbe://docs/node-kinds-and-properties" => Some(crate::mcp_docs::DOC_NODES_AND_PROPERTIES),
+                "bbe://docs/animation-and-import-guide" => Some(crate::mcp_docs::DOC_ANIMATION_AND_IMPORT),
+                "bbe://docs/mcp-workflow" => Some(crate::mcp_docs::DOC_MCP_WORKFLOW),
+                _ => None,
+            };
+            if let Some(doc_text) = static_doc {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "contents": [{
+                            "uri": uri,
+                            "mimeType": "text/markdown",
+                            "text": doc_text
+                        }]
+                    }
+                }));
+            }
             let tool_name = match uri {
                 "bbe://scene/tree" => "get_scene_tree",
                 "bbe://project/files" => "list_project_files",
@@ -641,6 +885,22 @@ pub fn handle_mcp_jsonrpc(
             let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             if let Ok(mut lt) = last_tool_out.lock() {
                 *lt = tool_name.clone();
+            }
+            if tool_name == "get_engine_docs" {
+                let topic = arguments.get("topic").and_then(|v| v.as_str()).unwrap_or("all");
+                let (resolved, markdown) = crate::mcp_docs::get_doc_by_topic(topic);
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": format!("<!-- topic: {resolved} -->
+{markdown}")
+                        }],
+                        "isError": false
+                    }
+                }));
             }
             match dispatch_tool_sync(req_tx, &tool_name, arguments) {
                 Ok(val) => Some(json!({

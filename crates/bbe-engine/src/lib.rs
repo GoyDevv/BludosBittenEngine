@@ -1,3 +1,4 @@
+#![recursion_limit = "512"]
 #![deny(warnings)]
 
 pub mod ai_fsm;
@@ -6,6 +7,7 @@ pub mod csg;
 pub mod desktop;
 pub mod export;
 pub mod mcp;
+pub mod mcp_docs;
 pub mod signing;
 pub mod gizmo;
 pub mod hotel_gen;
