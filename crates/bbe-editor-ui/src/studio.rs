@@ -535,6 +535,8 @@ pub struct BbeStudioUi {
     pub export_last_status: Option<Result<String, String>>,
     pub export_last_apk_path: Option<PathBuf>,
     pub signing_key_vault_dir: Option<PathBuf>,
+    pub android_template_apk_path: Option<PathBuf>,
+    pub standalone_game_mode: bool,
     pub signing_key_info: Option<bbe_engine::signing::SigningKeyInfo>,
     pub signing_key_checked_pkg: String,
     pub mcp_modal_open: bool,
@@ -744,6 +746,8 @@ impl BbeStudioUi {
             export_last_status: None,
             export_last_apk_path: None,
             signing_key_vault_dir: None,
+            android_template_apk_path: None,
+            standalone_game_mode: false,
             signing_key_info: None,
             signing_key_checked_pkg: String::new(),
             mcp_modal_open: false,
@@ -7625,10 +7629,14 @@ impl BbeStudioUi {
             let default_android_tpl = templates_dir.join("bbe-android-template.apk");
             let default_windows_tpl = templates_dir.join("bbe-windows-template.exe");
 
-            let resolved_android_tpl = if self.project_settings.android_template_path.trim().is_empty() {
-                default_android_tpl.clone()
-            } else {
+            let resolved_android_tpl = if !self.project_settings.android_template_path.trim().is_empty() {
                 PathBuf::from(self.project_settings.android_template_path.trim())
+            } else if default_android_tpl.is_file() {
+                default_android_tpl.clone()
+            } else if let Some(self_apk) = &self.android_template_apk_path {
+                self_apk.clone()
+            } else {
+                default_android_tpl.clone()
             };
             let resolved_windows_tpl = if self.project_settings.windows_template_path.trim().is_empty() {
                 default_windows_tpl.clone()

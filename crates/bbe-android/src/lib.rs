@@ -374,6 +374,8 @@ struct SharedEditorScene {
     playtest_keys_down: std::collections::HashSet<String>,
     pending_apk_install_path: Option<String>,
     signing_key_vault_dir: Option<std::path::PathBuf>,
+    android_template_apk_path: Option<std::path::PathBuf>,
+    standalone_game_pak_path: Option<std::path::PathBuf>,
     pending_key_mirror_path: Option<String>,
     wind_zones: Vec<WindZoneConfig>,
     pending_ui_text_updates: Vec<(u64, String)>,
@@ -444,6 +446,8 @@ impl Default for SharedEditorScene {
             playtest_keys_down: std::collections::HashSet::new(),
             pending_apk_install_path: None,
             signing_key_vault_dir: None,
+            android_template_apk_path: None,
+            standalone_game_pak_path: None,
             pending_key_mirror_path: None,
             wind_zones: Vec::new(),
             pending_ui_text_updates: Vec::new(),
@@ -4297,6 +4301,40 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setSigningKeyVault
         if !dir_str.trim().is_empty() {
             if let Ok(mut scene) = scene_state().lock() {
                 scene.signing_key_vault_dir = Some(std::path::PathBuf::from(dir_str.trim()));
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setAndroidTemplateApkPath<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    path: jni::objects::JString<'local>,
+) {
+    crate::crash_guard::run_guarded("setAndroidTemplateApkPath", (), || {
+        let dir_str: String = env.get_string(&path).map(Into::into).unwrap_or_default();
+        if !dir_str.trim().is_empty() {
+            if let Ok(mut scene) = scene_state().lock() {
+                scene.android_template_apk_path = Some(std::path::PathBuf::from(dir_str.trim()));
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setStandaloneGamePakPath<'local>(
+    mut env: jni::JNIEnv<'local>,
+    _class: jni::objects::JClass<'local>,
+    path: jni::objects::JString<'local>,
+) {
+    crate::crash_guard::run_guarded("setStandaloneGamePakPath", (), || {
+        let pak_str: String = env.get_string(&path).map(Into::into).unwrap_or_default();
+        if !pak_str.trim().is_empty() {
+            if let Ok(mut scene) = scene_state().lock() {
+                scene.standalone_game_pak_path = Some(std::path::PathBuf::from(pak_str.trim()));
             }
         }
     });

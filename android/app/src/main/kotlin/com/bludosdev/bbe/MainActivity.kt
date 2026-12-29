@@ -139,6 +139,8 @@ object BbeNativeBridge {
     external fun engineLoadProfileJson(path: String): String
     external fun takePendingApkInstallPath(): String?
     external fun setSigningKeyVaultDir(path: String)
+    external fun setAndroidTemplateApkPath(path: String)
+    external fun setStandaloneGamePakPath(path: String)
     external fun takePendingKeyMirrorPath(): String?
 }
 
@@ -928,6 +930,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         CrashHandler.install(this)
         BbeNativeBridge.studioSetPendingCrashDir(CrashHandler.pendingCrashesDir(this).absolutePath)
         BbeNativeBridge.setSigningKeyVaultDir(SigningKeyStore.resolveVaultDir(this))
+        try {
+            val selfApk = applicationInfo?.sourceDir
+            if (!selfApk.isNullOrBlank()) {
+                BbeNativeBridge.setAndroidTemplateApkPath(selfApk)
+            }
+        } catch (_: Throwable) {}
+        try {
+            val rootAssets = assets.list("") ?: emptyArray()
+            if (rootAssets.contains("game.bbpak")) {
+                val outPak = java.io.File(filesDir, "standalone_game.bbpak")
+                assets.open("game.bbpak").use { input ->
+                    outPak.outputStream().use { output -> input.copyTo(output) }
+                }
+                BbeNativeBridge.setStandaloneGamePakPath(outPak.absolutePath)
+            }
+        } catch (_: Throwable) {}
         val root = applyStorageRoot()
         CrashHandler.updateContext(this, root.absolutePath, "")
         CrashHandler.checkPreviousUncleanExit(this, root.absolutePath)

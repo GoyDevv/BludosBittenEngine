@@ -671,6 +671,55 @@ pub fn mcp_tool_definitions() -> Value {
                 },
                 "required": ["node_id"]
             }
+        },
+        {
+            "name": "set_environment_world",
+            "description": "Inspect or deep-merge any scene EnvironmentSettings (sky, sun, fog, ambient) and PostProcessSettings (bloom, exposure, vignette, tone-mapping, color grading) in real time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "environment_patch": { "type": "object" },
+                    "post_process_patch": { "type": "object" }
+                }
+            }
+        },
+        {
+            "name": "set_physics_and_collider",
+            "description": "Configure Rigidbody physics, Collider shape/trigger, or CharacterBody3D movement on any node in real time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "integer" },
+                    "physics_patch": { "type": "object" },
+                    "collider_patch": { "type": "object" },
+                    "has_character_body": { "type": "boolean" },
+                    "character_body_patch": { "type": "object" }
+                },
+                "required": ["node_id"]
+            }
+        },
+        {
+            "name": "shader_code",
+            "description": "Read or write a shader file (.wgsl/.glsl/.shader) inside the active project in real time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["read", "write"] },
+                    "path": { "type": "string", "description": "Relative shader path e.g. shaders/custom.wgsl" },
+                    "source": { "type": "string" }
+                },
+                "required": ["action", "path"]
+            }
+        },
+        {
+            "name": "export_project_apk",
+            "description": "Export the active project as a .bbpak or signed Android APK (APK Sig v2 using the project's permanent external ECDSA P-256 signing key) directly over MCP.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": { "type": "string", "enum": ["bbpak", "android_apk"] }
+                }
+            }
         }
     ])
 }

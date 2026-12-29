@@ -43,6 +43,11 @@ pub fn render_fullscreen_playtest(
         }
     };
 
+    // Exported standalone APK games run clean fullscreen with zero editor Stop/Minimize overlay.
+    if studio.standalone_game_mode {
+        return vp_out;
+    }
+
     // Sleek top-right floating control pill with Stop + Minimize (and Play/Pause/Step).
     Area::new(Id::new("bbe_fullscreen_playtest_pill"))
         .order(Order::Foreground)
