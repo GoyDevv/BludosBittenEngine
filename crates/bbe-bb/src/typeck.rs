@@ -221,6 +221,11 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("ai_notify_sound".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("ai_set_peek".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("ai_get_state".into(), FnSig { params: vec![Ty::I32], ret: Ty::I32 });
+    checker.fn_sigs.insert("is_action_down".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_action_just_pressed".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("action_strength".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_key_down".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_key_just_pressed".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
 
     for item in &program.items {
         match item {

@@ -480,6 +480,9 @@ pub struct BbeStudioUi {
     pub cached_prefabs: Vec<String>,
     pub scene_load_failed: bool,
     pub new_project_name: String,
+    pub new_project_dir: String,
+    pub new_project_target_desktop: bool,
+    pub new_project_target_android: bool,
     pub new_project_template: String,
     pub new_scene_name: String,
     pub new_scene_modal: bool,
@@ -670,6 +673,9 @@ impl BbeStudioUi {
             cached_prefabs: Vec::new(),
             scene_load_failed: false,
             new_project_name: "MyGame".to_string(),
+            new_project_dir: String::new(),
+            new_project_target_desktop: true,
+            new_project_target_android: true,
             new_project_template: "empty_3d".to_string(),
             new_scene_name: "Level2".to_string(),
             new_scene_modal: false,
@@ -7451,11 +7457,34 @@ impl BbeStudioUi {
         if self.create_project_modal {
             let mut close = false;
             let mut create_now = false;
+            let default_dir_str = self
+                .storage
+                .default_projects_dir()
+                .to_string_lossy()
+                .to_string();
+            if self.new_project_dir.trim().is_empty() {
+                self.new_project_dir = default_dir_str.clone();
+            }
+            let custom_parent_path = {
+                let trimmed = self.new_project_dir.trim();
+                if trimmed.is_empty() || trimmed == default_dir_str {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(trimmed))
+                }
+            };
+            let name_validation = self.storage.validate_new_project_name(
+                &self.new_project_name,
+                custom_parent_path.as_deref(),
+            );
+            let platform_valid = self.new_project_target_desktop || self.new_project_target_android;
+            let can_create = name_validation.is_ok() && platform_valid;
+
             let outcome = show_draggable_modal(
                 ctx,
                 "bbe_create_project_modal",
                 "New Project",
-                vec2(312.0, 212.0),
+                vec2(420.0, 348.0),
                 true,
                 |ui| {
                     apply_input_visuals(ui);
@@ -7465,31 +7494,155 @@ impl BbeStudioUi {
                             .color(Palette::TEXT_SECONDARY),
                     );
                     ui.add_space(3.0);
+                    let name_err = name_validation.as_ref().err();
+                    let name_frame_stroke = if name_err.is_some() {
+                        Stroke::new(1.5, Palette::DANGER)
+                    } else {
+                        Stroke::new(1.0, Palette::BORDER)
+                    };
+                    egui::Frame::NONE
+                        .stroke(name_frame_stroke)
+                        .corner_radius(CornerRadius::same(4))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_project_name)
+                                    .desired_width(f32::INFINITY)
+                                    .frame(false)
+                                    .margin(egui::Margin::symmetric(8, 5))
+                                    .hint_text("Enter project name..."),
+                            );
+                        });
+                    if let Some(err_msg) = name_err {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!("! {err_msg}"))
+                                .size(10.0)
+                                .color(Palette::DANGER),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Project Directory")
+                                .size(10.5)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Default")
+                                            .size(9.5)
+                                            .color(Palette::TEXT_SECONDARY),
+                                    )
+                                    .fill(Palette::BG_SURFACE)
+                                    .stroke(Stroke::new(1.0, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(vec2(52.0, 18.0)),
+                                )
+                                .clicked()
+                            {
+                                self.new_project_dir = default_dir_str.clone();
+                            }
+                        });
+                    });
+                    ui.add_space(3.0);
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.new_project_name)
+                        egui::TextEdit::singleline(&mut self.new_project_dir)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Enter project name..."),
+                            .hint_text("Choose folder path..."),
+                    );
+                    let preview_dir = std::path::PathBuf::from(self.new_project_dir.trim())
+                        .join(self.new_project_name.trim());
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!("Path: {}", preview_dir.to_string_lossy()))
+                            .size(9.5)
+                            .color(Palette::TEXT_MUTED),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Target Platforms")
+                                .size(10.5)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                        let universal =
+                            self.new_project_target_desktop && self.new_project_target_android;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let badge = if universal {
+                                "Universal"
+                            } else if self.new_project_target_desktop {
+                                "Desktop Only"
+                            } else if self.new_project_target_android {
+                                "Android Only"
+                            } else {
+                                "Select at least one"
+                            };
+                            let badge_color = if platform_valid {
+                                Palette::ACCENT
+                            } else {
+                                Palette::DANGER
+                            };
+                            ui.label(RichText::new(badge).size(9.5).strong().color(badge_color));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.new_project_target_desktop, "Desktop (PC)");
+                        ui.add_space(10.0);
+                        ui.checkbox(&mut self.new_project_target_android, "Android");
+                        ui.add_space(10.0);
+                        let mut both =
+                            self.new_project_target_desktop && self.new_project_target_android;
+                        if ui.checkbox(&mut both, "Universal").changed() {
+                            self.new_project_target_desktop = both;
+                            self.new_project_target_android = both;
+                        }
+                    });
+                    if !platform_valid {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("! Select at least one target platform.")
+                                .size(10.0)
+                                .color(Palette::DANGER),
+                        );
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Target platforms can be changed later in Project Settings.")
+                            .size(9.5)
+                            .color(Palette::TEXT_MUTED),
                     );
                     if self.new_project_template == "2d_platformer" {
                         self.new_project_template = "empty_3d".to_string();
                     }
                 },
                 |ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Create & Open")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(Palette::BG_DEEP),
-                            )
-                            .fill(Palette::ACCENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(104.0, 26.0)),
+                    let create_btn = ui.add_enabled(
+                        can_create,
+                        Button::new(
+                            RichText::new("Create & Open")
+                                .size(11.0)
+                                .strong()
+                                .color(if can_create {
+                                    Palette::BG_DEEP
+                                } else {
+                                    Palette::TEXT_MUTED
+                                }),
                         )
-                        .clicked()
-                    {
+                        .fill(if can_create {
+                            Palette::ACCENT
+                        } else {
+                            Palette::BG_SURFACE
+                        })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(104.0, 26.0)),
+                    );
+                    if create_btn.clicked() && can_create {
                         create_now = true;
                     }
                     if ui
@@ -7513,10 +7666,18 @@ impl BbeStudioUi {
             if outcome.closed {
                 close = true;
             }
-            if create_now {
-                let name = self.new_project_name.clone();
+            if create_now && can_create {
+                let name = self.new_project_name.trim().to_string();
                 let tpl = self.new_project_template.clone();
-                match self.storage.create_project(&name, &tpl) {
+                let desktop = self.new_project_target_desktop;
+                let android = self.new_project_target_android;
+                match self.storage.create_project_with_options(
+                    &name,
+                    &tpl,
+                    custom_parent_path.as_deref(),
+                    desktop,
+                    android,
+                ) {
                     Ok(settings) => {
                         self.open_created_project(settings, &tpl);
                     }

@@ -303,6 +303,13 @@ pub struct PlaytestTickOutput {
 
 pub type PlaytestRuntime = PlaytestSession;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectActionBinding {
+    pub name: String,
+    pub keys: Vec<String>,
+    pub gamepad_buttons: Vec<String>,
+}
+
 pub struct PlaytestSession {
     state: PlaytestState,
     module: CompiledModule,
@@ -347,6 +354,12 @@ pub struct PlaytestSession {
     fixed_clock: FixedTimestep,
     interaction: crate::interaction::InteractionController,
     ai_agents: HashMap<u64, crate::ai_fsm::AiAgent>,
+    action_bindings: Vec<ProjectActionBinding>,
+    raw_keys_down: std::collections::HashSet<String>,
+    prev_raw_keys_down: std::collections::HashSet<String>,
+    prev_actions_down: std::collections::HashSet<String>,
+    last_input_x: f32,
+    last_input_y: f32,
 }
 
 impl PlaytestSession {
@@ -618,6 +631,12 @@ impl PlaytestSession {
             fixed_clock: FixedTimestep::new(1.0 / 60.0, 8),
             interaction: crate::interaction::InteractionController::new(crate::interaction::GrabConfig::default()),
             ai_agents: HashMap::new(),
+            action_bindings: Vec::new(),
+            raw_keys_down: std::collections::HashSet::new(),
+            prev_raw_keys_down: std::collections::HashSet::new(),
+            prev_actions_down: std::collections::HashSet::new(),
+            last_input_x: 0.0,
+            last_input_y: 0.0,
         })
     }
 
@@ -854,10 +873,93 @@ impl PlaytestSession {
     }
 
     pub fn set_input(&mut self, input_x: f32, input_y: f32, pressed_mask: u64) {
+        self.last_input_x = input_x.clamp(-1.0, 1.0);
+        self.last_input_y = input_y.clamp(-1.0, 1.0);
         self.vm.set_host_input(input_x, input_y, pressed_mask);
         for ns in &mut self.node_scripts {
             ns.vm.set_host_input(input_x, input_y, pressed_mask);
         }
+    }
+
+    pub fn set_action_bindings(&mut self, bindings: Vec<ProjectActionBinding>) {
+        self.action_bindings = bindings;
+    }
+
+    pub fn set_raw_keys_down(&mut self, keys: std::collections::HashSet<String>) {
+        self.raw_keys_down = keys
+            .into_iter()
+            .map(|k| k.trim().to_ascii_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+    }
+
+    fn sync_input_actions_to_vms(&mut self) {
+        let keys_down = self.raw_keys_down.clone();
+        let keys_just_pressed: std::collections::HashSet<String> = keys_down
+            .difference(&self.prev_raw_keys_down)
+            .cloned()
+            .collect();
+
+        let mut actions_down: HashMap<String, f32> = HashMap::new();
+        for binding in &self.action_bindings {
+            let name_lc = binding.name.trim().to_ascii_lowercase();
+            if name_lc.is_empty() {
+                continue;
+            }
+            let mut strength = 0.0_f32;
+            for k in &binding.keys {
+                if keys_down.contains(&k.trim().to_ascii_lowercase()) {
+                    strength = 1.0;
+                    break;
+                }
+            }
+            if strength <= 0.0 {
+                for b in &binding.gamepad_buttons {
+                    let blc = b.trim().to_ascii_lowercase();
+                    if keys_down.contains(&blc) || keys_down.contains(&format!("gamepad_{blc}")) {
+                        strength = 1.0;
+                        break;
+                    }
+                }
+            }
+            if strength <= 0.0 {
+                match name_lc.as_str() {
+                    "move_left" if self.last_input_x < -0.05 => strength = (-self.last_input_x).clamp(0.0, 1.0),
+                    "move_right" if self.last_input_x > 0.05 => strength = self.last_input_x.clamp(0.0, 1.0),
+                    "move_forward" if self.last_input_y > 0.05 => strength = self.last_input_y.clamp(0.0, 1.0),
+                    "move_back" if self.last_input_y < -0.05 => strength = (-self.last_input_y).clamp(0.0, 1.0),
+                    _ => {}
+                }
+            }
+            if strength > 0.0 {
+                actions_down.insert(name_lc, strength);
+            }
+        }
+
+        let current_action_names: std::collections::HashSet<String> =
+            actions_down.keys().cloned().collect();
+        let actions_just_pressed: std::collections::HashSet<String> = current_action_names
+            .difference(&self.prev_actions_down)
+            .cloned()
+            .collect();
+
+        self.vm.set_host_input_actions(
+            actions_down.clone(),
+            actions_just_pressed.clone(),
+            keys_down.clone(),
+            keys_just_pressed.clone(),
+        );
+        for ns in &mut self.node_scripts {
+            ns.vm.set_host_input_actions(
+                actions_down.clone(),
+                actions_just_pressed.clone(),
+                keys_down.clone(),
+                keys_just_pressed.clone(),
+            );
+        }
+
+        self.prev_raw_keys_down = keys_down;
+        self.prev_actions_down = current_action_names;
     }
 
     pub fn input(&self) -> &InputState {
@@ -1488,6 +1590,7 @@ impl PlaytestSession {
         if self.state != PlaytestState::Running {
             return Err("playtest session is not running".to_owned());
         }
+        self.sync_input_actions_to_vms();
 
         let clamped_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         if clamped_dt > 0.0 {
@@ -4560,6 +4663,60 @@ fn on_update(dt: f64) {
         }
         assert!(saw_ai_peeking, "ai_set_peek + ai_get_state must report alert level 2 (Peek)");
         assert!(held_moved, "grab_prop + update_held_prop + release_prop must move dynamic prop");
+    }
+
+    #[test]
+    fn playtest_input_map_actions_and_keys_work_from_bb() {
+        let script = r#"
+on repeat(dt) {
+    set_var("act_down", is_action_down("interact"))
+    set_var("act_jp", is_action_just_pressed("interact"))
+    set_var("act_str", action_strength("interact"))
+    set_var("key_down", is_key_down("E"))
+    set_var("key_jp", is_key_just_pressed("E"))
+    set_var("pad_down", is_action_down("jump"))
+}
+"#;
+        let mut session = PlaytestSession::start(script, Vec::new()).expect("start playtest");
+        session.set_action_bindings(vec![
+            ProjectActionBinding {
+                name: "interact".to_string(),
+                keys: vec!["E".to_string()],
+                gamepad_buttons: vec!["West".to_string()],
+            },
+            ProjectActionBinding {
+                name: "jump".to_string(),
+                keys: vec!["Space".to_string()],
+                gamepad_buttons: vec!["South".to_string()],
+            },
+        ]);
+
+        // Frame 1: press E + gamepad South
+        let mut keys = std::collections::HashSet::new();
+        keys.insert("E".to_string());
+        keys.insert("South".to_string());
+        session.set_raw_keys_down(keys.clone());
+        let out1 = session.step(1.0 / 60.0).expect("step 1");
+        let get_var = |cmds: &[bbe_bb::HostCommand], name: &str| -> Option<f64> {
+            cmds.iter().rev().find_map(|c| match c {
+                bbe_bb::HostCommand::SetVar { key, value } if key == name => Some(*value),
+                _ => None,
+            })
+        };
+        assert_eq!(get_var(&out1.host_commands, "act_down"), Some(1.0));
+        assert_eq!(get_var(&out1.host_commands, "act_jp"), Some(1.0));
+        assert_eq!(get_var(&out1.host_commands, "act_str"), Some(1.0));
+        assert_eq!(get_var(&out1.host_commands, "key_down"), Some(1.0));
+        assert_eq!(get_var(&out1.host_commands, "key_jp"), Some(1.0));
+        assert_eq!(get_var(&out1.host_commands, "pad_down"), Some(1.0));
+
+        // Frame 2: still held -> down stays 1.0, just_pressed drops to 0.0
+        session.set_raw_keys_down(keys);
+        let out2 = session.step(1.0 / 60.0).expect("step 2");
+        assert_eq!(get_var(&out2.host_commands, "act_down"), Some(1.0));
+        assert_eq!(get_var(&out2.host_commands, "act_jp"), Some(0.0));
+        assert_eq!(get_var(&out2.host_commands, "key_down"), Some(1.0));
+        assert_eq!(get_var(&out2.host_commands, "key_jp"), Some(0.0));
     }
 
 }

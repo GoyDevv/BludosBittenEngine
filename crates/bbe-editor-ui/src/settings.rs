@@ -26,6 +26,7 @@ pub enum SettingsCategory {
     Physics,
     Editor,
     Project,
+    InputMap,
     Export,
 }
 
@@ -42,6 +43,7 @@ pub const STUDIO_CATEGORIES: &'static [SettingsCategory] = &[
 
 pub const PROJECT_CATEGORIES: &'static [SettingsCategory] = &[
     SettingsCategory::Project,
+    SettingsCategory::InputMap,
     SettingsCategory::Physics,
     SettingsCategory::Export,
 ];
@@ -54,6 +56,7 @@ impl SettingsCategory {
         SettingsCategory::Renderer,
         SettingsCategory::Editor,
         SettingsCategory::Project,
+        SettingsCategory::InputMap,
         SettingsCategory::Physics,
         SettingsCategory::Export,
     ];
@@ -68,6 +71,7 @@ impl SettingsCategory {
             SettingsCategory::Physics => "Physics",
             SettingsCategory::Editor => "Editor",
             SettingsCategory::Project => "Project",
+            SettingsCategory::InputMap => "Input Map",
             SettingsCategory::Export => "Export",
         }
     }
@@ -82,6 +86,7 @@ impl SettingsCategory {
             SettingsCategory::Physics => icons::ATOM,
             SettingsCategory::Editor => icons::LAYOUT_DASHBOARD,
             SettingsCategory::Project => icons::FOLDER,
+            SettingsCategory::InputMap => icons::GAMEPAD_2,
             SettingsCategory::Export => icons::PACKAGE,
         }
     }
@@ -95,7 +100,8 @@ impl SettingsCategory {
             SettingsCategory::Rendering => "Post-processing lives in Environment; shadows live in SunLight",
             SettingsCategory::Physics => "Per-project gravity, solver precision, and collider defaults",
             SettingsCategory::Editor => "Touch gestures, panel motion, and gizmo visual aids",
-            SettingsCategory::Project => "Per-project identity, target platform, and runtime defaults",
+            SettingsCategory::Project => "Per-project identity, target platforms, and runtime defaults",
+            SettingsCategory::InputMap => "Keyboard and controller action bindings for .bb scripts",
             SettingsCategory::Export => "Package and deploy the active project",
         }
     }
@@ -321,7 +327,7 @@ impl StudioSettings {
                     || self.show_gizmo_labels != d.show_gizmo_labels
                     || self.highlight_selected_outline != d.highlight_selected_outline
             }
-            SettingsCategory::Project | SettingsCategory::Export => false,
+            SettingsCategory::Project | SettingsCategory::InputMap | SettingsCategory::Export => false,
         }
     }
 
@@ -383,7 +389,7 @@ impl StudioSettings {
                 self.show_gizmo_labels = d.show_gizmo_labels;
                 self.highlight_selected_outline = d.highlight_selected_outline;
             }
-            SettingsCategory::Project | SettingsCategory::Export => return false,
+            SettingsCategory::Project | SettingsCategory::InputMap | SettingsCategory::Export => return false,
         }
         true
     }
@@ -416,6 +422,8 @@ pub fn project_category_is_modified(ps: &ProjectSettings, category: SettingsCate
     match category {
         SettingsCategory::Project => {
             ps.orientation != d.orientation
+                || ps.target_desktop != d.target_desktop
+                || ps.target_android != d.target_android
                 || ps.renderer_preference != d.renderer_preference
                 || ps.target_fps != d.target_fps
                 || ps.shadows_enabled != d.shadows_enabled
@@ -429,6 +437,7 @@ pub fn project_category_is_modified(ps: &ProjectSettings, category: SettingsCate
                 || f32_differs(ps.global_lod_bias, d.global_lod_bias)
                 || ps.physics_max_substeps != d.physics_max_substeps
         }
+        SettingsCategory::InputMap => ps.input_map != d.input_map,
         SettingsCategory::Physics => {
             f32_differs(ps.gravity_y, d.gravity_y)
                 || ps.solver_iterations != d.solver_iterations
@@ -450,6 +459,8 @@ pub fn reset_project_category(ps: &mut ProjectSettings, category: SettingsCatego
     match category {
         SettingsCategory::Project => {
             ps.orientation = d.orientation;
+            ps.target_desktop = d.target_desktop;
+            ps.target_android = d.target_android;
             ps.renderer_preference = d.renderer_preference;
             ps.target_fps = d.target_fps;
             ps.shadows_enabled = d.shadows_enabled;
@@ -462,6 +473,9 @@ pub fn reset_project_category(ps: &mut ProjectSettings, category: SettingsCatego
             ps.max_draw_distance = d.max_draw_distance;
             ps.global_lod_bias = d.global_lod_bias;
             ps.physics_max_substeps = d.physics_max_substeps;
+        }
+        SettingsCategory::InputMap => {
+            ps.input_map = d.input_map;
         }
         SettingsCategory::Physics => {
             ps.gravity_y = d.gravity_y;
@@ -1149,6 +1163,34 @@ fn render_project_category_content(
                 &mut project_settings.package_id,
                 "com.studio.mygame",
             );
+            render_section_header(ui, "Target Platforms");
+            changed |= setting_bool_row(
+                ui,
+                "Desktop (Windows / Linux)",
+                &mut project_settings.target_desktop,
+                d.target_desktop,
+            );
+            changed |= setting_bool_row(
+                ui,
+                "Android (Mobile)",
+                &mut project_settings.target_android,
+                d.target_android,
+            );
+            let plat_summary = match (project_settings.target_desktop, project_settings.target_android) {
+                (true, true) => "Universal (Desktop + Android)",
+                (true, false) => "Desktop Only",
+                (false, true) => "Android Only",
+                (false, false) => "No target platform selected",
+            };
+            ui.label(
+                RichText::new(format!("Active target profile: {plat_summary}"))
+                    .size(10.0)
+                    .color(if project_settings.target_desktop || project_settings.target_android {
+                        Palette::TEXT_MUTED
+                    } else {
+                        Palette::DANGER
+                    }),
+            );
             render_section_header(ui, "Runtime");
             changed |= setting_string_combo_row(
                 ui,
@@ -1278,6 +1320,206 @@ fn render_project_category_content(
                 project_path
             };
             render_info_card(ui, "Project Path", display_path);
+        }
+        SettingsCategory::InputMap => {
+            render_section_header(ui, "Add Action");
+            let new_act_id = ui.id().with("bbe_input_map_new_action");
+            let mut new_action_buf: String = ui
+                .data_mut(|d| d.get_temp::<String>(new_act_id))
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut new_action_buf)
+                        .desired_width(180.0)
+                        .hint_text("e.g. crouch, reload, peek"),
+                );
+                let trimmed = new_action_buf.trim().to_string();
+                let dup = !trimmed.is_empty()
+                    && project_settings
+                        .input_map
+                        .iter()
+                        .any(|a| a.name.eq_ignore_ascii_case(&trimmed));
+                let can_add = !trimmed.is_empty() && !dup;
+                if ui
+                    .add_enabled(
+                        can_add,
+                        egui::Button::new(
+                            RichText::new("+ Add Action")
+                                .size(10.5)
+                                .color(if can_add {
+                                    Palette::BG_DEEP
+                                } else {
+                                    Palette::TEXT_MUTED
+                                }),
+                        )
+                        .fill(if can_add {
+                            Palette::ACCENT
+                        } else {
+                            Palette::BG_SURFACE
+                        })
+                        .corner_radius(CornerRadius::same(4)),
+                    )
+                    .clicked()
+                    && can_add
+                {
+                    project_settings
+                        .input_map
+                        .push(crate::model::InputActionBinding {
+                            name: trimmed,
+                            keys: Vec::new(),
+                            gamepad_buttons: Vec::new(),
+                        });
+                    new_action_buf.clear();
+                    changed = true;
+                }
+                if dup {
+                    ui.label(
+                        RichText::new("Action already exists")
+                            .size(10.0)
+                            .color(Palette::DANGER),
+                    );
+                }
+            });
+            ui.data_mut(|d| d.insert_temp(new_act_id, new_action_buf));
+
+            render_section_header(ui, "Action Bindings (.bb Input Map)");
+            ui.label(
+                RichText::new(r#"Query these in .bb scripts with is_action_down("name"), is_action_just_pressed("name"), or action_strength("name")."#)
+                    .size(9.5)
+                    .color(Palette::TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+
+            const KEY_CHOICES: &[&str] = &[
+                "W", "A", "S", "D", "Space", "E", "F", "Q", "R", "C", "Shift", "Ctrl", "Tab",
+                "Escape", "Enter", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight",
+                "MouseLeft", "MouseRight", "1", "2", "3", "4",
+            ];
+            const PAD_CHOICES: &[&str] = &[
+                "South", "East", "West", "North", "LB", "RB", "LT", "RT", "Start", "Select",
+                "LeftStick", "RightStick", "DPadUp", "DPadDown", "DPadLeft", "DPadRight",
+            ];
+
+            let mut remove_action_idx: Option<usize> = None;
+            for (idx, action) in project_settings.input_map.iter_mut().enumerate() {
+                egui::Frame::NONE
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0, Palette::BORDER))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&action.name)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(Palette::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button(
+                                            RichText::new("Remove")
+                                                .size(9.5)
+                                                .color(Palette::DANGER),
+                                        )
+                                        .clicked()
+                                    {
+                                        remove_action_idx = Some(idx);
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+
+                        // Keyboard bindings row
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Keys:")
+                                    .size(9.5)
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                            let mut remove_key_idx = None;
+                            for (ki, k) in action.keys.iter().enumerate() {
+                                if ui
+                                    .small_button(
+                                        RichText::new(format!("{k} ×"))
+                                            .size(9.5)
+                                            .color(Palette::TEXT_PRIMARY),
+                                    )
+                                    .clicked()
+                                {
+                                    remove_key_idx = Some(ki);
+                                }
+                            }
+                            if let Some(ki) = remove_key_idx {
+                                action.keys.remove(ki);
+                                changed = true;
+                            }
+                            egui::ComboBox::from_id_salt(ui.id().with(("add_key", idx)))
+                                .selected_text("+ Key")
+                                .width(78.0)
+                                .show_ui(ui, |ui| {
+                                    for &k in KEY_CHOICES {
+                                        if ui.selectable_label(false, k).clicked()
+                                            && !action.keys.iter().any(|x| x.eq_ignore_ascii_case(k))
+                                        {
+                                            action.keys.push(k.to_string());
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+
+                        // Controller / Gamepad bindings row
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                RichText::new("Controller:")
+                                    .size(9.5)
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                            let mut remove_pad_idx = None;
+                            for (pi, p) in action.gamepad_buttons.iter().enumerate() {
+                                if ui
+                                    .small_button(
+                                        RichText::new(format!("{p} ×"))
+                                            .size(9.5)
+                                            .color(Palette::ACCENT),
+                                    )
+                                    .clicked()
+                                {
+                                    remove_pad_idx = Some(pi);
+                                }
+                            }
+                            if let Some(pi) = remove_pad_idx {
+                                action.gamepad_buttons.remove(pi);
+                                changed = true;
+                            }
+                            egui::ComboBox::from_id_salt(ui.id().with(("add_pad", idx)))
+                                .selected_text("+ Button")
+                                .width(86.0)
+                                .show_ui(ui, |ui| {
+                                    for &p in PAD_CHOICES {
+                                        if ui.selectable_label(false, p).clicked()
+                                            && !action
+                                                .gamepad_buttons
+                                                .iter()
+                                                .any(|x| x.eq_ignore_ascii_case(p))
+                                        {
+                                            action.gamepad_buttons.push(p.to_string());
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                ui.add_space(4.0);
+            }
+            if let Some(rm) = remove_action_idx {
+                project_settings.input_map.remove(rm);
+                changed = true;
+            }
         }
         SettingsCategory::Physics => {
             render_section_header(ui, "World Simulation");

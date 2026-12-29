@@ -174,6 +174,11 @@ pub enum HostFn {
     AiNotifySound = 106,
     AiSetPeek = 107,
     AiGetState = 108,
+    IsActionDown = 109,
+    IsActionJustPressed = 110,
+    ActionStrength = 111,
+    IsKeyDown = 112,
+    IsKeyJustPressed = 113,
 }
 
 #[inline]

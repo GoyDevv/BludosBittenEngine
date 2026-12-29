@@ -4028,6 +4028,80 @@ pub struct ProjectSettings {
     pub physics_layer_names: Vec<String>,
     #[serde(default = "default_physics_collision_matrix")]
     pub physics_collision_matrix: Vec<u32>,
+    #[serde(default = "default_target_platform_true")]
+    pub target_desktop: bool,
+    #[serde(default = "default_target_platform_true")]
+    pub target_android: bool,
+    #[serde(default = "default_project_input_map")]
+    pub input_map: Vec<InputActionBinding>,
+}
+
+fn default_target_platform_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputActionBinding {
+    pub name: String,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub gamepad_buttons: Vec<String>,
+}
+
+pub fn default_project_input_map() -> Vec<InputActionBinding> {
+    vec![
+        InputActionBinding {
+            name: "move_forward".to_string(),
+            keys: vec!["W".to_string(), "ArrowUp".to_string()],
+            gamepad_buttons: vec!["DPadUp".to_string()],
+        },
+        InputActionBinding {
+            name: "move_back".to_string(),
+            keys: vec!["S".to_string(), "ArrowDown".to_string()],
+            gamepad_buttons: vec!["DPadDown".to_string()],
+        },
+        InputActionBinding {
+            name: "move_left".to_string(),
+            keys: vec!["A".to_string(), "ArrowLeft".to_string()],
+            gamepad_buttons: vec!["DPadLeft".to_string()],
+        },
+        InputActionBinding {
+            name: "move_right".to_string(),
+            keys: vec!["D".to_string(), "ArrowRight".to_string()],
+            gamepad_buttons: vec!["DPadRight".to_string()],
+        },
+        InputActionBinding {
+            name: "jump".to_string(),
+            keys: vec!["Space".to_string()],
+            gamepad_buttons: vec!["South".to_string()],
+        },
+        InputActionBinding {
+            name: "interact".to_string(),
+            keys: vec!["E".to_string()],
+            gamepad_buttons: vec!["West".to_string()],
+        },
+        InputActionBinding {
+            name: "sprint".to_string(),
+            keys: vec!["Shift".to_string()],
+            gamepad_buttons: vec!["LeftStick".to_string()],
+        },
+        InputActionBinding {
+            name: "crouch".to_string(),
+            keys: vec!["C".to_string(), "Ctrl".to_string()],
+            gamepad_buttons: vec!["East".to_string()],
+        },
+        InputActionBinding {
+            name: "flashlight".to_string(),
+            keys: vec!["F".to_string()],
+            gamepad_buttons: vec!["North".to_string()],
+        },
+        InputActionBinding {
+            name: "pause".to_string(),
+            keys: vec!["Escape".to_string()],
+            gamepad_buttons: vec!["Start".to_string()],
+        },
+    ]
 }
 
 impl Default for ProjectSettings {
@@ -4055,6 +4129,9 @@ impl Default for ProjectSettings {
             ccd_default: false,
             physics_layer_names: default_physics_layer_names(),
             physics_collision_matrix: default_physics_collision_matrix(),
+            target_desktop: true,
+            target_android: true,
+            input_map: default_project_input_map(),
         }
     }
 }
@@ -6036,8 +6113,76 @@ impl StorageManager {
         self.storage_root.join("projects")
     }
 
+    pub fn default_projects_dir(&self) -> PathBuf {
+        self.projects_dir()
+    }
+
+    fn project_locations_path(&self) -> PathBuf {
+        self.storage_root.join("project_locations.json")
+    }
+
+    fn load_project_locations(&self) -> std::collections::BTreeMap<String, String> {
+        fs::read_to_string(self.project_locations_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_project_locations(&self, map: &std::collections::BTreeMap<String, String>) {
+        if let Ok(json) = serde_json::to_string_pretty(map) {
+            let _ = Self::write_atomic(&self.project_locations_path(), &json);
+        }
+    }
+
     pub fn project_dir(&self, project: &str) -> PathBuf {
-        self.projects_dir().join(Self::sanitize_name(project))
+        let safe = Self::sanitize_name(project);
+        let locs = self.load_project_locations();
+        if let Some(custom) = locs.get(&safe).or_else(|| locs.get(project)) {
+            let p = PathBuf::from(custom);
+            if !custom.trim().is_empty() {
+                return p;
+            }
+        }
+        self.projects_dir().join(safe)
+    }
+
+    pub fn validate_new_project_name(
+        &self,
+        raw_name: &str,
+        custom_parent_dir: Option<&Path>,
+    ) -> Result<String, String> {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            return Err("Project name cannot be empty.".to_string());
+        }
+        if trimmed.contains("..")
+            || trimmed.starts_with('.')
+            || trimmed.ends_with('.')
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+        {
+            return Err(
+                "Invalid name: use letters, numbers, spaces, '-' or '_' only.".to_string(),
+            );
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let existing = self.list_projects();
+        if existing.iter().any(|p| p.to_ascii_lowercase() == lower) {
+            return Err(format!("A project named '{trimmed}' already exists."));
+        }
+        let parent = custom_parent_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.projects_dir());
+        let candidate = parent.join(trimmed);
+        if candidate.exists() {
+            return Err(format!(
+                "Directory '{}' already exists in target location.",
+                trimmed
+            ));
+        }
+        Ok(trimmed.to_string())
     }
 
     fn scenes_dir(&self, project: &str) -> PathBuf {
@@ -6133,10 +6278,8 @@ impl StorageManager {
 
     pub fn list_project_entries(&self) -> Vec<ProjectEntry> {
         let dir = self.projects_dir();
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Vec::new();
-        };
         let mut results = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
@@ -6168,6 +6311,40 @@ impl StorageManager {
             let primary_scene = format!("{}.scene", preferred.to_ascii_lowercase());
             results.push(ProjectEntry {
                 dir_name,
+                manifest,
+                scene_count,
+                primary_scene,
+            });
+        }
+        }
+        for (proj_name, custom_path_str) in self.load_project_locations() {
+            if results.iter().any(|r| r.dir_name == proj_name) {
+                continue;
+            }
+            let path = PathBuf::from(&custom_path_str);
+            if !path.is_dir() {
+                continue;
+            }
+            let manifest = match Self::load_manifest_from_dir(&path) {
+                Some(m) => m,
+                None => match self.try_migrate_legacy_project(&path, &proj_name) {
+                    Some(m) => m,
+                    None => continue,
+                },
+            };
+            let scenes = self.list_scenes(&proj_name);
+            let scene_count = scenes.len().max(1);
+            let preferred = if scenes.iter().any(|s| s == "Main") {
+                "Main".to_string()
+            } else {
+                scenes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Main".to_string())
+            };
+            let primary_scene = format!("{}.scene", preferred.to_ascii_lowercase());
+            results.push(ProjectEntry {
+                dir_name: proj_name,
                 manifest,
                 scene_count,
                 primary_scene,
@@ -6281,10 +6458,31 @@ impl StorageManager {
     }
 
     pub fn create_project(&self, name: &str, template: &str) -> Result<ProjectSettings, String> {
+        self.create_project_with_options(name, template, None, true, true)
+    }
+
+    pub fn create_project_with_options(
+        &self,
+        name: &str,
+        template: &str,
+        custom_parent_dir: Option<&Path>,
+        target_desktop: bool,
+        target_android: bool,
+    ) -> Result<ProjectSettings, String> {
         let safe_name = Self::sanitize_name(name);
-        let pdir = self.project_dir(&safe_name);
+        let default_parent = self.projects_dir();
+        let chosen_parent = custom_parent_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_parent.clone());
+        let pdir = chosen_parent.join(&safe_name);
         if pdir.exists() {
             return Err(format!("Project '{safe_name}' already exists"));
+        }
+        if chosen_parent != default_parent {
+            let mut locs = self.load_project_locations();
+            locs.insert(safe_name.clone(), pdir.to_string_lossy().to_string());
+            self.save_project_locations(&locs);
         }
         fs::create_dir_all(self.scenes_dir(&safe_name)).map_err(|e| e.to_string())?;
         fs::create_dir_all(self.prefabs_dir(&safe_name)).map_err(|e| e.to_string())?;
@@ -6300,6 +6498,8 @@ impl StorageManager {
                 "com.bbe.{}",
                 if pkg_slug.is_empty() { "game" } else { &pkg_slug }
             ),
+            target_desktop,
+            target_android,
             ..ProjectSettings::default()
         };
         self.save_project_settings(&safe_name, &settings)?;
@@ -6328,6 +6528,10 @@ impl StorageManager {
         let dir = self.project_dir(name);
         if dir.exists() {
             fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut locs = self.load_project_locations();
+        if locs.remove(name).is_some() || locs.remove(&Self::sanitize_name(name)).is_some() {
+            self.save_project_locations(&locs);
         }
         Ok(())
     }
@@ -8360,4 +8564,39 @@ mod wave1d_tests {
         let parsed: SceneNode = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.volumetric_cloud, node.volumetric_cloud);
     }
+    #[test]
+    fn custom_dir_validation_and_platform_targets_persist() {
+        let root = std::env::temp_dir().join(format!(
+            "bbe_tier_a_model_test_{}",
+            std::process::id()
+        ));
+        let custom_parent = root.join("custom_games");
+        let _ = std::fs::remove_dir_all(&root);
+        let storage = StorageManager::new(root.clone());
+
+        assert!(storage.validate_new_project_name("", None).is_err());
+        assert!(storage.validate_new_project_name("bad/name", None).is_err());
+        assert!(storage.validate_new_project_name("HotelHorror", Some(&custom_parent)).is_ok());
+
+        let settings = storage
+            .create_project_with_options("HotelHorror", "empty_3d", Some(&custom_parent), true, false)
+            .expect("create custom dir project");
+        assert!(settings.target_desktop);
+        assert!(!settings.target_android);
+        assert!(!settings.input_map.is_empty());
+
+        // Duplicate name (case-insensitive) must fail validation
+        assert!(storage.validate_new_project_name("hotelhorror", Some(&custom_parent)).is_err());
+        assert!(storage.validate_new_project_name("HotelHorror", None).is_err());
+
+        // Custom directory project appears in list_projects and resolves to custom_parent
+        assert_eq!(storage.project_dir("HotelHorror"), custom_parent.join("HotelHorror"));
+        assert!(storage.list_projects().contains(&"HotelHorror".to_string()));
+        let reloaded = storage.load_project_settings("HotelHorror");
+        assert!(reloaded.target_desktop);
+        assert!(!reloaded.target_android);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

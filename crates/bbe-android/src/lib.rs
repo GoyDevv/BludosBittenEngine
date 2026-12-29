@@ -370,6 +370,8 @@ struct SharedEditorScene {
     joints: Vec<JointSceneConfig>,
     water_volumes: Vec<WaterVolumeConfig>,
     navmeshes: Vec<bbe_engine::NavMesh>,
+    project_action_bindings: Vec<bbe_engine::playtest::ProjectActionBinding>,
+    playtest_keys_down: std::collections::HashSet<String>,
     wind_zones: Vec<WindZoneConfig>,
     pending_ui_text_updates: Vec<(u64, String)>,
     pending_ui_color_updates: Vec<(u64, [f32; 4])>,
@@ -425,6 +427,8 @@ impl Default for SharedEditorScene {
             joints: Vec::new(),
             water_volumes: Vec::new(),
             navmeshes: Vec::new(),
+            project_action_bindings: Vec::new(),
+            playtest_keys_down: std::collections::HashSet::new(),
             wind_zones: Vec::new(),
             pending_ui_text_updates: Vec::new(),
             pending_ui_color_updates: Vec::new(),
@@ -964,6 +968,13 @@ impl SharedEditorScene {
         }
     }
 
+    pub(crate) fn set_playtest_keys_down(&mut self, keys: std::collections::HashSet<String>) {
+        self.playtest_keys_down = keys;
+        if let Some(session) = self.playtest.as_mut() {
+            session.set_raw_keys_down(self.playtest_keys_down.clone());
+        }
+    }
+
     fn set_node_parent(&mut self, id: u64, parent_id: Option<u64>) {
         match parent_id {
             Some(pid) if pid != 0 && pid != id => {
@@ -1463,6 +1474,8 @@ impl SharedEditorScene {
                     session.set_joints(self.joints.clone());
                     session.set_water_volumes(self.water_volumes.clone());
                     session.set_navmeshes(self.navmeshes.clone());
+                    session.set_action_bindings(self.project_action_bindings.clone());
+                    session.set_raw_keys_down(self.playtest_keys_down.clone());
                     session.set_wind_zones(self.wind_zones.clone());
                     self.pending_ui_text_updates.clear();
                     self.pending_ui_color_updates.clear();

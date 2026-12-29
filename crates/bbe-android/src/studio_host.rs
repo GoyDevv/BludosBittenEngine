@@ -5228,7 +5228,62 @@ impl StudioHost {
         }
     }
 
+    fn android_keycode_to_input_names(code: i32) -> &'static [&'static str] {
+        match code {
+            7 => &["0"],
+            8 => &["1"],
+            9 => &["2"],
+            10 => &["3"],
+            11 => &["4"],
+            12 => &["5"],
+            13 => &["6"],
+            14 => &["7"],
+            15 => &["8"],
+            16 => &["9"],
+            19 => &["ArrowUp", "DPadUp"],
+            20 => &["ArrowDown", "DPadDown"],
+            21 => &["ArrowLeft", "DPadLeft"],
+            22 => &["ArrowRight", "DPadRight"],
+            29 => &["A"],
+            31 => &["C"],
+            32 => &["D"],
+            33 => &["E"],
+            34 => &["F"],
+            45 => &["Q"],
+            46 => &["R"],
+            47 => &["S"],
+            51 => &["W"],
+            59 | 60 => &["Shift"],
+            61 => &["Tab"],
+            62 => &["Space"],
+            66 => &["Enter"],
+            96 => &["South"],
+            97 => &["East"],
+            99 => &["West"],
+            100 => &["North"],
+            102 => &["LB"],
+            103 => &["RB"],
+            104 => &["LT"],
+            105 => &["RT"],
+            106 => &["LeftStick"],
+            107 => &["RightStick"],
+            108 => &["Start"],
+            109 => &["Select"],
+            111 => &["Escape"],
+            113 | 114 => &["Ctrl"],
+            _ => &[],
+        }
+    }
+
     fn apply_playtest_keyboard_input(&self, scene: &mut super::SharedEditorScene) {
+        let mut named_keys = std::collections::HashSet::new();
+        for &code in &self.playtest_keys_held {
+            for &name in Self::android_keycode_to_input_names(code) {
+                named_keys.insert(name.to_string());
+            }
+        }
+        scene.set_playtest_keys_down(named_keys);
+
         if self.playtest_keys_held.is_empty() {
             return;
         }
@@ -5882,6 +5937,17 @@ impl StudioHost {
         scene.joints.clear();
         scene.water_volumes.clear();
         scene.navmeshes.clear();
+        scene.project_action_bindings = self
+            .ui
+            .project_settings
+            .input_map
+            .iter()
+            .map(|b| bbe_engine::playtest::ProjectActionBinding {
+                name: b.name.clone(),
+                keys: b.keys.clone(),
+                gamepad_buttons: b.gamepad_buttons.clone(),
+            })
+            .collect();
         scene.wind_zones.clear();
         scene.nodes_2d.clear();
         scene.tilemaps_2d.clear();

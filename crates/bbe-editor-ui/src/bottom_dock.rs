@@ -1825,6 +1825,11 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "ai_notify_sound"
             | "ai_set_peek"
             | "ai_get_state"
+            | "is_action_down"
+            | "is_action_just_pressed"
+            | "action_strength"
+            | "is_key_down"
+            | "is_key_just_pressed"
             | "play_anim"
             | "stop_anim"
             | "set_anim_speed"
@@ -2348,6 +2353,11 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         ("ai_notify_sound(x, y, z, loud)", "ai_notify_sound(", "Alert AI agents to a 3D sound"),
         ("ai_set_peek(id, tx, ty, tz)", "ai_set_peek(", "Put AI agent into Peeking state at target"),
         ("ai_get_state(id)", "ai_get_state(", "Get AI alert level (0=Patrol..3=Chase)"),
+        ("is_action_down(name)", "is_action_down(", "1.0 while Input Map action is held"),
+        ("is_action_just_pressed(name)", "is_action_just_pressed(", "1.0 on frame Input Map action is pressed"),
+        ("action_strength(name)", "action_strength(", "Analog/digital strength (0..1) of Input Map action"),
+        ("is_key_down(key)", "is_key_down(", "1.0 while key or gamepad button is held"),
+        ("is_key_just_pressed(key)", "is_key_just_pressed(", "1.0 on frame key or gamepad button is pressed"),
     ];
     for &(sig, ins, doc) in BUILTINS {
         let split_at = sig.find('(').unwrap_or(sig.len());

@@ -180,6 +180,10 @@ pub struct Vm {
     host_input_x: f32,
     host_input_y: f32,
     host_pressed_mask: u64,
+    host_actions_down: HashMap<String, f32>,
+    host_actions_just_pressed: std::collections::HashSet<String>,
+    host_keys_down: std::collections::HashSet<String>,
+    host_keys_just_pressed: std::collections::HashSet<String>,
     elapsed_secs: f32,
     rng_state: u64,
     host_rotations: HashMap<u64, [f32; 3]>,
@@ -227,6 +231,10 @@ impl Vm {
             host_input_x: 0.0,
             host_input_y: 0.0,
             host_pressed_mask: 0,
+            host_actions_down: HashMap::new(),
+            host_actions_just_pressed: std::collections::HashSet::new(),
+            host_keys_down: std::collections::HashSet::new(),
+            host_keys_just_pressed: std::collections::HashSet::new(),
             elapsed_secs: 0.0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
             host_rotations: HashMap::new(),
@@ -449,6 +457,19 @@ impl Vm {
         self.host_input_x = input_x.clamp(-1.0, 1.0);
         self.host_input_y = input_y.clamp(-1.0, 1.0);
         self.host_pressed_mask = pressed_mask;
+    }
+
+    pub fn set_host_input_actions(
+        &mut self,
+        actions_down: HashMap<String, f32>,
+        actions_just_pressed: std::collections::HashSet<String>,
+        keys_down: std::collections::HashSet<String>,
+        keys_just_pressed: std::collections::HashSet<String>,
+    ) {
+        self.host_actions_down = actions_down;
+        self.host_actions_just_pressed = actions_just_pressed;
+        self.host_keys_down = keys_down;
+        self.host_keys_just_pressed = keys_just_pressed;
     }
 
     pub fn set_elapsed_secs(&mut self, secs: f32) {
@@ -1775,6 +1796,46 @@ impl Vm {
                         x if x == HostFn::AiGetState as u8 => {
                             let st = self.host_ai_states.get(&id_u64).copied().unwrap_or(0);
                             *regs.add(base + a) = Value::from_i32(i32::from(st));
+                        }
+                        x if x == HostFn::IsActionDown as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.to_ascii_lowercase(),
+                                _ => String::new(),
+                            };
+                            let down = self.host_actions_down.get(&name).copied().unwrap_or(0.0) > 0.0;
+                            *regs.add(base + a) = Value::from_f64(if down { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::IsActionJustPressed as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.to_ascii_lowercase(),
+                                _ => String::new(),
+                            };
+                            let jp = self.host_actions_just_pressed.contains(&name);
+                            *regs.add(base + a) = Value::from_f64(if jp { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::ActionStrength as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.to_ascii_lowercase(),
+                                _ => String::new(),
+                            };
+                            let val = self.host_actions_down.get(&name).copied().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(f64::from(val));
+                        }
+                        x if x == HostFn::IsKeyDown as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.to_ascii_lowercase(),
+                                _ => String::new(),
+                            };
+                            let down = self.host_keys_down.contains(&key);
+                            *regs.add(base + a) = Value::from_f64(if down { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::IsKeyJustPressed as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.to_ascii_lowercase(),
+                                _ => String::new(),
+                            };
+                            let jp = self.host_keys_just_pressed.contains(&key);
+                            *regs.add(base + a) = Value::from_f64(if jp { 1.0 } else { 0.0 });
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
