@@ -4059,6 +4059,7 @@ fn default_version_name() -> String {
 pub fn default_android_permissions() -> Vec<String> {
     vec![
         "android.permission.INTERNET".to_string(),
+        "android.permission.ACCESS_NETWORK_STATE".to_string(),
         "android.permission.VIBRATE".to_string(),
     ]
 }
