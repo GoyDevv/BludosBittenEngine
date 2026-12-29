@@ -79,6 +79,9 @@ pub enum StudioAction {
         package_id: String,
         app_name: String,
     },
+    McpSetEnabled(bool),
+    McpSaveRelayUrl(String),
+    McpRotateToken,
     TapPick3D(f32, f32),
     DragGizmo3D {
         start_nx: f32,
@@ -534,6 +537,11 @@ pub struct BbeStudioUi {
     pub signing_key_vault_dir: Option<PathBuf>,
     pub signing_key_info: Option<bbe_engine::signing::SigningKeyInfo>,
     pub signing_key_checked_pkg: String,
+    pub mcp_modal_open: bool,
+    pub mcp_identity: Option<bbe_engine::mcp::McpDeviceIdentity>,
+    pub mcp_stats: bbe_engine::mcp::McpServerStats,
+    pub mcp_relay_url_buf: String,
+    pub mcp_status_notice: Option<String>,
     pub save_prefab_modal: bool,
     pub confirm_quit_open: bool,
     pub missing_camera_modal: bool,
@@ -738,6 +746,11 @@ impl BbeStudioUi {
             signing_key_vault_dir: None,
             signing_key_info: None,
             signing_key_checked_pkg: String::new(),
+            mcp_modal_open: false,
+            mcp_identity: None,
+            mcp_stats: bbe_engine::mcp::McpServerStats::default(),
+            mcp_relay_url_buf: String::new(),
+            mcp_status_notice: None,
             save_prefab_modal: false,
             confirm_quit_open: false,
             missing_camera_modal: false,
@@ -3492,14 +3505,14 @@ impl BbeStudioUi {
         params.render_scale = self.settings.render_scale.clamp(0.5, 1.5);
         params.focus_lerp_speed = self.settings.focus_lerp_speed.clamp(1.0, 30.0);
         params.camera_locked_to_selection = self.camera_locked_to_selection;
-        params.show_grid = self.show_grid && !self.playtest_running;
+        params.show_grid = self.show_grid && !self.playtest_running && !self.game_mode_active;
         params.shading_mode = if self.wireframe { 1 } else { 0 };
         params.is_ortho = self.is_ortho;
         params.snap_enabled = self.snap_enabled;
         params.shadow_resolution = self.project_settings.shadow_resolution.clamp(256, 4096);
         params.soft_shadows = self.project_settings.soft_shadows;
         params.show_collider_wireframes =
-            self.settings.show_collider_wireframes && !self.playtest_running;
+            self.settings.show_collider_wireframes && !self.playtest_running && !self.game_mode_active;
         let mut synced_custom = self.custom_postfx.clone();
         for pass in &self.scene.post_process.custom_passes {
             let wgsl = if !pass.wgsl_code.trim().is_empty() {
@@ -3905,7 +3918,7 @@ impl BbeStudioUi {
                 }
                 let probe_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || probe_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || probe_selected) {
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
                         rotation_deg: [0.0, 0.0, 0.0],
@@ -3953,7 +3966,7 @@ impl BbeStudioUi {
                 }
                 let nav_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || nav_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || nav_selected) {
                     let b = node.navigation_region.bounds_size;
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
@@ -3982,7 +3995,7 @@ impl BbeStudioUi {
                 });
                 let fv_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || fv_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || fv_selected) {
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
                         rotation_deg: [0.0, 0.0, 0.0],
@@ -4016,7 +4029,7 @@ impl BbeStudioUi {
                 });
                 let vc_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || vc_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || vc_selected) {
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
                         rotation_deg: [0.0, 0.0, 0.0],
@@ -4050,7 +4063,7 @@ impl BbeStudioUi {
                 });
                 let dc_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || dc_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || dc_selected) {
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
                         rotation_deg: wt.rotation_deg,
@@ -4060,7 +4073,7 @@ impl BbeStudioUi {
                         custom_edges: None,
                     });
                 }
-            } else if node.kind == NodeKind::Camera && !self.playtest_running && self.scene.is_effectively_visible(node.id) {
+            } else if node.kind == NodeKind::Camera && !self.playtest_running && !self.game_mode_active && self.scene.is_effectively_visible(node.id) {
                 let wt = self.scene.world_transform(node.id);
                 let cam_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
@@ -7306,6 +7319,19 @@ impl BbeStudioUi {
                                 }
                                 if hamburger_menu_row(
                                     ui,
+                                    icons::LINK,
+                                    "MCP Server (AI Link)...",
+                                    self.mcp_stats.running,
+                                ) {
+                                    self.mcp_modal_open = true;
+                                    self.mcp_status_notice = None;
+                                    if let Some(id) = &self.mcp_identity {
+                                        self.mcp_relay_url_buf = id.relay_base_url.clone();
+                                    }
+                                    close_menu = true;
+                                }
+                                if hamburger_menu_row(
+                                    ui,
                                     icons::SLIDERS_HORIZONTAL,
                                     "Project Settings",
                                     false,
@@ -8138,6 +8164,309 @@ impl BbeStudioUi {
             }
             if close_export {
                 self.export_modal_open = false;
+            }
+        }
+
+        if self.mcp_modal_open {
+            let mut close_mcp = false;
+            let mut toggle_enabled: Option<bool> = None;
+            let mut save_relay_url: Option<String> = None;
+            let mut rotate_token = false;
+
+            let win_w = (ctx.screen_rect().width() - 32.0).clamp(320.0, 540.0);
+            let win_h = (ctx.screen_rect().height() - 48.0).clamp(280.0, 480.0);
+            egui::Window::new("MCP Server (Permanent AI Link)")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .fixed_size(vec2(win_w, win_h))
+                .frame(
+                    Frame::window(&ctx.style())
+                        .fill(Palette::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                        .corner_radius(CornerRadius::same(10)),
+                )
+                .show(ctx, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("bbe_mcp_modal_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (dot_col, status_txt) = if self.mcp_stats.running {
+                                    (
+                                        Palette::SUCCESS,
+                                        format!("LIVE · Port {}", self.mcp_stats.bound_port),
+                                    )
+                                } else {
+                                    (Palette::TEXT_MUTED, "STOPPED".to_string())
+                                };
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(
+                                        dot_col.r(),
+                                        dot_col.g(),
+                                        dot_col.b(),
+                                        28,
+                                    ))
+                                    .stroke(Stroke::new(1.0_f32, dot_col))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(status_txt)
+                                                .size(10.5)
+                                                .strong()
+                                                .color(dot_col),
+                                        );
+                                    });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Calls: {}{}",
+                                        self.mcp_stats.total_requests,
+                                        if self.mcp_stats.last_tool.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · Last: {}", self.mcp_stats.last_tool)
+                                        }
+                                    ))
+                                    .size(10.5)
+                                    .color(Palette::TEXT_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let is_on = self
+                                        .mcp_identity
+                                        .as_ref()
+                                        .map(|i| i.enabled)
+                                        .unwrap_or(self.mcp_stats.running);
+                                    let lbl = if is_on { "Disable" } else { "Enable" };
+                                    if ui.button(RichText::new(lbl).size(11.0)).clicked() {
+                                        toggle_enabled = Some(!is_on);
+                                    }
+                                });
+                            });
+
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(
+                                    "Each device gets a permanent unique MCP endpoint stored outside app data (Documents/BludosBittenKeys/mcp_device_identity.json). Real-time access to all project files, script verification, scene tree, node properties, camera, UI, and playtest — zero Cloudflare.",
+                                )
+                                .size(10.5)
+                                .color(Palette::TEXT_SECONDARY),
+                            );
+                            ui.add_space(8.0);
+
+                            if let Some(id) = self.mcp_identity.clone() {
+                                let lan_ip = if self.mcp_stats.lan_ip.is_empty() {
+                                    "127.0.0.1".to_string()
+                                } else {
+                                    self.mcp_stats.lan_ip.clone()
+                                };
+                                let mut effective_id = id.clone();
+                                if self.mcp_stats.bound_port != 0 {
+                                    effective_id.port = self.mcp_stats.bound_port;
+                                }
+                                let primary_url = effective_id.primary_permanent_url(&lan_ip);
+                                let local_url = effective_id.permanent_local_url(&lan_ip);
+                                let claude_json = effective_id.claude_config_json(&lan_ip);
+
+                                Frame::new()
+                                    .fill(Palette::BG_PANEL)
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Permanent Device ID:")
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(&effective_id.device_id)
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(Palette::ACCENT),
+                                            );
+                                        });
+                                        if !effective_id.vault_file_path.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Vault: {}",
+                                                    effective_id.vault_file_path
+                                                ))
+                                                .size(9.5)
+                                                .monospace()
+                                                .color(Palette::TEXT_MUTED),
+                                            );
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Permanent MCP Link (Claude / Cursor / Gemini CLI)")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(Palette::TEXT_PRIMARY),
+                                        );
+                                        let mut url_ro = primary_url.clone();
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut url_ro)
+                                                .font(FontId::monospace(10.5))
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        if effective_id.permanent_relay_url().is_some() {
+                                            ui.label(
+                                                RichText::new(format!("Direct LAN: {local_url}"))
+                                                    .size(9.5)
+                                                    .monospace()
+                                                    .color(Palette::TEXT_MUTED),
+                                            );
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button(
+                                                    RichText::new(format!(
+                                                        "{} Copy Permanent Link",
+                                                        icons::COPY
+                                                    ))
+                                                    .size(11.0),
+                                                )
+                                                .clicked()
+                                            {
+                                                ctx.copy_text(primary_url.clone());
+                                                self.mcp_status_notice = Some(
+                                                    "Copied permanent MCP link to clipboard."
+                                                        .to_string(),
+                                                );
+                                            }
+                                            if ui
+                                                .button(
+                                                    RichText::new(format!(
+                                                        "{} Copy Claude JSON",
+                                                        icons::COPY
+                                                    ))
+                                                    .size(11.0),
+                                                )
+                                                .clicked()
+                                            {
+                                                ctx.copy_text(claude_json);
+                                                self.mcp_status_notice = Some(
+                                                    "Copied Claude MCP config JSON to clipboard."
+                                                        .to_string(),
+                                                );
+                                            }
+                                            if ui
+                                                .button(
+                                                    RichText::new(format!(
+                                                        "{} Rotate Token",
+                                                        icons::REFRESH_CW
+                                                    ))
+                                                    .size(11.0),
+                                                )
+                                                .clicked()
+                                            {
+                                                rotate_token = true;
+                                            }
+                                        });
+                                    });
+
+                                ui.add_space(8.0);
+                                Frame::new()
+                                    .fill(Palette::BG_PANEL)
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Optional Self-Hosted Relay URL (Zero Cloudflare)",
+                                                )
+                                                .size(10.5)
+                                                .strong()
+                                                .color(Palette::TEXT_PRIMARY),
+                                            );
+                                            if self.mcp_stats.relay_connected {
+                                                ui.label(
+                                                    RichText::new("· Connected")
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .color(Palette::SUCCESS),
+                                                );
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(
+                                                "Leave blank for direct local/LAN HTTP. For remote public HTTPS without Cloudflare, host `bbe-mcp-relay` on your own server and paste its base URL (e.g. https://mcp.yourdomain.com).",
+                                            )
+                                            .size(9.5)
+                                            .color(Palette::TEXT_MUTED),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.mcp_relay_url_buf,
+                                                )
+                                                .hint_text("https://mcp.yourdomain.com (optional)")
+                                                .font(FontId::monospace(10.5))
+                                                .desired_width(ui.available_width() - 88.0),
+                                            );
+                                            if ui
+                                                .button(RichText::new("Save Relay").size(11.0))
+                                                .clicked()
+                                            {
+                                                save_relay_url = Some(
+                                                    self.mcp_relay_url_buf.trim().to_string(),
+                                                );
+                                            }
+                                        });
+                                    });
+                            } else {
+                                ui.label(
+                                    RichText::new("Initializing permanent device MCP identity...")
+                                        .size(11.0)
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                            }
+
+                            if let Some(err) = &self.mcp_stats.last_error {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("Error: {err}"))
+                                        .size(10.5)
+                                        .color(Palette::DANGER),
+                                );
+                            }
+                            if let Some(notice) = &self.mcp_status_notice {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(notice)
+                                        .size(10.5)
+                                        .color(Palette::SUCCESS),
+                                );
+                            }
+
+                            ui.add_space(10.0);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button(RichText::new("Close").size(11.5)).clicked() {
+                                    close_mcp = true;
+                                }
+                            });
+                        });
+                });
+
+            if let Some(en) = toggle_enabled {
+                actions.push(StudioAction::McpSetEnabled(en));
+            }
+            if let Some(url) = save_relay_url {
+                actions.push(StudioAction::McpSaveRelayUrl(url));
+            }
+            if rotate_token {
+                actions.push(StudioAction::McpRotateToken);
+            }
+            if close_mcp {
+                self.mcp_modal_open = false;
             }
         }
 

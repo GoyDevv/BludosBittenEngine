@@ -4,7 +4,7 @@ use crate::studio::{BbeStudioUi, StudioAction};
 use crate::theme::Palette;
 use crate::viewport::render_2d_canvas;
 use egui::{
-    Align2, Area, Button, CentralPanel, Color32, CornerRadius, FontId, Frame, Id, Margin, Order,
+    Align2, Area, Button, CentralPanel, Color32, CornerRadius, Frame, Id, Margin, Order,
     Rect, RichText, Stroke, pos2, vec2,
 };
 
@@ -158,93 +158,10 @@ pub fn render_docked_game_preview_overlay(
     studio: &mut BbeStudioUi,
     ui: &mut egui::Ui,
     vp_rect: Rect,
-    actions: &mut Vec<StudioAction>,
+    _actions: &mut Vec<StudioAction>,
 ) {
     studio.playtest_window_rect = vp_rect;
-
     crate::ui_mode::render_game_preview_gui_overlay(studio, ui, vp_rect);
-
-    ui.painter().rect_stroke(
-        vp_rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0_f32, Palette::BORDER_BRIGHT),
-        egui::StrokeKind::Inside,
-    );
-
-    // Top-left camera info pill
-    let cam_badge = if let Some(cam) = studio.active_camera_3d() {
-        if cam.camera.orthographic {
-            format!("{}  {} · ORTHO {:.1}", icons::GAMEPAD_2, cam.name, cam.camera.ortho_size)
-        } else {
-            format!("{}  {} · {:.0}°", icons::GAMEPAD_2, cam.name, cam.camera.fov_deg)
-        }
-    } else {
-        format!("{}  No Active Camera3D", icons::GAMEPAD_2)
-    };
-    let badge_rect = Rect::from_min_size(
-        pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0),
-        vec2(220.0_f32.min((vp_rect.width() - 150.0).max(90.0)), 24.0),
-    );
-    ui.painter().rect_filled(
-        badge_rect,
-        CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(0x0C, 0x0E, 0x13, 210),
-    );
-    ui.painter().text(
-        pos2(badge_rect.left() + 10.0, badge_rect.center().y),
-        Align2::LEFT_CENTER,
-        cam_badge,
-        FontId::proportional(10.5),
-        Palette::TEXT_SECONDARY,
-    );
-
-    // Top-right docked game controls: Play + Fullscreen
-    let pill_w = 112.0_f32.min((vp_rect.width() - 16.0).max(88.0));
-    let pill_rect = Rect::from_min_size(
-        pos2((vp_rect.right() - pill_w - 8.0).max(vp_rect.left() + 8.0), vp_rect.top() + 8.0),
-        vec2(pill_w, 28.0),
-    );
-    ui.scope_builder(egui::UiBuilder::new().max_rect(pill_rect), |ui| {
-        Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(0x0C, 0x0E, 0x13, 232))
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-            .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::symmetric(6, 3))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(format!("{} Play", icons::PLAY))
-                                    .size(10.5)
-                                    .strong()
-                                    .color(Palette::SUCCESS),
-                            )
-                            .min_size(vec2(54.0, 22.0)),
-                        )
-                        .on_hover_text("Run Playtest in Docked Game Tab")
-                        .clicked()
-                    {
-                        studio.start_playtest(actions);
-                    }
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(icons::MAXIMIZE_2)
-                                    .size(11.0)
-                                    .color(Palette::TEXT_PRIMARY),
-                            )
-                            .min_size(vec2(26.0, 22.0)),
-                        )
-                        .on_hover_text("Fullscreen Game View")
-                        .clicked()
-                    {
-                        studio.playtest_window_mode = PlaytestWindowMode::Fullscreen;
-                    }
-                });
-            });
-    });
 }
 
 pub fn render_docked_playtest_overlay(

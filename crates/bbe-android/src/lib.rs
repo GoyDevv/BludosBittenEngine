@@ -1477,7 +1477,9 @@ impl SharedEditorScene {
                 out.active_camera_override = None;
             }
         } else {
-            out.active_camera_override = None;
+            // Preserve active_camera_override when in Game preview tab (non-playtest)
+            // so editing Camera3D properties never flickers back to the editor orbit camera.
+            out.active_camera_override = self.params.active_camera_override;
         }
         out
     }

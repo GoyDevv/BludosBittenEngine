@@ -8,22 +8,25 @@ import android.provider.MediaStore
 import java.io.File
 
 /**
- * Manages the external persistent signing key vault directory **outside app-private data**
- * (`Documents/BludosBittenKeys/`) so per-APK signing keys survive app uninstalls and Clear Data.
+ * Manages the external persistent vault directory **outside app-private data**
+ * (`Documents/BludosBittenKeys/`) so per-APK signing keys (`.bbkey`) and each device's permanent
+ * MCP identity (`mcp_device_identity.json`) survive app uninstalls and Clear Data.
  *
  * Security:
- * - Only encrypted `.bbkey` vault files (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC) are stored.
- * - Private key bytes are never logged, never stored in app-private volatile storage as the sole
- *   copy, and never bundled inside exported APKs.
+ * - Only encrypted `.bbkey` vault files (PBKDF2-HMAC-SHA256 + Encrypt-then-MAC) and the device's
+ *   permanent MCP identity (`mcp_device_identity.json`) are stored here.
+ * - Private signing key bytes are never logged, never stored in app-private volatile storage as the
+ *   sole copy, and never bundled inside exported APKs.
  */
 object SigningKeyStore {
     private const val VAULT_FOLDER_NAME = "BludosBittenKeys"
+    private const val MCP_IDENTITY_FILENAME = "mcp_device_identity.json"
 
     /**
      * Resolves a persistent directory outside app-private data (`Documents/BludosBittenKeys`).
      * Falls back to `getExternalFilesDir("BludosBittenKeys")` only if shared Documents is not
-     * directly writable on a restricted OEM build, while still mirroring encrypted `.bbkey` files
-     * into MediaStore `Documents/BludosBittenKeys/` so keys are never lost on uninstall.
+     * directly writable on a restricted OEM build, while still mirroring vault files into
+     * MediaStore `Documents/BludosBittenKeys/` so keys and MCP links are never lost on uninstall.
      */
     @JvmStatic
     fun resolveVaultDir(context: Context): String {
@@ -51,14 +54,15 @@ object SigningKeyStore {
     }
 
     /**
-     * Mirrors an encrypted `.bbkey` file into shared `Documents/BludosBittenKeys/` via MediaStore
-     * on Android 10+ (API 29+) so it persists outside app-private data across uninstalls without
-     * requiring MANAGE_EXTERNAL_STORAGE.
+     * Mirrors an encrypted `.bbkey` file or `mcp_device_identity.json` into shared
+     * `Documents/BludosBittenKeys/` via MediaStore on Android 10+ (API 29+) so it persists outside
+     * app-private data across uninstalls without requiring MANAGE_EXTERNAL_STORAGE.
      */
     @JvmStatic
     fun mirrorEncryptedKeyToDocuments(context: Context, keyFilePath: String): Boolean {
         val src = File(keyFilePath)
-        if (!src.isFile || !src.name.endsWith(".bbkey")) return false
+        val allowed = src.name.endsWith(".bbkey") || src.name == MCP_IDENTITY_FILENAME
+        if (!src.isFile || !allowed) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return true
         val publicDocs = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS)
         if (publicDocs != null) {
@@ -79,9 +83,14 @@ object SigningKeyStore {
                 arrayOf(src.name, relPath)
             )
 
+            val mimeType = if (src.name.endsWith(".json")) {
+                "application/json"
+            } else {
+                "application/octet-stream"
+            }
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, src.name)
-                put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
                 put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
                 put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
