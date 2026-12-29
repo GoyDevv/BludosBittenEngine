@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 bbe-assets = { workspace = true }
 bbe-audio = { workspace = true }
 bbe-bb = { workspace = true }
+serde_json = { workspace = true }
 bbe-core = { workspace = true }
 bbe-editor-ui = { workspace = true }
 bbe-engine = { workspace = true }

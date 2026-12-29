@@ -14,7 +14,14 @@ use bbe_editor_ui::{
     NodeKind, SceneDocument, SceneNode, ScriptTab, ShadingMode, StudioAction, StudioFrameOutput,
     TextureChannel, TextureFilterMode, TextureWrapMode, WorkspaceMode,
 };
-use bbe_engine::export::{ExportManifestOptions, ExtraPakAsset};
+use bbe_engine::export::{
+    ExportBuildSpec, ExportManifestOptions, ExtraPakAsset,
+    export_android_apk_from_template_signed, export_android_gradle_project,
+    export_windows_bundle_from_template,
+};
+use bbe_engine::signing::{
+    default_external_key_vault_dir, inspect_project_key, rotate_project_signing_key,
+};
 use bbe_engine::gizmo::{
     GizmoMode, drag_gizmo_oriented, euler_yxz_deg_to_quat, quat_to_euler_yxz_deg,
     world_delta_to_local,
@@ -901,6 +908,9 @@ struct StudioHost {
     last_reported_project_name: Option<String>,
     mouse_cursor_px: Option<[f32; 2]>,
     pointer_captured: bool,
+    mcp_server: Option<bbe_engine::mcp::McpServerHandle>,
+    mcp_identity: Option<bbe_engine::mcp::McpDeviceIdentity>,
+    mcp_initialized: bool,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -988,6 +998,9 @@ impl StudioHost {
             last_reported_project_name: None,
             mouse_cursor_px: None,
             pointer_captured: false,
+            mcp_server: None,
+            mcp_identity: None,
+            mcp_initialized: false,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -2661,6 +2674,7 @@ impl StudioHost {
         } else {
             self.ui.file_browser.clear_clipboard();
         }
+        self.ui.project_root_dir = Some(fm.root().to_path_buf());
         self.ui.available_textures = fm.list_all_textures();
         self.ui.available_meshes = fm.list_all_meshes();
         self.ui.available_audio = fm.list_all_audio();
@@ -3905,7 +3919,7 @@ impl StudioHost {
         params
             .collider_wireframes
             .retain(|w| w.color != WIND_BOX_COL && w.color != WIND_ARROW_COL);
-        if self.ui.playtest_running {
+        if self.ui.playtest_running || self.ui.game_mode_active {
             return;
         }
         let Some(sel_id) = self.ui.selected_node_id else {
@@ -4177,6 +4191,7 @@ impl StudioHost {
             }
         }
         params.highlight_selected = !self.ui.playtest_running
+            && !self.ui.game_mode_active
             && !self.ui.is_animator_active()
             && self.ui.settings.highlight_selected_outline;
         params.selected_has_collider = self
@@ -4537,20 +4552,25 @@ impl StudioHost {
         dst.soft_shadows = src.soft_shadows;
         dst.selected_node_id = src.selected_node_id;
         dst.selected_origin = src.selected_origin;
-        dst.selected_ids.clear();
-        dst.selected_ids.extend_from_slice(&src.selected_ids);
+        if dst.selected_ids != src.selected_ids {
+            dst.selected_ids.clone_from(&src.selected_ids);
+        }
         dst.highlight_selected = src.highlight_selected;
         dst.selected_has_collider = src.selected_has_collider;
-        dst.particles.clear();
-        dst.particles.extend_from_slice(&src.particles);
+        if !src.particles.is_empty() || !dst.particles.is_empty() {
+            dst.particles.clear();
+            dst.particles.extend_from_slice(&src.particles);
+        }
         dst.active_camera_override = src.active_camera_override;
         dst.viewport_rect_px = viewport_rect_px;
         dst.ui_pixels_per_point = src.ui_pixels_per_point;
         dst.gpu_profiler_enabled = src.gpu_profiler_enabled;
         dst.volumetric_fog = src.volumetric_fog.clone();
         dst.volumetric_clouds = src.volumetric_clouds.clone();
-        dst.volumetric_cloud_volumes.clear();
-        dst.volumetric_cloud_volumes.extend_from_slice(&src.volumetric_cloud_volumes);
+        if !src.volumetric_cloud_volumes.is_empty() || !dst.volumetric_cloud_volumes.is_empty() {
+            dst.volumetric_cloud_volumes.clear();
+            dst.volumetric_cloud_volumes.extend_from_slice(&src.volumetric_cloud_volumes);
+        }
         dst.cloud_wind_dir = src.cloud_wind_dir;
         dst.cloud_wind_vertical_speed = src.cloud_wind_vertical_speed;
         dst.cloud_drift_phase = src.cloud_drift_phase;
@@ -4559,7 +4579,9 @@ impl StudioHost {
         dst.wind_jet_box_extents = src.wind_jet_box_extents;
         dst.wind_jet_inv_rot = src.wind_jet_inv_rot;
         dst.wind_jet_gust_mod = src.wind_jet_gust_mod;
-        if dst.collider_wireframes != src.collider_wireframes {
+        if (!src.collider_wireframes.is_empty() || !dst.collider_wireframes.is_empty())
+            && dst.collider_wireframes != src.collider_wireframes
+        {
             dst.collider_wireframes.clone_from(&src.collider_wireframes);
         }
         dst.scene_revision = src.scene_revision;
@@ -5221,7 +5243,62 @@ impl StudioHost {
         }
     }
 
+    fn android_keycode_to_input_names(code: i32) -> &'static [&'static str] {
+        match code {
+            7 => &["0"],
+            8 => &["1"],
+            9 => &["2"],
+            10 => &["3"],
+            11 => &["4"],
+            12 => &["5"],
+            13 => &["6"],
+            14 => &["7"],
+            15 => &["8"],
+            16 => &["9"],
+            19 => &["ArrowUp", "DPadUp"],
+            20 => &["ArrowDown", "DPadDown"],
+            21 => &["ArrowLeft", "DPadLeft"],
+            22 => &["ArrowRight", "DPadRight"],
+            29 => &["A"],
+            31 => &["C"],
+            32 => &["D"],
+            33 => &["E"],
+            34 => &["F"],
+            45 => &["Q"],
+            46 => &["R"],
+            47 => &["S"],
+            51 => &["W"],
+            59 | 60 => &["Shift"],
+            61 => &["Tab"],
+            62 => &["Space"],
+            66 => &["Enter"],
+            96 => &["South"],
+            97 => &["East"],
+            99 => &["West"],
+            100 => &["North"],
+            102 => &["LB"],
+            103 => &["RB"],
+            104 => &["LT"],
+            105 => &["RT"],
+            106 => &["LeftStick"],
+            107 => &["RightStick"],
+            108 => &["Start"],
+            109 => &["Select"],
+            111 => &["Escape"],
+            113 | 114 => &["Ctrl"],
+            _ => &[],
+        }
+    }
+
     fn apply_playtest_keyboard_input(&self, scene: &mut super::SharedEditorScene) {
+        let mut named_keys = std::collections::HashSet::new();
+        for &code in &self.playtest_keys_held {
+            for &name in Self::android_keycode_to_input_names(code) {
+                named_keys.insert(name.to_string());
+            }
+        }
+        scene.set_playtest_keys_down(named_keys);
+
         if self.playtest_keys_held.is_empty() {
             return;
         }
@@ -5793,18 +5870,19 @@ impl StudioHost {
     }
 
     fn sync_gizmo_selection_state(&self, params: &mut LiveSceneParams) {
-        let movable_ids = if self.ui.playtest_running {
+        let hide_gizmo = self.ui.playtest_running || self.ui.game_mode_active;
+        let movable_ids = if hide_gizmo {
             Vec::new()
         } else {
             self.top_level_selected_movable_ids()
         };
-        params.gizmo_mode = if self.ui.playtest_running || movable_ids.is_empty() {
+        params.gizmo_mode = if hide_gizmo || movable_ids.is_empty() {
             0
         } else {
             self.ui.gizmo_mode.as_u32()
         };
         params.snap_enabled = self.ui.snap_enabled;
-        params.selected_node_id = if self.ui.playtest_running || movable_ids.is_empty() {
+        params.selected_node_id = if hide_gizmo || movable_ids.is_empty() {
             None
         } else {
             movable_ids.first().map(|&id| id as u64)
@@ -5875,6 +5953,17 @@ impl StudioHost {
         scene.joints.clear();
         scene.water_volumes.clear();
         scene.navmeshes.clear();
+        scene.project_action_bindings = self
+            .ui
+            .project_settings
+            .input_map
+            .iter()
+            .map(|b| bbe_engine::playtest::ProjectActionBinding {
+                name: b.name.clone(),
+                keys: b.keys.clone(),
+                gamepad_buttons: b.gamepad_buttons.clone(),
+            })
+            .collect();
         scene.wind_zones.clear();
         scene.nodes_2d.clear();
         scene.tilemaps_2d.clear();
@@ -5921,10 +6010,56 @@ impl StudioHost {
                     scene.node_scripts.push((nid, src));
                 }
             }
-            if node.kind == NodeKind::Node3D
+            if (node.has_character_body || node.kind == NodeKind::CharacterBody3D)
+                && self.ui.scene.is_effectively_visible(node.id)
+            {
+                let wt = self.ui.scene.world_transform(node.id);
+                if !node.kind.is_3d_mesh() {
+                    scene.non_mesh_physics_transforms.insert(
+                        nid,
+                        (wt.position, wt.rotation_deg, wt.scale),
+                    );
+                }
+                let cb_shape = match node.character_body.collider_shape {
+                    bbe_editor_ui::CharacterColliderShape::Capsule => 0u8,
+                    bbe_editor_ui::CharacterColliderShape::Sphere => 1u8,
+                    bbe_editor_ui::CharacterColliderShape::Cylinder => 2u8,
+                };
+                scene.set_node_physics_config(
+                    nid,
+                    bbe_engine::playtest::PhysicsBodyConfig {
+                        enabled: true,
+                        is_static: false,
+                        body_type: 2,
+                        mass: 70.0,
+                        gravity_scale: node.character_body.gravity_scale,
+                        collision_layer: node.collider.collision_layer,
+                        collision_mask: node.collider.collision_mask
+                            & self
+                                .ui
+                                .project_settings
+                                .collision_matrix_mask_for_layer(node.collider.collision_layer),
+                        is_character_body: true,
+                        character_shape: cb_shape,
+                        character_radius: node.character_body.capsule_radius,
+                        character_height: node.character_body.capsule_height,
+                        character_offset: node.character_body.collider_offset,
+                        character_slope_limit_deg: node.character_body.max_slope_deg,
+                        character_step_height: node.character_body.step_height,
+                        character_snap_distance: if node.character_body.ground_snap { 0.25 } else { 0.0 },
+                        character_skin_width: 0.02,
+                        character_push_force: node.character_body.push_force,
+                        ..Default::default()
+                    },
+                );
+            } else if !node.kind.is_3d_mesh()
+                && !node.kind.is_2d()
+                && !node.kind.is_ui_node()
+                && node.kind != NodeKind::TriggerZone
                 && (node.physics.enabled || node.collider.enabled)
                 && self.ui.scene.is_effectively_visible(node.id)
                 && !self.has_ancestor_with_enabled_model_collider(node.id)
+                && !self.has_character_body_ancestor(node.id)
             {
                 let body_type = if !node.physics.enabled {
                     1u8
@@ -6052,47 +6187,8 @@ impl StudioHost {
                         ..Default::default()
                     },
                 );
-            } else if node.has_character_body {
-                let wt = self.ui.scene.world_transform(node.id);
-                if !node.kind.is_3d_mesh() {
-                    scene.non_mesh_physics_transforms.insert(
-                        nid,
-                        (wt.position, wt.rotation_deg, wt.scale),
-                    );
-                }
-                let cb_shape = match node.character_body.collider_shape {
-                    bbe_editor_ui::CharacterColliderShape::Capsule => 0u8,
-                    bbe_editor_ui::CharacterColliderShape::Sphere => 1u8,
-                    bbe_editor_ui::CharacterColliderShape::Cylinder => 2u8,
-                };
-                scene.set_node_physics_config(
-                    nid,
-                    bbe_engine::playtest::PhysicsBodyConfig {
-                        enabled: true,
-                        is_static: false,
-                        body_type: 2,
-                        mass: 70.0,
-                        gravity_scale: node.character_body.gravity_scale,
-                        collision_layer: node.collider.collision_layer,
-                        collision_mask: node.collider.collision_mask
-                            & self
-                                .ui
-                                .project_settings
-                                .collision_matrix_mask_for_layer(node.collider.collision_layer),
-                        is_character_body: true,
-                        character_shape: cb_shape,
-                        character_radius: node.character_body.capsule_radius,
-                        character_height: node.character_body.capsule_height,
-                        character_offset: node.character_body.collider_offset,
-                        character_slope_limit_deg: node.character_body.max_slope_deg,
-                        character_step_height: node.character_body.step_height,
-                        character_snap_distance: if node.character_body.ground_snap { 0.25 } else { 0.0 },
-                        character_skin_width: 0.02,
-                        character_push_force: node.character_body.push_force,
-                        ..Default::default()
-                    },
-                );
             } else if node.kind.is_3d_mesh()
+                && self.ui.scene.is_effectively_visible(node.id)
                 && (node.physics.enabled || node.collider.enabled)
                 && !self.has_ancestor_with_enabled_model_collider(node.id)
                 && !self.has_character_body_ancestor(node.id)
@@ -6344,6 +6440,34 @@ impl StudioHost {
                 }
                 NodeKind::AudioSource => {
                     let wt = self.ui.scene.world_transform(node.id);
+                    let mut has_native_clip = false;
+                    let clip_trim = node.audio.clip_name.trim();
+                    if !clip_trim.is_empty() {
+                        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+                        if let Some(proj_name) = self.ui.active_project.as_deref() {
+                            let proj_root = self.ui.storage.project_dir(proj_name);
+                            candidates.push(proj_root.join(clip_trim));
+                            candidates.push(proj_root.join("assets").join(clip_trim));
+                            candidates.push(proj_root.join("audio").join(clip_trim));
+                        }
+                        let direct = std::path::PathBuf::from(clip_trim);
+                        if direct.is_absolute() {
+                            candidates.push(direct);
+                        }
+                        for cand in candidates {
+                            if let Ok(bytes) = std::fs::read(&cand) {
+                                let is_ogg = cand
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.eq_ignore_ascii_case("ogg"))
+                                    .unwrap_or(false);
+                                if crate::audio_bridge::load_native_clip(nid as u32, &bytes, is_ogg) {
+                                    has_native_clip = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     scene.upsert_audio_source(
                         nid,
                         super::AudioSourceConfig {
@@ -6358,6 +6482,7 @@ impl StudioHost {
                             max_distance: node.audio.max_distance,
                             rolloff_mode: node.audio.rolloff_mode,
                             spatial_blend: node.audio.spatial_blend,
+                            has_native_clip,
                         },
                     );
                 }
@@ -6689,8 +6814,45 @@ impl StudioHost {
                         let mut pending_updates: Vec<(u32, [f32; 3], [f32; 3], [f32; 3])> =
                             Vec::with_capacity(self.multi_drag_targets.len());
                         for target in &self.multi_drag_targets {
+                            let (target_world_delta, mut sc) =
+                                if mode == GizmoMode::Scale && axis != bbe_engine::GizmoAxis::All {
+                                    // Per-side independent scaling (Roblox Studio style):
+                                    // evaluate against each target's start_local_scale so only the
+                                    // dragged face moves and the opposite face remains locked.
+                                    let (side_world_pos, _, side_scale) = drag_gizmo_oriented(
+                                        axis,
+                                        mode,
+                                        start_ray,
+                                        curr_ray,
+                                        start_origin,
+                                        start_origin,
+                                        [0.0, 0.0, 0.0],
+                                        target.start_local_scale,
+                                        gizmo_rot_deg,
+                                    );
+                                    (
+                                        [
+                                            side_world_pos[0] - start_origin[0],
+                                            side_world_pos[1] - start_origin[1],
+                                            side_world_pos[2] - start_origin[2],
+                                        ],
+                                        side_scale,
+                                    )
+                                } else {
+                                    (
+                                        world_delta,
+                                        [
+                                            (target.start_local_scale[0] * scale_factor_ref[0])
+                                                .max(0.05),
+                                            (target.start_local_scale[1] * scale_factor_ref[1])
+                                                .max(0.05),
+                                            (target.start_local_scale[2] * scale_factor_ref[2])
+                                                .max(0.05),
+                                        ],
+                                    )
+                                };
                             let local_delta = world_delta_to_local(
-                                world_delta,
+                                target_world_delta,
                                 target.parent_world_rot,
                                 target.parent_world_scale,
                             );
@@ -6712,11 +6874,6 @@ impl StudioHost {
                             } else {
                                 target.start_local_rot
                             };
-                            let mut sc = [
-                                (target.start_local_scale[0] * scale_factor_ref[0]).max(0.05),
-                                (target.start_local_scale[1] * scale_factor_ref[1]).max(0.05),
-                                (target.start_local_scale[2] * scale_factor_ref[2]).max(0.05),
-                            ];
                             if snap_on {
                                 super::snap_active_component(
                                     mode,
@@ -6811,6 +6968,46 @@ impl StudioHost {
                         self.clear_playtest_runtime_state(scene);
                         self.restore_playtest_editor_state();
                     } else {
+                        if let (Some(proj), Some(session)) = (
+                            self.ui.active_project.as_deref(),
+                            scene.playtest.as_mut(),
+                        ) {
+                            let save_path = self
+                                .ui
+                                .storage
+                                .project_dir(proj)
+                                .join("saves")
+                                .join("save_slot_0.json");
+                            session.set_save_path(save_path);
+                        }
+                        for node in &self.ui.scene.nodes {
+                            if node.kind.is_ui_node() {
+                                scene.sync_ui_control_state(
+                                    u64::from(node.id),
+                                    node.ui.progress,
+                                    node.ui.checked,
+                                );
+                            }
+                        }
+                        scene.params.active_camera_override = self.ui.active_camera_3d().map(|cam| {
+                            let wt = self.ui.scene.world_transform(cam.id);
+                            let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {
+                                Some(cam.camera.clear_color)
+                            } else {
+                                None
+                            };
+                            bbe_renderer::PlaytestCameraOverride {
+                                position: wt.position,
+                                rotation_deg: wt.rotation_deg,
+                                fov_deg: cam.camera.fov_deg,
+                                near_clip: cam.camera.near_clip,
+                                far_clip: cam.camera.far_clip,
+                                cull_mask: cam.camera.cull_mask,
+                                orthographic: cam.camera.orthographic,
+                                ortho_size: cam.camera.ortho_size,
+                                clear_color,
+                            }
+                        });
                         self.cached_render_params_valid = false;
                         self.last_synced_revision = self.ui.scene_revision;
                         self.last_frame = Instant::now();
@@ -6832,6 +7029,12 @@ impl StudioHost {
                 }
                 StudioAction::UiButton { node_id, pressed, clicked } => {
                     scene.dispatch_ui_button(u64::from(node_id), pressed, clicked);
+                }
+                StudioAction::UiSliderChanged { node_id, value } => {
+                    scene.dispatch_ui_slider(u64::from(node_id), value);
+                }
+                StudioAction::UiToggleChanged { node_id, checked } => {
+                    scene.dispatch_ui_toggle(u64::from(node_id), checked);
                 }
                 StudioAction::UiTouch { node_id, phase, x, y, dx, dy } => {
                     scene.dispatch_ui_touch(u64::from(node_id), phase, x, y, dx, dy);
@@ -6966,7 +7169,1783 @@ impl StudioHost {
                         self.ui.log_error(msg);
                     }
                 }
+                StudioAction::ExportGame {
+                    target,
+                    app_name,
+                    package_id,
+                    version_code,
+                    version_name,
+                    permissions,
+                    use_gradle,
+                    template_path,
+                    out_path,
+                } => {
+                    // 1. Pack the active project into a temporary .bbpak (or direct output for BbpakArchive)
+                    if let Some(parent) = out_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let pak_tmp_path = if target == bbe_editor_ui::ExportGameTarget::BbpakArchive {
+                        out_path.clone()
+                    } else {
+                        out_path.with_extension("bbpak.tmp")
+                    };
+                    let pak_tmp_str = pak_tmp_path.to_string_lossy().to_string();
+                    self.ui.water_time_secs = self.elapsed_secs() as f32;
+                    self.ui.sync_to_live_params(&mut scene.params);
+                    self.sync_object_materials(&mut scene.params);
+                    let full_scene_json = self
+                        .ui
+                        .scene
+                        .to_json_pretty()
+                        .unwrap_or_else(|_| scene.serialize_scene_json());
+                    let mut extra_assets: Vec<ExtraPakAsset> = Vec::new();
+                    let active_proj = self.ui.active_project.clone();
+                    if let Some(proj_name) = active_proj.as_deref() {
+                        let proj_root = self.ui.storage.project_dir(proj_name);
+                        if let Ok(fm) = ProjectFileManager::new(proj_root.clone()) {
+                            for rel in fm.list_all_meshes() {
+                                if let Ok(bytes) = std::fs::read(proj_root.join(&rel)) {
+                                    extra_assets.push(ExtraPakAsset {
+                                        path: rel,
+                                        kind: AssetKind::Mesh,
+                                        bytes,
+                                    });
+                                }
+                            }
+                            for rel in fm.list_all_textures() {
+                                if let Ok(bytes) = std::fs::read(proj_root.join(&rel)) {
+                                    extra_assets.push(ExtraPakAsset {
+                                        path: rel,
+                                        kind: AssetKind::Texture,
+                                        bytes,
+                                    });
+                                }
+                            }
+                            for rel in fm.list_all_audio() {
+                                if let Ok(bytes) = std::fs::read(proj_root.join(&rel)) {
+                                    extra_assets.push(ExtraPakAsset {
+                                        path: rel,
+                                        kind: AssetKind::Audio,
+                                        bytes,
+                                    });
+                                }
+                            }
+                        }
+                        for scene_name in self.ui.storage.list_scenes(proj_name) {
+                            let spath = proj_root
+                                .join("scenes")
+                                .join(format!("{scene_name}.json"));
+                            if let Ok(bytes) = std::fs::read(&spath) {
+                                extra_assets.push(ExtraPakAsset {
+                                    path: format!("scenes/{scene_name}.json"),
+                                    kind: AssetKind::Script,
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                    self.ui.sync_active_script_to_disk_and_nodes();
+                    for node in &self.ui.scene.nodes {
+                        let resolved = if !node.script_source.trim().is_empty() {
+                            Some(node.script_source.clone())
+                        } else if let (Some(proj), Some(rel)) =
+                            (active_proj.as_deref(), node.script_path.as_deref())
+                        {
+                            self.ui
+                                .storage
+                                .read_project_script(proj, rel)
+                                .filter(|src| !src.trim().is_empty())
+                        } else {
+                            None
+                        };
+                        if let Some(src) = resolved {
+                            extra_assets.push(ExtraPakAsset {
+                                path: format!("scripts/node_{}.bb", node.id),
+                                kind: bbe_assets::AssetKind::Script,
+                                bytes: src.into_bytes(),
+                            });
+                        }
+                    }
+                    let options = ExportManifestOptions {
+                        orientation: Some(self.ui.project_settings.orientation.clone()),
+                        renderer_preference: Some(
+                            self.ui.project_settings.renderer_preference.clone(),
+                        ),
+                        target_fps: Some(self.ui.project_settings.target_fps),
+                    };
+                    let pak_msg = scene.export_project_pak_with_options(
+                        &app_name,
+                        &package_id,
+                        &pak_tmp_str,
+                        &full_scene_json,
+                        &self.ui.scene.main_script,
+                        &extra_assets,
+                        &options,
+                    );
+                    if !pak_msg.starts_with("OK:") {
+                        self.ui.export_last_status = Some(Err(pak_msg.clone()));
+                        self.ui.log_error(pak_msg);
+                        continue;
+                    }
+
+                    if target == bbe_editor_ui::ExportGameTarget::BbpakArchive {
+                        let ok = format!("Exported .bbpak to {}", out_path.display());
+                        self.ui.export_last_status = Some(Ok(ok.clone()));
+                        self.ui.export_last_apk_path = None;
+                        self.ui.log_info(ok);
+                        continue;
+                    }
+
+                    let pak_bytes = match std::fs::read(&pak_tmp_path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let err = format!("failed to read packed .bbpak: {e}");
+                            self.ui.export_last_status = Some(Err(err.clone()));
+                            self.ui.log_error(err);
+                            continue;
+                        }
+                    };
+                    let _ = std::fs::remove_file(&pak_tmp_path);
+
+                    let spec = ExportBuildSpec {
+                        app_name: app_name.clone(),
+                        package_id: package_id.clone(),
+                        version_code,
+                        version_name: version_name.clone(),
+                        permissions,
+                        orientation: self.ui.project_settings.orientation.clone(),
+                        renderer_preference: self.ui.project_settings.renderer_preference.clone(),
+                        target_fps: self.ui.project_settings.target_fps,
+                        use_gradle,
+                    };
+
+                    let vault_dir = scene
+                        .signing_key_vault_dir
+                        .clone()
+                        .unwrap_or_else(default_external_key_vault_dir);
+                    self.ui.signing_key_vault_dir = Some(vault_dir.clone());
+
+                    let res = match target {
+                        bbe_editor_ui::ExportGameTarget::AndroidApk => {
+                            if use_gradle {
+                                export_android_gradle_project(&pak_bytes, &spec, &out_path)
+                            } else {
+                                export_android_apk_from_template_signed(
+                                    &template_path,
+                                    &pak_bytes,
+                                    &spec,
+                                    &out_path,
+                                    &vault_dir,
+                                    true,
+                                )
+                            }
+                        }
+                        bbe_editor_ui::ExportGameTarget::WindowsExe => {
+                            export_windows_bundle_from_template(
+                                &template_path,
+                                &pak_bytes,
+                                &spec,
+                                &out_path,
+                            )
+                        }
+                        bbe_editor_ui::ExportGameTarget::BbpakArchive => unreachable!(),
+                    };
+
+                    match res {
+                        Ok(rep) => {
+                            let kb = (rep.total_bytes + 1023) / 1024;
+                            let ok = if let Some(fp) = &rep.signing_fingerprint {
+                                format!(
+                                    "Signed APK export complete ({kb} KB · APK Sig v2 verified · SHA-256 {}) -> {}",
+                                    &fp[..fp.len().min(23)],
+                                    rep.output_path.display()
+                                )
+                            } else {
+                                format!(
+                                    "Export complete ({kb} KB) -> {}",
+                                    rep.output_path.display()
+                                )
+                            };
+                            if target == bbe_editor_ui::ExportGameTarget::AndroidApk && !use_gradle {
+                                self.ui.export_last_apk_path = Some(rep.output_path.clone());
+                                if let Some(vault_file) = &rep.signing_key_vault_path {
+                                    scene.pending_key_mirror_path = Some(vault_file.clone());
+                                }
+                                self.ui.signing_key_checked_pkg = spec.package_id.clone();
+                                self.ui.signing_key_info =
+                                    inspect_project_key(&vault_dir, &spec.package_id);
+                            } else {
+                                self.ui.export_last_apk_path = None;
+                            }
+                            self.ui.export_last_status = Some(Ok(ok.clone()));
+                            self.ui.log_info(ok);
+                        }
+                        Err(err) => {
+                            self.ui.export_last_apk_path = None;
+                            self.ui.export_last_status = Some(Err(err.clone()));
+                            self.ui.log_error(format!("Export failed: {err}"));
+                        }
+                    }
+                }
+                StudioAction::RotateSigningKey { package_id, app_name } => {
+                    let vault_dir = scene
+                        .signing_key_vault_dir
+                        .clone()
+                        .unwrap_or_else(default_external_key_vault_dir);
+                    self.ui.signing_key_vault_dir = Some(vault_dir.clone());
+                    match rotate_project_signing_key(&vault_dir, &package_id, &app_name, None, true) {
+                        Ok(key) => {
+                            scene.pending_key_mirror_path =
+                                Some(key.info.vault_file_path.clone());
+                            let msg = format!(
+                                "Generated unique encrypted signing key for {} (SHA-256 {}) saved outside app data at {}",
+                                key.info.package_id,
+                                &key.info.sha256_fingerprint[..key.info.sha256_fingerprint.len().min(23)],
+                                key.info.vault_file_path
+                            );
+                            self.ui.signing_key_checked_pkg = package_id;
+                            self.ui.signing_key_info = Some(key.info.clone());
+                            self.ui.export_last_status = Some(Ok(msg.clone()));
+                            self.ui.log_info(msg);
+                        }
+                        Err(err) => {
+                            self.ui.export_last_status = Some(Err(err.clone()));
+                            self.ui.log_error(format!("Signing key generation failed: {err}"));
+                        }
+                    }
+                }
+                StudioAction::InstallExportedApk { apk_path } => {
+                    let path_str = apk_path.to_string_lossy().to_string();
+                    scene.pending_apk_install_path = Some(path_str.clone());
+                    self.ui.log_info(format!("Launching Android APK installer for {path_str}"));
+                }
+                StudioAction::McpSetEnabled(enabled) => {
+                    let vault_dir = scene
+                        .signing_key_vault_dir
+                        .clone()
+                        .unwrap_or_else(default_external_key_vault_dir);
+                    if let Some(mut id) = self.mcp_identity.clone() {
+                        id.enabled = enabled;
+                        if let Ok(path) = bbe_engine::mcp::save_device_identity(&vault_dir, &id) {
+                            id.vault_file_path = path.to_string_lossy().to_string();
+                            scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
+                        }
+                        self.mcp_identity = Some(id.clone());
+                        self.ui.mcp_identity = Some(id.clone());
+                        if enabled {
+                            if self.mcp_server.is_none() {
+                                match bbe_engine::mcp::McpServerHandle::start(id.clone()) {
+                                    Ok(handle) => {
+                                        self.ui.mcp_stats = handle.stats();
+                                        self.mcp_server = Some(handle);
+                                        self.ui.mcp_status_notice =
+                                            Some("MCP server started.".to_string());
+                                    }
+                                    Err(err) => {
+                                        self.ui.mcp_stats.last_error = Some(err);
+                                    }
+                                }
+                            }
+                        } else {
+                            if let Some(srv) = self.mcp_server.take() {
+                                srv.stop();
+                            }
+                            self.ui.mcp_stats.running = false;
+                            self.ui.mcp_stats.relay_connected = false;
+                            self.ui.mcp_status_notice = Some("MCP server stopped.".to_string());
+                        }
+                    }
+                }
+                StudioAction::McpSaveRelayUrl(relay_url) => {
+                    let vault_dir = scene
+                        .signing_key_vault_dir
+                        .clone()
+                        .unwrap_or_else(default_external_key_vault_dir);
+                    if let Some(mut id) = self.mcp_identity.clone() {
+                        id.relay_base_url = relay_url.trim().trim_end_matches('/').to_string();
+                        if let Ok(path) = bbe_engine::mcp::save_device_identity(&vault_dir, &id) {
+                            id.vault_file_path = path.to_string_lossy().to_string();
+                            scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
+                        }
+                        if let Some(srv) = &self.mcp_server {
+                            srv.update_identity(id.clone());
+                        }
+                        self.mcp_identity = Some(id.clone());
+                        self.ui.mcp_identity = Some(id);
+                        self.ui.mcp_status_notice = Some(if relay_url.trim().is_empty() {
+                            "Cleared relay URL — using direct local/LAN MCP link.".to_string()
+                        } else {
+                            "Saved self-hosted relay URL (zero Cloudflare).".to_string()
+                        });
+                    }
+                }
+                StudioAction::McpRotateToken => {
+                    let vault_dir = scene
+                        .signing_key_vault_dir
+                        .clone()
+                        .unwrap_or_else(default_external_key_vault_dir);
+                    if let Some(mut id) = self.mcp_identity.clone() {
+                        match bbe_engine::mcp::rotate_device_token(&vault_dir, &mut id) {
+                            Ok(path) => {
+                                id.vault_file_path = path.to_string_lossy().to_string();
+                                scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
+                                if let Some(srv) = &self.mcp_server {
+                                    srv.update_identity(id.clone());
+                                }
+                                self.mcp_identity = Some(id.clone());
+                                self.ui.mcp_identity = Some(id);
+                                self.ui.mcp_status_notice = Some(
+                                    "Rotated secret token (permanent Device ID preserved)."
+                                        .to_string(),
+                                );
+                            }
+                            Err(err) => {
+                                self.ui.mcp_stats.last_error = Some(err);
+                            }
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    fn ensure_mcp_initialized(&mut self, scene: &mut super::SharedEditorScene) {
+        if self.mcp_initialized {
+            if let Some(srv) = &self.mcp_server {
+                self.ui.mcp_stats = srv.stats();
+            }
+            return;
+        }
+        self.mcp_initialized = true;
+        let vault_dir = scene
+            .signing_key_vault_dir
+            .clone()
+            .unwrap_or_else(default_external_key_vault_dir);
+        match bbe_engine::mcp::load_or_create_device_identity(&vault_dir) {
+            Ok(id) => {
+                if !id.vault_file_path.is_empty() {
+                    scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
+                }
+                self.ui.mcp_relay_url_buf = id.relay_base_url.clone();
+                self.ui.mcp_identity = Some(id.clone());
+                self.mcp_identity = Some(id.clone());
+                if id.enabled {
+                    match bbe_engine::mcp::McpServerHandle::start(id) {
+                        Ok(handle) => {
+                            self.ui.mcp_stats = handle.stats();
+                            self.mcp_server = Some(handle);
+                        }
+                        Err(err) => {
+                            self.ui.mcp_stats.last_error = Some(err);
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                self.ui.mcp_stats.last_error = Some(err);
+            }
+        }
+    }
+
+    fn drain_mcp_requests(&mut self, scene: &mut super::SharedEditorScene) {
+        let mut pending = Vec::new();
+        if let Some(srv) = &self.mcp_server {
+            while let Ok(req) = srv.rx.try_recv() {
+                pending.push(req);
+            }
+            self.ui.mcp_stats = srv.stats();
+        }
+        for req in pending {
+            let result = self.execute_mcp_tool(scene, &req.tool_name, &req.arguments);
+            let _ = req.reply_tx.send(result);
+        }
+    }
+
+    fn active_project_root(&self) -> Result<PathBuf, String> {
+        let project = self
+            .ui
+            .active_project
+            .as_deref()
+            .ok_or_else(|| "No active project is currently open.".to_string())?;
+        Ok(self.ui.storage.project_dir(project))
+    }
+
+    fn safe_project_file_path(&self, rel: &str) -> Result<PathBuf, String> {
+        let root = self.active_project_root()?;
+        let trimmed = rel.trim().trim_start_matches('/');
+        if trimmed.is_empty() {
+            return Err("Path must not be empty.".to_string());
+        }
+        let rel_path = std::path::Path::new(trimmed);
+        for comp in rel_path.components() {
+            if matches!(
+                comp,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            ) {
+                return Err(format!("Unsafe relative path rejected: {rel}"));
+            }
+        }
+        Ok(root.join(rel_path))
+    }
+
+    fn execute_mcp_tool(
+        &mut self,
+        scene: &mut super::SharedEditorScene,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+
+        match tool_name {
+            "get_engine_status" => {
+                let lan_ip = if self.ui.mcp_stats.lan_ip.is_empty() {
+                    "127.0.0.1".to_string()
+                } else {
+                    self.ui.mcp_stats.lan_ip.clone()
+                };
+                let permanent_url = self.mcp_identity.as_ref().map(|id| {
+                    let mut eff = id.clone();
+                    if self.ui.mcp_stats.bound_port != 0 {
+                        eff.port = self.ui.mcp_stats.bound_port;
+                    }
+                    eff.primary_permanent_url(&lan_ip)
+                });
+                let device_id = self.mcp_identity.as_ref().map(|i| i.device_id.clone());
+                Ok(json!({
+                    "engine": "BludosBittenEngine",
+                    "backend": super::active_backend_label(),
+                    "fps": self.displayed_fps,
+                    "active_project": self.ui.active_project,
+                    "active_scene": self.ui.active_scene_name,
+                    "dirty": self.ui.dirty,
+                    "node_count": self.ui.scene.nodes.len(),
+                    "selected_node_id": self.ui.selected_node_id,
+                    "workspace_mode": format!("{:?}", self.ui.workspace_mode),
+                    "game_mode_active": self.ui.game_mode_active,
+                    "playtest_running": self.ui.playtest_running,
+                    "playtest_paused": self.ui.playtest_paused,
+                    "scene_revision": self.ui.scene_revision,
+                    "mcp_device_id": device_id,
+                    "mcp_permanent_url": permanent_url,
+                }))
+            }
+            "list_projects" => {
+                let projects = self.ui.storage.list_projects();
+                Ok(json!({
+                    "projects": projects,
+                    "active_project": self.ui.active_project,
+                }))
+            }
+            "list_project_files" => {
+                let root = self.active_project_root()?;
+                let mut files = Vec::new();
+                collect_project_files_recursive(&root, &root, &mut files);
+                Ok(json!({
+                    "project": self.ui.active_project,
+                    "root": root.to_string_lossy(),
+                    "files": files,
+                }))
+            }
+            "read_project_file" => {
+                let rel = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required argument `path`".to_string())?;
+                let full = self.safe_project_file_path(rel)?;
+                let content = std::fs::read_to_string(&full)
+                    .map_err(|e| format!("Failed to read `{rel}`: {e}"))?;
+                Ok(json!({
+                    "path": rel,
+                    "bytes": content.len(),
+                    "content": content,
+                }))
+            }
+            "write_project_file" => {
+                let rel = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required argument `path`".to_string())?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required argument `content`".to_string())?;
+                let full = self.safe_project_file_path(rel)?;
+                if let Some(parent) = full.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create parent dir for `{rel}`: {e}"))?;
+                }
+                std::fs::write(&full, content.as_bytes())
+                    .map_err(|e| format!("Failed to write `{rel}`: {e}"))?;
+                if rel == "scripts/main.bb" || rel == "main.bb" {
+                    self.ui.scene.main_script = content.to_string();
+                }
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({
+                    "written": true,
+                    "path": rel,
+                    "bytes": content.len(),
+                }))
+            }
+            "delete_project_file" => {
+                let rel = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required argument `path`".to_string())?;
+                let full = self.safe_project_file_path(rel)?;
+                std::fs::remove_file(&full)
+                    .map_err(|e| format!("Failed to delete `{rel}`: {e}"))?;
+                Ok(json!({ "deleted": true, "path": rel }))
+            }
+            "verify_project_files" => {
+                let root = self.active_project_root()?;
+                let mut files = Vec::new();
+                collect_project_files_recursive(&root, &root, &mut files);
+                let mut script_reports = Vec::new();
+                let mut total_errors = 0usize;
+
+                // 1. Compile & typecheck every .bb file on disk
+                for f in &files {
+                    let rel = f["path"].as_str().unwrap_or("");
+                    if rel.ends_with(".bb") {
+                        let full = root.join(rel);
+                        if let Ok(src) = std::fs::read_to_string(&full) {
+                            let diags = compile_bb_diagnostics_json(&src);
+                            let err_count = diags
+                                .iter()
+                                .filter(|d| d["severity"].as_str() != Some("warning"))
+                                .count();
+                            total_errors += err_count;
+                            script_reports.push(json!({
+                                "path": rel,
+                                "ok": err_count == 0,
+                                "diagnostics": diags,
+                            }));
+                        }
+                    }
+                }
+                // 2. Also compile inline main_script and inline node scripts
+                if !self.ui.scene.main_script.trim().is_empty() {
+                    let diags = compile_bb_diagnostics_json(&self.ui.scene.main_script);
+                    let err_count = diags
+                        .iter()
+                        .filter(|d| d["severity"].as_str() != Some("warning"))
+                        .count();
+                    total_errors += err_count;
+                    script_reports.push(json!({
+                        "path": "<scene.main_script>",
+                        "ok": err_count == 0,
+                        "diagnostics": diags,
+                    }));
+                }
+                for n in &self.ui.scene.nodes {
+                    if !n.script_source.trim().is_empty() {
+                        let diags = compile_bb_diagnostics_json(&n.script_source);
+                        let err_count = diags
+                            .iter()
+                            .filter(|d| d["severity"].as_str() != Some("warning"))
+                            .count();
+                        total_errors += err_count;
+                        script_reports.push(json!({
+                            "path": format!("<node:{}:{}>", n.id, n.name),
+                            "ok": err_count == 0,
+                            "diagnostics": diags,
+                        }));
+                    }
+                }
+
+                // 3. Check all referenced asset paths on scene nodes exist
+                let mut missing_assets = Vec::new();
+                for n in &self.ui.scene.nodes {
+                    let mut check_asset = |field: &str, path_opt: Option<&str>| {
+                        if let Some(p_str) = path_opt {
+                            let trimmed = p_str.trim();
+                            if !trimmed.is_empty() && !root.join(trimmed).exists() && !std::path::Path::new(trimmed).exists() {
+                                missing_assets.push(json!({
+                                    "node_id": n.id,
+                                    "node_name": n.name,
+                                    "field": field,
+                                    "path": trimmed,
+                                }));
+                            }
+                        }
+                    };
+                    check_asset("material.albedo_texture", n.material.albedo_texture.as_deref());
+                    check_asset("ui.image_path", n.ui.image_path.as_deref());
+                    check_asset("script_path", n.script_path.as_deref());
+                }
+
+                Ok(json!({
+                    "ok": total_errors == 0 && missing_assets.is_empty(),
+                    "file_count": files.len(),
+                    "script_error_count": total_errors,
+                    "scripts": script_reports,
+                    "missing_assets": missing_assets,
+                }))
+            }
+            "get_scene_tree" => {
+                let nodes: Vec<serde_json::Value> = self
+                    .ui
+                    .scene
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        json!({
+                            "id": n.id,
+                            "parent_id": n.parent_id,
+                            "name": n.name,
+                            "kind": format!("{:?}", n.kind),
+                            "visible": n.visible,
+                            "position": n.transform.position,
+                            "rotation_deg": n.transform.rotation_deg,
+                            "scale": n.transform.scale,
+                            "script_path": n.script_path,
+                            "has_inline_script": !n.script_source.trim().is_empty(),
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "scene_name": self.ui.active_scene_name,
+                    "selected_node_id": self.ui.selected_node_id,
+                    "node_count": nodes.len(),
+                    "nodes": nodes,
+                }))
+            }
+            "get_node" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                serde_json::to_value(node)
+                    .map_err(|e| format!("Failed to serialize node {node_id}: {e}"))
+            }
+            "create_node" => {
+                let kind_str = args
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `kind`".to_string())?;
+                let kind = parse_node_kind_str(kind_str)?;
+                let parent_id = args
+                    .get("parent_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32);
+                let new_id = self.ui.scene.add_node(kind, parent_id);
+                if let Some(node) = self.ui.scene.node_by_id_mut(new_id) {
+                    if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
+                        if !name.trim().is_empty() {
+                            node.name = name.trim().to_string();
+                        }
+                    }
+                    if let Some(pos) = parse_vec3(args.get("position")) {
+                        node.transform.position = pos;
+                    }
+                }
+                self.ui.selected_node_id = Some(new_id);
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({ "created": true, "node_id": new_id, "kind": format!("{kind:?}") }))
+            }
+            "delete_node" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let removed = self.ui.scene.remove_node(node_id);
+                if !removed {
+                    return Err(format!("Node {node_id} not found"));
+                }
+                if self.ui.selected_node_id == Some(node_id) {
+                    self.ui.selected_node_id = None;
+                }
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({ "deleted": true, "node_id": node_id }))
+            }
+            "duplicate_node" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let new_id = self
+                    .ui
+                    .scene
+                    .duplicate_node(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                self.ui.selected_node_id = Some(new_id);
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({ "duplicated": true, "source_node_id": node_id, "new_node_id": new_id }))
+            }
+            "select_node" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                if self.ui.scene.node_by_id(node_id).is_none() {
+                    return Err(format!("Node {node_id} not found"));
+                }
+                self.ui.selected_node_id = Some(node_id);
+                Ok(json!({ "selected_node_id": node_id }))
+            }
+            "set_node_transform" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                if let Some(name) = args.get("name").and_then(|v| v.as_str()) {
+                    node.name = name.to_string();
+                }
+                if let Some(vis) = args.get("visible").and_then(|v| v.as_bool()) {
+                    node.visible = vis;
+                }
+                if let Some(pos) = parse_vec3(args.get("position")) {
+                    node.transform.position = pos;
+                }
+                if let Some(rot) = parse_vec3(args.get("rotation_deg")) {
+                    node.transform.rotation_deg = rot;
+                }
+                if let Some(sc) = parse_vec3(args.get("scale")) {
+                    node.transform.scale = sc;
+                }
+                let out = json!({
+                    "node_id": node_id,
+                    "name": node.name,
+                    "visible": node.visible,
+                    "position": node.transform.position,
+                    "rotation_deg": node.transform.rotation_deg,
+                    "scale": node.transform.scale,
+                });
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(out)
+            }
+            "set_camera_properties" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                if let Some(v) = args.get("fov_deg").and_then(|v| v.as_f64()) {
+                    node.camera.fov_deg = (v as f32).clamp(15.0, 140.0);
+                }
+                if let Some(v) = args.get("near_clip").and_then(|v| v.as_f64()) {
+                    node.camera.near_clip = (v as f32).max(0.001);
+                }
+                if let Some(v) = args.get("far_clip").and_then(|v| v.as_f64()) {
+                    node.camera.far_clip = (v as f32).max(node.camera.near_clip + 0.1);
+                }
+                if let Some(v) = args.get("orthographic").and_then(|v| v.as_bool()) {
+                    node.camera.orthographic = v;
+                }
+                if let Some(v) = args.get("ortho_size").and_then(|v| v.as_f64()) {
+                    node.camera.ortho_size = (v as f32).max(0.1);
+                }
+                if let Some(v) = args.get("is_active").and_then(|v| v.as_bool()) {
+                    node.camera.is_active = v;
+                }
+                if let Some(v) = args.get("priority").and_then(|v| v.as_i64()) {
+                    node.camera.priority = v as i32;
+                }
+                if let Some(col) = parse_vec3(args.get("clear_color")) {
+                    node.camera.clear_color = col;
+                }
+                let out = serde_json::to_value(&node.camera).unwrap_or_else(|_| json!({}));
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({ "node_id": node_id, "camera": out }))
+            }
+            "set_material_properties" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                if let Some(col) = parse_vec3(args.get("color")) {
+                    node.material.base_color = col;
+                }
+                if let Some(v) = args.get("metallic").and_then(|v| v.as_f64()) {
+                    node.material.metallic = (v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(v) = args.get("roughness").and_then(|v| v.as_f64()) {
+                    node.material.roughness = (v as f32).clamp(0.02, 1.0);
+                }
+                if let Some(col) = parse_vec3(args.get("emissive_color")) {
+                    node.material.emission_color = col;
+                }
+                if let Some(v) = args.get("emissive_strength").and_then(|v| v.as_f64()) {
+                    node.material.emission_strength = (v as f32).max(0.0);
+                    node.material.emissive = node.material.emission_strength;
+                }
+                if let Some(tex) = args.get("albedo_texture").and_then(|v| v.as_str()) {
+                    node.material.albedo_texture = if tex.trim().is_empty() {
+                        None
+                    } else {
+                        Some(tex.trim().to_string())
+                    };
+                }
+                let out = serde_json::to_value(&node.material).unwrap_or_else(|_| json!({}));
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({ "node_id": node_id, "material": out }))
+            }
+            "set_ui_properties" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                if let Some(v) = args.get("text").and_then(|v| v.as_str()) {
+                    node.ui.text = v.to_string();
+                }
+                if let Some(v) = args.get("image_path").and_then(|v| v.as_str()) {
+                    node.ui.image_path = if v.trim().is_empty() {
+                        None
+                    } else {
+                        Some(v.trim().to_string())
+                    };
+                }
+                if let Some(v) = args.get("progress").and_then(|v| v.as_f64()) {
+                    node.ui.progress = (v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(v) = args.get("checked").and_then(|v| v.as_bool()) {
+                    node.ui.checked = v;
+                }
+                if let Some(v) = args.get("pos_x").and_then(|v| v.as_f64()) {
+                    node.ui.pos_x = v as f32;
+                }
+                if let Some(v) = args.get("pos_y").and_then(|v| v.as_f64()) {
+                    node.ui.pos_y = v as f32;
+                }
+                if let Some(v) = args.get("width").and_then(|v| v.as_f64()) {
+                    node.ui.width = (v as f32).max(1.0);
+                }
+                if let Some(v) = args.get("height").and_then(|v| v.as_f64()) {
+                    node.ui.height = (v as f32).max(1.0);
+                }
+                if let Some(col) = parse_vec4(args.get("bg_color")) {
+                    node.ui.bg_color = col;
+                }
+                if let Some(col) = parse_vec4(args.get("text_color")) {
+                    node.ui.text_color = col;
+                }
+                if let Some(kind_s) = args.get("anim_kind").and_then(|v| v.as_str()) {
+                    if let Ok(parsed) = serde_json::from_value::<bbe_editor_ui::UiAnimKind>(
+                        serde_json::Value::String(kind_s.to_string()),
+                    ) {
+                        node.ui.animation.kind = parsed;
+                    }
+                }
+                if let Some(v) = args.get("anim_duration").and_then(|v| v.as_f64()) {
+                    node.ui.animation.duration = (v as f32).max(0.05);
+                }
+                if let Some(v) = args.get("anim_looping").and_then(|v| v.as_bool()) {
+                    node.ui.animation.looping = v;
+                }
+                if let Some(v) = args.get("anim_auto_play").and_then(|v| v.as_bool()) {
+                    node.ui.animation.auto_play = v;
+                }
+                let out = serde_json::to_value(&node.ui).unwrap_or_else(|_| json!({}));
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({ "node_id": node_id, "ui": out }))
+            }
+            "patch_node_json" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let patch = args
+                    .get("patch")
+                    .ok_or_else(|| "Missing required object `patch`".to_string())?;
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                let mut current = serde_json::to_value(&*node)
+                    .map_err(|e| format!("Failed to serialize node {node_id}: {e}"))?;
+                bbe_engine::mcp::deep_merge_json(&mut current, patch);
+                let mut updated: bbe_editor_ui::SceneNode = serde_json::from_value(current)
+                    .map_err(|e| format!("Invalid patch for node {node_id}: {e}"))?;
+                updated.id = node_id;
+                *node = updated;
+                let out = serde_json::to_value(&*node).unwrap_or_else(|_| json!({}));
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(out)
+            }
+            "validate_bb_script" => {
+                let src = if let Some(s) = args.get("source").and_then(|v| v.as_str()) {
+                    s.to_string()
+                } else if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
+                    let full = self.safe_project_file_path(rel)?;
+                    std::fs::read_to_string(&full)
+                        .map_err(|e| format!("Failed to read `{rel}`: {e}"))?
+                } else {
+                    return Err("Provide either `source` or `path`".to_string());
+                };
+                let diags = compile_bb_diagnostics_json(&src);
+                let err_count = diags
+                    .iter()
+                    .filter(|d| d["severity"].as_str() != Some("warning"))
+                    .count();
+                Ok(json!({
+                    "ok": err_count == 0,
+                    "error_count": err_count,
+                    "diagnostics": diags,
+                }))
+            }
+            "attach_script_to_node" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                if let Some(sp) = args.get("script_path").and_then(|v| v.as_str()) {
+                    node.script_path = if sp.trim().is_empty() {
+                        None
+                    } else {
+                        Some(sp.trim().to_string())
+                    };
+                }
+                if let Some(src) = args.get("script_source").and_then(|v| v.as_str()) {
+                    node.script_source = src.to_string();
+                }
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({
+                    "node_id": node_id,
+                    "script_path": node.script_path,
+                    "inline_bytes": node.script_source.len(),
+                }))
+            }
+            "set_workspace_mode" => {
+                let mode = args
+                    .get("tab")
+                    .or_else(|| args.get("mode"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `tab`".to_string())?
+                    .to_ascii_lowercase();
+                match mode.as_str() {
+                    "3d" | "home" => {
+                        self.ui.workspace_mode = WorkspaceMode::Mode3D;
+                        self.ui.game_mode_active = false;
+                        self.ui.shader_editor_focused = false;
+                        self.ui.script_editor_focused = false;
+                    }
+                    "2d" | "ui" => {
+                        self.ui.workspace_mode = WorkspaceMode::Mode2D;
+                        self.ui.game_mode_active = false;
+                        self.ui.shader_editor_focused = false;
+                        self.ui.script_editor_focused = false;
+                    }
+                    "game" => {
+                        self.ui.workspace_mode = WorkspaceMode::Mode3D;
+                        self.ui.game_mode_active = true;
+                        self.ui.shader_editor_focused = false;
+                        self.ui.script_editor_focused = false;
+                    }
+                    "shader" => {
+                        self.ui.game_mode_active = false;
+                        self.ui.shader_editor_focused = true;
+                        self.ui.script_editor_focused = false;
+                    }
+                    "script" => {
+                        self.ui.game_mode_active = false;
+                        self.ui.shader_editor_focused = false;
+                        self.ui.script_editor_focused = true;
+                    }
+                    other => return Err(format!("Unsupported workspace mode `{other}`")),
+                }
+                Ok(json!({
+                    "mode": mode,
+                    "workspace_mode": format!("{:?}", self.ui.workspace_mode),
+                    "game_mode_active": self.ui.game_mode_active,
+                }))
+            }
+            "control_playtest" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `action`".to_string())?
+                    .to_ascii_lowercase();
+                let studio_action = match action.as_str() {
+                    "start" | "play" => StudioAction::StartPlaytest,
+                    "pause" => StudioAction::PausePlaytest,
+                    "stop" => StudioAction::StopPlaytest,
+                    "step" => StudioAction::StepPlaytestFrame,
+                    other => return Err(format!("Unsupported playtest action `{other}`")),
+                };
+                self.apply_studio_actions(scene, vec![studio_action]);
+                Ok(json!({
+                    "action": action,
+                    "playtest_running": self.ui.playtest_running,
+                    "playtest_paused": self.ui.playtest_paused,
+                }))
+            }
+            "get_console_logs" => {
+                let limit = args
+                    .get("limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(50)
+                    .min(200) as usize;
+                let total = self.ui.console_logs.len();
+                let start = total.saturating_sub(limit);
+                let entries: Vec<serde_json::Value> = self.ui.console_logs[start..]
+                    .iter()
+                    .map(|e| {
+                        json!({
+                            "level": format!("{:?}", e.level),
+                            "message": e.message,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "total": total, "entries": entries }))
+            }
+            "get_signing_key_info" => {
+                let vault_dir = scene
+                    .signing_key_vault_dir
+                    .clone()
+                    .unwrap_or_else(default_external_key_vault_dir);
+                let pkg = args
+                    .get("package_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(self.ui.project_settings.package_id.as_str());
+                let info = inspect_project_key(&vault_dir, pkg);
+                Ok(json!({
+                    "vault_dir": vault_dir.to_string_lossy(),
+                    "package_id": pkg,
+                    "key": info,
+                }))
+            }
+            "save_scene" => {
+                self.ui.save_active_scene();
+                Ok(json!({
+                    "saved": !self.ui.dirty,
+                    "scene_name": self.ui.active_scene_name,
+                }))
+            }
+            "get_engine_docs" => {
+                let topic = args.get("topic").and_then(|v| v.as_str()).unwrap_or("all");
+                let (resolved, markdown) = bbe_engine::mcp_docs::get_doc_by_topic(topic);
+                Ok(json!({
+                    "topic": resolved,
+                    "markdown": markdown,
+                }))
+            }
+            "import_asset_base64" => {
+                let rel = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `path`".to_string())?;
+                let b64 = args
+                    .get("base64_data")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `base64_data`".to_string())?;
+                let auto_import = args
+                    .get("auto_import_model")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let bytes = bbe_engine::mcp::decode_base64(b64)?;
+                let full = self.safe_project_file_path(rel)?;
+                if let Some(parent) = full.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| format!("Failed to create parent dir for `{rel}`: {e}"))?;
+                }
+                std::fs::write(&full, &bytes)
+                    .map_err(|e| format!("Failed to write binary asset `{rel}`: {e}"))?;
+                let lower = rel.to_ascii_lowercase();
+                let is_model = lower.ends_with(".glb")
+                    || lower.ends_with(".gltf")
+                    || lower.ends_with(".obj")
+                    || lower.ends_with(".fbx");
+                let mut import_started = false;
+                if auto_import && is_model {
+                    self.spawn_background_model_import(rel.to_string(), full.clone());
+                    import_started = true;
+                }
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({
+                    "imported": true,
+                    "path": rel,
+                    "bytes": bytes.len(),
+                    "model_import_started": import_started,
+                }))
+            }
+            "import_3d_model" => {
+                let raw_path = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `path`".to_string())?;
+                let root = self.active_project_root()?;
+                let p = std::path::Path::new(raw_path);
+                let (rel_path, abs_path) = if p.is_absolute() {
+                    if !p.is_file() {
+                        return Err(format!("Model file not found: {raw_path}"));
+                    }
+                    let fname = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .ok_or_else(|| "Invalid model filename".to_string())?;
+                    let dest_rel = format!("models/{fname}");
+                    let dest_abs = root.join(&dest_rel);
+                    if let Some(parent) = dest_abs.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("Failed to create models dir: {e}"))?;
+                    }
+                    if dest_abs != p {
+                        std::fs::copy(p, &dest_abs)
+                            .map_err(|e| format!("Failed to copy model into project: {e}"))?;
+                    }
+                    (dest_rel, dest_abs)
+                } else {
+                    let abs = self.safe_project_file_path(raw_path)?;
+                    if !abs.is_file() {
+                        return Err(format!("Project model file not found: {raw_path}"));
+                    }
+                    (raw_path.trim().trim_start_matches('/').to_string(), abs)
+                };
+                self.spawn_background_model_import(rel_path.clone(), abs_path);
+                Ok(json!({
+                    "started": true,
+                    "path": rel_path,
+                    "hint": "Poll get_import_status() or get_scene_tree() to inspect spawned model nodes, textures, skeleton, and animations."
+                }))
+            }
+            "get_import_status" => {
+                if let Some(st) = &self.ui.import_progress {
+                    Ok(json!({
+                        "active": st.active,
+                        "completed": st.completed,
+                        "filename": st.filename,
+                        "stage": st.stage,
+                        "progress": st.progress,
+                        "detail": st.detail,
+                        "error": st.error,
+                    }))
+                } else {
+                    Ok(json!({
+                        "active": false,
+                        "completed": false,
+                    }))
+                }
+            }
+            "create_animation_clip" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let clip_name = args
+                    .get("clip_name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `clip_name`".to_string())?
+                    .trim()
+                    .to_string();
+                if clip_name.is_empty() {
+                    return Err("`clip_name` must not be empty".to_string());
+                }
+                let duration_secs = args
+                    .get("duration_secs")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(2.0)
+                    .max(0.05) as f32;
+                let fps = args
+                    .get("fps")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30)
+                    .clamp(1, 240) as u32;
+                let looping = args
+                    .get("looping")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                node.has_animation_player = true;
+                node.animation_player.looping = looping;
+                node.animation_player.active_clip = clip_name.clone();
+                let frame_count = ((duration_secs * fps as f32).round() as u32).max(1);
+                if let Some(existing) = node
+                    .animation_player
+                    .clips
+                    .iter_mut()
+                    .find(|c| c.name == clip_name)
+                {
+                    existing.duration_secs = duration_secs;
+                    existing.fps = fps;
+                    existing.frame_count = frame_count;
+                    existing.looping = looping;
+                } else {
+                    let clip_id = format!("clip_{}_{}", node_id, node.animation_player.clips.len() + 1);
+                    let mut clip = bbe_editor_ui::AnimationClipEntry::new_empty(clip_id, clip_name.clone());
+                    clip.duration_secs = duration_secs;
+                    clip.fps = fps;
+                    clip.frame_count = frame_count;
+                    clip.looping = looping;
+                    node.animation_player.clips.push(clip);
+                }
+                self.ui.selected_node_id = Some(node_id);
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({
+                    "node_id": node_id,
+                    "clip_name": clip_name,
+                    "duration_secs": duration_secs,
+                    "fps": fps,
+                    "frame_count": frame_count,
+                    "looping": looping,
+                }))
+            }
+            "add_animation_keyframe" => {
+                let player_id = args
+                    .get("player_node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `player_node_id`".to_string())?
+                    as u32;
+                let clip_name = args
+                    .get("clip_name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `clip_name`".to_string())?;
+                let target_id = args
+                    .get("target_node_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32)
+                    .unwrap_or(player_id);
+                let frame = args
+                    .get("frame")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `frame`".to_string())?
+                    as u32;
+                let (target_name, default_pos, default_rot, default_scale) = self
+                    .ui
+                    .scene
+                    .node_by_id(target_id)
+                    .map(|n| {
+                        (
+                            n.name.clone(),
+                            n.transform.position,
+                            n.transform.rotation_deg,
+                            n.transform.scale,
+                        )
+                    })
+                    .ok_or_else(|| format!("Target node {target_id} not found"))?;
+                let position = parse_vec3(args.get("position")).unwrap_or(default_pos);
+                let rotation_deg = parse_vec3(args.get("rotation_deg")).unwrap_or(default_rot);
+                let scale = parse_vec3(args.get("scale")).unwrap_or(default_scale);
+                let easing = match args
+                    .get("easing")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Linear")
+                {
+                    "EaseIn" => bbe_editor_ui::AnimEasing::EaseIn,
+                    "EaseOut" => bbe_editor_ui::AnimEasing::EaseOut,
+                    "EaseInOut" => bbe_editor_ui::AnimEasing::EaseInOut,
+                    "Step" => bbe_editor_ui::AnimEasing::Step,
+                    "Bounce" => bbe_editor_ui::AnimEasing::Bounce,
+                    "Elastic" => bbe_editor_ui::AnimEasing::Elastic,
+                    _ => bbe_editor_ui::AnimEasing::Linear,
+                };
+                let player = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(player_id)
+                    .ok_or_else(|| format!("Player node {player_id} not found"))?;
+                player.has_animation_player = true;
+                let clip = player
+                    .animation_player
+                    .clips
+                    .iter_mut()
+                    .find(|c| c.name == clip_name)
+                    .ok_or_else(|| format!("Clip `{clip_name}` not found on node {player_id}"))?;
+                let track = if let Some(t) = clip
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.target_node_id == Some(target_id))
+                {
+                    t
+                } else {
+                    clip.tracks.push(bbe_editor_ui::AnimTrackData {
+                        target_node_id: Some(target_id),
+                        target_name: target_name.clone(),
+                        keyframes: Vec::new(),
+                        expanded: true,
+                    });
+                    clip.tracks.last_mut().unwrap()
+                };
+                track.upsert_keyframe(bbe_editor_ui::AnimKeyframeData {
+                    frame,
+                    position,
+                    rotation_deg,
+                    scale,
+                    easing,
+                    ..Default::default()
+                });
+                if frame > clip.frame_count {
+                    clip.frame_count = frame;
+                    clip.duration_secs = frame as f32 / clip.fps.max(1) as f32;
+                }
+                let kf_count = track.keyframes.len();
+                clip.channel_count = clip.tracks.len() as u32;
+                self.ui.selected_node_id = Some(player_id);
+                self.ui.animator.pose_dirty = true;
+                let _ = bbe_editor_ui::apply_animator_pose_to_scene(&mut self.ui);
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({
+                    "player_node_id": player_id,
+                    "clip_name": clip_name,
+                    "target_node_id": target_id,
+                    "frame": frame,
+                    "keyframe_count": kf_count,
+                }))
+            }
+            "play_animation" => {
+                let player_id = args
+                    .get("player_node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `player_node_id`".to_string())?
+                    as u32;
+                let clip_opt = args.get("clip_name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let speed = args.get("speed").and_then(|v| v.as_f64()).map(|v| v as f32);
+                let looping = args.get("looping").and_then(|v| v.as_bool());
+                let player = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(player_id)
+                    .ok_or_else(|| format!("Player node {player_id} not found"))?;
+                if !player.has_animation_player {
+                    return Err(format!("Node {player_id} does not have an AnimationPlayer"));
+                }
+                if let Some(c) = clip_opt {
+                    player.animation_player.active_clip = c;
+                } else if player.animation_player.active_clip.is_empty() {
+                    if let Some(first) = player.animation_player.clips.first() {
+                        player.animation_player.active_clip = first.name.clone();
+                    }
+                }
+                if let Some(sp) = speed {
+                    player.animation_player.speed_scale = sp.clamp(0.05, 8.0);
+                    self.ui.animator.speed = player.animation_player.speed_scale;
+                }
+                if let Some(lp) = looping {
+                    player.animation_player.looping = lp;
+                    self.ui.animator.looping = lp;
+                }
+                let active_clip = player.animation_player.active_clip.clone();
+                self.ui.selected_node_id = Some(player_id);
+                self.ui.animator.playing = true;
+                self.ui.animator.pose_dirty = true;
+                let _ = bbe_editor_ui::apply_animator_pose_to_scene(&mut self.ui);
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({
+                    "playing": true,
+                    "player_node_id": player_id,
+                    "active_clip": active_clip,
+                    "current_frame": self.ui.animator.current_frame,
+                    "speed": self.ui.animator.speed,
+                    "looping": self.ui.animator.looping,
+                }))
+            }
+            "stop_animation" => {
+                self.ui.animator.playing = false;
+                Ok(json!({
+                    "playing": false,
+                    "current_frame": self.ui.animator.current_frame,
+                }))
+            }
+            "scrub_animation" => {
+                let player_id = args
+                    .get("player_node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `player_node_id`".to_string())?
+                    as u32;
+                let clip_opt = args.get("clip_name").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let (fps, target_ids): (u32, Vec<u32>) = {
+                    let player = self
+                        .ui
+                        .scene
+                        .node_by_id_mut(player_id)
+                        .ok_or_else(|| format!("Player node {player_id} not found"))?;
+                    if let Some(c) = clip_opt {
+                        player.animation_player.active_clip = c;
+                    }
+                    let clip = player
+                        .animation_player
+                        .clips
+                        .iter()
+                        .find(|c| c.name == player.animation_player.active_clip)
+                        .or_else(|| player.animation_player.clips.first())
+                        .ok_or_else(|| format!("No animation clips on node {player_id}"))?;
+                    let ids = clip
+                        .tracks
+                        .iter()
+                        .filter_map(|t| t.target_node_id)
+                        .collect();
+                    (clip.fps.max(1), ids)
+                };
+                let target_frame = if let Some(f) = args.get("frame").and_then(|v| v.as_f64()) {
+                    f.max(0.0) as f32
+                } else if let Some(t) = args.get("time_secs").and_then(|v| v.as_f64()) {
+                    (t.max(0.0) as f32) * fps as f32
+                } else {
+                    0.0
+                };
+                self.ui.selected_node_id = Some(player_id);
+                self.ui.animator.current_frame = target_frame;
+                self.ui.animator.pose_dirty = true;
+                let applied = bbe_editor_ui::apply_animator_pose_to_scene(&mut self.ui);
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                let poses: Vec<serde_json::Value> = target_ids
+                    .into_iter()
+                    .filter_map(|tid| self.ui.scene.node_by_id(tid))
+                    .map(|n| {
+                        json!({
+                            "node_id": n.id,
+                            "name": n.name,
+                            "position": n.transform.position,
+                            "rotation_deg": n.transform.rotation_deg,
+                            "scale": n.transform.scale,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "player_node_id": player_id,
+                    "frame": target_frame,
+                    "time_secs": target_frame / fps as f32,
+                    "pose_applied": applied,
+                    "node_poses": poses,
+                }))
+            }
+            "get_animation_state" => {
+                let player_id = args
+                    .get("player_node_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u32)
+                    .or(self.ui.selected_node_id)
+                    .ok_or_else(|| "Provide `player_node_id` or select an AnimationPlayer node".to_string())?;
+                let player = self
+                    .ui
+                    .scene
+                    .node_by_id(player_id)
+                    .ok_or_else(|| format!("Node {player_id} not found"))?;
+                let clips: Vec<serde_json::Value> = player
+                    .animation_player
+                    .clips
+                    .iter()
+                    .map(|c| {
+                        let tracks: Vec<serde_json::Value> = c
+                            .tracks
+                            .iter()
+                            .map(|t| {
+                                json!({
+                                    "target_node_id": t.target_node_id,
+                                    "target_name": t.target_name,
+                                    "keyframe_count": t.keyframes.len(),
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "name": c.name,
+                            "duration_secs": c.duration_secs,
+                            "fps": c.fps,
+                            "frame_count": c.frame_count,
+                            "looping": c.looping,
+                            "tracks": tracks,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "player_node_id": player_id,
+                    "has_animation_player": player.has_animation_player,
+                    "active_clip": player.animation_player.active_clip,
+                    "playing": self.ui.animator.playing,
+                    "current_frame": self.ui.animator.current_frame,
+                    "speed": self.ui.animator.speed,
+                    "looping": self.ui.animator.looping,
+                    "clips": clips,
+                }))
+            }
+            "observe_live_scene" => {
+                let log_limit = args
+                    .get("log_limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(20)
+                    .min(100) as usize;
+                let nodes: Vec<serde_json::Value> = self
+                    .ui
+                    .scene
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        let mut obj = json!({
+                            "id": n.id,
+                            "name": n.name,
+                            "kind": format!("{:?}", n.kind),
+                            "visible": n.visible,
+                            "position": n.transform.position,
+                            "rotation_deg": n.transform.rotation_deg,
+                            "scale": n.transform.scale,
+                        });
+                        if n.kind.is_ui_node() {
+                            obj["ui"] = json!({
+                                "text": n.ui.text,
+                                "progress": n.ui.progress,
+                                "checked": n.ui.checked,
+                                "image_path": n.ui.image_path,
+                                "anim_kind": format!("{:?}", n.ui.animation.kind),
+                            });
+                        }
+                        if n.kind == NodeKind::Camera {
+                            obj["camera"] = json!({
+                                "fov_deg": n.camera.fov_deg,
+                                "is_active": n.camera.is_active,
+                                "orthographic": n.camera.orthographic,
+                            });
+                        }
+                        obj
+                    })
+                    .collect();
+                let total_logs = self.ui.console_logs.len();
+                let start = total_logs.saturating_sub(log_limit);
+                let recent_logs: Vec<serde_json::Value> = self.ui.console_logs[start..]
+                    .iter()
+                    .map(|e| json!({ "level": format!("{:?}", e.level), "message": e.message }))
+                    .collect();
+                Ok(json!({
+                    "fps": self.displayed_fps,
+                    "scene_revision": self.ui.scene_revision,
+                    "workspace_mode": format!("{:?}", self.ui.workspace_mode),
+                    "game_mode_active": self.ui.game_mode_active,
+                    "playtest_running": self.ui.playtest_running,
+                    "playtest_paused": self.ui.playtest_paused,
+                    "animator": {
+                        "playing": self.ui.animator.playing,
+                        "current_frame": self.ui.animator.current_frame,
+                        "speed": self.ui.animator.speed,
+                    },
+                    "active_camera_override": scene.params.active_camera_override.as_ref().map(|c| json!({
+                        "position": c.position,
+                        "rotation_deg": c.rotation_deg,
+                        "fov_deg": c.fov_deg,
+                    })),
+                    "nodes": nodes,
+                    "recent_logs": recent_logs,
+                }))
+            }
+            "step_and_observe" => {
+                let mode = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `mode` (`animation` or `playtest`)".to_string())?
+                    .to_ascii_lowercase();
+                let frames = args
+                    .get("frames")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(10)
+                    .clamp(1, 120) as u32;
+                let watch_ids: Vec<u32> = args
+                    .get("watch_node_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_u64().map(|n| n as u32))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let log_start = self.ui.console_logs.len();
+                let mut samples = Vec::new();
+
+                if mode == "animation" {
+                    if let Some(pid) = args.get("player_node_id").and_then(|v| v.as_u64()) {
+                        self.ui.selected_node_id = Some(pid as u32);
+                    }
+                    for _ in 0..frames {
+                        self.ui.animator.current_frame += 1.0 * self.ui.animator.speed.max(0.05);
+                        self.ui.animator.pose_dirty = true;
+                        let _ = bbe_editor_ui::apply_animator_pose_to_scene(&mut self.ui);
+                        let tracked: Vec<serde_json::Value> = self
+                            .ui
+                            .scene
+                            .nodes
+                            .iter()
+                            .filter(|n| watch_ids.is_empty() || watch_ids.contains(&n.id))
+                            .take(24)
+                            .map(|n| {
+                                json!({
+                                    "id": n.id,
+                                    "name": n.name,
+                                    "position": n.transform.position,
+                                    "rotation_deg": n.transform.rotation_deg,
+                                    "scale": n.transform.scale,
+                                })
+                            })
+                            .collect();
+                        samples.push(json!({
+                            "frame": self.ui.animator.current_frame,
+                            "nodes": tracked,
+                        }));
+                    }
+                    self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                } else if mode == "playtest" {
+                    if !self.ui.playtest_running {
+                        self.apply_studio_actions(scene, vec![StudioAction::StartPlaytest]);
+                    }
+                    for step_idx in 0..frames {
+                        self.apply_studio_actions(scene, vec![StudioAction::StepPlaytestFrame]);
+                        if step_idx + 1 == frames || step_idx % (frames.max(5) / 5).max(1) == 0 {
+                            let tracked: Vec<serde_json::Value> = self
+                                .ui
+                                .scene
+                                .nodes
+                                .iter()
+                                .filter(|n| watch_ids.is_empty() || watch_ids.contains(&n.id))
+                                .take(24)
+                                .map(|n| {
+                                    json!({
+                                        "id": n.id,
+                                        "name": n.name,
+                                        "position": n.transform.position,
+                                        "rotation_deg": n.transform.rotation_deg,
+                                    })
+                                })
+                                .collect();
+                            samples.push(json!({
+                                "step": step_idx + 1,
+                                "nodes": tracked,
+                            }));
+                        }
+                    }
+                } else {
+                    return Err(format!("Unsupported mode `{mode}` (expected `animation` or `playtest`)"));
+                }
+
+                let new_logs: Vec<serde_json::Value> = self.ui.console_logs[log_start..]
+                    .iter()
+                    .map(|e| json!({ "level": format!("{:?}", e.level), "message": e.message }))
+                    .collect();
+                Ok(json!({
+                    "mode": mode,
+                    "frames_stepped": frames,
+                    "samples": samples,
+                    "new_logs": new_logs,
+                }))
+            }
+            "manage_project_scene" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `action`".to_string())?;
+                match action {
+                    "create_project" => {
+                        let name = args
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| "Missing `name`".to_string())?;
+                        let template = args.get("template").and_then(|v| v.as_str()).unwrap_or("3d");
+                        let _ = self.ui.storage.create_project(name, template)?;
+                        self.ui.open_project(name);
+                        self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                        Ok(json!({ "created": true, "active_project": self.ui.active_project }))
+                    }
+                    "open_project" => {
+                        let name = args
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| "Missing `name`".to_string())?;
+                        self.ui.open_project(name);
+                        self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                        Ok(json!({ "opened": true, "active_project": self.ui.active_project }))
+                    }
+                    "list_scenes" => {
+                        let proj = self
+                            .ui
+                            .active_project
+                            .as_deref()
+                            .ok_or_else(|| "No active project".to_string())?;
+                        let scenes = self.ui.storage.list_scenes(proj);
+                        Ok(json!({ "active_scene": self.ui.active_scene_name, "scenes": scenes }))
+                    }
+                    "switch_scene" => {
+                        let name = args
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| "Missing `name`".to_string())?;
+                        self.ui.switch_scene(name);
+                        self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                        Ok(json!({ "active_scene": self.ui.active_scene_name }))
+                    }
+                    other => Err(format!("Unknown manage_project_scene action `{other}`")),
+                }
+            }
+            "set_light_and_environment" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                if let Some(col) = parse_vec3(args.get("color")) {
+                    node.light.color = col;
+                }
+                if let Some(v) = args.get("intensity").and_then(|v| v.as_f64()) {
+                    node.light.intensity = (v as f32).max(0.0);
+                }
+                if let Some(v) = args.get("range").and_then(|v| v.as_f64()) {
+                    node.light.range = (v as f32).max(0.1);
+                }
+                if let Some(v) = args.get("cast_shadows").and_then(|v| v.as_bool()) {
+                    node.light.cast_shadows = v;
+                }
+                let out = serde_json::to_value(&node.light).unwrap_or_else(|_| json!({}));
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(json!({ "node_id": node_id, "light": out }))
+            }
+            other => Err(format!("Unknown MCP tool `{other}`")),
         }
     }
 
@@ -7364,6 +9343,26 @@ impl StudioHost {
                 node.ui.pos_y = pos[1];
             }
         }
+        for (nid, checked) in scene.drain_ui_checked_updates() {
+            if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
+                node.ui.checked = checked;
+            }
+        }
+        for (nid, anim_opt) in scene.drain_ui_anim_updates() {
+            if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
+                match anim_opt {
+                    Some(preset) => {
+                        let kind = bbe_editor_ui::model::UiAnimKind::from_script_name(&preset);
+                        node.ui.animation.kind = kind;
+                        node.ui.animation.auto_play = kind != bbe_editor_ui::model::UiAnimKind::None;
+                    }
+                    None => {
+                        node.ui.animation.kind = bbe_editor_ui::model::UiAnimKind::None;
+                        node.ui.animation.auto_play = false;
+                    }
+                }
+            }
+        }
         if let Some(cam_id) = scene.take_pending_active_camera() {
             for node in &mut self.ui.scene.nodes {
                 if node.kind == NodeKind::Camera {
@@ -7439,6 +9438,49 @@ impl StudioHost {
                     }
                 }
             }
+        }
+        for ev in scene.drain_light_updates() {
+            match ev {
+                super::LightUpdateEvent::Enabled { node_id, enabled } => {
+                    if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+                        node.light.enabled = enabled;
+                    }
+                }
+                super::LightUpdateEvent::Intensity { node_id, intensity } => {
+                    if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+                        node.light.intensity = intensity.max(0.0);
+                    }
+                }
+                super::LightUpdateEvent::Color { node_id, color } => {
+                    if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+                        node.light.color = color;
+                    }
+                }
+                super::LightUpdateEvent::Range { node_id, range } => {
+                    if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+                        node.light.range = range.max(0.1);
+                    }
+                }
+            }
+        }
+        if scene.take_pending_restart_scene() {
+            if let Some(proj) = self.ui.active_project.clone() {
+                let name = self.ui.active_scene_name.clone();
+                if let Ok(doc) = self.ui.storage.load_scene(&proj, &name) {
+                    self.ui.scene = doc;
+                    self.revalidate_selected_node();
+                }
+            }
+            let _ = scene.set_playtest_mode(false, "");
+            self.sync_scene_metadata_for_playtest(scene);
+            let script = self.ui.scene.main_script.clone();
+            let msg = scene.set_playtest_mode(true, &script);
+            if !msg.starts_with("OK:") {
+                self.ui.log_error(msg);
+            } else {
+                self.ui.log_info("Restarted current scene".to_string());
+            }
+            return;
         }
         for scene_idx in scene.drain_scene_loads() {
             if let Some(proj) = self.ui.active_project.clone() {
@@ -8252,6 +10294,9 @@ impl StudioHost {
             .native_pixels_per_point = Some(ppp);
 
         let (yaw, pitch, camera_dist) = if let Ok(scene) = super::scene_state().lock() {
+            if self.ui.signing_key_vault_dir.is_none() {
+                self.ui.signing_key_vault_dir = scene.signing_key_vault_dir.clone();
+            }
             (
                 scene.params.camera_yaw,
                 scene.params.camera_pitch,
@@ -8320,6 +10365,8 @@ impl StudioHost {
 
         let mut has_audio_cues = false;
         if let Ok(mut scene) = super::scene_state().lock() {
+            self.ensure_mcp_initialized(&mut scene);
+            self.drain_mcp_requests(&mut scene);
             if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
                 if vw > 1.0 && vh > 1.0 {
                     self.last_viewport_rect_logical = egui::Rect::from_min_size(
@@ -8548,6 +10595,31 @@ impl StudioHost {
                     scene.params.gpu_profiler_enabled = self.ui.show_stats;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
+                    if !self.ui.playtest_running {
+                        scene.params.active_camera_override = if self.ui.game_mode_active {
+                            self.ui.active_camera_3d().map(|cam| {
+                                let wt = self.ui.scene.world_transform(cam.id);
+                                let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {
+                                    Some(cam.camera.clear_color)
+                                } else {
+                                    None
+                                };
+                                bbe_renderer::PlaytestCameraOverride {
+                                    position: wt.position,
+                                    rotation_deg: wt.rotation_deg,
+                                    fov_deg: cam.camera.fov_deg,
+                                    near_clip: cam.camera.near_clip,
+                                    far_clip: cam.camera.far_clip,
+                                    cull_mask: cam.camera.cull_mask,
+                                    orthographic: cam.camera.orthographic,
+                                    ortho_size: cam.camera.ortho_size,
+                                    clear_color,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                    }
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                     let mut rp = scene.render_params();
                     rp.viewport_rect_px = frame_out.viewport_rect_px;
@@ -8559,6 +10631,7 @@ impl StudioHost {
                         self.sync_selection_highlight(&mut scene.params);
                     } else {
                         scene.params.highlight_selected = !self.ui.playtest_running
+                            && !self.ui.game_mode_active
                             && !self.ui.is_animator_active()
                             && self.ui.settings.highlight_selected_outline;
                     }
@@ -8575,11 +10648,35 @@ impl StudioHost {
                     }
                     scene.params.ui_pixels_per_point = ppp;
                     scene.params.gpu_profiler_enabled = self.ui.show_stats;
-                scene.params.gpu_profiler_enabled = self.ui.show_stats;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                     self.append_wind_scale_box_wireframe(&mut scene.params);
                     self.update_volumetric_wind_and_phases(&mut scene.params);
+                    if !self.ui.playtest_running {
+                        scene.params.active_camera_override = if self.ui.game_mode_active {
+                            self.ui.active_camera_3d().map(|cam| {
+                                let wt = self.ui.scene.world_transform(cam.id);
+                                let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {
+                                    Some(cam.camera.clear_color)
+                                } else {
+                                    None
+                                };
+                                bbe_renderer::PlaytestCameraOverride {
+                                    position: wt.position,
+                                    rotation_deg: wt.rotation_deg,
+                                    fov_deg: cam.camera.fov_deg,
+                                    near_clip: cam.camera.near_clip,
+                                    far_clip: cam.camera.far_clip,
+                                    cull_mask: cam.camera.cull_mask,
+                                    orthographic: cam.camera.orthographic,
+                                    ortho_size: cam.camera.ortho_size,
+                                    clear_color,
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                    }
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                     self.update_cached_render_params_fast(&scene.params, frame_out.viewport_rect_px);
                     if bone_attached_moved {
@@ -8605,8 +10702,10 @@ impl StudioHost {
             let fg_shapes = base_shapes.split_off(split_at);
             let mut prims = self.egui_ctx.tessellate(base_shapes, ppp);
             let split = prims.len();
-            let fg_prims = self.egui_ctx.tessellate(fg_shapes, ppp);
-            prims.extend(fg_prims);
+            if !fg_shapes.is_empty() {
+                let fg_prims = self.egui_ctx.tessellate(fg_shapes, ppp);
+                prims.extend(fg_prims);
+            }
             (prims, Some(split))
         } else {
             (self.egui_ctx.tessellate(full_output.shapes, ppp), None)
@@ -9643,6 +11742,106 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioRenderFrame<
         return -1;
     }
     res
+}
+
+fn collect_project_files_recursive(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    out: &mut Vec<serde_json::Value>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut entries: Vec<std::fs::DirEntry> = rd.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_project_files_recursive(root, &path, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                out.push(serde_json::json!({
+                    "path": rel.to_string_lossy().replace('\\', "/"),
+                    "bytes": bytes,
+                }));
+            }
+        }
+    }
+}
+
+fn compile_bb_diagnostics_json(src: &str) -> Vec<serde_json::Value> {
+    match bbe_bb::compile_source(src) {
+        Ok(_) => Vec::new(),
+        Err(diags) => {
+            let lines = bbe_bb::LineIndex::new(src);
+            diags
+                .into_iter()
+                .map(|d| {
+                    let (line, col) = lines.line_col(d.span.start);
+                    serde_json::json!({
+                        "line": line,
+                        "col": col,
+                        "severity": if d.severity == bbe_bb::Severity::Warning { "warning" } else { "error" },
+                        "message": d.message,
+                        "help": d.help,
+                    })
+                })
+                .collect()
+        }
+    }
+}
+
+fn parse_vec3(v: Option<&serde_json::Value>) -> Option<[f32; 3]> {
+    let arr = v?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+    ])
+}
+
+fn parse_vec4(v: Option<&serde_json::Value>) -> Option<[f32; 4]> {
+    let arr = v?.as_array()?;
+    if arr.len() != 4 {
+        return None;
+    }
+    Some([
+        arr[0].as_f64()? as f32,
+        arr[1].as_f64()? as f32,
+        arr[2].as_f64()? as f32,
+        arr[3].as_f64()? as f32,
+    ])
+}
+
+fn parse_node_kind_str(kind: &str) -> Result<NodeKind, String> {
+    if let Ok(parsed) = serde_json::from_value::<NodeKind>(serde_json::Value::String(kind.to_string())) {
+        return Ok(parsed);
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "cube" | "box" => Ok(NodeKind::Cube),
+        "sphere" => Ok(NodeKind::Sphere),
+        "plane" => Ok(NodeKind::Plane),
+        "cylinder" => Ok(NodeKind::Cylinder),
+        "capsule" => Ok(NodeKind::Capsule),
+        "camera" | "camera3d" => Ok(NodeKind::Camera),
+        "pointlight" | "point_light" => Ok(NodeKind::PointLight),
+        "spotlight" | "spot_light" => Ok(NodeKind::SpotLight),
+        "sunlight" | "sun_light" | "directionallight" => Ok(NodeKind::SunLight),
+        "uitextview" | "text" => Ok(NodeKind::UiTextView),
+        "uitextbutton" | "button" => Ok(NodeKind::UiTextButton),
+        "uiimageview" | "image" => Ok(NodeKind::UiImageView),
+        "uiimagebutton" => Ok(NodeKind::UiImageButton),
+        "uiprogressbar" | "progressbar" => Ok(NodeKind::UiProgressBar),
+        "uislider" | "slider" => Ok(NodeKind::UiSlider),
+        "uitoggle" | "toggle" => Ok(NodeKind::UiToggle),
+        "uipanel" | "panel" => Ok(NodeKind::UiPanel),
+        "uijoystick" | "joystick" => Ok(NodeKind::UiJoyStick),
+        _ => Err(format!("Unknown NodeKind `{kind}`")),
+    }
 }
 
 #[cfg(test)]
@@ -12364,4 +14563,290 @@ f 5 7 8
         }
         assert!(undo_steps <= 4, "aggressive trim must cap undo stack to <= 4, got {undo_steps}");
     }
+    #[test]
+    fn tier_b_playtest_camera_frame0_and_all_physics_node_kinds_sync() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+
+        // 1. Add a Camera3D with custom FOV & position
+        let cam_id = host.ui.scene.add_node(NodeKind::Camera, None);
+        if let Some(cam) = host.ui.scene.node_by_id_mut(cam_id) {
+            cam.transform.position = [1.5, 2.2, 4.0];
+            cam.camera.fov_deg = 78.0;
+            cam.camera.is_active = true;
+        }
+
+        // 2. Add a Node3D with BOTH has_character_body=true AND collider.enabled=true
+        let player_id = host.ui.scene.add_node(NodeKind::Node3D, None);
+        if let Some(p) = host.ui.scene.node_by_id_mut(player_id) {
+            p.has_character_body = true;
+            p.collider.enabled = true;
+        }
+
+        // 3. Add a physics-enabled PointLight (non-Node3D, non-mesh 3D node)
+        let lantern_id = host.ui.scene.add_node(NodeKind::PointLight, None);
+        if let Some(l) = host.ui.scene.node_by_id_mut(lantern_id) {
+            l.physics.enabled = true;
+            l.collider.enabled = true;
+        }
+
+        // 4. Add a hidden Cube with physics enabled (must NOT spawn ghost Rapier body)
+        let hidden_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(h) = host.ui.scene.node_by_id_mut(hidden_id) {
+            h.visible = false;
+            h.physics.enabled = true;
+            h.collider.enabled = true;
+        }
+
+        host.sync_scene_metadata_for_playtest(&mut scene);
+
+        // Player must be registered as a CharacterBody, NOT swallowed by Node3D rigidbody branch
+        let player_cfg = scene
+            .physics_configs
+            .get(&u64::from(player_id))
+            .expect("player physics config");
+        assert!(player_cfg.is_character_body, "Node3D with has_character_body must register as CharacterBody");
+
+        // Physics-enabled PointLight must be registered
+        assert!(
+            scene.physics_configs.contains_key(&u64::from(lantern_id)),
+            "physics-enabled non-mesh 3D node (PointLight) must register"
+        );
+
+        // Hidden cube must NOT register a ghost physics body
+        assert!(
+            !scene.physics_configs.contains_key(&u64::from(hidden_id)),
+            "hidden mesh must not register invisible ghost physics body"
+        );
+
+        // Camera FOV sync on apply_playtest_outputs
+        let msg = scene.set_playtest_mode(true, "");
+        assert!(msg.starts_with("OK:"), "playtest failed to start: {msg}");
+        let rp = scene.render_params();
+        let cam_ov = rp.active_camera_override.expect("active camera override");
+        assert!((cam_ov.fov_deg - 78.0).abs() < 0.01, "initial camera FOV must reach render_params on frame 0");
+        assert!((cam_ov.position[0] - 1.5).abs() < 0.01);
+        let _ = scene.set_playtest_mode(false, "");
+    }
+
+    #[test]
+    fn game_tab_camera_override_survives_render_params_without_flicker() {
+        let mut scene = crate::SharedEditorScene::default();
+        assert!(scene.playtest.is_none());
+        scene.params.active_camera_override = Some(bbe_renderer::PlaytestCameraOverride {
+            position: [0.0, 2.5, 7.0],
+            rotation_deg: [-2.5, 0.0, 0.0],
+            fov_deg: 72.0,
+            near_clip: 0.1,
+            far_clip: 500.0,
+            cull_mask: u32::MAX,
+            orthographic: false,
+            ortho_size: 10.0,
+            clear_color: Some([0.08, 0.09, 0.12]),
+        });
+        let rp = scene.render_params();
+        let ov = rp
+            .active_camera_override
+            .expect("Game tab camera override must be preserved across scene_revision syncs");
+        assert!((ov.fov_deg - 72.0).abs() < 0.001);
+        assert!((ov.position[2] - 7.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn mcp_realtime_tools_create_patch_verify_and_validate_scripts() {
+        let mut host = StudioHost::new();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "bbe_mcp_host_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        host.ui = bbe_editor_ui::BbeStudioUi::new(tmp_root.clone());
+        let _ = host.ui.storage.create_project("McpTestGame", "3d").expect("create project");
+        host.ui.active_project = Some("McpTestGame".to_string());
+        let mut scene = crate::SharedEditorScene::default();
+
+        // 1. Create a Camera3D and update its properties in real time
+        let created = host
+            .execute_mcp_tool(
+                &mut scene,
+                "create_node",
+                &serde_json::json!({ "kind": "Camera", "name": "McpCam", "position": [1.0, 2.0, 3.0] }),
+            )
+            .expect("create_node");
+        let cam_id = created["node_id"].as_u64().unwrap() as u32;
+
+        let cam_res = host
+            .execute_mcp_tool(
+                &mut scene,
+                "set_camera_properties",
+                &serde_json::json!({ "node_id": cam_id, "fov_deg": 84.0, "is_active": true }),
+            )
+            .expect("set_camera_properties");
+        assert!((cam_res["camera"]["fov_deg"].as_f64().unwrap() - 84.0).abs() < 0.01);
+
+        // 2. Create a UI button and patch it with both set_ui_properties and generic patch_node_json
+        let ui_created = host
+            .execute_mcp_tool(
+                &mut scene,
+                "create_node",
+                &serde_json::json!({ "kind": "UiImageButton", "name": "PlayBtn" }),
+            )
+            .expect("create ui button");
+        let ui_id = ui_created["node_id"].as_u64().unwrap() as u32;
+        let ui_res = host
+            .execute_mcp_tool(
+                &mut scene,
+                "set_ui_properties",
+                &serde_json::json!({ "node_id": ui_id, "text": "START", "progress": 0.75, "anim_kind": "Pulse" }),
+            )
+            .expect("set_ui_properties");
+        assert_eq!(ui_res["ui"]["text"], "START");
+        assert_eq!(ui_res["ui"]["animation"]["kind"], "Pulse");
+
+        let patched = host
+            .execute_mcp_tool(
+                &mut scene,
+                "patch_node_json",
+                &serde_json::json!({ "node_id": ui_id, "patch": { "custom_properties": { "role": "cta" } } }),
+            )
+            .expect("patch_node_json");
+        assert_eq!(patched["custom_properties"]["role"], "cta");
+
+        // 3. Write a valid .bb script and verify full project passes
+        host.execute_mcp_tool(
+            &mut scene,
+            "write_project_file",
+            &serde_json::json!({
+                "path": "scripts/helper.bb",
+                "content": "fn on_start() {
+    let x = 1.0;
+}
+"
+            }),
+        )
+        .expect("write_project_file");
+
+        let verify_ok = host
+            .execute_mcp_tool(&mut scene, "verify_project_files", &serde_json::json!({}))
+            .expect("verify_project_files");
+        assert_eq!(verify_ok["ok"], true);
+
+        // 4. Validate a broken .bb script and confirm exact diagnostics are returned
+        let bad_script = host
+            .execute_mcp_tool(
+                &mut scene,
+                "validate_bb_script",
+                &serde_json::json!({ "source": "fn broken( {
+" }),
+            )
+            .expect("validate_bb_script");
+        assert_eq!(bad_script["ok"], false);
+        assert!(bad_script["error_count"].as_u64().unwrap() >= 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn mcp_docs_base64_import_keyframe_animation_and_live_observation() {
+        let mut host = StudioHost::new();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "bbe_mcp_anim_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        host.ui = bbe_editor_ui::BbeStudioUi::new(tmp_root.clone());
+        let _ = host.ui.storage.create_project("AnimGame", "3d").expect("create project");
+        host.ui.active_project = Some("AnimGame".to_string());
+        let mut scene = crate::SharedEditorScene::default();
+
+        // 1. Docs available immediately via get_engine_docs and initialize instructions
+        assert!(bbe_engine::mcp_docs::MCP_INITIALIZE_INSTRUCTIONS.contains("on_update"));
+        let docs = host
+            .execute_mcp_tool(
+                &mut scene,
+                "get_engine_docs",
+                &serde_json::json!({ "topic": "bb_script" }),
+            )
+            .expect("get_engine_docs");
+        assert!(docs["markdown"].as_str().unwrap().contains("play_ui_anim"));
+
+        // 2. Import an OBJ 3D model via base64
+        // Minimal OBJ triangle mesh
+        let obj_b64 = "diAwIDAgMAp2IDEgMCAwCnYgMCAxIDAKZiAxIDIgMwo=";
+        let imp = host
+            .execute_mcp_tool(
+                &mut scene,
+                "import_asset_base64",
+                &serde_json::json!({
+                    "path": "models/tri.obj",
+                    "base64_data": obj_b64,
+                    "auto_import_model": false
+                }),
+            )
+            .expect("import_asset_base64");
+        assert_eq!(imp["imported"], true);
+        assert!(imp["bytes"].as_u64().unwrap() > 10);
+
+        // 3. Create a cube, animate it with 2 keyframes, scrub to midpoint, and watch live transforms!
+        let cube = host
+            .execute_mcp_tool(
+                &mut scene,
+                "create_node",
+                &serde_json::json!({ "kind": "Cube", "name": "AnimCube", "position": [0.0, 0.0, 0.0] }),
+            )
+            .expect("create cube");
+        let cube_id = cube["node_id"].as_u64().unwrap() as u32;
+
+        host.execute_mcp_tool(
+            &mut scene,
+            "create_animation_clip",
+            &serde_json::json!({ "node_id": cube_id, "clip_name": "Rise", "duration_secs": 1.0, "fps": 30, "looping": true }),
+        )
+        .expect("create_animation_clip");
+
+        host.execute_mcp_tool(
+            &mut scene,
+            "add_animation_keyframe",
+            &serde_json::json!({ "player_node_id": cube_id, "clip_name": "Rise", "target_node_id": cube_id, "frame": 0, "position": [0.0, 0.0, 0.0] }),
+        )
+        .expect("kf 0");
+
+        host.execute_mcp_tool(
+            &mut scene,
+            "add_animation_keyframe",
+            &serde_json::json!({ "player_node_id": cube_id, "clip_name": "Rise", "target_node_id": cube_id, "frame": 30, "position": [0.0, 10.0, 0.0] }),
+        )
+        .expect("kf 30");
+
+        let scrubbed = host
+            .execute_mcp_tool(
+                &mut scene,
+                "scrub_animation",
+                &serde_json::json!({ "player_node_id": cube_id, "clip_name": "Rise", "frame": 15.0 }),
+            )
+            .expect("scrub_animation");
+        let y_mid = scrubbed["node_poses"][0]["position"][1].as_f64().unwrap();
+        assert!((y_mid - 5.0).abs() < 0.2, "midpoint Y should be ~5.0, got {y_mid}");
+
+        let stepped = host
+            .execute_mcp_tool(
+                &mut scene,
+                "step_and_observe",
+                &serde_json::json!({ "mode": "animation", "frames": 5, "player_node_id": cube_id, "watch_node_ids": [cube_id] }),
+            )
+            .expect("step_and_observe");
+        assert_eq!(stepped["samples"].as_array().unwrap().len(), 5);
+
+        let obs = host
+            .execute_mcp_tool(&mut scene, "observe_live_scene", &serde_json::json!({}))
+            .expect("observe_live_scene");
+        assert!(obs["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "AnimCube"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
 }

@@ -946,13 +946,17 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
 
     let r_dir = reflect(-v, n);
-    let prefiltered = max(
+    var prefiltered = max(
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
     var irradiance: vec3<f32>;
     if (scene.gi_grid_cell_size_enabled.w > 0.5) {
-        irradiance = sample_gi_probe_volume(in.world_pos, n);
+        let vx_diff = eval_vxgi_diffuse(in.world_pos, n);
+        irradiance = vx_diff.rgb;
+        mat_ao = mat_ao * vx_diff.a;
+        let vx_spec = eval_vxgi_specular(in.world_pos, n, r_dir, rough);
+        prefiltered = vx_spec.rgb + prefiltered * ((1.0 - vx_spec.a) * clamp(scene.gi_grid_dims_intensity.x, 0.0, 2.0));
     } else {
         irradiance = eval_sh_irradiance(n) * 0.16;
     }
@@ -1102,6 +1106,12 @@ struct GiProbeVolumeUniform {
 
 @group(0) @binding(10)
 var<uniform> gi_volume: GiProbeVolumeUniform;
+
+@group(0) @binding(11)
+var voxel_gi_tex: texture_3d<f32>;
+
+@group(0) @binding(12)
+var voxel_gi_sampler: sampler;
 
 @group(1) @binding(0)
 var<uniform> material: MaterialUniform;
@@ -1299,69 +1309,121 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
     return max(result, vec3<f32>(0.0));
 }
 
-fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let origin = scene.gi_grid_origin_inv_x.xyz;
-    let cell = max(scene.gi_grid_cell_size_enabled.xyz, vec3<f32>(1e-4));
-    let inv_cell = vec3<f32>(1.0) / cell;
-    let dims = vec3<u32>(
-        max(u32(scene.gi_grid_dims_intensity.x + 0.5), 1u),
-        max(u32(scene.gi_grid_dims_intensity.y + 0.5), 1u),
-        max(u32(scene.gi_grid_dims_intensity.z + 0.5), 1u),
+struct VxgiConeResult {
+    radiance: vec3<f32>,
+    alpha: f32,
+    near_occ: f32,
+};
+
+fn trace_voxel_cone(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    aperture: f32,
+    max_dist: f32,
+) -> VxgiConeResult {
+    let grid_min = scene.gi_grid_origin_inv_x.xyz;
+    let inv_extent = vec3<f32>(
+        scene.gi_grid_origin_inv_x.w,
+        scene.gi_grid_cell_size_enabled.x,
+        scene.gi_grid_cell_size_enabled.y,
     );
-    let max_idx = vec3<i32>(dims) - vec3<i32>(1);
-    let min_cell = min(cell.x, min(cell.y, cell.z));
-    let biased_pos = world_pos + normal * (min_cell * 0.25);
-    let grid_f = clamp((biased_pos - origin) * inv_cell, vec3<f32>(0.0), vec3<f32>(max_idx));
-    let base = vec3<i32>(floor(grid_f));
-    let frac = grid_f - vec3<f32>(base);
-    let basis = vec4<f32>(1.0, normal.y, normal.z, normal.x);
-    var acc = vec3<f32>(0.0);
-    var w_sum = 0.0;
-    for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
-        let wz = select(1.0 - frac.z, frac.z, dz == 1);
-        if (wz <= 1e-4) {
-            continue;
+    let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
+    let ao_dist = voxel_size * 3.5;
+
+    var radiance = vec3<f32>(0.0);
+    var alpha = 0.0;
+    var near_occ = 0.0;
+    var t = voxel_size * 1.15;
+
+    for (var step: i32 = 0; step < 18; step = step + 1) {
+        if (t > max_dist || alpha >= 0.96) {
+            break;
         }
-        let pz = min(base.z + dz, max_idx.z);
-        let pz_off = u32(pz) * dims.y;
-        for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
-            let wy = select(1.0 - frac.y, frac.y, dy == 1);
-            let wyz = wy * wz;
-            if (wyz <= 1e-4) {
-                continue;
-            }
-            let py = min(base.y + dy, max_idx.y);
-            let pyz_off = (pz_off + u32(py)) * dims.x;
-            for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
-                let wx = select(1.0 - frac.x, frac.x, dx == 1);
-                let w_tri = wx * wyz;
-                if (w_tri <= 1e-4) {
-                    continue;
-                }
-                let px = min(base.x + dx, max_idx.x);
-                let idx = pyz_off + u32(px);
-                let p = gi_volume.probes[min(idx, 255u)];
-                if (p.flags.x < 0.5) {
-                    continue;
-                }
-                let d_vec = origin + vec3<f32>(f32(px), f32(py), f32(pz)) * cell - world_pos;
-                let inv_len = inverseSqrt(max(dot(d_vec, d_vec), 1e-10));
-                let w_dir = max(0.0, (dot(d_vec * inv_len, normal) + 1.0) * 0.5);
-                let w = w_tri * (w_dir * w_dir + 0.001);
-                let irr = max(vec3<f32>(
-                    dot(p.sh_r, basis),
-                    dot(p.sh_g, basis),
-                    dot(p.sh_b, basis),
-                ), vec3<f32>(0.0));
-                acc = acc + irr * w;
-                w_sum = w_sum + w;
-            }
+        let diameter = max(voxel_size, 2.0 * aperture * t);
+        let mip = clamp(log2(diameter / voxel_size), 0.0, 3.0);
+        let sample_pos = origin + dir * t;
+        let uvw = (sample_pos - grid_min) * inv_extent;
+        if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
+            break;
         }
+        let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
+        let a_s = clamp(s.a, 0.0, 1.0);
+        let weight = 1.0 - alpha;
+        // Texture stores premultiplied radiance (rgb * a, a) across all 4 mips.
+        radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0));
+        alpha = alpha + weight * a_s;
+        if (t < ao_dist) {
+            let falloff = 1.0 - t / ao_dist;
+            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_s * falloff);
+        }
+        t = t + clamp(diameter * 0.50, voxel_size * 0.65, voxel_size * 2.25);
     }
-    if (w_sum <= 1e-5) {
-        return eval_sh_irradiance(normal) * 0.16;
-    }
-    return (acc / w_sum) * scene.gi_grid_dims_intensity.w;
+
+    var out: VxgiConeResult;
+    out.radiance = radiance;
+    out.alpha = clamp(alpha, 0.0, 1.0);
+    out.near_occ = clamp(near_occ, 0.0, 1.0);
+    return out;
+}
+
+fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
+    let sky_strength = scene.gi_grid_dims_intensity.x;
+    let bounce_strength = scene.gi_grid_dims_intensity.y;
+    let max_dist = scene.gi_grid_dims_intensity.z;
+    let intensity = scene.gi_grid_dims_intensity.w;
+
+    let start_pos = world_pos + normal * (voxel_size * 1.15);
+    let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
+    let t_vec = normalize(cross(up_ref, normal));
+    let b_vec = cross(normal, t_vec);
+
+    // 5-cone diffuse hemisphere (1 zenith + 4 tangent-tilted 60 deg cones, tan(30 deg) = 0.57735).
+    let d0 = normal;
+    let d1 = normalize(normal * 0.5 + t_vec * 0.8660254);
+    let d2 = normalize(normal * 0.5 - t_vec * 0.8660254);
+    let d3 = normalize(normal * 0.5 + b_vec * 0.8660254);
+    let d4 = normalize(normal * 0.5 - b_vec * 0.8660254);
+
+    let c0 = trace_voxel_cone(start_pos, d0, 0.57735027, max_dist);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.57735027, max_dist);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.57735027, max_dist);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.57735027, max_dist);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.57735027, max_dist);
+
+    let sky0 = eval_sh_irradiance(d0) * (0.16 * sky_strength) * (1.0 - c0.alpha);
+    let sky1 = eval_sh_irradiance(d1) * (0.16 * sky_strength) * (1.0 - c1.alpha);
+    let sky2 = eval_sh_irradiance(d2) * (0.16 * sky_strength) * (1.0 - c2.alpha);
+    let sky3 = eval_sh_irradiance(d3) * (0.16 * sky_strength) * (1.0 - c3.alpha);
+    let sky4 = eval_sh_irradiance(d4) * (0.16 * sky_strength) * (1.0 - c4.alpha);
+
+    let r0 = c0.radiance * bounce_strength + sky0;
+    let r1 = c1.radiance * bounce_strength + sky1;
+    let r2 = c2.radiance * bounce_strength + sky2;
+    let r3 = c3.radiance * bounce_strength + sky3;
+    let r4 = c4.radiance * bounce_strength + sky4;
+
+    let irr = (r0 * 0.28 + (r1 + r2 + r3 + r4) * 0.18) * intensity;
+    let occ = c0.near_occ * 0.28 + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ) * 0.18;
+    let vx_ao = clamp(1.0 - occ * 0.55, 0.25, 1.0);
+    return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
+}
+
+fn eval_vxgi_specular(
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+    r_dir: vec3<f32>,
+    rough: f32,
+) -> vec4<f32> {
+    let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
+    let bounce_strength = scene.gi_grid_dims_intensity.y;
+    let max_dist = scene.gi_grid_dims_intensity.z;
+    let intensity = scene.gi_grid_dims_intensity.w;
+
+    let start_pos = world_pos + normal * (voxel_size * 1.15);
+    let aperture = clamp(rough * rough * 0.72 + 0.045, 0.045, 0.65);
+    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist);
+    return vec4<f32>(c.radiance * (bounce_strength * intensity), c.alpha);
 }
 
 fn dir_to_oct_uv(dir: vec3<f32>) -> vec2<f32> {
@@ -2068,7 +2130,11 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     );
     var irradiance: vec3<f32>;
     if (scene.gi_grid_cell_size_enabled.w > 0.5) {
-        irradiance = sample_gi_probe_volume(in.world_pos, n);
+        let vx_diff = eval_vxgi_diffuse(in.world_pos, n);
+        irradiance = vx_diff.rgb;
+        mat_ao = mat_ao * vx_diff.a;
+        let vx_spec = eval_vxgi_specular(in.world_pos, n, r_dir, rough);
+        prefiltered = vx_spec.rgb + prefiltered * ((1.0 - vx_spec.a) * clamp(scene.gi_grid_dims_intensity.x, 0.0, 2.0));
     } else {
         irradiance = eval_sh_irradiance(n) * 0.16;
     }
@@ -2649,6 +2715,12 @@ struct GiProbeVolumeUniform {
 @group(0) @binding(10)
 var<uniform> gi_volume: GiProbeVolumeUniform;
 
+@group(0) @binding(11)
+var voxel_gi_tex: texture_3d<f32>;
+
+@group(0) @binding(12)
+var voxel_gi_sampler: sampler;
+
 @group(1) @binding(0)
 var<uniform> material: MaterialUniform;
 
@@ -2837,69 +2909,121 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
     return max(result, vec3<f32>(0.0));
 }
 
-fn sample_gi_probe_volume(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let origin = scene.gi_grid_origin_inv_x.xyz;
-    let cell = max(scene.gi_grid_cell_size_enabled.xyz, vec3<f32>(1e-4));
-    let inv_cell = vec3<f32>(1.0) / cell;
-    let dims = vec3<u32>(
-        max(u32(scene.gi_grid_dims_intensity.x + 0.5), 1u),
-        max(u32(scene.gi_grid_dims_intensity.y + 0.5), 1u),
-        max(u32(scene.gi_grid_dims_intensity.z + 0.5), 1u),
+struct VxgiConeResult {
+    radiance: vec3<f32>,
+    alpha: f32,
+    near_occ: f32,
+};
+
+fn trace_voxel_cone(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    aperture: f32,
+    max_dist: f32,
+) -> VxgiConeResult {
+    let grid_min = scene.gi_grid_origin_inv_x.xyz;
+    let inv_extent = vec3<f32>(
+        scene.gi_grid_origin_inv_x.w,
+        scene.gi_grid_cell_size_enabled.x,
+        scene.gi_grid_cell_size_enabled.y,
     );
-    let max_idx = vec3<i32>(dims) - vec3<i32>(1);
-    let min_cell = min(cell.x, min(cell.y, cell.z));
-    let biased_pos = world_pos + normal * (min_cell * 0.25);
-    let grid_f = clamp((biased_pos - origin) * inv_cell, vec3<f32>(0.0), vec3<f32>(max_idx));
-    let base = vec3<i32>(floor(grid_f));
-    let frac = grid_f - vec3<f32>(base);
-    let basis = vec4<f32>(1.0, normal.y, normal.z, normal.x);
-    var acc = vec3<f32>(0.0);
-    var w_sum = 0.0;
-    for (var dz: i32 = 0; dz < 2; dz = dz + 1) {
-        let wz = select(1.0 - frac.z, frac.z, dz == 1);
-        if (wz <= 1e-4) {
-            continue;
+    let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
+    let ao_dist = voxel_size * 3.5;
+
+    var radiance = vec3<f32>(0.0);
+    var alpha = 0.0;
+    var near_occ = 0.0;
+    var t = voxel_size * 1.15;
+
+    for (var step: i32 = 0; step < 18; step = step + 1) {
+        if (t > max_dist || alpha >= 0.96) {
+            break;
         }
-        let pz = min(base.z + dz, max_idx.z);
-        let pz_off = u32(pz) * dims.y;
-        for (var dy: i32 = 0; dy < 2; dy = dy + 1) {
-            let wy = select(1.0 - frac.y, frac.y, dy == 1);
-            let wyz = wy * wz;
-            if (wyz <= 1e-4) {
-                continue;
-            }
-            let py = min(base.y + dy, max_idx.y);
-            let pyz_off = (pz_off + u32(py)) * dims.x;
-            for (var dx: i32 = 0; dx < 2; dx = dx + 1) {
-                let wx = select(1.0 - frac.x, frac.x, dx == 1);
-                let w_tri = wx * wyz;
-                if (w_tri <= 1e-4) {
-                    continue;
-                }
-                let px = min(base.x + dx, max_idx.x);
-                let idx = pyz_off + u32(px);
-                let p = gi_volume.probes[min(idx, 255u)];
-                if (p.flags.x < 0.5) {
-                    continue;
-                }
-                let d_vec = origin + vec3<f32>(f32(px), f32(py), f32(pz)) * cell - world_pos;
-                let inv_len = inverseSqrt(max(dot(d_vec, d_vec), 1e-10));
-                let w_dir = max(0.0, (dot(d_vec * inv_len, normal) + 1.0) * 0.5);
-                let w = w_tri * (w_dir * w_dir + 0.001);
-                let irr = max(vec3<f32>(
-                    dot(p.sh_r, basis),
-                    dot(p.sh_g, basis),
-                    dot(p.sh_b, basis),
-                ), vec3<f32>(0.0));
-                acc = acc + irr * w;
-                w_sum = w_sum + w;
-            }
+        let diameter = max(voxel_size, 2.0 * aperture * t);
+        let mip = clamp(log2(diameter / voxel_size), 0.0, 3.0);
+        let sample_pos = origin + dir * t;
+        let uvw = (sample_pos - grid_min) * inv_extent;
+        if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
+            break;
         }
+        let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
+        let a_s = clamp(s.a, 0.0, 1.0);
+        let weight = 1.0 - alpha;
+        // Texture stores premultiplied radiance (rgb * a, a) across all 4 mips.
+        radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0));
+        alpha = alpha + weight * a_s;
+        if (t < ao_dist) {
+            let falloff = 1.0 - t / ao_dist;
+            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_s * falloff);
+        }
+        t = t + clamp(diameter * 0.50, voxel_size * 0.65, voxel_size * 2.25);
     }
-    if (w_sum <= 1e-5) {
-        return eval_sh_irradiance(normal) * 0.16;
-    }
-    return (acc / w_sum) * scene.gi_grid_dims_intensity.w;
+
+    var out: VxgiConeResult;
+    out.radiance = radiance;
+    out.alpha = clamp(alpha, 0.0, 1.0);
+    out.near_occ = clamp(near_occ, 0.0, 1.0);
+    return out;
+}
+
+fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
+    let sky_strength = scene.gi_grid_dims_intensity.x;
+    let bounce_strength = scene.gi_grid_dims_intensity.y;
+    let max_dist = scene.gi_grid_dims_intensity.z;
+    let intensity = scene.gi_grid_dims_intensity.w;
+
+    let start_pos = world_pos + normal * (voxel_size * 1.15);
+    let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
+    let t_vec = normalize(cross(up_ref, normal));
+    let b_vec = cross(normal, t_vec);
+
+    // 5-cone diffuse hemisphere (1 zenith + 4 tangent-tilted 60 deg cones, tan(30 deg) = 0.57735).
+    let d0 = normal;
+    let d1 = normalize(normal * 0.5 + t_vec * 0.8660254);
+    let d2 = normalize(normal * 0.5 - t_vec * 0.8660254);
+    let d3 = normalize(normal * 0.5 + b_vec * 0.8660254);
+    let d4 = normalize(normal * 0.5 - b_vec * 0.8660254);
+
+    let c0 = trace_voxel_cone(start_pos, d0, 0.57735027, max_dist);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.57735027, max_dist);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.57735027, max_dist);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.57735027, max_dist);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.57735027, max_dist);
+
+    let sky0 = eval_sh_irradiance(d0) * (0.16 * sky_strength) * (1.0 - c0.alpha);
+    let sky1 = eval_sh_irradiance(d1) * (0.16 * sky_strength) * (1.0 - c1.alpha);
+    let sky2 = eval_sh_irradiance(d2) * (0.16 * sky_strength) * (1.0 - c2.alpha);
+    let sky3 = eval_sh_irradiance(d3) * (0.16 * sky_strength) * (1.0 - c3.alpha);
+    let sky4 = eval_sh_irradiance(d4) * (0.16 * sky_strength) * (1.0 - c4.alpha);
+
+    let r0 = c0.radiance * bounce_strength + sky0;
+    let r1 = c1.radiance * bounce_strength + sky1;
+    let r2 = c2.radiance * bounce_strength + sky2;
+    let r3 = c3.radiance * bounce_strength + sky3;
+    let r4 = c4.radiance * bounce_strength + sky4;
+
+    let irr = (r0 * 0.28 + (r1 + r2 + r3 + r4) * 0.18) * intensity;
+    let occ = c0.near_occ * 0.28 + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ) * 0.18;
+    let vx_ao = clamp(1.0 - occ * 0.55, 0.25, 1.0);
+    return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
+}
+
+fn eval_vxgi_specular(
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+    r_dir: vec3<f32>,
+    rough: f32,
+) -> vec4<f32> {
+    let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
+    let bounce_strength = scene.gi_grid_dims_intensity.y;
+    let max_dist = scene.gi_grid_dims_intensity.z;
+    let intensity = scene.gi_grid_dims_intensity.w;
+
+    let start_pos = world_pos + normal * (voxel_size * 1.15);
+    let aperture = clamp(rough * rough * 0.72 + 0.045, 0.045, 0.65);
+    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist);
+    return vec4<f32>(c.radiance * (bounce_strength * intensity), c.alpha);
 }
 
 fn dir_to_oct_uv(dir: vec3<f32>) -> vec2<f32> {
@@ -3592,7 +3716,11 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     );
     var irradiance: vec3<f32>;
     if (scene.gi_grid_cell_size_enabled.w > 0.5) {
-        irradiance = sample_gi_probe_volume(in.world_pos, n);
+        let vx_diff = eval_vxgi_diffuse(in.world_pos, n);
+        irradiance = vx_diff.rgb;
+        mat_ao = mat_ao * vx_diff.a;
+        let vx_spec = eval_vxgi_specular(in.world_pos, n, r_dir, rough);
+        prefiltered = vx_spec.rgb + prefiltered * ((1.0 - vx_spec.a) * clamp(scene.gi_grid_dims_intensity.x, 0.0, 2.0));
     } else {
         irradiance = eval_sh_irradiance(n) * 0.16;
     }

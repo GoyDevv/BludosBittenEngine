@@ -36,6 +36,13 @@ use egui::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportGameTarget {
+    AndroidApk,
+    WindowsExe,
+    BbpakArchive,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum StudioAction {
     OrbitCamera(f32, f32),
@@ -54,6 +61,27 @@ pub enum StudioAction {
         package_id: String,
         out_path: PathBuf,
     },
+    ExportGame {
+        target: ExportGameTarget,
+        app_name: String,
+        package_id: String,
+        version_code: u32,
+        version_name: String,
+        permissions: Vec<String>,
+        use_gradle: bool,
+        template_path: PathBuf,
+        out_path: PathBuf,
+    },
+    InstallExportedApk {
+        apk_path: PathBuf,
+    },
+    RotateSigningKey {
+        package_id: String,
+        app_name: String,
+    },
+    McpSetEnabled(bool),
+    McpSaveRelayUrl(String),
+    McpRotateToken,
     TapPick3D(f32, f32),
     DragGizmo3D {
         start_nx: f32,
@@ -77,6 +105,14 @@ pub enum StudioAction {
         node_id: u32,
         pressed: bool,
         clicked: bool,
+    },
+    UiSliderChanged {
+        node_id: u32,
+        value: f32,
+    },
+    UiToggleChanged {
+        node_id: u32,
+        checked: bool,
     },
     UiTouch {
         node_id: u32,
@@ -364,6 +400,10 @@ pub struct BbeStudioUi {
     pub shader_mode_active: bool,
     pub shader_studio: crate::shader_studio::ShaderStudioState,
     pub ui_mode_active: bool,
+    pub game_mode_active: bool,
+    pub ui_anim_preview_active: bool,
+    pub ui_anim_preview_time: f32,
+    pub project_root_dir: Option<std::path::PathBuf>,
     pub ui_gizmo_mode: crate::ui_mode::UiGizmoMode,
     pub ui_snap_grid: bool,
     pub ui_device_preset_idx: usize,
@@ -480,6 +520,9 @@ pub struct BbeStudioUi {
     pub cached_prefabs: Vec<String>,
     pub scene_load_failed: bool,
     pub new_project_name: String,
+    pub new_project_dir: String,
+    pub new_project_target_desktop: bool,
+    pub new_project_target_android: bool,
     pub new_project_template: String,
     pub new_scene_name: String,
     pub new_scene_modal: bool,
@@ -487,6 +530,18 @@ pub struct BbeStudioUi {
     pub rename_scene_modal: Option<String>,
     pub rename_scene_buf: String,
     pub settings_modal: bool,
+    pub export_modal_open: bool,
+    pub export_selected_target: ExportGameTarget,
+    pub export_last_status: Option<Result<String, String>>,
+    pub export_last_apk_path: Option<PathBuf>,
+    pub signing_key_vault_dir: Option<PathBuf>,
+    pub signing_key_info: Option<bbe_engine::signing::SigningKeyInfo>,
+    pub signing_key_checked_pkg: String,
+    pub mcp_modal_open: bool,
+    pub mcp_identity: Option<bbe_engine::mcp::McpDeviceIdentity>,
+    pub mcp_stats: bbe_engine::mcp::McpServerStats,
+    pub mcp_relay_url_buf: String,
+    pub mcp_status_notice: Option<String>,
     pub save_prefab_modal: bool,
     pub confirm_quit_open: bool,
     pub missing_camera_modal: bool,
@@ -554,6 +609,10 @@ impl BbeStudioUi {
             shader_mode_active: false,
             shader_studio: crate::shader_studio::ShaderStudioState::default(),
             ui_mode_active: false,
+            game_mode_active: false,
+            ui_anim_preview_active: false,
+            ui_anim_preview_time: 0.0,
+            project_root_dir: None,
             ui_gizmo_mode: crate::ui_mode::UiGizmoMode::Move,
             ui_snap_grid: false,
             ui_device_preset_idx: 0,
@@ -670,6 +729,9 @@ impl BbeStudioUi {
             cached_prefabs: Vec::new(),
             scene_load_failed: false,
             new_project_name: "MyGame".to_string(),
+            new_project_dir: String::new(),
+            new_project_target_desktop: true,
+            new_project_target_android: true,
             new_project_template: "empty_3d".to_string(),
             new_scene_name: "Level2".to_string(),
             new_scene_modal: false,
@@ -677,6 +739,18 @@ impl BbeStudioUi {
             rename_scene_modal: None,
             rename_scene_buf: String::new(),
             settings_modal: false,
+            export_modal_open: false,
+            export_selected_target: ExportGameTarget::AndroidApk,
+            export_last_status: None,
+            export_last_apk_path: None,
+            signing_key_vault_dir: None,
+            signing_key_info: None,
+            signing_key_checked_pkg: String::new(),
+            mcp_modal_open: false,
+            mcp_identity: None,
+            mcp_stats: bbe_engine::mcp::McpServerStats::default(),
+            mcp_relay_url_buf: String::new(),
+            mcp_status_notice: None,
             save_prefab_modal: false,
             confirm_quit_open: false,
             missing_camera_modal: false,
@@ -688,7 +762,7 @@ impl BbeStudioUi {
             }],
             playtest_running: false,
             playtest_paused: false,
-            playtest_window_mode: PlaytestWindowMode::Fullscreen,
+            playtest_window_mode: PlaytestWindowMode::Windowed,
             playtest_window_rect: Rect::from_min_size(pos2(260.0, 72.0), vec2(560.0, 340.0)),
             playtest_2d_elapsed: 0.0,
             canvas_2d_pan: Vec2::ZERO,
@@ -1199,6 +1273,7 @@ impl BbeStudioUi {
         self.reset_camera_focus_lock();
         self.playtest_running = false;
         self.playtest_paused = false;
+        self.playtest_window_mode = PlaytestWindowMode::Windowed;
         self.undo_stack.clear();
         self.undo_stack.set_max_steps(self.settings.undo_history_limit.clamp(10, 500) as usize);
         self.undo_stack.mark_saved();
@@ -1927,11 +2002,14 @@ impl BbeStudioUi {
         self.scene.select_node(Some(id));
         self.explorer_state.multi_selected_ids.clear();
         self.explorer_state.multi_selected_ids.insert(id);
-        if self.scene.node_by_id(id).is_some_and(|n| n.kind.is_ui_node()) {
+        if !self.game_mode_active
+            && !self.playtest_running
+            && self.scene.node_by_id(id).is_some_and(|n| n.kind.is_ui_node())
+        {
             self.ui_mode_active = true;
             self.script_mode_active = false;
             self.shader_mode_active = false;
-            self.top_ribbon_tab = 2;
+            self.top_ribbon_tab = 1;
         }
         self.bump_scene_revision();
     }
@@ -2509,6 +2587,241 @@ impl BbeStudioUi {
         }
     }
 
+    fn build_csg_mesh_for_node(
+        &self,
+        node_id: u32,
+        ref_inv_translation: glam::Mat4,
+        project_dir: Option<&std::path::Path>,
+    ) -> Option<bbe_engine::csg::CsgMesh> {
+        let node = self.scene.node_by_id(node_id)?;
+        if !node.kind.is_3d_mesh() {
+            return None;
+        }
+        let world_tf = self.scene.world_transform(node_id);
+        let q = bbe_engine::gizmo::euler_yxz_deg_to_quat(world_tf.rotation_deg);
+        let world_mat = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::from_array(world_tf.scale),
+            q,
+            glam::Vec3::from_array(world_tf.position),
+        );
+        let local_mat = ref_inv_translation * world_mat;
+
+        if let Some(rel) = node.mesh.mesh_path.as_deref() {
+            let base = rel.split('#').next().unwrap_or(rel);
+            let abs = if std::path::Path::new(base).is_absolute() {
+                std::path::PathBuf::from(base)
+            } else if let Some(dir) = project_dir {
+                dir.join(base)
+            } else {
+                std::path::PathBuf::from(base)
+            };
+            if let Ok(text) = std::fs::read_to_string(&abs) {
+                let mesh = bbe_engine::csg::CsgMesh::from_obj_str(&text, local_mat);
+                if !mesh.is_empty() {
+                    return Some(mesh);
+                }
+            }
+        }
+
+        let mesh = match node.kind {
+            NodeKind::Cube | NodeKind::Mesh3D => bbe_engine::csg::CsgMesh::cube(local_mat),
+            NodeKind::Sphere => bbe_engine::csg::CsgMesh::sphere(local_mat, 16, 12),
+            NodeKind::Cylinder => bbe_engine::csg::CsgMesh::cylinder(local_mat, 20),
+            NodeKind::Capsule => bbe_engine::csg::CsgMesh::capsule(local_mat, 16, 6),
+            NodeKind::Plane => bbe_engine::csg::CsgMesh::plane(local_mat),
+            _ => return None,
+        };
+        Some(mesh)
+    }
+
+    /// Evaluates CSG boolean operations (`Union`, `Subtract`, `Intersect`) on `primary_id`
+    /// with either its CSG child meshes (Godot workflow) or other multi-selected meshes
+    /// (Roblox Union workflow), bakes the result to a standalone `.obj` file under
+    /// `<project>/assets/models/`, assigns it to `primary_id`, and removes the consumed
+    /// operand nodes so the baked object is completely independent (undoable).
+    pub fn apply_csg_and_bake(
+        &mut self,
+        primary_id: u32,
+        forced_op: Option<crate::model::CsgOperation>,
+    ) -> Result<String, String> {
+        use crate::model::{ColliderShapeKind, CsgOperation};
+
+        let Some(primary_node) = self.scene.node_by_id(primary_id).cloned() else {
+            return Err("Target mesh node not found.".to_string());
+        };
+        if !primary_node.kind.is_3d_mesh() {
+            return Err("CSG requires a 3D mesh node.".to_string());
+        }
+        if self.scene.is_effectively_locked(primary_id) {
+            return Err("Cannot apply CSG to a locked node.".to_string());
+        }
+
+        // Collect (operand_id, operation) pairs:
+        // 1. If multi-selected 3D meshes exist (2+), use the other selected 3D meshes.
+        // 2. Otherwise use direct 3D mesh children (filtering by csg_op != None when forced_op is None).
+        let mut operands: Vec<(u32, CsgOperation)> = Vec::new();
+        let multi_meshes: Vec<u32> = self
+            .scene
+            .selected_ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                id != primary_id
+                    && !self.scene.is_effectively_locked(id)
+                    && self
+                        .scene
+                        .node_by_id(id)
+                        .is_some_and(|n| n.kind.is_3d_mesh())
+            })
+            .collect();
+
+        if !multi_meshes.is_empty() {
+            for id in multi_meshes {
+                let op = forced_op.unwrap_or_else(|| {
+                    let node_op = self
+                        .scene
+                        .node_by_id(id)
+                        .map(|n| n.mesh.csg_op)
+                        .unwrap_or(CsgOperation::None);
+                    if node_op == CsgOperation::None {
+                        CsgOperation::Union
+                    } else {
+                        node_op
+                    }
+                });
+                operands.push((id, op));
+            }
+        } else {
+            let child_meshes: Vec<(u32, CsgOperation)> = self
+                .scene
+                .nodes
+                .iter()
+                .filter(|n| {
+                    n.parent_id == Some(primary_id)
+                        && n.kind.is_3d_mesh()
+                        && !self.scene.is_effectively_locked(n.id)
+                })
+                .filter_map(|n| {
+                    let op = forced_op.unwrap_or(n.mesh.csg_op);
+                    if op == CsgOperation::None {
+                        None
+                    } else {
+                        Some((n.id, op))
+                    }
+                })
+                .collect();
+            operands.extend(child_meshes);
+        }
+
+        if operands.is_empty() {
+            return Err(
+                "Select 2+ meshes or set CSG Operation (Union/Subtract/Intersect) on child meshes first."
+                    .to_string(),
+            );
+        }
+
+        let project_dir = self
+            .active_project
+            .as_deref()
+            .map(|p| self.storage.project_dir(p))
+            .unwrap_or_else(|| self.storage.root().to_path_buf());
+
+        let primary_world = self.scene.world_transform(primary_id);
+        let ref_origin = glam::Vec3::from_array(primary_world.position);
+        let ref_inv_translation = glam::Mat4::from_translation(-ref_origin);
+
+        let mut acc = self
+            .build_csg_mesh_for_node(primary_id, ref_inv_translation, Some(&project_dir))
+            .ok_or_else(|| "Failed to build base mesh for CSG.".to_string())?;
+
+        for &(op_id, op) in &operands {
+            let Some(rhs) =
+                self.build_csg_mesh_for_node(op_id, ref_inv_translation, Some(&project_dir))
+            else {
+                continue;
+            };
+            acc = acc.apply_op(op, &rhs);
+        }
+
+        let tri_count = acc.triangle_count();
+        if tri_count == 0 {
+            return Err("CSG result is empty (volumes did not overlap or fully subtracted).".to_string());
+        }
+
+        let models_dir = project_dir.join("assets").join("models");
+        std::fs::create_dir_all(&models_dir)
+            .map_err(|e| format!("Failed to create assets/models directory: {e}"))?;
+
+        let slug: String = primary_node
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let slug = if slug.is_empty() {
+            "csg_mesh".to_string()
+        } else {
+            slug
+        };
+        let stamp = self.scene_revision.wrapping_add(1);
+        let file_name = format!("csg_{slug}_{primary_id}_{stamp}.obj");
+        let rel_path = format!("assets/models/{file_name}");
+        let abs_path = models_dir.join(&file_name);
+        let obj_text = acc.to_obj_string(&slug);
+        std::fs::write(&abs_path, obj_text.as_bytes())
+            .map_err(|e| format!("Failed to write baked CSG OBJ: {e}"))?;
+
+        let snapshot = self.scene.clone();
+        self.undo_stack.push(snapshot);
+
+        // Compute parent-local position so node remains at `ref_origin` with identity rot & scale.
+        let local_pos = if let Some(pid) = primary_node.parent_id {
+            let p_tf = self.scene.world_transform(pid);
+            let pq = bbe_engine::gizmo::euler_yxz_deg_to_quat(p_tf.rotation_deg);
+            let p_mat = glam::Mat4::from_scale_rotation_translation(
+                glam::Vec3::from_array(p_tf.scale),
+                pq,
+                glam::Vec3::from_array(p_tf.position),
+            );
+            p_mat.inverse().transform_point3(ref_origin).to_array()
+        } else {
+            ref_origin.to_array()
+        };
+
+        if let Some(node) = self.scene.node_by_id_mut(primary_id) {
+            node.kind = NodeKind::Mesh3D;
+            node.mesh.mesh_path = Some(rel_path.clone());
+            node.mesh.csg_op = CsgOperation::None;
+            node.collider.shape = ColliderShapeKind::Model;
+            node.transform.position = local_pos;
+            node.transform.rotation_deg = [0.0, 0.0, 0.0];
+            node.transform.scale = [1.0, 1.0, 1.0];
+        }
+
+        // Remove all consumed operand nodes so the baked mesh is 100% standalone.
+        for &(op_id, _) in &operands {
+            self.scene.delete_node(op_id);
+        }
+
+        self.scene.clear_multi_select();
+        self.explorer_state.multi_selected_ids.clear();
+        self.explorer_state.multi_select_mode = false;
+        self.selected_node_id = Some(primary_id);
+        self.scene.selected_id = Some(primary_id);
+        self.dirty = true;
+        self.bump_scene_revision();
+        self.log_info(format!(
+            "Baked standalone CSG mesh ({tri_count} tris, {} operand(s) merged) -> {rel_path}",
+            operands.len()
+        ));
+        Ok(rel_path)
+    }
+
     pub fn delete_node_by_id(&mut self, id: u32) {
         if self
             .scene
@@ -2571,7 +2884,11 @@ impl BbeStudioUi {
         self.using_multitouch_backend = false;
         self.playtest_running = true;
         self.playtest_paused = false;
-        self.playtest_window_mode = PlaytestWindowMode::Fullscreen;
+        self.game_mode_active = true;
+        self.ui_mode_active = false;
+        self.shader_mode_active = false;
+        self.script_mode_active = false;
+        self.playtest_window_mode = PlaytestWindowMode::Windowed;
         self.playtest_2d_elapsed = 0.0;
         self.joystick_axis = [0.0, 0.0];
         self.pressed_ui_buttons.clear();
@@ -3188,14 +3505,14 @@ impl BbeStudioUi {
         params.render_scale = self.settings.render_scale.clamp(0.5, 1.5);
         params.focus_lerp_speed = self.settings.focus_lerp_speed.clamp(1.0, 30.0);
         params.camera_locked_to_selection = self.camera_locked_to_selection;
-        params.show_grid = self.show_grid && !self.playtest_running;
+        params.show_grid = self.show_grid && !self.playtest_running && !self.game_mode_active;
         params.shading_mode = if self.wireframe { 1 } else { 0 };
         params.is_ortho = self.is_ortho;
         params.snap_enabled = self.snap_enabled;
         params.shadow_resolution = self.project_settings.shadow_resolution.clamp(256, 4096);
         params.soft_shadows = self.project_settings.soft_shadows;
         params.show_collider_wireframes =
-            self.settings.show_collider_wireframes && !self.playtest_running;
+            self.settings.show_collider_wireframes && !self.playtest_running && !self.game_mode_active;
         let mut synced_custom = self.custom_postfx.clone();
         for pass in &self.scene.post_process.custom_passes {
             let wgsl = if !pass.wgsl_code.trim().is_empty() {
@@ -3601,7 +3918,7 @@ impl BbeStudioUi {
                 }
                 let probe_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || probe_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || probe_selected) {
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
                         rotation_deg: [0.0, 0.0, 0.0],
@@ -3649,7 +3966,7 @@ impl BbeStudioUi {
                 }
                 let nav_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || nav_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || nav_selected) {
                     let b = node.navigation_region.bounds_size;
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
@@ -3678,7 +3995,7 @@ impl BbeStudioUi {
                 });
                 let fv_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || fv_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || fv_selected) {
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
                         rotation_deg: [0.0, 0.0, 0.0],
@@ -3712,7 +4029,7 @@ impl BbeStudioUi {
                 });
                 let vc_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || vc_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || vc_selected) {
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
                         rotation_deg: [0.0, 0.0, 0.0],
@@ -3746,7 +4063,7 @@ impl BbeStudioUi {
                 });
                 let dc_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
-                if !self.playtest_running && (params.show_collider_wireframes || dc_selected) {
+                if !self.playtest_running && !self.game_mode_active && (params.show_collider_wireframes || dc_selected) {
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
                         rotation_deg: wt.rotation_deg,
@@ -3756,7 +4073,7 @@ impl BbeStudioUi {
                         custom_edges: None,
                     });
                 }
-            } else if node.kind == NodeKind::Camera && !self.playtest_running && self.scene.is_effectively_visible(node.id) {
+            } else if node.kind == NodeKind::Camera && !self.playtest_running && !self.game_mode_active && self.scene.is_effectively_visible(node.id) {
                 let wt = self.scene.world_transform(node.id);
                 let cam_selected = self.selected_node_id == Some(node.id)
                     || self.scene.selected_ids.contains(&node.id);
@@ -4328,7 +4645,7 @@ impl BbeStudioUi {
             };
         }
 
-        if self.playtest_running && self.playtest_window_mode == PlaytestWindowMode::Fullscreen {
+        if (self.playtest_running || self.game_mode_active) && self.playtest_window_mode == PlaytestWindowMode::Fullscreen {
             let vp = render_fullscreen_playtest(self, ctx, screen_px, &mut actions);
             return StudioFrameOutput {
                 viewport_rect_px: vp,
@@ -4530,7 +4847,18 @@ impl BbeStudioUi {
                     match self.workspace_mode {
                         WorkspaceMode::Mode3D => {
                             center_vp_px = Some(rect_to_px(vp_rect, screen_px, pixels_per_point));
-                            if !self.playtest_running {
+                            if self.playtest_running {
+                                if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                                    render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
+                                }
+                            } else if self.game_mode_active {
+                                crate::playtest::render_docked_game_preview_overlay(
+                                    self,
+                                    ui,
+                                    vp_rect,
+                                    &mut actions,
+                                );
+                            } else {
                                 render_3d_viewport_overlay(
                                     self,
                                     ui,
@@ -4541,16 +4869,24 @@ impl BbeStudioUi {
                                     camera_pitch,
                                     &mut actions,
                                 );
-                            } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
-                                render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
                             }
                         }
                         WorkspaceMode::Mode2D => {
                             center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
-                            if !self.playtest_running {
+                            if self.playtest_running {
+                                if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                                    render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
+                                }
+                            } else {
                                 render_2d_canvas(self, ui, vp_rect, false, &mut actions);
-                            } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
-                                render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
+                                if self.game_mode_active {
+                                    crate::playtest::render_docked_game_preview_overlay(
+                                        self,
+                                        ui,
+                                        vp_rect,
+                                        &mut actions,
+                                    );
+                                }
                             }
                         }
                     }
@@ -6330,6 +6666,46 @@ impl BbeStudioUi {
                     {
                         self.save_active_scene();
                     }
+                    ui.add_space(4.0);
+                    let (exp_rect, exp_resp) =
+                        ui.allocate_exact_size(vec2(bar_h, bar_h), Sense::click());
+                    let exp_fill = if self.export_modal_open {
+                        Palette::ACCENT.gamma_multiply(0.28)
+                    } else if exp_resp.hovered() {
+                        Palette::BG_ELEVATED
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let exp_stroke = if self.export_modal_open {
+                        Stroke::new(1.0_f32, Palette::ACCENT)
+                    } else if exp_resp.hovered() {
+                        Stroke::new(1.0_f32, Palette::BORDER)
+                    } else {
+                        Stroke::NONE
+                    };
+                    ui.painter()
+                        .rect_filled(exp_rect, CornerRadius::same(6), exp_fill);
+                    ui.painter().rect_stroke(
+                        exp_rect,
+                        CornerRadius::same(6),
+                        exp_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        exp_rect.center(),
+                        Align2::CENTER_CENTER,
+                        icons::PACKAGE,
+                        FontId::proportional(12.5),
+                        if self.export_modal_open || exp_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            Palette::TEXT_SECONDARY
+                        },
+                    );
+                    if exp_resp.on_hover_text("Export Game").clicked() {
+                        self.export_modal_open = true;
+                        self.export_last_status = None;
+                    }
 
                     let free_w = (ui.available_width() - right_reserved - center_cluster_w).max(0.0);
                     let center_pad = if compact {
@@ -6363,15 +6739,15 @@ impl BbeStudioUi {
                                 let shader_active = self.shader_mode_active;
                                 let script_active = !shader_active && self.script_mode_active;
                                 let ui_active = !shader_active && !script_active && self.ui_mode_active;
-                                let model_active = !shader_active && !script_active && !ui_active && self.top_ribbon_tab == 1;
-                                let home_active = !shader_active && !script_active && !ui_active && !model_active;
+                                let game_active = !shader_active && !script_active && !ui_active && (self.game_mode_active || self.playtest_running);
+                                let home_active = !shader_active && !script_active && !ui_active && !game_active;
 
                                 for (idx, lbl, active) in [
                                     (0u8, "Home", home_active),
-                                    (1, "Model", model_active),
-                                    (2, "UI", ui_active),
-                                    (3, "Script", script_active),
-                                    (4, "Shader", shader_active),
+                                    (1, "UI", ui_active),
+                                    (2, "Game", game_active),
+                                    (3, "Shader", shader_active),
+                                    (4, "Script", script_active),
                                 ] {
                                     if ui
                                         .add(
@@ -6398,76 +6774,78 @@ impl BbeStudioUi {
                                                 self.script_mode_active = false;
                                                 self.shader_mode_active = false;
                                                 self.ui_mode_active = false;
+                                                self.game_mode_active = false;
+                                                self.playtest_window_mode = PlaytestWindowMode::Windowed;
                                                 self.top_ribbon_tab = 0;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                             }
                                             1 => {
                                                 self.script_mode_active = false;
                                                 self.shader_mode_active = false;
-                                                self.ui_mode_active = false;
-                                                self.top_ribbon_tab = 1;
-                                                self.workspace_mode = WorkspaceMode::Mode3D;
-                                                if let Some(zone) =
-                                                    self.dock.find_panel_zone(DockPanelId::Files)
-                                                {
-                                                    if let Some(group) = self.dock.group_mut(zone) {
-                                                        group.active = DockPanelId::Files;
-                                                    }
-                                                    match zone {
-                                                        DockZone::LeftTop | DockZone::LeftBottom => {
-                                                            self.explorer_minimized = false;
-                                                        }
-                                                        DockZone::RightTop | DockZone::RightBottom => {
-                                                            self.properties_minimized = false;
-                                                        }
-                                                        DockZone::Bottom => {
-                                                            self.set_bottom_expanded(true);
-                                                        }
-                                                    }
-                                                } else {
-                                                    self.restore_panel(DockPanelId::Files);
-                                                    if self
-                                                        .dock
-                                                        .find_panel_zone(DockPanelId::Files)
-                                                        .is_none()
-                                                    {
-                                                        self.bottom_tab = BottomTab::Assets;
-                                                        self.set_bottom_expanded(true);
-                                                    }
-                                                }
+                                                self.game_mode_active = false;
+                                                self.ui_mode_active = !self.ui_mode_active;
+                                                self.top_ribbon_tab = if self.ui_mode_active { 1 } else { 0 };
                                             }
                                             2 => {
                                                 self.script_mode_active = false;
                                                 self.shader_mode_active = false;
-                                                self.ui_mode_active = !self.ui_mode_active;
-                                                self.top_ribbon_tab = if self.ui_mode_active {
-                                                    2
-                                                } else {
-                                                    0
-                                                };
+                                                self.ui_mode_active = false;
+                                                self.game_mode_active = true;
+                                                self.playtest_window_mode = PlaytestWindowMode::Windowed;
+                                                self.ui_anim_preview_time = 0.0;
+                                                self.top_ribbon_tab = 2;
+                                                self.bump_scene_revision();
                                             }
                                             3 => {
                                                 self.ui_mode_active = false;
-                                                self.shader_mode_active = false;
-                                                self.shader_mode_active = false;
-                        self.script_mode_active = !self.script_mode_active;
-                                                self.top_ribbon_tab = if self.script_mode_active {
-                                                    3
-                                                } else {
-                                                    0
-                                                };
+                                                self.game_mode_active = false;
+                                                self.script_mode_active = false;
+                                                self.shader_mode_active = !self.shader_mode_active;
+                                                self.top_ribbon_tab = if self.shader_mode_active { 3 } else { 0 };
                                             }
                                             4 => {
                                                 self.ui_mode_active = false;
-                                                self.script_mode_active = false;
-                                                self.shader_mode_active = !self.shader_mode_active;
-                                                self.top_ribbon_tab = if self.shader_mode_active {
-                                                    4
-                                                } else {
-                                                    0
-                                                };
+                                                self.game_mode_active = false;
+                                                self.shader_mode_active = false;
+                                                self.script_mode_active = !self.script_mode_active;
+                                                self.top_ribbon_tab = if self.script_mode_active { 4 } else { 0 };
                                             }
                                             _ => {}
+                                        }
+                                    }
+                                    if idx == 2 {
+                                        let is_fs = game_active
+                                            && self.playtest_window_mode == PlaytestWindowMode::Fullscreen;
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(icons::MAXIMIZE_2)
+                                                        .size(10.0)
+                                                        .color(if is_fs || game_active {
+                                                            Color32::WHITE
+                                                        } else {
+                                                            Palette::TEXT_MUTED
+                                                        }),
+                                                )
+                                                .fill(if is_fs {
+                                                    Palette::ACCENT
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                })
+                                                .stroke(Stroke::NONE)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(18.0, pill_inner_h)),
+                                            )
+                                            .on_hover_text("Fullscreen Game View")
+                                            .clicked()
+                                        {
+                                            self.script_mode_active = false;
+                                            self.shader_mode_active = false;
+                                            self.ui_mode_active = false;
+                                            self.game_mode_active = true;
+                                            self.top_ribbon_tab = 2;
+                                            self.playtest_window_mode = PlaytestWindowMode::Fullscreen;
+                                            self.bump_scene_revision();
                                         }
                                     }
                                 }
@@ -6931,6 +7309,29 @@ impl BbeStudioUi {
 
                                 if hamburger_menu_row(
                                     ui,
+                                    icons::PACKAGE,
+                                    "Export Game...",
+                                    false,
+                                ) {
+                                    self.export_modal_open = true;
+                                    self.export_last_status = None;
+                                    close_menu = true;
+                                }
+                                if hamburger_menu_row(
+                                    ui,
+                                    icons::LINK,
+                                    "MCP Server (AI Link)...",
+                                    self.mcp_stats.running,
+                                ) {
+                                    self.mcp_modal_open = true;
+                                    self.mcp_status_notice = None;
+                                    if let Some(id) = &self.mcp_identity {
+                                        self.mcp_relay_url_buf = id.relay_base_url.clone();
+                                    }
+                                    close_menu = true;
+                                }
+                                if hamburger_menu_row(
+                                    ui,
                                     icons::SLIDERS_HORIZONTAL,
                                     "Project Settings",
                                     false,
@@ -7213,14 +7614,893 @@ impl BbeStudioUi {
             }
         }
 
+        if self.export_modal_open {
+            let mut close_export = false;
+            let mut trigger_export = false;
+            let mut trigger_install: Option<PathBuf> = None;
+            let mut trigger_rotate_key = false;
+            let mut settings_changed = false;
+
+            let templates_dir = self.storage.templates_dir();
+            let default_android_tpl = templates_dir.join("bbe-android-template.apk");
+            let default_windows_tpl = templates_dir.join("bbe-windows-template.exe");
+
+            let resolved_android_tpl = if self.project_settings.android_template_path.trim().is_empty() {
+                default_android_tpl.clone()
+            } else {
+                PathBuf::from(self.project_settings.android_template_path.trim())
+            };
+            let resolved_windows_tpl = if self.project_settings.windows_template_path.trim().is_empty() {
+                default_windows_tpl.clone()
+            } else {
+                PathBuf::from(self.project_settings.windows_template_path.trim())
+            };
+
+            let active_proj = self
+                .active_project
+                .clone()
+                .unwrap_or_else(|| self.project_settings.app_name.clone());
+            let exports_dir = self.storage.exports_dir(&active_proj);
+            let safe_app: String = self
+                .project_settings
+                .app_name
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .collect();
+            let safe_app = if safe_app.is_empty() { "BbeGame".to_string() } else { safe_app };
+            let ver_tag = self.project_settings.version_name.trim().to_string();
+            let ver_tag = if ver_tag.is_empty() { "1.0.0" } else { &ver_tag };
+
+            let out_path = match self.export_selected_target {
+                ExportGameTarget::AndroidApk => {
+                    if self.project_settings.export_use_gradle {
+                        exports_dir.join(format!("{safe_app}-android-gradle"))
+                    } else {
+                        exports_dir.join(format!("{safe_app}-v{ver_tag}.apk"))
+                    }
+                }
+                ExportGameTarget::WindowsExe => exports_dir.join(format!("{safe_app}-win64")),
+                ExportGameTarget::BbpakArchive => exports_dir.join(format!("{safe_app}-v{ver_tag}.bbpak")),
+            };
+
+            let pkg_valid = {
+                let pkg = self.project_settings.package_id.trim();
+                let segs: Vec<&str> = pkg.split('.').collect();
+                segs.len() >= 2
+                    && segs.iter().all(|seg| {
+                        !seg.is_empty()
+                            && seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                            && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+            };
+            let app_valid = !self.project_settings.app_name.trim().is_empty();
+            let can_export = app_valid && (self.export_selected_target != ExportGameTarget::AndroidApk || pkg_valid);
+
+            let outcome = show_draggable_modal(
+                ctx,
+                "bbe_export_game_modal",
+                "Export Game",
+                vec2(490.0, 460.0),
+                true,
+                |ui| {
+                    apply_input_visuals(ui);
+                    // Target platform tabs
+                    ui.horizontal(|ui| {
+                        for (tgt, label) in [
+                            (ExportGameTarget::AndroidApk, "Android (.apk)"),
+                            (ExportGameTarget::WindowsExe, "Windows (.exe)"),
+                            (ExportGameTarget::BbpakArchive, "BBE Pak (.bbpak)"),
+                        ] {
+                            let sel = self.export_selected_target == tgt;
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(label)
+                                            .size(10.5)
+                                            .strong()
+                                            .color(if sel {
+                                                Palette::BG_DEEP
+                                            } else {
+                                                Palette::TEXT_SECONDARY
+                                            }),
+                                    )
+                                    .fill(if sel {
+                                        Palette::ACCENT
+                                    } else {
+                                        Palette::BG_SURFACE
+                                    })
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(110.0, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                self.export_selected_target = tgt;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .max_height(330.0)
+                        .show(ui, |ui| {
+                            // Common identity fields
+                            ui.label(
+                                RichText::new("App Name")
+                                    .size(10.0)
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                            let app_stroke = if app_valid {
+                                Stroke::new(1.0_f32, Palette::BORDER)
+                            } else {
+                                Stroke::new(1.5_f32, Palette::DANGER)
+                            };
+                            egui::Frame::NONE
+                                .stroke(app_stroke)
+                                .corner_radius(CornerRadius::same(4))
+                                .show(ui, |ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.project_settings.app_name,
+                                            )
+                                            .desired_width(f32::INFINITY)
+                                            .frame(false)
+                                            .margin(egui::Margin::symmetric(8, 4)),
+                                        )
+                                        .changed()
+                                    {
+                                        settings_changed = true;
+                                    }
+                                });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Version Name")
+                                            .size(10.0)
+                                            .color(Palette::TEXT_SECONDARY),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.project_settings.version_name,
+                                            )
+                                            .desired_width(140.0),
+                                        )
+                                        .changed()
+                                    {
+                                        settings_changed = true;
+                                    }
+                                });
+                                ui.add_space(12.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Version Code")
+                                            .size(10.0)
+                                            .color(Palette::TEXT_SECONDARY),
+                                    );
+                                    let mut vc = self.project_settings.version_code.max(1);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut vc)
+                                                .range(1..=999_999)
+                                                .speed(1),
+                                        )
+                                        .changed()
+                                    {
+                                        self.project_settings.version_code = vc;
+                                        settings_changed = true;
+                                    }
+                                });
+                            });
+
+                            if self.export_selected_target == ExportGameTarget::AndroidApk {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Android Package Name")
+                                        .size(10.0)
+                                        .color(Palette::TEXT_SECONDARY),
+                                );
+                                let pkg_stroke = if pkg_valid {
+                                    Stroke::new(1.0_f32, Palette::BORDER)
+                                } else {
+                                    Stroke::new(1.5_f32, Palette::DANGER)
+                                };
+                                egui::Frame::NONE
+                                    .stroke(pkg_stroke)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .show(ui, |ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.project_settings.package_id,
+                                                )
+                                                .desired_width(f32::INFINITY)
+                                                .frame(false)
+                                                .margin(egui::Margin::symmetric(8, 4))
+                                                .hint_text("com.studio.mygame"),
+                                            )
+                                            .changed()
+                                        {
+                                            settings_changed = true;
+                                        }
+                                    });
+                                if !pkg_valid {
+                                    ui.label(
+                                        RichText::new("! Use reverse-DNS format like com.studio.mygame")
+                                            .size(9.5)
+                                            .color(Palette::DANGER),
+                                    );
+                                }
+
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Android Permissions")
+                                        .size(10.0)
+                                        .color(Palette::TEXT_SECONDARY),
+                                );
+                                const PERM_OPTIONS: &[(&str, &str)] = &[
+                                    ("INTERNET", "android.permission.INTERNET"),
+                                    ("VIBRATE", "android.permission.VIBRATE"),
+                                    ("RECORD_AUDIO (Voice)", "android.permission.RECORD_AUDIO"),
+                                    ("ACCESS_NETWORK_STATE", "android.permission.ACCESS_NETWORK_STATE"),
+                                    ("WAKE_LOCK", "android.permission.WAKE_LOCK"),
+                                ];
+                                ui.horizontal_wrapped(|ui| {
+                                    for &(label, perm) in PERM_OPTIONS {
+                                        let mut has = self
+                                            .project_settings
+                                            .android_permissions
+                                            .iter()
+                                            .any(|p| p == perm);
+                                        if ui.checkbox(&mut has, label).changed() {
+                                            if has {
+                                                self.project_settings
+                                                    .android_permissions
+                                                    .push(perm.to_string());
+                                            } else {
+                                                self.project_settings
+                                                    .android_permissions
+                                                    .retain(|p| p != perm);
+                                            }
+                                            settings_changed = true;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                if ui
+                                    .checkbox(
+                                        &mut self.project_settings.export_use_gradle,
+                                        "Export Gradle source project instead of fast (~5s) template APK",
+                                    )
+                                    .changed()
+                                {
+                                    settings_changed = true;
+                                }
+
+                                if !self.project_settings.export_use_gradle {
+                                    ui.add_space(4.0);
+                                    let exists = resolved_android_tpl.is_file();
+                                    ui.label(
+                                        RichText::new(if exists {
+                                            format!("Template ready: {}", resolved_android_tpl.display())
+                                        } else {
+                                            format!(
+                                                "Template missing: place bbe-android-template.apk at {}",
+                                                resolved_android_tpl.display()
+                                            )
+                                        })
+                                        .size(9.5)
+                                        .color(if exists {
+                                            Palette::SUCCESS
+                                        } else {
+                                            Palette::WARNING
+                                        }),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.project_settings.android_template_path,
+                                            )
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Optional custom bbe-android-template.apk path..."),
+                                        )
+                                        .changed()
+                                    {
+                                        settings_changed = true;
+                                    }
+
+                                    ui.add_space(8.0);
+                                    let vault_dir = self
+                                        .signing_key_vault_dir
+                                        .clone()
+                                        .unwrap_or_else(bbe_engine::signing::default_external_key_vault_dir);
+                                    let active_pkg = self.project_settings.package_id.trim().to_string();
+                                    if !active_pkg.is_empty() && self.signing_key_checked_pkg != active_pkg {
+                                        self.signing_key_checked_pkg = active_pkg.clone();
+                                        self.signing_key_info =
+                                            bbe_engine::signing::inspect_project_key(&vault_dir, &active_pkg);
+                                    }
+                                    egui::Frame::new()
+                                        .fill(Palette::BG_SURFACE)
+                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("APK Signing Key (Unique Per Project · Outside App Data)")
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .color(Palette::TEXT_PRIMARY),
+                                                );
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    let btn_label = if self.signing_key_info.is_some() {
+                                                        "Rotate Key"
+                                                    } else {
+                                                        "Generate Key"
+                                                    };
+                                                    if ui
+                                                        .add_enabled(
+                                                            !active_pkg.is_empty(),
+                                                            Button::new(
+                                                                RichText::new(btn_label)
+                                                                    .size(9.5)
+                                                                    .color(Palette::TEXT_PRIMARY),
+                                                            )
+                                                            .fill(Palette::BG_DEEP)
+                                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                            .corner_radius(CornerRadius::same(4))
+                                                            .min_size(vec2(78.0, 20.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        trigger_rotate_key = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(3.0);
+                                            if let Some(info) = &self.signing_key_info {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Encrypted key ready · {} · {}",
+                                                        info.alias, info.algorithm
+                                                    ))
+                                                    .size(9.5)
+                                                    .color(Palette::SUCCESS),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("SHA-256: {}", info.sha256_fingerprint))
+                                                        .size(8.5)
+                                                        .monospace()
+                                                        .color(Palette::TEXT_SECONDARY),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("Vault: {}", info.vault_file_path))
+                                                        .size(8.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "A unique encrypted ECDSA P-256 signing key will be auto-generated on export and saved outside app data so uninstalling never loses it.",
+                                                    )
+                                                    .size(9.0)
+                                                    .color(Palette::TEXT_SECONDARY),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("Vault Dir: {}", vault_dir.display()))
+                                                        .size(8.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
+                                            }
+                                        });
+                                }
+                            } else if self.export_selected_target == ExportGameTarget::WindowsExe {
+                                ui.add_space(8.0);
+                                let exists = resolved_windows_tpl.is_file();
+                                ui.label(
+                                    RichText::new(if exists {
+                                        format!("Template ready: {}", resolved_windows_tpl.display())
+                                    } else {
+                                        format!(
+                                            "Template missing: place bbe-windows-template.exe at {}",
+                                            resolved_windows_tpl.display()
+                                        )
+                                    })
+                                    .size(9.5)
+                                    .color(if exists {
+                                        Palette::SUCCESS
+                                    } else {
+                                        Palette::WARNING
+                                    }),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.project_settings.windows_template_path,
+                                        )
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Optional custom bbe-windows-template.exe path..."),
+                                    )
+                                    .changed()
+                                {
+                                    settings_changed = true;
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!("Output: {}", out_path.display()))
+                                    .size(9.5)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+
+                            if let Some(status) = &self.export_last_status {
+                                ui.add_space(6.0);
+                                match status {
+                                    Ok(msg) => {
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .size(10.0)
+                                                .color(Palette::SUCCESS),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        ui.label(
+                                            RichText::new(format!("Export failed: {err}"))
+                                                .size(10.0)
+                                                .color(Palette::DANGER),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                },
+                |ui| {
+                    if ui
+                        .add_enabled(
+                            can_export,
+                            Button::new(
+                                RichText::new("Export Now")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(if can_export {
+                                        Palette::BG_DEEP
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if can_export {
+                                Palette::ACCENT
+                            } else {
+                                Palette::BG_SURFACE
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(96.0, 26.0)),
+                        )
+                        .clicked()
+                        && can_export
+                    {
+                        trigger_export = true;
+                    }
+                    if let Some(apk_p) = self.export_last_apk_path.clone() {
+                        if apk_p.is_file()
+                            && ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Install APK")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(Palette::BG_DEEP),
+                                    )
+                                    .fill(Palette::SUCCESS)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(vec2(92.0, 26.0)),
+                                )
+                                .clicked()
+                        {
+                            trigger_install = Some(apk_p);
+                        }
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Close")
+                                    .size(11.0)
+                                    .color(Palette::TEXT_SECONDARY),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(68.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        close_export = true;
+                    }
+                },
+            );
+            if outcome.closed {
+                close_export = true;
+            }
+            if settings_changed {
+                if let Some(proj) = self.active_project.clone() {
+                    let _ = self.storage.save_project_settings(&proj, &self.project_settings);
+                }
+            }
+            if trigger_export && can_export {
+                let tpl_path = match self.export_selected_target {
+                    ExportGameTarget::AndroidApk => resolved_android_tpl,
+                    ExportGameTarget::WindowsExe => resolved_windows_tpl,
+                    ExportGameTarget::BbpakArchive => PathBuf::new(),
+                };
+                actions.push(StudioAction::ExportGame {
+                    target: self.export_selected_target,
+                    app_name: self.project_settings.app_name.trim().to_string(),
+                    package_id: self.project_settings.package_id.trim().to_string(),
+                    version_code: self.project_settings.version_code.max(1),
+                    version_name: self.project_settings.version_name.trim().to_string(),
+                    permissions: self.project_settings.android_permissions.clone(),
+                    use_gradle: self.project_settings.export_use_gradle,
+                    template_path: tpl_path,
+                    out_path,
+                });
+            }
+            if trigger_rotate_key {
+                actions.push(StudioAction::RotateSigningKey {
+                    package_id: self.project_settings.package_id.trim().to_string(),
+                    app_name: self.project_settings.app_name.trim().to_string(),
+                });
+            }
+            if let Some(apk_path) = trigger_install {
+                actions.push(StudioAction::InstallExportedApk { apk_path });
+            }
+            if close_export {
+                self.export_modal_open = false;
+            }
+        }
+
+        if self.mcp_modal_open {
+            let mut close_mcp = false;
+            let mut toggle_enabled: Option<bool> = None;
+            let mut save_relay_url: Option<String> = None;
+            let mut rotate_token = false;
+
+            let win_w = (ctx.screen_rect().width() - 32.0).clamp(320.0, 540.0);
+            let win_h = (ctx.screen_rect().height() - 48.0).clamp(280.0, 480.0);
+            egui::Window::new("MCP Server (Permanent AI Link)")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .fixed_size(vec2(win_w, win_h))
+                .frame(
+                    Frame::window(&ctx.style())
+                        .fill(Palette::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                        .corner_radius(CornerRadius::same(10)),
+                )
+                .show(ctx, |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("bbe_mcp_modal_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let (dot_col, status_txt) = if self.mcp_stats.running {
+                                    (
+                                        Palette::SUCCESS,
+                                        format!("LIVE · Port {}", self.mcp_stats.bound_port),
+                                    )
+                                } else {
+                                    (Palette::TEXT_MUTED, "STOPPED".to_string())
+                                };
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(
+                                        dot_col.r(),
+                                        dot_col.g(),
+                                        dot_col.b(),
+                                        28,
+                                    ))
+                                    .stroke(Stroke::new(1.0_f32, dot_col))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(status_txt)
+                                                .size(10.5)
+                                                .strong()
+                                                .color(dot_col),
+                                        );
+                                    });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Calls: {}{}",
+                                        self.mcp_stats.total_requests,
+                                        if self.mcp_stats.last_tool.is_empty() {
+                                            String::new()
+                                        } else {
+                                            format!(" · Last: {}", self.mcp_stats.last_tool)
+                                        }
+                                    ))
+                                    .size(10.5)
+                                    .color(Palette::TEXT_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let is_on = self
+                                        .mcp_identity
+                                        .as_ref()
+                                        .map(|i| i.enabled)
+                                        .unwrap_or(self.mcp_stats.running);
+                                    let lbl = if is_on { "Disable" } else { "Enable" };
+                                    if ui.button(RichText::new(lbl).size(11.0)).clicked() {
+                                        toggle_enabled = Some(!is_on);
+                                    }
+                                });
+                            });
+
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(
+                                    "Each device gets a permanent unique MCP endpoint stored outside app data (Documents/BludosBittenKeys/mcp_device_identity.json). Real-time access to all project files, script verification, scene tree, node properties, camera, UI, and playtest — zero Cloudflare.",
+                                )
+                                .size(10.5)
+                                .color(Palette::TEXT_SECONDARY),
+                            );
+                            ui.add_space(8.0);
+
+                            if let Some(id) = self.mcp_identity.clone() {
+                                let lan_ip = if self.mcp_stats.lan_ip.is_empty() {
+                                    "127.0.0.1".to_string()
+                                } else {
+                                    self.mcp_stats.lan_ip.clone()
+                                };
+                                let mut effective_id = id.clone();
+                                if self.mcp_stats.bound_port != 0 {
+                                    effective_id.port = self.mcp_stats.bound_port;
+                                }
+                                let primary_url = effective_id.primary_permanent_url(&lan_ip);
+                                let local_url = effective_id.permanent_local_url(&lan_ip);
+                                let claude_json = effective_id.claude_config_json(&lan_ip);
+
+                                Frame::new()
+                                    .fill(Palette::BG_PANEL)
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Permanent Device ID:")
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_MUTED),
+                                            );
+                                            ui.label(
+                                                RichText::new(&effective_id.device_id)
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .monospace()
+                                                    .color(Palette::ACCENT),
+                                            );
+                                        });
+                                        if !effective_id.vault_file_path.is_empty() {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Vault: {}",
+                                                    effective_id.vault_file_path
+                                                ))
+                                                .size(9.5)
+                                                .monospace()
+                                                .color(Palette::TEXT_MUTED),
+                                            );
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            RichText::new("Permanent MCP Link (Claude / Cursor / Gemini CLI)")
+                                                .size(10.5)
+                                                .strong()
+                                                .color(Palette::TEXT_PRIMARY),
+                                        );
+                                        let mut url_ro = primary_url.clone();
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut url_ro)
+                                                .font(FontId::monospace(10.5))
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        if effective_id.permanent_relay_url().is_some() {
+                                            ui.label(
+                                                RichText::new(format!("Direct LAN: {local_url}"))
+                                                    .size(9.5)
+                                                    .monospace()
+                                                    .color(Palette::TEXT_MUTED),
+                                            );
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .button(
+                                                    RichText::new(format!(
+                                                        "{} Copy Permanent Link",
+                                                        icons::COPY
+                                                    ))
+                                                    .size(11.0),
+                                                )
+                                                .clicked()
+                                            {
+                                                ctx.copy_text(primary_url.clone());
+                                                self.mcp_status_notice = Some(
+                                                    "Copied permanent MCP link to clipboard."
+                                                        .to_string(),
+                                                );
+                                            }
+                                            if ui
+                                                .button(
+                                                    RichText::new(format!(
+                                                        "{} Copy Claude JSON",
+                                                        icons::COPY
+                                                    ))
+                                                    .size(11.0),
+                                                )
+                                                .clicked()
+                                            {
+                                                ctx.copy_text(claude_json);
+                                                self.mcp_status_notice = Some(
+                                                    "Copied Claude MCP config JSON to clipboard."
+                                                        .to_string(),
+                                                );
+                                            }
+                                            if ui
+                                                .button(
+                                                    RichText::new(format!(
+                                                        "{} Rotate Token",
+                                                        icons::REFRESH_CW
+                                                    ))
+                                                    .size(11.0),
+                                                )
+                                                .clicked()
+                                            {
+                                                rotate_token = true;
+                                            }
+                                        });
+                                    });
+
+                                ui.add_space(8.0);
+                                Frame::new()
+                                    .fill(Palette::BG_PANEL)
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(
+                                                    "Optional Self-Hosted Relay URL (Zero Cloudflare)",
+                                                )
+                                                .size(10.5)
+                                                .strong()
+                                                .color(Palette::TEXT_PRIMARY),
+                                            );
+                                            if self.mcp_stats.relay_connected {
+                                                ui.label(
+                                                    RichText::new("· Connected")
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .color(Palette::SUCCESS),
+                                                );
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(
+                                                "Leave blank for direct local/LAN HTTP. For remote public HTTPS without Cloudflare, host `bbe-mcp-relay` on your own server and paste its base URL (e.g. https://mcp.yourdomain.com).",
+                                            )
+                                            .size(9.5)
+                                            .color(Palette::TEXT_MUTED),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.mcp_relay_url_buf,
+                                                )
+                                                .hint_text("https://mcp.yourdomain.com (optional)")
+                                                .font(FontId::monospace(10.5))
+                                                .desired_width(ui.available_width() - 88.0),
+                                            );
+                                            if ui
+                                                .button(RichText::new("Save Relay").size(11.0))
+                                                .clicked()
+                                            {
+                                                save_relay_url = Some(
+                                                    self.mcp_relay_url_buf.trim().to_string(),
+                                                );
+                                            }
+                                        });
+                                    });
+                            } else {
+                                ui.label(
+                                    RichText::new("Initializing permanent device MCP identity...")
+                                        .size(11.0)
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                            }
+
+                            if let Some(err) = &self.mcp_stats.last_error {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!("Error: {err}"))
+                                        .size(10.5)
+                                        .color(Palette::DANGER),
+                                );
+                            }
+                            if let Some(notice) = &self.mcp_status_notice {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(notice)
+                                        .size(10.5)
+                                        .color(Palette::SUCCESS),
+                                );
+                            }
+
+                            ui.add_space(10.0);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button(RichText::new("Close").size(11.5)).clicked() {
+                                    close_mcp = true;
+                                }
+                            });
+                        });
+                });
+
+            if let Some(en) = toggle_enabled {
+                actions.push(StudioAction::McpSetEnabled(en));
+            }
+            if let Some(url) = save_relay_url {
+                actions.push(StudioAction::McpSaveRelayUrl(url));
+            }
+            if rotate_token {
+                actions.push(StudioAction::McpRotateToken);
+            }
+            if close_mcp {
+                self.mcp_modal_open = false;
+            }
+        }
+
         if self.create_project_modal {
             let mut close = false;
             let mut create_now = false;
+            let default_dir_str = self
+                .storage
+                .default_projects_dir()
+                .to_string_lossy()
+                .to_string();
+            if self.new_project_dir.trim().is_empty() {
+                self.new_project_dir = default_dir_str.clone();
+            }
+            let custom_parent_path = {
+                let trimmed = self.new_project_dir.trim();
+                if trimmed.is_empty() || trimmed == default_dir_str {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(trimmed))
+                }
+            };
+            let name_validation = self.storage.validate_new_project_name(
+                &self.new_project_name,
+                custom_parent_path.as_deref(),
+            );
+            let platform_valid = self.new_project_target_desktop || self.new_project_target_android;
+            let can_create = name_validation.is_ok() && platform_valid;
+
             let outcome = show_draggable_modal(
                 ctx,
                 "bbe_create_project_modal",
                 "New Project",
-                vec2(312.0, 212.0),
+                vec2(420.0, 348.0),
                 true,
                 |ui| {
                     apply_input_visuals(ui);
@@ -7230,31 +8510,155 @@ impl BbeStudioUi {
                             .color(Palette::TEXT_SECONDARY),
                     );
                     ui.add_space(3.0);
+                    let name_err = name_validation.as_ref().err();
+                    let name_frame_stroke = if name_err.is_some() {
+                        Stroke::new(1.5_f32, Palette::DANGER)
+                    } else {
+                        Stroke::new(1.0_f32, Palette::BORDER)
+                    };
+                    egui::Frame::NONE
+                        .stroke(name_frame_stroke)
+                        .corner_radius(CornerRadius::same(4))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_project_name)
+                                    .desired_width(f32::INFINITY)
+                                    .frame(false)
+                                    .margin(egui::Margin::symmetric(8, 5))
+                                    .hint_text("Enter project name..."),
+                            );
+                        });
+                    if let Some(err_msg) = name_err {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(format!("! {err_msg}"))
+                                .size(10.0)
+                                .color(Palette::DANGER),
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Project Directory")
+                                .size(10.5)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Default")
+                                            .size(9.5)
+                                            .color(Palette::TEXT_SECONDARY),
+                                    )
+                                    .fill(Palette::BG_SURFACE)
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(vec2(52.0, 18.0)),
+                                )
+                                .clicked()
+                            {
+                                self.new_project_dir = default_dir_str.clone();
+                            }
+                        });
+                    });
+                    ui.add_space(3.0);
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.new_project_name)
+                        egui::TextEdit::singleline(&mut self.new_project_dir)
                             .desired_width(f32::INFINITY)
-                            .hint_text("Enter project name..."),
+                            .hint_text("Choose folder path..."),
+                    );
+                    let preview_dir = std::path::PathBuf::from(self.new_project_dir.trim())
+                        .join(self.new_project_name.trim());
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(format!("Path: {}", preview_dir.to_string_lossy()))
+                            .size(9.5)
+                            .color(Palette::TEXT_MUTED),
+                    );
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Target Platforms")
+                                .size(10.5)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                        let universal =
+                            self.new_project_target_desktop && self.new_project_target_android;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let badge = if universal {
+                                "Universal"
+                            } else if self.new_project_target_desktop {
+                                "Desktop Only"
+                            } else if self.new_project_target_android {
+                                "Android Only"
+                            } else {
+                                "Select at least one"
+                            };
+                            let badge_color = if platform_valid {
+                                Palette::ACCENT
+                            } else {
+                                Palette::DANGER
+                            };
+                            ui.label(RichText::new(badge).size(9.5).strong().color(badge_color));
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.new_project_target_desktop, "Desktop (PC)");
+                        ui.add_space(10.0);
+                        ui.checkbox(&mut self.new_project_target_android, "Android");
+                        ui.add_space(10.0);
+                        let mut both =
+                            self.new_project_target_desktop && self.new_project_target_android;
+                        if ui.checkbox(&mut both, "Universal").changed() {
+                            self.new_project_target_desktop = both;
+                            self.new_project_target_android = both;
+                        }
+                    });
+                    if !platform_valid {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("! Select at least one target platform.")
+                                .size(10.0)
+                                .color(Palette::DANGER),
+                        );
+                    }
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("Target platforms can be changed later in Project Settings.")
+                            .size(9.5)
+                            .color(Palette::TEXT_MUTED),
                     );
                     if self.new_project_template == "2d_platformer" {
                         self.new_project_template = "empty_3d".to_string();
                     }
                 },
                 |ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Create & Open")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(Palette::BG_DEEP),
-                            )
-                            .fill(Palette::ACCENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(104.0, 26.0)),
+                    let create_btn = ui.add_enabled(
+                        can_create,
+                        Button::new(
+                            RichText::new("Create & Open")
+                                .size(11.0)
+                                .strong()
+                                .color(if can_create {
+                                    Palette::BG_DEEP
+                                } else {
+                                    Palette::TEXT_MUTED
+                                }),
                         )
-                        .clicked()
-                    {
+                        .fill(if can_create {
+                            Palette::ACCENT
+                        } else {
+                            Palette::BG_SURFACE
+                        })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(vec2(104.0, 26.0)),
+                    );
+                    if create_btn.clicked() && can_create {
                         create_now = true;
                     }
                     if ui
@@ -7278,10 +8682,18 @@ impl BbeStudioUi {
             if outcome.closed {
                 close = true;
             }
-            if create_now {
-                let name = self.new_project_name.clone();
+            if create_now && can_create {
+                let name = self.new_project_name.trim().to_string();
                 let tpl = self.new_project_template.clone();
-                match self.storage.create_project(&name, &tpl) {
+                let desktop = self.new_project_target_desktop;
+                let android = self.new_project_target_android;
+                match self.storage.create_project_with_options(
+                    &name,
+                    &tpl,
+                    custom_parent_path.as_deref(),
+                    desktop,
+                    android,
+                ) {
                     Ok(settings) => {
                         self.open_created_project(settings, &tpl);
                     }
@@ -9220,4 +10632,66 @@ mod wave4b_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn csg_godot_child_subtract_and_roblox_multiselect_union_bake_standalone() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_csg_bake_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut studio = BbeStudioUi::new(dir.clone());
+        let env_id = studio.scene.nodes[0].id;
+
+        // 1. Godot-style CSG hierarchy: wall Cube + child door Cube with Subtract
+        let wall_id = studio.scene.add_node(NodeKind::Cube, Some(env_id));
+        if let Some(w) = studio.scene.node_by_id_mut(wall_id) {
+            w.name = "Wall".to_string();
+            w.transform.position = [2.0, 1.5, 0.0];
+            w.transform.scale = [4.0, 3.0, 0.4];
+        }
+        let door_id = studio.scene.add_node(NodeKind::Cube, Some(wall_id));
+        if let Some(d) = studio.scene.node_by_id_mut(door_id) {
+            d.transform.position = [0.0, -0.15, 0.0];
+            d.transform.scale = [0.3, 0.65, 2.5];
+            d.mesh.csg_op = crate::model::CsgOperation::Subtract;
+        }
+
+        let rel_path = studio
+            .apply_csg_and_bake(wall_id, None)
+            .expect("Godot CSG child subtract bake should succeed");
+        assert!(rel_path.starts_with("assets/models/csg_Wall_"));
+        assert!(dir.join(&rel_path).exists(), "baked .obj must exist on disk");
+        // Child operand must be deleted so Wall is completely standalone
+        assert!(studio.scene.node_by_id(door_id).is_none());
+        let wall = studio.scene.node_by_id(wall_id).expect("wall node kept");
+        assert_eq!(wall.kind, NodeKind::Mesh3D);
+        assert_eq!(wall.mesh.mesh_path.as_deref(), Some(rel_path.as_str()));
+        assert_eq!(wall.transform.scale, [1.0, 1.0, 1.0]);
+        assert_eq!(wall.collider.shape, crate::model::ColliderShapeKind::Model);
+
+        // Undo must restore both Wall and DoorCut
+        studio.undo();
+        assert!(studio.scene.node_by_id(door_id).is_some());
+
+        // 2. Roblox-style Multi-Select Union & Bake
+        let a_id = studio.scene.add_node(NodeKind::Cube, Some(env_id));
+        let b_id = studio.scene.add_node(NodeKind::Cube, Some(env_id));
+        if let Some(b) = studio.scene.node_by_id_mut(b_id) {
+            b.transform.position = [0.5, 0.0, 0.0];
+        }
+        studio.scene.selected_ids = vec![a_id, b_id];
+        let union_rel = studio
+            .apply_csg_and_bake(a_id, Some(crate::model::CsgOperation::Union))
+            .expect("Roblox multi-select union bake should succeed");
+        assert!(dir.join(&union_rel).exists());
+        assert!(studio.scene.node_by_id(b_id).is_none(), "merged operand must be removed");
+        assert_eq!(
+            studio.scene.node_by_id(a_id).and_then(|n| n.mesh.mesh_path.as_deref()),
+            Some(union_rel.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

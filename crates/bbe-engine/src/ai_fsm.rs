@@ -296,26 +296,11 @@ impl AiAgent {
                     .into_iter()
                     .map(|v| v.to_array())
                     .collect();
-                if self.active_path.len() >= 2 {
-                    self.active_path[1]
-                } else {
-                    goal
-                }
+                self.pick_next_waypoint(goal)
             } else {
                 goal
             };
-
-            let dx = steer_target[0] - self.position[0];
-            let dz = steer_target[2] - self.position[2];
-            let len = (dx * dx + dz * dz).sqrt();
-            if len > 1e-4 && move_speed > 0.0 {
-                let nx = dx / len;
-                let nz = dz / len;
-                desired_velocity = [nx * move_speed, 0.0, nz * move_speed];
-                self.forward = [nx, 0.0, nz];
-                self.position[0] += desired_velocity[0] * dt;
-                self.position[2] += desired_velocity[2] * dt;
-            }
+            desired_velocity = self.steer_toward(steer_target, move_speed, dt);
         }
 
         AiStepOutput {
@@ -327,6 +312,81 @@ impl AiAgent {
             detected_target_id: seen_target.map(|t| t.id),
             target_position: self.last_known_pos,
         }
+    }
+
+    fn pick_next_waypoint(&self, fallback: [f32; 3]) -> [f32; 3] {
+        for &wp in &self.active_path {
+            let dx = wp[0] - self.position[0];
+            let dy = wp[1] - self.position[1];
+            let dz = wp[2] - self.position[2];
+            if dx * dx + dy * dy + dz * dz > 0.09 {
+                return wp;
+            }
+        }
+        self.active_path.last().copied().unwrap_or(fallback)
+    }
+
+    fn steer_toward(&mut self, steer_target: [f32; 3], move_speed: f32, dt: f32) -> [f32; 3] {
+        let dx = steer_target[0] - self.position[0];
+        let dy = steer_target[1] - self.position[1];
+        let dz = steer_target[2] - self.position[2];
+        let horiz_len = (dx * dx + dz * dz).sqrt();
+        let len_3d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if len_3d > 1e-4 && move_speed > 0.0 {
+            let step_dist = (move_speed * dt).min(len_3d);
+            let vx = (dx / len_3d) * move_speed;
+            let vy = (dy / len_3d) * move_speed;
+            let vz = (dz / len_3d) * move_speed;
+            if horiz_len > 1e-4 {
+                self.forward = [dx / horiz_len, 0.0, dz / horiz_len];
+            }
+            self.position[0] += (dx / len_3d) * step_dist;
+            self.position[1] += (dy / len_3d) * step_dist;
+            self.position[2] += (dz / len_3d) * step_dist;
+            [vx, vy, vz]
+        } else {
+            [0.0, 0.0, 0.0]
+        }
+    }
+
+    /// Steps the AI FSM using a multi-volume `NavCrowd` (with OffMeshLinks across floors).
+    pub fn step_with_crowd(
+        &mut self,
+        dt_sec: f32,
+        targets: &[TargetCandidate],
+        static_occluders: &[Aabb],
+        dynamic_occluders: &[Aabb],
+        crowd: &crate::navmesh::NavCrowd,
+    ) -> AiStepOutput {
+        let saved_pos = self.position;
+        let saved_fwd = self.forward;
+        let dt = dt_sec.clamp(0.0, 0.2);
+        let mut out = self.step(dt_sec, targets, static_occluders, dynamic_occluders, None);
+        if crowd.navmeshes().is_empty() {
+            return out;
+        }
+        let goal = match self.state {
+            AiState::Patrol => self.patrol_waypoints.get(self.patrol_index).copied(),
+            AiState::Investigate | AiState::Search | AiState::Chase => self.last_known_pos,
+            AiState::Peek => None,
+        };
+        let speed = out.desired_velocity[0]
+            .hypot(out.desired_velocity[2])
+            .hypot(out.desired_velocity[1]);
+        if let (Some(g), true) = (goal, speed > 1e-4) {
+            self.position = saved_pos;
+            self.forward = saved_fwd;
+            if let Some(path) = crowd.find_path_multi(Vec3::from_array(saved_pos), Vec3::from_array(g)) {
+                self.active_path = path.into_iter().map(|v| v.to_array()).collect();
+                let wp = self.pick_next_waypoint(g);
+                out.desired_velocity = self.steer_toward(wp, speed, dt);
+                out.look_dir = self.forward;
+            } else {
+                out.desired_velocity = self.steer_toward(g, speed, dt);
+                out.look_dir = self.forward;
+            }
+        }
+        out
     }
 }
 

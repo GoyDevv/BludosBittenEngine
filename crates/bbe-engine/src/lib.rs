@@ -1,9 +1,14 @@
+#![recursion_limit = "512"]
 #![deny(warnings)]
 
 pub mod ai_fsm;
 pub mod coop_bridge;
+pub mod csg;
 pub mod desktop;
 pub mod export;
+pub mod mcp;
+pub mod mcp_docs;
+pub mod signing;
 pub mod gizmo;
 pub mod hotel_gen;
 pub mod interaction;
@@ -23,6 +28,7 @@ pub use bbe_audio::{
 };
 pub use bbe_core::write_atomic_bytes;
 pub use coop_bridge::{CoopHotelClient, CoopHotelHost};
+pub use csg::{CsgMesh, CsgOperation, CsgPlane, CsgPolygon, CsgVertex};
 pub use desktop::{DesktopEvent, DesktopRunSummary, DesktopRunner, DesktopRunnerConfig, PlatformHost};
 pub use export::{ExportConfig, ExportError, ExportReport, export_project_bbpak};
 pub use gizmo::{
@@ -41,7 +47,7 @@ pub use interaction::{
 pub use mobile_hud::{
     CrosshairMode, MobileHudState, SafeAreaInsets, TouchActionId, TouchButtonSlot,
 };
-pub use navmesh::{NavAgent, NavBakeConfig, NavCrowd, NavMesh, NavMeshStats, NavObstacleBox};
+pub use navmesh::{OffMeshLink, NavAgent, NavBakeConfig, NavCrowd, NavMesh, NavMeshStats, NavObstacleBox};
 pub use player::{PlayerError, PlayerManifest, StandalonePlayer};
 pub use playtest::{
     NodeScriptAttachment, PlaytestAnimRequest, PlaytestSession, PlaytestState, PlaytestTickOutput,

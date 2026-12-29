@@ -207,6 +207,70 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("coop_place_prop".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("coop_snap_photo".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("quality_set_preset".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("set_light_enabled".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("set_light_intensity".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_light_color".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_light_range".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("restart_scene".into(), FnSig { params: vec![], ret: Ty::Void });
+    checker.fn_sigs.insert("stop_sound".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("play_sound_3d".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("grab_prop".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("update_held_prop".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("release_prop".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("ai_register".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("ai_notify_sound".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("ai_set_peek".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("ai_get_state".into(), FnSig { params: vec![Ty::I32], ret: Ty::I32 });
+    checker.fn_sigs.insert("is_action_down".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_action_just_pressed".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("action_strength".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_key_down".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_key_just_pressed".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("nav_add_link".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("save_var".into(), FnSig { params: vec![Ty::Str, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("load_var".into(), FnSig { params: vec![Ty::Str, Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("has_save_var".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("delete_save_var".into(), FnSig { params: vec![Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("save_str".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("load_str".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("tween_pos".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("tween_rot".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("tween_scale".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("stop_tweens".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("anim_create".into(), FnSig { params: vec![Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("anim_add_key_pos".into(), FnSig { params: vec![Ty::Str, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("anim_add_key_rot".into(), FnSig { params: vec![Ty::Str, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("anim_add_key_scale".into(), FnSig { params: vec![Ty::Str, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("anim_play_scripted".into(), FnSig { params: vec![Ty::I32, Ty::Str, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("spawn_primitive".into(), FnSig { params: vec![Ty::Str, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::I32 });
+    checker.fn_sigs.insert("clone_node".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::I32 });
+    checker.fn_sigs.insert("destroy_node".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("set_parent".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("get_child_count".into(), FnSig { params: vec![Ty::I32], ret: Ty::I32 });
+    checker.fn_sigs.insert("get_child".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::I32 });
+    checker.fn_sigs.insert("set_material_color".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_material_pbr".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_emissive".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_fog".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_postfx_param".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_sky_exposure".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("to_str".into(), FnSig { params: vec![Ty::F64], ret: Ty::Str });
+    checker.fn_sigs.insert("str_contains".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("rand_range".into(), FnSig { params: vec![Ty::F64, Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("timer_set".into(), FnSig { params: vec![Ty::Str, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("timer_left".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("timer_done".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("emit_signal".into(), FnSig { params: vec![Ty::Str, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("has_signal".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_signal".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("camera_shake".into(), FnSig { params: vec![Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("vibrate".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_dt".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_ui_progress".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_ui_checked".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_ui_checked".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("play_ui_anim".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("stop_ui_anim".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
 
     for item in &program.items {
         match item {
@@ -547,6 +611,8 @@ impl Checker {
                             Ty::Vec3
                         } else if lt == Ty::Vec3 && rt == Ty::F64 && matches!(op, BinOp::Mul) {
                             Ty::Vec3
+                        } else if lt == Ty::Str && rt == Ty::Str && matches!(op, BinOp::Add) {
+                            Ty::Str
                         } else if lt == rt && matches!(lt, Ty::I32 | Ty::F64) {
                             lt
                         } else {

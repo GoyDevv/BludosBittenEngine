@@ -1,5 +1,6 @@
 use bbe_core::write_atomic_bytes;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const SAVE_SCHEMA_VERSION: u32 = 1;
@@ -157,6 +158,65 @@ fn load_single(path: &Path) -> Result<String, SaveError> {
         });
     }
     Ok(envelope.payload_json)
+}
+
+
+/// Persistent key-value game save store for `.bb` scripts (`save_var`/`load_var`,
+/// `save_str`/`load_str`, `has_save_var`, `delete_save_var`), backed by versioned
+/// atomic JSON files with FNV-1a checksum verification and `.json.bak` auto-recovery.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SaveStore {
+    #[serde(default)]
+    pub numbers: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub strings: BTreeMap<String, String>,
+}
+
+impl SaveStore {
+    /// Loads the save store from `path` using `load_atomic_json` (falling back to `.json.bak`
+    /// on corruption). Returns an empty store if the file does not yet exist.
+    pub fn load_or_default(path: &Path) -> Self {
+        match load_atomic_json(path) {
+            Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn set_number(&mut self, key: impl Into<String>, value: f64) {
+        let k = key.into();
+        if value.is_finite() {
+            self.numbers.insert(k, value);
+        }
+    }
+
+    pub fn get_number(&self, key: &str, default: f64) -> f64 {
+        self.numbers.get(key).copied().unwrap_or(default)
+    }
+
+    pub fn set_string(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.strings.insert(key.into(), value.into());
+    }
+
+    pub fn get_string<'a>(&'a self, key: &str, default: &'a str) -> &'a str {
+        self.strings.get(key).map(|s| s.as_str()).unwrap_or(default)
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.numbers.contains_key(key) || self.strings.contains_key(key)
+    }
+
+    pub fn delete(&mut self, key: &str) -> bool {
+        let a = self.numbers.remove(key).is_some();
+        let b = self.strings.remove(key).is_some();
+        a || b
+    }
+
+    /// Atomically persists the store to `path` with FNV-1a checksum & `.json.bak` backup.
+    pub fn flush(&self, path: &Path) -> Result<(), SaveError> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| SaveError::Serialization(e.to_string()))?;
+        save_atomic_json(path, &json)
+    }
 }
 
 #[cfg(test)]

@@ -10,6 +10,9 @@ pub const GIZMO_AXIS_XY: u32 = 4;
 pub const GIZMO_AXIS_XZ: u32 = 5;
 pub const GIZMO_AXIS_YZ: u32 = 6;
 pub const GIZMO_AXIS_ALL: u32 = 7;
+pub const GIZMO_AXIS_NEG_X: u32 = 8;
+pub const GIZMO_AXIS_NEG_Y: u32 = 9;
+pub const GIZMO_AXIS_NEG_Z: u32 = 10;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -129,9 +132,18 @@ fn axis_color(axis_id: u32, active_axis: u32) -> [f32; 4] {
         return COLOR_ACTIVE;
     }
     match axis_id {
-        GIZMO_AXIS_X => COLOR_X,
-        GIZMO_AXIS_Y => COLOR_Y,
+        GIZMO_AXIS_X | GIZMO_AXIS_NEG_X => COLOR_X,
+        GIZMO_AXIS_Y | GIZMO_AXIS_NEG_Y => COLOR_Y,
         _ => COLOR_Z,
+    }
+}
+
+fn neg_axis_id(axis_id: u32) -> u32 {
+    match axis_id {
+        GIZMO_AXIS_X => GIZMO_AXIS_NEG_X,
+        GIZMO_AXIS_Y => GIZMO_AXIS_NEG_Y,
+        GIZMO_AXIS_Z => GIZMO_AXIS_NEG_Z,
+        other => other,
     }
 }
 
@@ -438,9 +450,10 @@ pub fn build_translate_gizmo_oriented(
     );
     for axis_id in 1..=3 {
         let (axis, t0, t1) = axis_basis(axis_id, rot);
-        let color = axis_color(axis_id, active_axis);
         let shader_axis = axis_shader_id(axis_id);
         for sign in [1.0_f32, -1.0_f32] {
+            let handle_id = if sign > 0.0 { axis_id } else { neg_axis_id(axis_id) };
+            let color = axis_color(handle_id, active_axis);
             let dir = axis * sign;
             let (bt0, bt1) = if sign > 0.0 { (t0, t1) } else { (t1, t0) };
             push_cylinder(

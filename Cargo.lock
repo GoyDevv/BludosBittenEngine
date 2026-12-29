@@ -137,6 +137,7 @@ dependencies = [
  "jni",
  "libc",
  "ndk-sys",
+ "serde_json",
 ]
 
 [[package]]

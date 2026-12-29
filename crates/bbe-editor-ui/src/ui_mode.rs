@@ -156,22 +156,73 @@ pub fn register_ui_image_rgba(
     Some(tex)
 }
 
-/// Clears any cached UI texture entry for `path` so it will reload on next paint.
-pub fn invalidate_ui_image_cache(ctx: &egui::Context, path: &str) {
-    let id = Id::new(("bbe_ui_image_tex", path));
-    ctx.data_mut(|d| d.remove::<Option<egui::TextureHandle>>(id));
+fn resolve_ui_image_path(path: &str, project_root: Option<&std::path::Path>) -> std::path::PathBuf {
+    let trimmed = path.trim();
+    let raw = std::path::Path::new(trimmed);
+    if raw.is_absolute() || raw.exists() {
+        raw.to_path_buf()
+    } else if let Some(root) = project_root {
+        let cand = root.join(trimmed);
+        if cand.exists() {
+            cand
+        } else {
+            let assets_cand = root.join("assets").join(trimmed);
+            if assets_cand.exists() {
+                assets_cand
+            } else {
+                cand
+            }
+        }
+    } else {
+        raw.to_path_buf()
+    }
 }
 
-fn load_ui_image_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+/// Clears any cached UI texture entry for `path` so it will reload on next paint.
+pub fn invalidate_ui_image_cache(ctx: &egui::Context, path: &str) {
+    let proj_root = ctx
+        .data(|d| d.get_temp::<Option<std::path::PathBuf>>(Id::new("bbe_active_project_root")))
+        .flatten();
+    invalidate_ui_image_cache_in_project(ctx, path, proj_root.as_deref());
+}
+
+pub fn invalidate_ui_image_cache_in_project(
+    ctx: &egui::Context,
+    path: &str,
+    project_root: Option<&std::path::Path>,
+) {
+    let trimmed = path.trim();
+    let raw_id = Id::new(("bbe_ui_image_tex", trimmed));
+    let resolved_key = resolve_ui_image_path(trimmed, project_root)
+        .to_string_lossy()
+        .to_string();
+    let res_id = Id::new(("bbe_ui_image_tex", resolved_key.as_str()));
+    ctx.data_mut(|d| {
+        d.remove::<Option<egui::TextureHandle>>(raw_id);
+        d.remove::<Option<egui::TextureHandle>>(res_id);
+    });
+}
+
+pub fn load_ui_image_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
+    load_ui_image_texture_in_project(ctx, path, None)
+}
+
+pub fn load_ui_image_texture_in_project(
+    ctx: &egui::Context,
+    path: &str,
+    project_root: Option<&std::path::Path>,
+) -> Option<egui::TextureHandle> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let id = Id::new(("bbe_ui_image_tex", trimmed));
+    let resolved = resolve_ui_image_path(trimmed, project_root);
+    let cache_key = resolved.to_string_lossy().to_string();
+    let id = Id::new(("bbe_ui_image_tex", cache_key.as_str()));
     if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
         return cached;
     }
-    let loaded = std::fs::read(trimmed)
+    let loaded = std::fs::read(&resolved)
         .ok()
         .and_then(|bytes| image::load_from_memory(&bytes).ok())
         .map(|img| {
@@ -179,7 +230,7 @@ fn load_ui_image_texture(ctx: &egui::Context, path: &str) -> Option<egui::Textur
             let size = [rgba.width() as usize, rgba.height() as usize];
             let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
             ctx.load_texture(
-                format!("bbe_ui_img:{trimmed}"),
+                format!("bbe_ui_img:{cache_key}"),
                 color_img,
                 egui::TextureOptions::LINEAR,
             )
@@ -522,16 +573,98 @@ fn resolve_ui_tree_rects(studio: &BbeStudioUi, root_canvas: Rect) -> (Vec<Resolv
     (out, scale)
 }
 
-fn paint_ui_element(
+pub fn eval_ui_animation(
+    anim: &crate::model::UiAnimationProps,
+    t: f32,
+    base: Rect,
+    scale_factor: f32,
+) -> (Rect, f32) {
+    use crate::model::UiAnimKind;
+    if anim.kind == UiAnimKind::None {
+        return (base, 1.0);
+    }
+    let delay = anim.delay.max(0.0);
+    let dur = anim.duration.max(0.05);
+    let elapsed = (t - delay).max(0.0);
+    let raw_u = if t < delay {
+        0.0
+    } else if anim.looping {
+        (elapsed % dur) / dur
+    } else {
+        (elapsed / dur).min(1.0)
+    };
+    let u = match anim.ease {
+        0 => raw_u,
+        1 => raw_u * raw_u,
+        2 => 1.0 - (1.0 - raw_u) * (1.0 - raw_u),
+        3 => raw_u * raw_u * (3.0 - 2.0 * raw_u),
+        4 => {
+            let c1 = 1.70158_f32;
+            let c3 = c1 + 1.0;
+            let x = raw_u - 1.0;
+            (1.0 + c3 * x * x * x + c1 * x * x).clamp(0.0, 1.25)
+        }
+        _ => raw_u,
+    };
+    let k = anim.intensity.clamp(0.05, 5.0);
+    let s = scale_factor.max(0.1);
+    let scale_rect = |r: Rect, fac: f32| -> Rect {
+        let f = fac.max(0.05);
+        Rect::from_center_size(r.center(), r.size() * f)
+    };
+    match anim.kind {
+        UiAnimKind::None => (base, 1.0),
+        UiAnimKind::FadeIn => (base, u.clamp(0.0, 1.0)),
+        UiAnimKind::FadeOut => (base, (1.0 - u).clamp(0.0, 1.0)),
+        UiAnimKind::Pulse => {
+            let fac = 1.0 + 0.08 * k * (raw_u * std::f32::consts::TAU).sin();
+            (scale_rect(base, fac), 1.0)
+        }
+        UiAnimKind::SlideInLeft => {
+            let dx = -(1.0 - u) * 140.0 * k * s;
+            (base.translate(vec2(dx, 0.0)), u.clamp(0.0, 1.0).sqrt())
+        }
+        UiAnimKind::SlideInRight => {
+            let dx = (1.0 - u) * 140.0 * k * s;
+            (base.translate(vec2(dx, 0.0)), u.clamp(0.0, 1.0).sqrt())
+        }
+        UiAnimKind::SlideInTop => {
+            let dy = -(1.0 - u) * 100.0 * k * s;
+            (base.translate(vec2(0.0, dy)), u.clamp(0.0, 1.0).sqrt())
+        }
+        UiAnimKind::SlideInBottom => {
+            let dy = (1.0 - u) * 100.0 * k * s;
+            (base.translate(vec2(0.0, dy)), u.clamp(0.0, 1.0).sqrt())
+        }
+        UiAnimKind::Bounce => {
+            let dy = -(raw_u * std::f32::consts::PI).sin().abs() * 22.0 * k * s;
+            (base.translate(vec2(0.0, dy)), 1.0)
+        }
+        UiAnimKind::Shake => {
+            let damp = if anim.looping { 1.0 } else { 1.0 - raw_u * 0.5 };
+            let dx = (raw_u * std::f32::consts::TAU * 4.0).sin() * damp * 10.0 * k * s;
+            (base.translate(vec2(dx, 0.0)), 1.0)
+        }
+        UiAnimKind::ScalePop => {
+            let fac = 0.35 + 0.65 * u;
+            (scale_rect(base, fac), (raw_u * 2.5).clamp(0.0, 1.0))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_ui_element_ex(
     painter: &egui::Painter,
     node_kind: NodeKind,
     rect: Rect,
     ui_props: &crate::model::UiElementProps,
     knob_offset: [f32; 2],
     pressed: bool,
+    hovered: bool,
+    anim_alpha: f32,
     scale_factor: f32,
 ) {
-    let op = ui_props.opacity.clamp(0.0, 1.0);
+    let op = (ui_props.opacity * anim_alpha).clamp(0.0, 1.0);
     let mut bg = rgba_to_color32(ui_props.bg_color, op);
     if pressed {
         bg = Color32::from_rgba_unmultiplied(
@@ -615,25 +748,69 @@ fn paint_ui_element(
             );
         }
         NodeKind::UiImageView | NodeKind::UiImageButton => {
-            let mut tint = rgba_to_color32(ui_props.image_tint, op);
-            if pressed {
-                tint = Color32::from_rgba_unmultiplied(
-                    tint.r().saturating_sub(28),
-                    tint.g().saturating_sub(28),
-                    tint.b().saturating_sub(28),
-                    tint.a(),
-                );
-            }
+            let tint_rgba = if node_kind == NodeKind::UiImageButton && pressed {
+                ui_props.pressed_tint
+            } else if node_kind == NodeKind::UiImageButton && hovered {
+                ui_props.hover_tint
+            } else {
+                ui_props.image_tint
+            };
+            let tint = rgba_to_color32(tint_rgba, op);
+            let proj_root = painter
+                .ctx()
+                .data(|d| d.get_temp::<Option<std::path::PathBuf>>(Id::new("bbe_active_project_root")))
+                .flatten();
             let tex = ui_props
                 .image_path
                 .as_deref()
-                .and_then(|path| load_ui_image_texture(painter.ctx(), path));
+                .and_then(|path| load_ui_image_texture_in_project(painter.ctx(), path, proj_root.as_deref()));
             if let Some(tex) = tex {
                 if bg.a() > 0 {
                     painter.rect_filled(rect, CornerRadius::same(cr), bg);
                 }
-                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                painter.image(tex.id(), rect, uv, tint);
+                let [tw, th] = tex.size();
+                let img_aspect = (tw.max(1) as f32) / (th.max(1) as f32);
+                let box_aspect = rect.width().max(1.0) / rect.height().max(1.0);
+                let (draw_rect, uv) = match ui_props.image_fit {
+                    1 => {
+                        // Contain
+                        let sz = if box_aspect > img_aspect {
+                            vec2(rect.height() * img_aspect, rect.height())
+                        } else {
+                            vec2(rect.width(), rect.width() / img_aspect)
+                        };
+                        (
+                            Rect::from_center_size(rect.center(), sz),
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        )
+                    }
+                    2 => {
+                        // Cover
+                        let uv = if box_aspect > img_aspect {
+                            let v_span = (img_aspect / box_aspect).clamp(0.05, 1.0);
+                            let v_pad = (1.0 - v_span) * 0.5;
+                            Rect::from_min_max(pos2(0.0, v_pad), pos2(1.0, 1.0 - v_pad))
+                        } else {
+                            let u_span = (box_aspect / img_aspect).clamp(0.05, 1.0);
+                            let u_pad = (1.0 - u_span) * 0.5;
+                            Rect::from_min_max(pos2(u_pad, 0.0), pos2(1.0 - u_pad, 1.0))
+                        };
+                        (rect, uv)
+                    }
+                    _ => (rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0))),
+                };
+                painter.image(tex.id(), draw_rect, uv, tint);
+                if node_kind == NodeKind::UiImageButton && !ui_props.text.trim().is_empty() {
+                    let text_col = rgba_to_color32(ui_props.text_color, op);
+                    let fsize = (ui_props.font_size.max(8.0) * scale_factor).clamp(8.0, 48.0);
+                    painter.text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        &ui_props.text,
+                        FontId::proportional(fsize),
+                        text_col,
+                    );
+                }
                 if stroke_w > 0.05 {
                     painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
                 }
@@ -663,11 +840,141 @@ fn paint_ui_element(
                 );
             }
         }
+        NodeKind::UiProgressBar => {
+            painter.rect_filled(rect, CornerRadius::same(cr), bg);
+            let frac = ui_props.progress.clamp(0.0, 1.0);
+            if frac > 0.001 {
+                let fill_rect = Rect::from_min_size(
+                    rect.min,
+                    vec2((rect.width() * frac).max(2.0), rect.height()),
+                );
+                let fill_col = rgba_to_color32(ui_props.fill_color, op);
+                painter.rect_filled(fill_rect, CornerRadius::same(cr), fill_col);
+            }
+            if stroke_w > 0.05 {
+                painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
+            }
+            if ui_props.show_value_text {
+                let text_col = rgba_to_color32(ui_props.text_color, op);
+                let fsize = (ui_props.font_size.max(8.0) * scale_factor).clamp(8.0, 42.0);
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    format!("{:.0}%", frac * 100.0),
+                    FontId::proportional(fsize),
+                    text_col,
+                );
+            }
+        }
+        NodeKind::UiSlider => {
+            let span = (ui_props.max_value - ui_props.min_value).max(1e-4);
+            let frac = ((ui_props.progress - ui_props.min_value) / span).clamp(0.0, 1.0);
+            let track_h = (rect.height() * 0.28).clamp(4.0, 14.0);
+            let thumb_r = (rect.height() * 0.42).clamp(6.0, 20.0);
+            let track_left = rect.left() + thumb_r;
+            let track_right = (rect.right() - thumb_r).max(track_left + 4.0);
+            let track_rect = Rect::from_min_max(
+                pos2(track_left, rect.center().y - track_h * 0.5),
+                pos2(track_right, rect.center().y + track_h * 0.5),
+            );
+            let track_cr = (track_h * 0.5).round() as u8;
+            painter.rect_filled(track_rect, CornerRadius::same(track_cr), bg);
+            let fill_x = track_left + (track_right - track_left) * frac;
+            let fill_rect = Rect::from_min_max(track_rect.min, pos2(fill_x, track_rect.max.y));
+            let fill_col = rgba_to_color32(ui_props.fill_color, op);
+            painter.rect_filled(fill_rect, CornerRadius::same(track_cr), fill_col);
+            let thumb_center = pos2(fill_x, rect.center().y);
+            let thumb_col = if pressed {
+                Color32::from_rgba_unmultiplied(220, 235, 255, (op * 255.0) as u8)
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, (op * 255.0) as u8)
+            };
+            painter.circle_filled(thumb_center, thumb_r, thumb_col);
+            painter.circle_stroke(thumb_center, thumb_r, Stroke::new(1.5_f32, fill_col));
+            if ui_props.show_value_text {
+                let text_col = rgba_to_color32(ui_props.text_color, op);
+                let fsize = (10.0 * scale_factor).clamp(8.0, 20.0);
+                painter.text(
+                    pos2(rect.center().x, rect.top() - 2.0),
+                    Align2::CENTER_BOTTOM,
+                    format!("{:.2}", ui_props.progress),
+                    FontId::monospace(fsize),
+                    text_col,
+                );
+            }
+        }
+        NodeKind::UiToggle => {
+            let pill_h = rect.height().min(rect.width() * 0.65).max(14.0);
+            let pill_w = (pill_h * 1.85).min(rect.width());
+            let pill_rect = Rect::from_min_size(
+                pos2(rect.left(), rect.center().y - pill_h * 0.5),
+                vec2(pill_w, pill_h),
+            );
+            let pill_cr = (pill_h * 0.5).round() as u8;
+            let track_col = if ui_props.checked {
+                rgba_to_color32(ui_props.fill_color, op)
+            } else {
+                bg
+            };
+            painter.rect_filled(pill_rect, CornerRadius::same(pill_cr), track_col);
+            if stroke_w > 0.05 {
+                painter.rect_stroke(pill_rect, CornerRadius::same(pill_cr), stroke, StrokeKind::Inside);
+            }
+            let knob_r = (pill_h * 0.38).max(4.0);
+            let knob_x = if ui_props.checked {
+                pill_rect.right() - pill_h * 0.5
+            } else {
+                pill_rect.left() + pill_h * 0.5
+            };
+            painter.circle_filled(
+                pos2(knob_x, pill_rect.center().y),
+                knob_r,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (op * 255.0) as u8),
+            );
+            if !ui_props.text.trim().is_empty() && rect.width() > pill_w + 16.0 {
+                let text_col = rgba_to_color32(ui_props.text_color, op);
+                let fsize = (ui_props.font_size.max(9.0) * scale_factor).clamp(8.0, 36.0);
+                painter.text(
+                    pos2(pill_rect.right() + 8.0 * scale_factor, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &ui_props.text,
+                    FontId::proportional(fsize),
+                    text_col,
+                );
+            }
+        }
+        NodeKind::UiPanel => {
+            painter.rect_filled(rect, CornerRadius::same(cr), bg);
+            if !ui_props.text.trim().is_empty() {
+                let hdr_h = (28.0 * scale_factor).clamp(16.0, rect.height() * 0.45);
+                let hdr_rect = Rect::from_min_size(rect.min, vec2(rect.width(), hdr_h));
+                let hdr_bg = Color32::from_rgba_unmultiplied(
+                    bg.r().saturating_add(16),
+                    bg.g().saturating_add(18),
+                    bg.b().saturating_add(22),
+                    bg.a(),
+                );
+                painter.rect_filled(hdr_rect, CornerRadius { nw: cr, ne: cr, sw: 0, se: 0 }, hdr_bg);
+                let text_col = rgba_to_color32(ui_props.text_color, op);
+                let fsize = (ui_props.font_size.max(10.0) * scale_factor).clamp(9.0, 36.0);
+                painter.text(
+                    pos2(hdr_rect.left() + 10.0 * scale_factor, hdr_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &ui_props.text,
+                    FontId::proportional(fsize),
+                    text_col,
+                );
+            }
+            if stroke_w > 0.05 {
+                painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
+            }
+        }
         _ => {}
     }
 }
 
 pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new("bbe_active_project_root"), studio.project_root_dir.clone()));
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         ui.set_clip_rect(rect);
         ui.painter()
@@ -714,9 +1021,19 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
         let mut resize_delta: Option<(u32, f32, f32, f32, f32)> = None;
         let mut drag_started = false;
 
+        if studio.ui_anim_preview_active {
+            let dt = ui.ctx().input(|i| i.stable_dt.clamp(0.0, 0.05));
+            studio.ui_anim_preview_time += dt;
+            ui.ctx().request_repaint();
+        }
         for item in &resolved_nodes {
             let item_painter = ui.painter_at(item.clip_rect);
-            paint_ui_element(&item_painter, item.kind, item.rect, &item.props, [0.0, 0.0], false, scale_factor);
+            let (paint_rect, anim_alpha) = if studio.ui_anim_preview_active {
+                eval_ui_animation(&item.props.animation, studio.ui_anim_preview_time, item.rect, scale_factor)
+            } else {
+                (item.rect, 1.0)
+            };
+            paint_ui_element_ex(&item_painter, item.kind, paint_rect, &item.props, [0.0, 0.0], false, false, anim_alpha, scale_factor);
 
             let hit_rect = item.rect.intersect(item.clip_rect);
             if hit_rect.width() > 1.0 && hit_rect.height() > 1.0 {
@@ -1113,11 +1430,15 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
                                 ui.set_min_width(136.0);
                                 for (kind, ico, lbl) in [
                                     (NodeKind::UiFrame, icons::SQUARE, "Frame"),
+                                    (NodeKind::UiPanel, icons::LAYOUT_GRID, "Panel"),
                                     (NodeKind::UiTextView, icons::TYPE, "Text View"),
                                     (NodeKind::UiTextButton, icons::MOUSE_POINTER_2, "Text Button"),
-                                    (NodeKind::UiJoyStick, icons::GAMEPAD_2, "JoyStick"),
                                     (NodeKind::UiImageView, icons::IMAGE, "Image View"),
                                     (NodeKind::UiImageButton, icons::BADGE_PLUS, "Image Button"),
+                                    (NodeKind::UiProgressBar, icons::SLIDERS_HORIZONTAL, "Progress Bar"),
+                                    (NodeKind::UiSlider, icons::SLIDERS_HORIZONTAL, "Slider"),
+                                    (NodeKind::UiToggle, icons::CHECK, "Toggle"),
+                                    (NodeKind::UiJoyStick, icons::GAMEPAD_2, "JoyStick"),
                                 ] {
                                     if ui.button(format!("{ico}  {lbl}")).clicked() {
                                         studio.add_ui_element_auto_parent(kind);
@@ -1216,6 +1537,7 @@ pub fn render_playtest_gui_overlay(
     rect: Rect,
     actions: &mut Vec<StudioAction>,
 ) {
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new("bbe_active_project_root"), studio.project_root_dir.clone()));
     let (resolved_pt, scale_factor) = resolve_ui_tree_rects(studio, rect);
     let ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps, Rect, Rect)> = resolved_pt
         .into_iter()
@@ -1248,6 +1570,8 @@ pub fn render_playtest_gui_overlay(
                             NodeKind::UiJoyStick
                             | NodeKind::UiTextButton
                             | NodeKind::UiImageButton
+                            | NodeKind::UiSlider
+                            | NodeKind::UiToggle
                             | NodeKind::UiFrame => props.interactive && !props.pass_through,
                             _ => false,
                         };
@@ -1276,6 +1600,17 @@ pub fn render_playtest_gui_overlay(
                                     pressed: true,
                                     clicked: false,
                                 });
+                            }
+                            NodeKind::UiSlider => {
+                                let thumb_r = (r.height() * 0.42).clamp(6.0, 20.0);
+                                let left = r.left() + thumb_r;
+                                let right = (r.right() - thumb_r).max(left + 1.0);
+                                let frac = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
+                                let val = props.min_value + frac * (props.max_value - props.min_value);
+                                if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                                    n.ui.progress = val;
+                                }
+                                actions.push(StudioAction::UiSliderChanged { node_id: nid, value: val });
                             }
                             NodeKind::UiFrame => {
                                 actions.push(StudioAction::UiTouch {
@@ -1309,6 +1644,17 @@ pub fn render_playtest_gui_overlay(
                                         x: axis[0],
                                         y: axis[1],
                                     });
+                                }
+                                NodeKind::UiSlider => {
+                                    let thumb_r = (r.height() * 0.42).clamp(6.0, 20.0);
+                                    let left = r.left() + thumb_r;
+                                    let right = (r.right() - thumb_r).max(left + 1.0);
+                                    let frac = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
+                                    let val = props.min_value + frac * (props.max_value - props.min_value);
+                                    if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                                        n.ui.progress = val;
+                                    }
+                                    actions.push(StudioAction::UiSliderChanged { node_id: nid, value: val });
                                 }
                                 NodeKind::UiFrame => {
                                     if dx.abs() > 0.0 || dy.abs() > 0.0 {
@@ -1354,6 +1700,15 @@ pub fn render_playtest_gui_overlay(
                                         });
                                     }
                                 }
+                                NodeKind::UiToggle => {
+                                    if !still_held && action == 1 && r.intersect(*clip).contains(pos) {
+                                        if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                                            n.ui.checked = !n.ui.checked;
+                                            let checked = n.ui.checked;
+                                            actions.push(StudioAction::UiToggleChanged { node_id: nid, checked });
+                                        }
+                                    }
+                                }
                                 NodeKind::UiFrame => {
                                     actions.push(StudioAction::UiTouch {
                                         node_id: nid,
@@ -1373,8 +1728,15 @@ pub fn render_playtest_gui_overlay(
             }
         }
 
+        let anim_t = studio.playtest_2d_elapsed;
         for (nid, kind, props, r, clip) in &ui_nodes {
             let item_painter = ui.painter_at(*clip);
+            let (ar, aa) = if props.animation.auto_play && props.animation.kind != crate::model::UiAnimKind::None {
+                ui.ctx().request_repaint();
+                eval_ui_animation(&props.animation, anim_t, *r, scale_factor)
+            } else {
+                (*r, 1.0)
+            };
             match kind {
                 NodeKind::UiJoyStick => {
                     let live_axis = studio
@@ -1383,22 +1745,37 @@ pub fn render_playtest_gui_overlay(
                         .copied()
                         .unwrap_or([0.0, 0.0]);
                     let active = studio.playtest_touch_captures.values().any(|&v| v == *nid);
-                    paint_ui_element(
+                    paint_ui_element_ex(
                         &item_painter,
                         *kind,
-                        *r,
+                        ar,
                         props,
                         [live_axis[0], -live_axis[1]],
                         active,
+                        false,
+                        aa,
                         scale_factor,
                     );
                 }
                 NodeKind::UiTextButton | NodeKind::UiImageButton => {
                     let pressed = studio.runtime_button_states.get(nid).copied().unwrap_or(false);
-                    paint_ui_element(&item_painter, *kind, *r, props, [0.0, 0.0], pressed, scale_factor);
+                    paint_ui_element_ex(&item_painter, *kind, ar, props, [0.0, 0.0], pressed, false, aa, scale_factor);
                 }
-                NodeKind::UiFrame | NodeKind::UiTextView | NodeKind::UiImageView => {
-                    paint_ui_element(&item_painter, *kind, *r, props, [0.0, 0.0], false, scale_factor);
+                NodeKind::UiSlider | NodeKind::UiToggle => {
+                    let live_props = studio
+                        .scene
+                        .node_by_id(*nid)
+                        .map(|n| &n.ui)
+                        .unwrap_or(props);
+                    let active = studio.playtest_touch_captures.values().any(|&v| v == *nid);
+                    paint_ui_element_ex(&item_painter, *kind, ar, live_props, [0.0, 0.0], active, false, aa, scale_factor);
+                }
+                NodeKind::UiFrame
+                | NodeKind::UiPanel
+                | NodeKind::UiTextView
+                | NodeKind::UiImageView
+                | NodeKind::UiProgressBar => {
+                    paint_ui_element_ex(&item_painter, *kind, ar, props, [0.0, 0.0], false, false, aa, scale_factor);
                 }
                 _ => {}
             }
@@ -1406,10 +1783,19 @@ pub fn render_playtest_gui_overlay(
         return;
     }
 
+    let anim_t = studio.playtest_2d_elapsed;
+    let mut slider_updates: Vec<(u32, f32)> = Vec::new();
+    let mut toggle_flips: Vec<u32> = Vec::new();
     for (nid, kind, props, r, clip) in &ui_nodes {
         let item_painter = ui.painter_at(*clip);
-        let hit_r = r.intersect(*clip);
-        let r = *r;
+        let (anim_r, anim_a) = if props.animation.auto_play && props.animation.kind != crate::model::UiAnimKind::None {
+            ui.ctx().request_repaint();
+            eval_ui_animation(&props.animation, anim_t, *r, scale_factor)
+        } else {
+            (*r, 1.0)
+        };
+        let hit_r = anim_r.intersect(*clip);
+        let r = anim_r;
         match kind {
             NodeKind::UiJoyStick => {
                 let resp = if props.interactive && !props.pass_through && hit_r.width() > 1.0 && hit_r.height() > 1.0 { Some(ui.interact(hit_r, Id::new(("bbe_pt_joy", *nid)), Sense::drag())) } else { None };
@@ -1439,13 +1825,15 @@ pub fn render_playtest_gui_overlay(
                     .get(nid)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
-                paint_ui_element(
+                paint_ui_element_ex(
                     &item_painter,
                     *kind,
                     r,
                     props,
                     [live_axis[0], -live_axis[1]],
                     joy_dragged,
+                    false,
+                    anim_a,
                     scale_factor,
                 );
             }
@@ -1466,10 +1854,11 @@ pub fn render_playtest_gui_overlay(
                         clicked,
                     });
                 }
-                paint_ui_element(&item_painter, *kind, r, props, [0.0, 0.0], pressed, scale_factor);
+                let hovered = resp.as_ref().is_some_and(|r| r.hovered());
+                paint_ui_element_ex(&item_painter, *kind, r, props, [0.0, 0.0], pressed, hovered, anim_a, scale_factor);
             }
             NodeKind::UiFrame => {
-                paint_ui_element(&item_painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
+                paint_ui_element_ex(&item_painter, *kind, r, props, [0.0, 0.0], false, false, anim_a, scale_factor);
                 if props.interactive && !props.pass_through && hit_r.width() > 1.0 && hit_r.height() > 1.0 {
                     let resp = ui.interact(hit_r, Id::new(("bbe_pt_frame", *nid)), Sense::click_and_drag());
                     if resp.drag_started() {
@@ -1510,11 +1899,89 @@ pub fn render_playtest_gui_overlay(
                     }
                 }
             }
-            NodeKind::UiTextView | NodeKind::UiImageView => {
-                paint_ui_element(&item_painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
+            NodeKind::UiSlider => {
+                let resp = if props.interactive && !props.pass_through && hit_r.width() > 1.0 && hit_r.height() > 1.0 {
+                    Some(ui.interact(hit_r, Id::new(("bbe_pt_slider", *nid)), Sense::click_and_drag()))
+                } else {
+                    None
+                };
+                let pressed = resp.as_ref().is_some_and(|rr| rr.is_pointer_button_down_on() || rr.dragged());
+                let hovered = resp.as_ref().is_some_and(|rr| rr.hovered());
+                let mut draw_props = props.clone();
+                if pressed {
+                    if let Some(pos) = resp.as_ref().and_then(|rr| rr.interact_pointer_pos()) {
+                        let thumb_r = (r.height() * 0.42).clamp(6.0, 20.0);
+                        let left = r.left() + thumb_r;
+                        let right = (r.right() - thumb_r).max(left + 1.0);
+                        let frac = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
+                        let val = props.min_value + frac * (props.max_value - props.min_value);
+                        draw_props.progress = val;
+                        slider_updates.push((*nid, val));
+                    }
+                }
+                paint_ui_element_ex(&item_painter, *kind, r, &draw_props, [0.0, 0.0], pressed, hovered, anim_a, scale_factor);
+            }
+            NodeKind::UiToggle => {
+                let resp = if props.interactive && !props.pass_through && hit_r.width() > 1.0 && hit_r.height() > 1.0 {
+                    Some(ui.interact(hit_r, Id::new(("bbe_pt_toggle", *nid)), Sense::click()))
+                } else {
+                    None
+                };
+                let hovered = resp.as_ref().is_some_and(|rr| rr.hovered());
+                if resp.as_ref().is_some_and(|rr| rr.clicked()) {
+                    toggle_flips.push(*nid);
+                }
+                paint_ui_element_ex(&item_painter, *kind, r, props, [0.0, 0.0], false, hovered, anim_a, scale_factor);
+            }
+            NodeKind::UiTextView | NodeKind::UiImageView | NodeKind::UiProgressBar | NodeKind::UiPanel => {
+                paint_ui_element_ex(&item_painter, *kind, r, props, [0.0, 0.0], false, false, anim_a, scale_factor);
             }
             _ => {}
         }
+    }
+    for (nid, val) in slider_updates {
+        if let Some(n) = studio.scene.node_by_id_mut(nid) {
+            n.ui.progress = val;
+        }
+        actions.push(StudioAction::UiSliderChanged { node_id: nid, value: val });
+    }
+    for nid in toggle_flips {
+        if let Some(n) = studio.scene.node_by_id_mut(nid) {
+            n.ui.checked = !n.ui.checked;
+            let checked = n.ui.checked;
+            actions.push(StudioAction::UiToggleChanged { node_id: nid, checked });
+        }
+    }
+}
+
+/// Renders the live Game UI overlay in the Game preview tab (when not running full playtest).
+pub fn render_game_preview_gui_overlay(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    rect: Rect,
+) {
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new("bbe_active_project_root"), studio.project_root_dir.clone()));
+    let (resolved, scale_factor) = resolve_ui_tree_rects(studio, rect);
+    if resolved.is_empty() {
+        return;
+    }
+    let dt = ui.ctx().input(|i| i.stable_dt.clamp(0.0, 0.05));
+    let any_anim = resolved
+        .iter()
+        .any(|it| it.props.animation.auto_play && it.props.animation.kind != crate::model::UiAnimKind::None);
+    if any_anim {
+        studio.ui_anim_preview_time += dt;
+        ui.ctx().request_repaint();
+    }
+    let t = studio.ui_anim_preview_time;
+    for item in &resolved {
+        let item_painter = ui.painter_at(item.clip_rect);
+        let (ar, aa) = if item.props.animation.auto_play && item.props.animation.kind != crate::model::UiAnimKind::None {
+            eval_ui_animation(&item.props.animation, t, item.rect, scale_factor)
+        } else {
+            (item.rect, 1.0)
+        };
+        paint_ui_element_ex(&item_painter, item.kind, ar, &item.props, [0.0, 0.0], false, false, aa, scale_factor);
     }
 }
 

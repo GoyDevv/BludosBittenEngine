@@ -56,6 +56,10 @@ pub enum NodeKind {
     UiJoyStick,
     UiImageView,
     UiImageButton,
+    UiProgressBar,
+    UiSlider,
+    UiToggle,
+    UiPanel,
 }
 
 impl NodeKind {
@@ -108,6 +112,10 @@ impl NodeKind {
             Self::UiJoyStick => "JoyStick",
             Self::UiImageView => "ImageView",
             Self::UiImageButton => "ImageButton",
+            Self::UiProgressBar => "ProgressBar",
+            Self::UiSlider => "Slider",
+            Self::UiToggle => "Toggle",
+            Self::UiPanel => "Panel",
         }
     }
 
@@ -160,6 +168,10 @@ impl NodeKind {
             Self::UiJoyStick => "JOY",
             Self::UiImageView => "IMG",
             Self::UiImageButton => "IBT",
+            Self::UiProgressBar => "BAR",
+            Self::UiSlider => "SLD",
+            Self::UiToggle => "TGL",
+            Self::UiPanel => "PNL",
         }
     }
 
@@ -190,6 +202,10 @@ impl NodeKind {
                 | Self::UiJoyStick
                 | Self::UiImageView
                 | Self::UiImageButton
+                | Self::UiProgressBar
+                | Self::UiSlider
+                | Self::UiToggle
+                | Self::UiPanel
         )
     }
 
@@ -202,6 +218,10 @@ impl NodeKind {
                 | Self::UiJoyStick
                 | Self::UiImageView
                 | Self::UiImageButton
+                | Self::UiProgressBar
+                | Self::UiSlider
+                | Self::UiToggle
+                | Self::UiPanel
         )
     }
 
@@ -849,6 +869,12 @@ impl Default for MaterialProps {
     }
 }
 
+pub use bbe_engine::csg::CsgOperation;
+
+fn is_csg_none(op: &CsgOperation) -> bool {
+    *op == CsgOperation::None
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MeshProps {
@@ -862,6 +888,8 @@ pub struct MeshProps {
     pub skeleton_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_csg_none")]
+    pub csg_op: CsgOperation,
 }
 
 impl Default for MeshProps {
@@ -873,6 +901,7 @@ impl Default for MeshProps {
             mesh_path: None,
             skeleton_id: None,
             skin_index: None,
+            csg_op: CsgOperation::None,
         }
     }
 }
@@ -2716,6 +2745,105 @@ fn default_ui_pivot() -> f32 {
     0.5
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiAnimKind {
+    #[default]
+    None,
+    FadeIn,
+    FadeOut,
+    Pulse,
+    SlideInLeft,
+    SlideInRight,
+    SlideInTop,
+    SlideInBottom,
+    Bounce,
+    Shake,
+    ScalePop,
+}
+
+impl UiAnimKind {
+    pub fn from_script_name(name: &str) -> Self {
+        let normalized: String = name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match normalized.as_str() {
+            "fadein" | "fade" => Self::FadeIn,
+            "fadeout" => Self::FadeOut,
+            "pulse" | "breathe" => Self::Pulse,
+            "slideinleft" | "slideleft" => Self::SlideInLeft,
+            "slideinright" | "slideright" => Self::SlideInRight,
+            "slideintop" | "slidetop" | "slideinup" => Self::SlideInTop,
+            "slideinbottom" | "slidebottom" | "slideindown" => Self::SlideInBottom,
+            "bounce" | "float" => Self::Bounce,
+            "shake" | "wiggle" => Self::Shake,
+            "scalepop" | "pop" | "zoom" => Self::ScalePop,
+            _ => Self::None,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::FadeIn => "Fade In",
+            Self::FadeOut => "Fade Out",
+            Self::Pulse => "Pulse",
+            Self::SlideInLeft => "Slide In Left",
+            Self::SlideInRight => "Slide In Right",
+            Self::SlideInTop => "Slide In Top",
+            Self::SlideInBottom => "Slide In Bottom",
+            Self::Bounce => "Bounce",
+            Self::Shake => "Shake",
+            Self::ScalePop => "Scale Pop",
+        }
+    }
+
+    pub fn all() -> &'static [UiAnimKind] {
+        &[
+            Self::None,
+            Self::FadeIn,
+            Self::FadeOut,
+            Self::Pulse,
+            Self::SlideInLeft,
+            Self::SlideInRight,
+            Self::SlideInTop,
+            Self::SlideInBottom,
+            Self::Bounce,
+            Self::Shake,
+            Self::ScalePop,
+        ]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiAnimationProps {
+    pub kind: UiAnimKind,
+    pub duration: f32,
+    pub delay: f32,
+    pub intensity: f32,
+    pub looping: bool,
+    pub auto_play: bool,
+    /// 0=Linear, 1=EaseIn, 2=EaseOut, 3=EaseInOut, 4=Bounce
+    pub ease: u8,
+}
+
+impl Default for UiAnimationProps {
+    fn default() -> Self {
+        Self {
+            kind: UiAnimKind::None,
+            duration: 0.6,
+            delay: 0.0,
+            intensity: 1.0,
+            looping: false,
+            auto_play: true,
+            ease: 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiElementProps {
@@ -2750,6 +2878,17 @@ pub struct UiElementProps {
     pub joystick_knob_radius: f32,
     pub joystick_deadzone: f32,
     pub joystick_knob_color: [f32; 4],
+    /// 0 = Stretch, 1 = Contain (Keep Aspect), 2 = Cover
+    pub image_fit: u8,
+    pub hover_tint: [f32; 4],
+    pub pressed_tint: [f32; 4],
+    pub progress: f32,
+    pub min_value: f32,
+    pub max_value: f32,
+    pub checked: bool,
+    pub fill_color: [f32; 4],
+    pub show_value_text: bool,
+    pub animation: UiAnimationProps,
 }
 
 impl Default for UiElementProps {
@@ -2784,6 +2923,16 @@ impl Default for UiElementProps {
             joystick_knob_radius: 28.0,
             joystick_deadzone: 0.08,
             joystick_knob_color: [1.0, 1.0, 1.0, 0.95],
+            image_fit: 1,
+            hover_tint: [1.0, 1.0, 1.0, 1.0],
+            pressed_tint: [0.78, 0.82, 0.88, 1.0],
+            progress: 0.75,
+            min_value: 0.0,
+            max_value: 1.0,
+            checked: true,
+            fill_color: [0.22, 0.74, 0.44, 1.0],
+            show_value_text: true,
+            animation: UiAnimationProps::default(),
         }
     }
 }
@@ -3233,6 +3382,56 @@ impl SceneNode {
                 node.ui.corner_radius = 12.0;
                 node.ui.stroke_width = 1.5;
                 node.ui.stroke_color = [0.0, 0.0, 0.0, 0.35];
+            }
+            NodeKind::UiProgressBar => {
+                node.ui.width = 220.0;
+                node.ui.height = 24.0;
+                node.ui.bg_color = [0.10, 0.12, 0.16, 0.88];
+                node.ui.fill_color = [0.22, 0.78, 0.42, 1.0];
+                node.ui.corner_radius = 6.0;
+                node.ui.progress = 0.75;
+                node.ui.text = "HP".to_owned();
+                node.ui.text_color = [1.0, 1.0, 1.0, 1.0];
+                node.ui.font_size = 12.0;
+                node.ui.interactive = false;
+            }
+            NodeKind::UiSlider => {
+                node.ui.width = 220.0;
+                node.ui.height = 32.0;
+                node.ui.bg_color = [0.14, 0.16, 0.22, 0.90];
+                node.ui.fill_color = [0.30, 0.62, 0.98, 1.0];
+                node.ui.corner_radius = 10.0;
+                node.ui.progress = 0.5;
+                node.ui.min_value = 0.0;
+                node.ui.max_value = 100.0;
+                node.ui.text = "Volume".to_owned();
+                node.ui.text_color = [0.95, 0.96, 0.98, 1.0];
+                node.ui.font_size = 12.0;
+                node.ui.interactive = true;
+            }
+            NodeKind::UiToggle => {
+                node.ui.width = 180.0;
+                node.ui.height = 36.0;
+                node.ui.bg_color = [0.18, 0.20, 0.26, 0.92];
+                node.ui.fill_color = [0.24, 0.76, 0.46, 1.0];
+                node.ui.corner_radius = 14.0;
+                node.ui.checked = true;
+                node.ui.text = "Option".to_owned();
+                node.ui.text_color = [0.95, 0.96, 0.98, 1.0];
+                node.ui.font_size = 13.0;
+                node.ui.interactive = true;
+            }
+            NodeKind::UiPanel => {
+                node.ui.width = 320.0;
+                node.ui.height = 220.0;
+                node.ui.bg_color = [0.08, 0.10, 0.14, 0.86];
+                node.ui.stroke_width = 1.5;
+                node.ui.stroke_color = [0.45, 0.52, 0.68, 0.45];
+                node.ui.corner_radius = 12.0;
+                node.ui.text = "Panel".to_owned();
+                node.ui.text_color = [0.92, 0.94, 0.98, 1.0];
+                node.ui.font_size = 14.0;
+                node.ui.interactive = false;
             }
             NodeKind::Decal => {
                 node.transform.position = [0.0, 0.05, 0.0];
@@ -4019,6 +4218,108 @@ pub struct ProjectSettings {
     pub physics_layer_names: Vec<String>,
     #[serde(default = "default_physics_collision_matrix")]
     pub physics_collision_matrix: Vec<u32>,
+    #[serde(default = "default_target_platform_true")]
+    pub target_desktop: bool,
+    #[serde(default = "default_target_platform_true")]
+    pub target_android: bool,
+    #[serde(default = "default_project_input_map")]
+    pub input_map: Vec<InputActionBinding>,
+    #[serde(default = "default_version_code")]
+    pub version_code: u32,
+    #[serde(default = "default_version_name")]
+    pub version_name: String,
+    #[serde(default = "default_android_permissions")]
+    pub android_permissions: Vec<String>,
+    #[serde(default)]
+    pub export_use_gradle: bool,
+    #[serde(default)]
+    pub android_template_path: String,
+    #[serde(default)]
+    pub windows_template_path: String,
+}
+
+fn default_version_code() -> u32 {
+    1
+}
+
+fn default_version_name() -> String {
+    "1.0.0".to_string()
+}
+
+pub fn default_android_permissions() -> Vec<String> {
+    vec![
+        "android.permission.INTERNET".to_string(),
+        "android.permission.ACCESS_NETWORK_STATE".to_string(),
+        "android.permission.VIBRATE".to_string(),
+    ]
+}
+
+fn default_target_platform_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputActionBinding {
+    pub name: String,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub gamepad_buttons: Vec<String>,
+}
+
+pub fn default_project_input_map() -> Vec<InputActionBinding> {
+    vec![
+        InputActionBinding {
+            name: "move_forward".to_string(),
+            keys: vec!["W".to_string(), "ArrowUp".to_string()],
+            gamepad_buttons: vec!["DPadUp".to_string()],
+        },
+        InputActionBinding {
+            name: "move_back".to_string(),
+            keys: vec!["S".to_string(), "ArrowDown".to_string()],
+            gamepad_buttons: vec!["DPadDown".to_string()],
+        },
+        InputActionBinding {
+            name: "move_left".to_string(),
+            keys: vec!["A".to_string(), "ArrowLeft".to_string()],
+            gamepad_buttons: vec!["DPadLeft".to_string()],
+        },
+        InputActionBinding {
+            name: "move_right".to_string(),
+            keys: vec!["D".to_string(), "ArrowRight".to_string()],
+            gamepad_buttons: vec!["DPadRight".to_string()],
+        },
+        InputActionBinding {
+            name: "jump".to_string(),
+            keys: vec!["Space".to_string()],
+            gamepad_buttons: vec!["South".to_string()],
+        },
+        InputActionBinding {
+            name: "interact".to_string(),
+            keys: vec!["E".to_string()],
+            gamepad_buttons: vec!["West".to_string()],
+        },
+        InputActionBinding {
+            name: "sprint".to_string(),
+            keys: vec!["Shift".to_string()],
+            gamepad_buttons: vec!["LeftStick".to_string()],
+        },
+        InputActionBinding {
+            name: "crouch".to_string(),
+            keys: vec!["C".to_string(), "Ctrl".to_string()],
+            gamepad_buttons: vec!["East".to_string()],
+        },
+        InputActionBinding {
+            name: "flashlight".to_string(),
+            keys: vec!["F".to_string()],
+            gamepad_buttons: vec!["North".to_string()],
+        },
+        InputActionBinding {
+            name: "pause".to_string(),
+            keys: vec!["Escape".to_string()],
+            gamepad_buttons: vec!["Start".to_string()],
+        },
+    ]
 }
 
 impl Default for ProjectSettings {
@@ -4046,6 +4347,15 @@ impl Default for ProjectSettings {
             ccd_default: false,
             physics_layer_names: default_physics_layer_names(),
             physics_collision_matrix: default_physics_collision_matrix(),
+            target_desktop: true,
+            target_android: true,
+            input_map: default_project_input_map(),
+            version_code: default_version_code(),
+            version_name: default_version_name(),
+            android_permissions: default_android_permissions(),
+            export_use_gradle: false,
+            android_template_path: String::new(),
+            windows_template_path: String::new(),
         }
     }
 }
@@ -6027,8 +6337,84 @@ impl StorageManager {
         self.storage_root.join("projects")
     }
 
+    pub fn default_projects_dir(&self) -> PathBuf {
+        self.projects_dir()
+    }
+
+    pub fn templates_dir(&self) -> PathBuf {
+        self.storage_root.join("templates")
+    }
+
+    pub fn exports_dir(&self, project: &str) -> PathBuf {
+        self.project_dir(project).join("exports")
+    }
+
+    fn project_locations_path(&self) -> PathBuf {
+        self.storage_root.join("project_locations.json")
+    }
+
+    fn load_project_locations(&self) -> std::collections::BTreeMap<String, String> {
+        fs::read_to_string(self.project_locations_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_project_locations(&self, map: &std::collections::BTreeMap<String, String>) {
+        if let Ok(json) = serde_json::to_string_pretty(map) {
+            let _ = Self::write_atomic(&self.project_locations_path(), &json);
+        }
+    }
+
     pub fn project_dir(&self, project: &str) -> PathBuf {
-        self.projects_dir().join(Self::sanitize_name(project))
+        let safe = Self::sanitize_name(project);
+        let locs = self.load_project_locations();
+        if let Some(custom) = locs.get(&safe).or_else(|| locs.get(project)) {
+            let p = PathBuf::from(custom);
+            if !custom.trim().is_empty() {
+                return p;
+            }
+        }
+        self.projects_dir().join(safe)
+    }
+
+    pub fn validate_new_project_name(
+        &self,
+        raw_name: &str,
+        custom_parent_dir: Option<&Path>,
+    ) -> Result<String, String> {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() {
+            return Err("Project name cannot be empty.".to_string());
+        }
+        if trimmed.contains("..")
+            || trimmed.starts_with('.')
+            || trimmed.ends_with('.')
+            || !trimmed
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+        {
+            return Err(
+                "Invalid name: use letters, numbers, spaces, '-' or '_' only.".to_string(),
+            );
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let existing = self.list_projects();
+        if existing.iter().any(|p| p.to_ascii_lowercase() == lower) {
+            return Err(format!("A project named '{trimmed}' already exists."));
+        }
+        let parent = custom_parent_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.projects_dir());
+        let candidate = parent.join(trimmed);
+        if candidate.exists() {
+            return Err(format!(
+                "Directory '{}' already exists in target location.",
+                trimmed
+            ));
+        }
+        Ok(trimmed.to_string())
     }
 
     fn scenes_dir(&self, project: &str) -> PathBuf {
@@ -6124,10 +6510,8 @@ impl StorageManager {
 
     pub fn list_project_entries(&self) -> Vec<ProjectEntry> {
         let dir = self.projects_dir();
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Vec::new();
-        };
         let mut results = Vec::new();
+        if let Ok(entries) = fs::read_dir(dir) {
         for entry in entries.flatten() {
             if !entry.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
@@ -6159,6 +6543,40 @@ impl StorageManager {
             let primary_scene = format!("{}.scene", preferred.to_ascii_lowercase());
             results.push(ProjectEntry {
                 dir_name,
+                manifest,
+                scene_count,
+                primary_scene,
+            });
+        }
+        }
+        for (proj_name, custom_path_str) in self.load_project_locations() {
+            if results.iter().any(|r| r.dir_name == proj_name) {
+                continue;
+            }
+            let path = PathBuf::from(&custom_path_str);
+            if !path.is_dir() {
+                continue;
+            }
+            let manifest = match Self::load_manifest_from_dir(&path) {
+                Some(m) => m,
+                None => match self.try_migrate_legacy_project(&path, &proj_name) {
+                    Some(m) => m,
+                    None => continue,
+                },
+            };
+            let scenes = self.list_scenes(&proj_name);
+            let scene_count = scenes.len().max(1);
+            let preferred = if scenes.iter().any(|s| s == "Main") {
+                "Main".to_string()
+            } else {
+                scenes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Main".to_string())
+            };
+            let primary_scene = format!("{}.scene", preferred.to_ascii_lowercase());
+            results.push(ProjectEntry {
+                dir_name: proj_name,
                 manifest,
                 scene_count,
                 primary_scene,
@@ -6272,10 +6690,31 @@ impl StorageManager {
     }
 
     pub fn create_project(&self, name: &str, template: &str) -> Result<ProjectSettings, String> {
+        self.create_project_with_options(name, template, None, true, true)
+    }
+
+    pub fn create_project_with_options(
+        &self,
+        name: &str,
+        template: &str,
+        custom_parent_dir: Option<&Path>,
+        target_desktop: bool,
+        target_android: bool,
+    ) -> Result<ProjectSettings, String> {
         let safe_name = Self::sanitize_name(name);
-        let pdir = self.project_dir(&safe_name);
+        let default_parent = self.projects_dir();
+        let chosen_parent = custom_parent_dir
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| default_parent.clone());
+        let pdir = chosen_parent.join(&safe_name);
         if pdir.exists() {
             return Err(format!("Project '{safe_name}' already exists"));
+        }
+        if chosen_parent != default_parent {
+            let mut locs = self.load_project_locations();
+            locs.insert(safe_name.clone(), pdir.to_string_lossy().to_string());
+            self.save_project_locations(&locs);
         }
         fs::create_dir_all(self.scenes_dir(&safe_name)).map_err(|e| e.to_string())?;
         fs::create_dir_all(self.prefabs_dir(&safe_name)).map_err(|e| e.to_string())?;
@@ -6291,6 +6730,8 @@ impl StorageManager {
                 "com.bbe.{}",
                 if pkg_slug.is_empty() { "game" } else { &pkg_slug }
             ),
+            target_desktop,
+            target_android,
             ..ProjectSettings::default()
         };
         self.save_project_settings(&safe_name, &settings)?;
@@ -6319,6 +6760,10 @@ impl StorageManager {
         let dir = self.project_dir(name);
         if dir.exists() {
             fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut locs = self.load_project_locations();
+        if locs.remove(name).is_some() || locs.remove(&Self::sanitize_name(name)).is_some() {
+            self.save_project_locations(&locs);
         }
         Ok(())
     }
@@ -8351,4 +8796,39 @@ mod wave1d_tests {
         let parsed: SceneNode = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.volumetric_cloud, node.volumetric_cloud);
     }
+    #[test]
+    fn custom_dir_validation_and_platform_targets_persist() {
+        let root = std::env::temp_dir().join(format!(
+            "bbe_tier_a_model_test_{}",
+            std::process::id()
+        ));
+        let custom_parent = root.join("custom_games");
+        let _ = std::fs::remove_dir_all(&root);
+        let storage = StorageManager::new(root.clone());
+
+        assert!(storage.validate_new_project_name("", None).is_err());
+        assert!(storage.validate_new_project_name("bad/name", None).is_err());
+        assert!(storage.validate_new_project_name("HotelHorror", Some(&custom_parent)).is_ok());
+
+        let settings = storage
+            .create_project_with_options("HotelHorror", "empty_3d", Some(&custom_parent), true, false)
+            .expect("create custom dir project");
+        assert!(settings.target_desktop);
+        assert!(!settings.target_android);
+        assert!(!settings.input_map.is_empty());
+
+        // Duplicate name (case-insensitive) must fail validation
+        assert!(storage.validate_new_project_name("hotelhorror", Some(&custom_parent)).is_err());
+        assert!(storage.validate_new_project_name("HotelHorror", None).is_err());
+
+        // Custom directory project appears in list_projects and resolves to custom_parent
+        assert_eq!(storage.project_dir("HotelHorror"), custom_parent.join("HotelHorror"));
+        assert!(storage.list_projects().contains(&"HotelHorror".to_string()));
+        let reloaded = storage.load_project_settings("HotelHorror");
+        assert!(reloaded.target_desktop);
+        assert!(!reloaded.target_android);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

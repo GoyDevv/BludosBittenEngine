@@ -36,7 +36,7 @@ pub use modal::{
 pub use model::*;
 pub use studio::{
     BbeStudioUi, ProjectLoadStage, BottomTab, ConsoleEntry, ConsoleLevel, DockRects, DockSplitter, ImportRequestKind,
-    PanelLayoutState, ScriptTab, SettingsTab, StudioAction, StudioFrameOutput, compute_dock_rects,
+    PanelLayoutState, ScriptTab, SettingsTab, ExportGameTarget, StudioAction, StudioFrameOutput, compute_dock_rects,
 };
 pub use theme::{DockMetrics, Palette, apply_studio_theme};
 pub use ui_mode::UiGizmoMode;
@@ -402,8 +402,10 @@ mod tests {
         let mut actions = Vec::new();
         studio.start_playtest(&mut actions);
         assert!(studio.playtest_running);
+        assert!(studio.game_mode_active);
         assert!(!studio.playtest_paused);
-        assert_eq!(studio.playtest_window_mode, PlaytestWindowMode::Fullscreen);
+        // Docked in the Game tab by default; user can switch to Fullscreen via the tab button.
+        assert_eq!(studio.playtest_window_mode, PlaytestWindowMode::Windowed);
         assert!(actions.contains(&StudioAction::StartPlaytest));
 
         studio.joystick_axis = [0.75, -0.5];
@@ -1321,6 +1323,7 @@ mod tests {
             settings::PROJECT_CATEGORIES,
             &[
                 settings::SettingsCategory::Project,
+                settings::SettingsCategory::InputMap,
                 settings::SettingsCategory::Physics,
                 settings::SettingsCategory::Export,
             ]
@@ -2172,7 +2175,18 @@ mod tests {
         studio.ui_mode_active = false;
         studio.select_single_node(gui_id);
         assert!(studio.ui_mode_active);
+        assert_eq!(studio.top_ribbon_tab, 1);
+
+        // Selecting a UI node while on the Game tab must keep the user on the Game tab.
+        studio.ui_mode_active = false;
+        studio.game_mode_active = true;
+        studio.top_ribbon_tab = 2;
+        studio.select_single_node(btn_id);
+        assert!(studio.game_mode_active);
+        assert!(!studio.ui_mode_active);
         assert_eq!(studio.top_ribbon_tab, 2);
+        studio.game_mode_active = false;
+        studio.ui_mode_active = true;
 
         let ctx = egui::Context::default();
         let out = run_headless_frame(&mut studio, &ctx, [1280, 720], 1.0);
@@ -2249,4 +2263,154 @@ let x = 42;
 
         let _ = std::fs::remove_dir_all(&root);
     }
+    #[test]
+    fn new_game_ui_elements_create_and_serialize_roundtrip() {
+        let root = temp_storage_dir("new_game_ui");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let kinds = [
+            NodeKind::UiProgressBar,
+            NodeKind::UiSlider,
+            NodeKind::UiToggle,
+            NodeKind::UiPanel,
+        ];
+        for k in kinds {
+            assert!(k.is_ui_node());
+            assert!(k.is_ui_element());
+            let id = studio.scene.add_node(k, None);
+            let node = studio.scene.node_by_id_mut(id).expect("node exists");
+            node.ui.progress = 0.65;
+            node.ui.checked = true;
+            node.ui.image_fit = 2;
+            node.ui.animation.kind = crate::model::UiAnimKind::SlideInBottom;
+            node.ui.animation.duration = 0.8;
+            node.ui.animation.looping = true;
+        }
+        let json = serde_json::to_string(&studio.scene).expect("serialize scene");
+        let restored: crate::model::SceneDocument =
+            serde_json::from_str(&json).expect("deserialize scene");
+        for k in kinds {
+            let found = restored.nodes.iter().find(|n| n.kind == k).expect("kind preserved");
+            assert!((found.ui.progress - 0.65).abs() < 1e-5);
+            assert!(found.ui.checked);
+            assert_eq!(found.ui.image_fit, 2);
+            assert_eq!(found.ui.animation.kind, crate::model::UiAnimKind::SlideInBottom);
+            assert!(found.ui.animation.looping);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ui_animation_evaluator_produces_expected_motion_and_alpha() {
+        let base = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(160.0, 48.0));
+
+        let mut anim = crate::model::UiAnimationProps {
+            kind: crate::model::UiAnimKind::FadeIn,
+            duration: 1.0,
+            delay: 0.2,
+            intensity: 1.0,
+            looping: false,
+            auto_play: true,
+            ease: 0,
+        };
+        let (_, a0) = crate::ui_mode::eval_ui_animation(&anim, 0.1, base, 1.0);
+        let (_, a_mid) = crate::ui_mode::eval_ui_animation(&anim, 0.7, base, 1.0);
+        let (_, a_end) = crate::ui_mode::eval_ui_animation(&anim, 1.5, base, 1.0);
+        assert!(a0 < 0.01);
+        assert!((a_mid - 0.5).abs() < 0.02);
+        assert!((a_end - 1.0).abs() < 0.01);
+
+        anim.kind = crate::model::UiAnimKind::SlideInLeft;
+        anim.delay = 0.0;
+        let (r_start, _) = crate::ui_mode::eval_ui_animation(&anim, 0.0, base, 1.0);
+        let (r_done, _) = crate::ui_mode::eval_ui_animation(&anim, 1.0, base, 1.0);
+        assert!(r_start.left() < base.left() - 50.0);
+        assert!((r_done.left() - base.left()).abs() < 0.5);
+
+        anim.kind = crate::model::UiAnimKind::Pulse;
+        anim.looping = true;
+        let (r_pulse, a_pulse) = crate::ui_mode::eval_ui_animation(&anim, 0.25, base, 1.0);
+        assert!(r_pulse.width() > base.width());
+        assert!((a_pulse - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn ui_image_png_loads_from_project_root_and_renders_in_inspector_and_game_tab() {
+        let root = temp_storage_dir("ui_png_preview");
+        let tex_dir = root.join("textures");
+        std::fs::create_dir_all(&tex_dir).expect("mkdir textures");
+        let png_path = tex_dir.join("btn_play.png");
+        let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([40, 200, 120, 255]));
+        img.save(&png_path).expect("save png");
+
+        let mut studio = BbeStudioUi::new(root.clone());
+        studio.active_project = Some("test_proj".to_string());
+        studio.project_root_dir = Some(root.clone());
+        studio.available_textures = vec!["textures/btn_play.png".to_string()];
+        let btn_id = studio.scene.add_node(NodeKind::UiImageButton, None);
+        if let Some(n) = studio.scene.node_by_id_mut(btn_id) {
+            n.ui.image_path = Some("textures/btn_play.png".to_string());
+            n.ui.image_fit = 1;
+            n.ui.animation.kind = crate::model::UiAnimKind::ScalePop;
+        }
+        studio.select_single_node(btn_id);
+
+        let ctx = egui::Context::default();
+        let tex = crate::ui_mode::load_ui_image_texture_in_project(
+            &ctx,
+            "textures/btn_play.png",
+            Some(&root),
+        );
+        assert!(tex.is_some(), "relative project PNG should load");
+        assert_eq!(tex.unwrap().size(), [16, 16]);
+
+        // Render both inspector and docked Game preview tab without panics
+        studio.game_mode_active = true;
+        studio.playtest_window_mode = PlaytestWindowMode::Windowed;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = studio.update_frame(ctx, [1280, 720], 1.0, 60.0, "Vulkan", 0.0, 0.0);
+        });
+
+        // Switch to Fullscreen Game view and render top-right controls
+        studio.playtest_window_mode = PlaytestWindowMode::Fullscreen;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let out = studio.update_frame(ctx, [1280, 720], 1.0, 60.0, "Vulkan", 0.0, 0.0);
+            assert_eq!(out.viewport_rect_px, Some([0.0, 0.0, 1280.0, 720.0]));
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn camera3d_properties_perspective_preview_renders_for_persp_and_ortho() {
+        let root = temp_storage_dir("cam_preview");
+        let mut studio = BbeStudioUi::new(root.clone());
+        studio.active_project = Some("cam_proj".to_string());
+        let cube_id = studio.scene.add_node(NodeKind::Cube, None);
+        if let Some(c) = studio.scene.node_by_id_mut(cube_id) {
+            c.transform.position = [0.0, 1.0, -5.0];
+        }
+        let cam_id = studio.scene.add_node(NodeKind::Camera, None);
+        if let Some(cam) = studio.scene.node_by_id_mut(cam_id) {
+            cam.camera.is_active = true;
+            cam.camera.fov_deg = 65.0;
+            cam.transform.position = [0.0, 2.0, 4.0];
+        }
+        studio.select_single_node(cam_id);
+
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = studio.update_frame(ctx, [1280, 720], 1.0, 60.0, "Vulkan", 0.0, 0.0);
+        });
+
+        if let Some(cam) = studio.scene.node_by_id_mut(cam_id) {
+            cam.camera.orthographic = true;
+            cam.camera.ortho_size = 8.0;
+        }
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = studio.update_frame(ctx, [1280, 720], 1.0, 60.0, "Vulkan", 0.0, 0.0);
+        });
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }
