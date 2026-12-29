@@ -6955,6 +6955,18 @@ impl StudioHost {
                         self.clear_playtest_runtime_state(scene);
                         self.restore_playtest_editor_state();
                     } else {
+                        if let (Some(proj), Some(session)) = (
+                            self.ui.active_project.as_deref(),
+                            scene.playtest.as_mut(),
+                        ) {
+                            let save_path = self
+                                .ui
+                                .storage
+                                .project_dir(proj)
+                                .join("saves")
+                                .join("save_slot_0.json");
+                            session.set_save_path(save_path);
+                        }
                         scene.params.active_camera_override = self.ui.active_camera_3d().map(|cam| {
                             let wt = self.ui.scene.world_transform(cam.id);
                             let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {

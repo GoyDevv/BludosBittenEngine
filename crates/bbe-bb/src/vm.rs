@@ -117,6 +117,9 @@ pub enum HostCommand {
     AiNotifySound { pos: [f32; 3], loudness: f32 },
     AiSetPeek { node_id: u32, target: [f32; 3] },
     NavAddLink { start: [f32; 3], end: [f32; 3], bidirectional: bool },
+    SaveVar { key: String, value: f64 },
+    DeleteSaveVar { key: String },
+    SaveStr { key: String, value: String },
 }
 
 pub type HostRaycastFn<'a> = &'a dyn Fn([f32; 3], [f32; 3], f32, f32) -> Option<(u64, f32)>;
@@ -199,6 +202,8 @@ pub struct Vm {
     host_self_id: u64,
     host_scales: HashMap<u64, [f32; 3]>,
     host_vars: HashMap<String, f64>,
+    host_save_vars: HashMap<String, f64>,
+    host_save_strs: HashMap<String, String>,
     host_button_clicked: HashMap<u64, bool>,
     nav_remaining_map: HashMap<u32, f32>,
     last_error_location: Option<(String, u32)>,
@@ -250,6 +255,8 @@ impl Vm {
             host_self_id: 0,
             host_scales: HashMap::new(),
             host_vars: HashMap::new(),
+            host_save_vars: HashMap::new(),
+            host_save_strs: HashMap::new(),
             host_button_clicked: HashMap::new(),
             nav_remaining_map: HashMap::new(),
             last_error_location: None,
@@ -362,6 +369,24 @@ impl Vm {
 
     pub fn set_host_var(&mut self, key: String, value: f64) {
         self.host_vars.insert(key, value);
+    }
+
+    pub fn set_host_save_var(&mut self, key: String, value: f64) {
+        self.host_save_vars.insert(key, value);
+    }
+
+    pub fn set_host_save_str(&mut self, key: String, value: String) {
+        self.host_save_strs.insert(key, value);
+    }
+
+    pub fn remove_host_save_var(&mut self, key: &str) {
+        self.host_save_vars.remove(key);
+        self.host_save_strs.remove(key);
+    }
+
+    pub fn clear_host_save_vars(&mut self) {
+        self.host_save_vars.clear();
+        self.host_save_strs.clear();
     }
 
     pub fn set_host_button_clicked(&mut self, id: u64, clicked: bool) {
@@ -1846,6 +1871,79 @@ impl Vm {
                                 bidirectional: bidir,
                             });
                             *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SaveVar as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let val = f64_at(1);
+                            if !key.is_empty() && val.is_finite() {
+                                self.host_save_vars.insert(key.clone(), val);
+                                self.host_commands.push(HostCommand::SaveVar { key, value: val });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::LoadVar as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let default_val = f64_at(1);
+                            let out = self.host_save_vars.get(key).copied().unwrap_or(default_val);
+                            *regs.add(base + a) = Value::from_f64(out);
+                        }
+                        x if x == HostFn::HasSaveVar as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let exists = self.host_save_vars.contains_key(key)
+                                || self.host_save_strs.contains_key(key);
+                            *regs.add(base + a) = Value::from_f64(if exists { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::DeleteSaveVar as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            if !key.is_empty() {
+                                self.host_save_vars.remove(&key);
+                                self.host_save_strs.remove(&key);
+                                self.host_commands.push(HostCommand::DeleteSaveVar { key });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SaveStr as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let val = match (*regs.add(base + b + 1)).as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            if !key.is_empty() {
+                                self.host_save_strs.insert(key.clone(), val.clone());
+                                self.host_commands.push(HostCommand::SaveStr { key, value: val });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::LoadStr as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let val = if let Some(found) = self.host_save_strs.get(key) {
+                                found.clone()
+                            } else {
+                                match (*regs.add(base + b + 1)).as_handle().and_then(|h| self.heap.get(h)) {
+                                    Some(ObjKind::String(st)) => st.clone(),
+                                    _ => String::new(),
+                                }
+                            };
+                            let handle = self.heap.alloc_string(&val);
+                            *regs.add(base + a) = Value::from_handle(handle);
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }

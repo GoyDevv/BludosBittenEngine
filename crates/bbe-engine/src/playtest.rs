@@ -343,6 +343,8 @@ pub struct PlaytestSession {
     ui_joysticks: HashMap<u64, [f32; 2]>,
     ui_buttons: HashMap<u64, bool>,
     script_vars: HashMap<String, f64>,
+    save_path: Option<std::path::PathBuf>,
+    save_store: crate::save_system::SaveStore,
     active_camera_id: Option<u64>,
     last_step_dt: f32,
     triggers: Vec<TriggerZoneConfig>,
@@ -620,6 +622,8 @@ impl PlaytestSession {
             ui_joysticks: HashMap::new(),
             ui_buttons: HashMap::new(),
             script_vars: HashMap::new(),
+            save_path: None,
+            save_store: crate::save_system::SaveStore::default(),
             active_camera_id: None,
             last_step_dt: 1.0 / 60.0,
             triggers: Vec::new(),
@@ -1098,6 +1102,38 @@ impl PlaytestSession {
         Ok(ns.vm.module_version())
     }
 
+    /// Configures the persistent atomic save file path (e.g. `<project>/saves/save_slot_0.json`),
+    /// loads any existing checksum-verified save (with `.json.bak` auto-recovery), and seeds all VMs.
+    pub fn set_save_path(&mut self, path: impl Into<std::path::PathBuf>) {
+        let p = path.into();
+        self.save_store = crate::save_system::SaveStore::load_or_default(&p);
+        self.save_path = Some(p);
+        self.sync_save_store_to_vms();
+    }
+
+    pub fn save_store(&self) -> &crate::save_system::SaveStore {
+        &self.save_store
+    }
+
+    fn sync_save_store_to_vms(&mut self) {
+        self.vm.clear_host_save_vars();
+        for (k, &v) in &self.save_store.numbers {
+            self.vm.set_host_save_var(k.clone(), v);
+        }
+        for (k, v) in &self.save_store.strings {
+            self.vm.set_host_save_str(k.clone(), v.clone());
+        }
+        for ns in &mut self.node_scripts {
+            ns.vm.clear_host_save_vars();
+            for (k, &v) in &self.save_store.numbers {
+                ns.vm.set_host_save_var(k.clone(), v);
+            }
+            for (k, v) in &self.save_store.strings {
+                ns.vm.set_host_save_str(k.clone(), v.clone());
+            }
+        }
+    }
+
     pub fn attach_node_scripts(&mut self, scripts: Vec<NodeScriptAttachment>) -> Result<(), String> {
         self.node_scripts.clear();
         for att in scripts {
@@ -1139,6 +1175,12 @@ impl PlaytestSession {
                 if nid == att.node_id {
                     vm.set_host_rotation(0, rot);
                 }
+            }
+            for (k, &v) in &self.save_store.numbers {
+                vm.set_host_save_var(k.clone(), v);
+            }
+            for (k, v) in &self.save_store.strings {
+                vm.set_host_save_str(k.clone(), v.clone());
             }
             if let Some((id, 0)) = on_once {
                 vm.call_id(id, &[])
@@ -1373,6 +1415,36 @@ impl PlaytestSession {
                     self.vm.set_host_var(key.clone(), *value);
                     for ns in &mut self.node_scripts {
                         ns.vm.set_host_var(key.clone(), *value);
+                    }
+                }
+                HostCommand::SaveVar { key, value } => {
+                    self.save_store.set_number(key.clone(), *value);
+                    self.vm.set_host_save_var(key.clone(), *value);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_save_var(key.clone(), *value);
+                    }
+                    if let Some(ref path) = self.save_path {
+                        let _ = self.save_store.flush(path);
+                    }
+                }
+                HostCommand::DeleteSaveVar { key } => {
+                    self.save_store.delete(key);
+                    self.vm.remove_host_save_var(key);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.remove_host_save_var(key);
+                    }
+                    if let Some(ref path) = self.save_path {
+                        let _ = self.save_store.flush(path);
+                    }
+                }
+                HostCommand::SaveStr { key, value } => {
+                    self.save_store.set_string(key.clone(), value.clone());
+                    self.vm.set_host_save_str(key.clone(), value.clone());
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_save_str(key.clone(), value.clone());
+                    }
+                    if let Some(ref path) = self.save_path {
+                        let _ = self.save_store.flush(path);
                     }
                 }
                 &HostCommand::SetScale { id, scale } => {
@@ -4734,4 +4806,73 @@ on repeat(dt) {
         assert_eq!(get_var(&out2.host_commands, "key_jp"), Some(0.0));
     }
 
+
+    #[test]
+    fn playtest_persistent_save_var_and_save_str_roundtrip_and_backup_recovery() {
+        let dir = std::env::temp_dir().join("bbe_tier_e_save_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let save_file = dir.join("save_slot_0.json");
+
+        // Session 1: write number + string, verify same-frame load_var & load_str.
+        let src1 = r#"
+on update(dt: f64) {
+    save_var("floor", 7.0)
+    save_str("checkpoint", "Room_402")
+    let f: f64 = load_var("floor", 0.0)
+    set_var("loaded_floor", f)
+    set_var("has_cp", has_save_var("checkpoint"))
+}
+"#;
+        let mut s1 = PlaytestSession::start(src1, vec![]).expect("start s1");
+        s1.set_save_path(&save_file);
+        s1.step(1.0 / 60.0).expect("step s1");
+        assert!(save_file.is_file(), "atomic save file must exist on disk");
+        assert!((s1.save_store().get_number("floor", 0.0) - 7.0).abs() < 1e-6);
+        assert_eq!(s1.save_store().get_string("checkpoint", ""), "Room_402");
+
+        // Session 2: fresh PlaytestSession loads persisted values from disk, deletes one, updates floor.
+        let src2 = r#"
+on update(dt: f64) {
+    let f: f64 = load_var("floor", -1.0)
+    let cp: str = load_str("checkpoint", "none")
+    set_var("restored_floor", f)
+    log_text(cp)
+    delete_save_var("checkpoint")
+    save_var("floor", 8.0)
+}
+"#;
+        let mut s2 = PlaytestSession::start(src2, vec![]).expect("start s2");
+        s2.set_save_path(&save_file);
+        let out2 = s2.step(1.0 / 60.0).expect("step s2");
+        let mut saw_floor_7 = false;
+        let mut saw_cp_ok = false;
+        for cmd in &out2.host_commands {
+            if let HostCommand::SetVar { key, value } = cmd {
+                if key == "restored_floor" && (*value - 7.0).abs() < 0.01 {
+                    saw_floor_7 = true;
+                }
+            }
+            if let HostCommand::LogText { text } = cmd {
+                if text == "Room_402" {
+                    saw_cp_ok = true;
+                }
+            }
+        }
+        assert!(saw_floor_7, "session 2 must load persisted floor=7.0 from disk");
+        assert!(saw_cp_ok, "session 2 must load persisted checkpoint=Room_402 from disk");
+        assert!(!s2.save_store().has("checkpoint"), "delete_save_var must remove key");
+        assert!((s2.save_store().get_number("floor", 0.0) - 8.0).abs() < 1e-6);
+
+        // Corrupt primary file; session 3 must recover cleanly from .json.bak!
+        std::fs::write(&save_file, b"{corrupt").unwrap();
+        let mut s3 = PlaytestSession::start("on update(dt: f64) {}", vec![]).expect("start s3");
+        s3.set_save_path(&save_file);
+        assert!(
+            s3.save_store().has("floor"),
+            "corrupt primary save must auto-recover from .json.bak"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

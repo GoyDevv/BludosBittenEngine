@@ -128,6 +128,8 @@ object BbeNativeBridge {
     external fun audioRenderPcm16(outBuffer: ShortArray): Int
     external fun coopHostStart(bindAddr: String, hostName: String, hotelSeed: Long, maxPlayers: Int): String
     external fun coopJoin(hostAddr: String, joinCode: String, playerName: String): Boolean
+    external fun coopRelayHostStart(relayAddr: String, hostName: String, hotelSeed: Long, maxPlayers: Int): String
+    external fun coopRelayJoin(relayAddr: String, joinCode: String, playerName: String): Boolean
     external fun coopSendVoicePcm16(pcm: ShortArray, sampleRate: Int, x: Float, y: Float, z: Float, maxDist: Float, occlusion: Float): Boolean
     external fun coopStep(dtSec: Float): Int
     external fun coopStop()

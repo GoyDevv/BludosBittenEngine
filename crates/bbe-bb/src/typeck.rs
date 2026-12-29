@@ -227,6 +227,12 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("is_key_down".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
     checker.fn_sigs.insert("is_key_just_pressed".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
     checker.fn_sigs.insert("nav_add_link".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("save_var".into(), FnSig { params: vec![Ty::Str, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("load_var".into(), FnSig { params: vec![Ty::Str, Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("has_save_var".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("delete_save_var".into(), FnSig { params: vec![Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("save_str".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("load_str".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::Str });
 
     for item in &program.items {
         match item {

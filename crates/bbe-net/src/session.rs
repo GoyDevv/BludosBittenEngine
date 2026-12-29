@@ -92,6 +92,10 @@ impl<T: NetTransport> CoopHost<T> {
         &self.join_code
     }
 
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
+    }
+
     pub fn hotel_seed(&self) -> u64 {
         self.hotel_seed
     }
@@ -682,6 +686,10 @@ impl<T: NetTransport> CoopClient<T> {
 
     pub fn status(&self) -> &ClientStatus {
         &self.status
+    }
+
+    pub fn transport_mut(&mut self) -> &mut T {
+        &mut self.transport
     }
 
     pub fn players(&self) -> &[PlayerInfo] {

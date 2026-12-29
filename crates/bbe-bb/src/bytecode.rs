@@ -180,6 +180,12 @@ pub enum HostFn {
     IsKeyDown = 112,
     IsKeyJustPressed = 113,
     NavAddLink = 114,
+    SaveVar = 115,
+    LoadVar = 116,
+    HasSaveVar = 117,
+    DeleteSaveVar = 118,
+    SaveStr = 119,
+    LoadStr = 120,
 }
 
 #[inline]

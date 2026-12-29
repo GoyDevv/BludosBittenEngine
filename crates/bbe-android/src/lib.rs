@@ -1153,6 +1153,9 @@ impl SharedEditorScene {
                         }
                     }
                 }
+                HostCommand::SaveVar { .. }
+                | HostCommand::DeleteSaveVar { .. }
+                | HostCommand::SaveStr { .. } => {}
                 HostCommand::SetVisible { node_id, visible } => {
                     self.pending_visibility_updates.push((node_id, visible));
                 }
@@ -1966,6 +1969,9 @@ impl SharedEditorScene {
                         }
                     }
                 }
+                HostCommand::SaveVar { .. }
+                | HostCommand::DeleteSaveVar { .. }
+                | HostCommand::SaveStr { .. } => {}
             }
         }
     }

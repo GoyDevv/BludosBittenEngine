@@ -1831,6 +1831,12 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "is_key_down"
             | "is_key_just_pressed"
             | "nav_add_link"
+            | "save_var"
+            | "load_var"
+            | "has_save_var"
+            | "delete_save_var"
+            | "save_str"
+            | "load_str"
             | "play_anim"
             | "stop_anim"
             | "set_anim_speed"
@@ -2360,6 +2366,12 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         ("is_key_down(key)", "is_key_down(", "1.0 while key or gamepad button is held"),
         ("is_key_just_pressed(key)", "is_key_just_pressed(", "1.0 on frame key or gamepad button is pressed"),
         ("nav_add_link(x1,y1,z1,x2,y2,z2,bidir)", "nav_add_link(", "Add off-mesh NavMesh link (stairs/doors/floors)"),
+        ("save_var(key, val)", "save_var(", "Persist a number atomically to disk with checksum & backup"),
+        ("load_var(key, default)", "load_var(", "Load a saved number from disk (or default if missing)"),
+        ("has_save_var(key)", "has_save_var(", "1.0 if a saved number or string key exists on disk"),
+        ("delete_save_var(key)", "delete_save_var(", "Delete a saved key from disk"),
+        ("save_str(key, text)", "save_str(", "Persist a string atomically to disk with checksum & backup"),
+        ("load_str(key, default)", "load_str(", "Load a saved string from disk (or default if missing)"),
     ];
     for &(sig, ins, doc) in BUILTINS {
         let split_at = sig.find('(').unwrap_or(sig.len());
