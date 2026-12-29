@@ -1818,6 +1818,13 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "set_light_intensity"
             | "set_light_color"
             | "set_light_range"
+            | "grab_prop"
+            | "update_held_prop"
+            | "release_prop"
+            | "ai_register"
+            | "ai_notify_sound"
+            | "ai_set_peek"
+            | "ai_get_state"
             | "play_anim"
             | "stop_anim"
             | "set_anim_speed"
@@ -2334,6 +2341,13 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         ("restart_scene()", "restart_scene()", "Reload and restart the current scene"),
         ("stop_sound(id)", "stop_sound(", "Stop active audio (0 = stop all)"),
         ("play_sound_3d(id, x, y, z, vol)", "play_sound_3d(", "Play a spatial 3D sound at world XYZ"),
+        ("grab_prop(id, cx, cy, cz)", "grab_prop(", "Grab a physics prop within reach"),
+        ("update_held_prop(cx, cy, cz, fx, fy, fz)", "update_held_prop(", "Carry held prop in front of camera"),
+        ("release_prop(fx, fy, fz, throw)", "release_prop(", "Place (0) or throw (1) held prop"),
+        ("ai_register(id, view_r, hear_r)", "ai_register(", "Register node as stalking/peeking AI agent"),
+        ("ai_notify_sound(x, y, z, loud)", "ai_notify_sound(", "Alert AI agents to a 3D sound"),
+        ("ai_set_peek(id, tx, ty, tz)", "ai_set_peek(", "Put AI agent into Peeking state at target"),
+        ("ai_get_state(id)", "ai_get_state(", "Get AI alert level (0=Patrol..3=Chase)"),
     ];
     for &(sig, ins, doc) in BUILTINS {
         let split_at = sig.find('(').unwrap_or(sig.len());

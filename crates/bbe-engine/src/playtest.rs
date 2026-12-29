@@ -345,6 +345,8 @@ pub struct PlaytestSession {
     on_collision: Option<(u16, u8)>,
     input: InputState,
     fixed_clock: FixedTimestep,
+    interaction: crate::interaction::InteractionController,
+    ai_agents: HashMap<u64, crate::ai_fsm::AiAgent>,
 }
 
 impl PlaytestSession {
@@ -614,6 +616,8 @@ impl PlaytestSession {
             on_collision,
             input: InputState::new(),
             fixed_clock: FixedTimestep::new(1.0 / 60.0, 8),
+            interaction: crate::interaction::InteractionController::new(crate::interaction::GrabConfig::default()),
+            ai_agents: HashMap::new(),
         })
     }
 
@@ -1313,6 +1317,63 @@ impl PlaytestSession {
                                 }
                             }
                         }
+                    }
+                }
+                &HostCommand::GrabProp { node_id, cam_pos } => {
+                    let nid = u64::from(node_id);
+                    if let Some((_, bh)) = self.physics_bodies.iter().find(|&&(id, _)| id == nid).copied() {
+                        let hh = self
+                            .node_scales
+                            .get(&nid)
+                            .map(|s| (s[1].abs() * 0.5).max(0.05))
+                            .unwrap_or(0.5);
+                        self.interaction.try_grab(&self.physics, node_id, bh, hh, cam_pos);
+                    }
+                }
+                &HostCommand::UpdateHeldProp { cam_pos, cam_fwd } => {
+                    if let Some((prop_id, pos)) = self.interaction.update_held(&mut self.physics, cam_pos, cam_fwd) {
+                        let nid = u64::from(prop_id);
+                        self.node_positions.insert(nid, pos);
+                        self.vm.set_host_position(nid, pos);
+                        pose_changed = true;
+                    }
+                }
+                &HostCommand::ReleaseProp { cam_fwd, throw_prop } => {
+                    if throw_prop {
+                        let _ = self.interaction.throw_held(&mut self.physics, cam_fwd);
+                    } else if let Some(held) = self.interaction.held {
+                        let cur_pos = self
+                            .physics
+                            .body_transform(held.body)
+                            .map(|tf| tf.position.to_array())
+                            .unwrap_or([0.0, 0.5, 0.0]);
+                        let _ = self.interaction.place_held_on_surface(
+                            &mut self.physics,
+                            [cur_pos[0], cur_pos[1] - held.half_height, cur_pos[2]],
+                        );
+                    }
+                    pose_changed = true;
+                }
+                &HostCommand::AiRegister { node_id, view_range, hear_range } => {
+                    let nid = u64::from(node_id);
+                    let pos = self.node_positions.get(&nid).copied().unwrap_or([0.0; 3]);
+                    let mut cfg = crate::ai_fsm::PerceptionConfig::default();
+                    cfg.vision_range = view_range;
+                    cfg.hearing_range = hear_range;
+                    let agent = crate::ai_fsm::AiAgent::new(node_id, pos, cfg);
+                    self.vm.set_host_ai_state(nid, agent.state.alert_level());
+                    self.ai_agents.insert(nid, agent);
+                }
+                &HostCommand::AiNotifySound { pos, loudness } => {
+                    for agent in self.ai_agents.values_mut() {
+                        agent.notify_sound(pos, loudness);
+                    }
+                }
+                &HostCommand::AiSetPeek { node_id, target } => {
+                    let nid = u64::from(node_id);
+                    if let Some(agent) = self.ai_agents.get_mut(&nid) {
+                        agent.enter_peek(target);
+                        self.vm.set_host_ai_state(nid, agent.state.alert_level());
                     }
                 }
                 _ => {}
@@ -2376,6 +2437,70 @@ impl PlaytestSession {
         }
 
         self.vm.clear_host_button_clicks();
+        if !self.ai_agents.is_empty() {
+            let mut targets = Vec::new();
+            if let Some(cam_id) = self.active_camera_id {
+                if let Some(&pos) = self.node_positions.get(&cam_id) {
+                    targets.push(crate::ai_fsm::TargetCandidate {
+                        id: cam_id.min(u32::MAX as u64) as u32,
+                        position: pos,
+                        noise_level: 0.0,
+                    });
+                }
+            }
+            if targets.is_empty() {
+                for &cb_id in self.character_bodies.keys() {
+                    if let Some(&pos) = self.node_positions.get(&cb_id) {
+                        targets.push(crate::ai_fsm::TargetCandidate {
+                            id: cb_id.min(u32::MAX as u64) as u32,
+                            position: pos,
+                            noise_level: 0.0,
+                        });
+                    }
+                }
+            }
+            let mut occluders: Vec<bbe_core::Aabb> = Vec::new();
+            for (&nid, &pos) in &self.node_positions {
+                if self.ai_agents.contains_key(&nid) || self.active_camera_id == Some(nid) || self.character_bodies.contains_key(&nid) {
+                    continue;
+                }
+                let sc = self.node_scales.get(&nid).copied().unwrap_or([1.0; 3]);
+                let half = Vec3::new(
+                    (sc[0].abs() * 0.5).max(0.05),
+                    (sc[1].abs() * 0.5).max(0.05),
+                    (sc[2].abs() * 0.5).max(0.05),
+                );
+                let p = Vec3::from_array(pos);
+                occluders.push(bbe_core::Aabb::from_center_half_extents(p, half));
+            }
+            let mut ai_ids: Vec<u64> = self.ai_agents.keys().copied().collect();
+            ai_ids.sort_unstable();
+            for ai_id in ai_ids {
+                if let Some(agent) = self.ai_agents.get_mut(&ai_id) {
+                    let out = agent.step(clamped_dt, &targets, &occluders, &[], None);
+                    let lvl = out.alert_level;
+                    let agent_pos = agent.position;
+                    self.node_positions.insert(ai_id, agent_pos);
+                    let yaw_deg = out.look_dir[0].atan2(-out.look_dir[2]).to_degrees();
+                    let rot_deg = [0.0, yaw_deg, 0.0];
+                    self.node_rotations.insert(ai_id, rot_deg);
+                    self.vm.set_host_position(ai_id, agent_pos);
+                    self.vm.set_host_rotation(ai_id, rot_deg);
+                    self.vm.set_host_ai_state(ai_id, lvl);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_ai_state(ai_id, lvl);
+                        if ns.node_id == ai_id {
+                            ns.vm.set_host_ai_state(0, lvl);
+                        }
+                    }
+                    body_updates.push(BodyTransformUpdate {
+                        id: ai_id,
+                        position: agent_pos,
+                        rotation_deg: rot_deg,
+                    });
+                }
+            }
+        }
         for ns in &mut self.node_scripts {
             ns.vm.clear_host_button_clicks();
         }
@@ -2762,6 +2887,15 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::SetLightRange { node_id: 0, range } => HostCommand::SetLightRange {
             node_id: owner_id.min(u32::MAX as u64) as u32,
             range,
+        },
+        HostCommand::AiRegister { node_id: 0, view_range, hear_range } => HostCommand::AiRegister {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            view_range,
+            hear_range,
+        },
+        HostCommand::AiSetPeek { node_id: 0, target } => HostCommand::AiSetPeek {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            target,
         },
         other => other,
     }
@@ -4361,6 +4495,71 @@ fn on_update(dt: f64) {
         assert!(saw_light_retarget, "node script set_light_enabled(0, 0) must retarget to owner node 42");
         assert!(saw_ray_hit_11, "Rapier raycast must skip sensor node 12 and hit solid box node 11");
         assert!(saw_main_collision, "main script on_collision must fire when dynamic cube hits floor");
+    }
+
+    #[test]
+    fn playtest_interaction_grab_carry_release_and_ai_agent_work_from_bb() {
+        let script = r#"
+fn on_once() {
+    ai_register(20, 20.0, 15.0)
+    ai_set_peek(20, 0.0, 1.0, 0.0)
+    grab_prop(21, 0.0, 1.0, 0.0)
+}
+fn on_update(dt: f64) {
+    update_held_prop(0.0, 1.0, 0.0, 0.0, 0.0, -1.0)
+    let st = ai_get_state(20)
+    if st == 2 {
+        set_var("ai_peeking", 1.0)
+    }
+    if elapsed() > 0.04 {
+        release_prop(0.0, 0.0, -1.0, 1)
+    }
+}
+"#;
+        let mut prop_phys = PhysicsBodyConfig::default();
+        prop_phys.enabled = true;
+        prop_phys.body_type = 0;
+        prop_phys.collider_enabled = true;
+        prop_phys.collider_shape = 1;
+        prop_phys.shape_kind = 0;
+
+        let snaps = vec![
+            TransformSnapshot {
+                id: 20,
+                position: [0.0, 0.0, -6.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0, 2.0, 1.0],
+                physics: PhysicsBodyConfig::default(),
+            },
+            TransformSnapshot {
+                id: 21,
+                position: [0.0, 1.0, -1.0],
+                rotation_deg: [0.0; 3],
+                scale: [0.6, 0.6, 0.6],
+                physics: prop_phys,
+            },
+        ];
+
+        let mut session = PlaytestSession::start(script, snaps).unwrap();
+        let mut saw_ai_peeking = false;
+        let mut held_moved = false;
+        for _ in 0..10 {
+            let out = session.step(1.0 / 60.0).unwrap();
+            for cmd in &out.host_commands {
+                if let HostCommand::SetVar { key, value } = cmd {
+                    if key == "ai_peeking" && *value > 0.5 {
+                        saw_ai_peeking = true;
+                    }
+                }
+            }
+            for u in &out.body_updates {
+                if u.id == 21 && u.position[2] < -1.1 {
+                    held_moved = true;
+                }
+            }
+        }
+        assert!(saw_ai_peeking, "ai_set_peek + ai_get_state must report alert level 2 (Peek)");
+        assert!(held_moved, "grab_prop + update_held_prop + release_prop must move dynamic prop");
     }
 
 }

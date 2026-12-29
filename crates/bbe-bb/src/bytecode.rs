@@ -167,6 +167,13 @@ pub enum HostFn {
     RestartScene = 99,
     StopSound = 100,
     PlaySound3d = 101,
+    GrabProp = 102,
+    UpdateHeldProp = 103,
+    ReleaseProp = 104,
+    AiRegister = 105,
+    AiNotifySound = 106,
+    AiSetPeek = 107,
+    AiGetState = 108,
 }
 
 #[inline]

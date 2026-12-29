@@ -110,6 +110,12 @@ pub enum HostCommand {
     RestartScene,
     StopSound { id: u64 },
     PlaySound3d { id: u64, pos: [f32; 3], volume: f32 },
+    GrabProp { node_id: u32, cam_pos: [f32; 3] },
+    UpdateHeldProp { cam_pos: [f32; 3], cam_fwd: [f32; 3] },
+    ReleaseProp { cam_fwd: [f32; 3], throw_prop: bool },
+    AiRegister { node_id: u32, view_range: f32, hear_range: f32 },
+    AiNotifySound { pos: [f32; 3], loudness: f32 },
+    AiSetPeek { node_id: u32, target: [f32; 3] },
 }
 
 pub type HostRaycastFn<'a> = &'a dyn Fn([f32; 3], [f32; 3], f32, f32) -> Option<(u64, f32)>;
@@ -178,6 +184,7 @@ pub struct Vm {
     rng_state: u64,
     host_rotations: HashMap<u64, [f32; 3]>,
     host_velocities: HashMap<u64, [f32; 3]>,
+    host_ai_states: HashMap<u64, u8>,
     host_char_flags: HashMap<u64, u8>,
     host_node_names: HashMap<String, u64>,
     host_node_parents: HashMap<u64, u64>,
@@ -224,6 +231,7 @@ impl Vm {
             rng_state: 0x9E37_79B9_7F4A_7C15,
             host_rotations: HashMap::new(),
             host_velocities: HashMap::new(),
+            host_ai_states: HashMap::new(),
             host_char_flags: HashMap::new(),
             host_node_names: HashMap::new(),
             host_node_parents: HashMap::new(),
@@ -295,6 +303,10 @@ impl Vm {
 
     pub fn set_host_velocity(&mut self, id: u64, vel: [f32; 3]) {
         self.host_velocities.insert(id, vel);
+    }
+
+    pub fn set_host_ai_state(&mut self, id: u64, state: u8) {
+        self.host_ai_states.insert(id, state);
     }
 
     pub fn set_host_char_flags(&mut self, id: u64, on_floor: bool, on_wall: bool, on_ceiling: bool) {
@@ -1713,6 +1725,56 @@ impl Vm {
                                 volume: if vol.is_finite() { vol.clamp(0.0, 2.0) } else { 1.0 },
                             });
                             *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GrabProp as u8 => {
+                            self.host_commands.push(HostCommand::GrabProp {
+                                node_id: id_u64.min(u32::MAX as u64) as u32,
+                                cam_pos: [f32_at(1), f32_at(2), f32_at(3)],
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::UpdateHeldProp as u8 => {
+                            self.host_commands.push(HostCommand::UpdateHeldProp {
+                                cam_pos: [f32_at(0), f32_at(1), f32_at(2)],
+                                cam_fwd: [f32_at(3), f32_at(4), f32_at(5)],
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::ReleaseProp as u8 => {
+                            self.host_commands.push(HostCommand::ReleaseProp {
+                                cam_fwd: [f32_at(0), f32_at(1), f32_at(2)],
+                                throw_prop: f32_at(3) != 0.0,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::AiRegister as u8 => {
+                            let vr = f32_at(1);
+                            let hr = f32_at(2);
+                            self.host_commands.push(HostCommand::AiRegister {
+                                node_id: id_u64.min(u32::MAX as u64) as u32,
+                                view_range: if vr.is_finite() { vr.max(1.0) } else { 16.0 },
+                                hear_range: if hr.is_finite() { hr.max(1.0) } else { 12.0 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::AiNotifySound as u8 => {
+                            let loud = f32_at(3);
+                            self.host_commands.push(HostCommand::AiNotifySound {
+                                pos: [f32_at(0), f32_at(1), f32_at(2)],
+                                loudness: if loud.is_finite() { loud.clamp(0.0, 2.0) } else { 0.5 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::AiSetPeek as u8 => {
+                            self.host_commands.push(HostCommand::AiSetPeek {
+                                node_id: id_u64.min(u32::MAX as u64) as u32,
+                                target: [f32_at(1), f32_at(2), f32_at(3)],
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::AiGetState as u8 => {
+                            let st = self.host_ai_states.get(&id_u64).copied().unwrap_or(0);
+                            *regs.add(base + a) = Value::from_i32(i32::from(st));
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }

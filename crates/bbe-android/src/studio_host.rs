@@ -6351,6 +6351,34 @@ impl StudioHost {
                 }
                 NodeKind::AudioSource => {
                     let wt = self.ui.scene.world_transform(node.id);
+                    let mut has_native_clip = false;
+                    let clip_trim = node.audio.clip_name.trim();
+                    if !clip_trim.is_empty() {
+                        let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+                        if let Some(proj_name) = self.ui.active_project.as_deref() {
+                            let proj_root = self.ui.storage.project_dir(proj_name);
+                            candidates.push(proj_root.join(clip_trim));
+                            candidates.push(proj_root.join("assets").join(clip_trim));
+                            candidates.push(proj_root.join("audio").join(clip_trim));
+                        }
+                        let direct = std::path::PathBuf::from(clip_trim);
+                        if direct.is_absolute() {
+                            candidates.push(direct);
+                        }
+                        for cand in candidates {
+                            if let Ok(bytes) = std::fs::read(&cand) {
+                                let is_ogg = cand
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.eq_ignore_ascii_case("ogg"))
+                                    .unwrap_or(false);
+                                if crate::audio_bridge::load_native_clip(nid as u32, &bytes, is_ogg) {
+                                    has_native_clip = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     scene.upsert_audio_source(
                         nid,
                         super::AudioSourceConfig {
@@ -6365,6 +6393,7 @@ impl StudioHost {
                             max_distance: node.audio.max_distance,
                             rolloff_mode: node.audio.rolloff_mode,
                             spatial_blend: node.audio.spatial_blend,
+                            has_native_clip,
                         },
                     );
                 }

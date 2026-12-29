@@ -248,6 +248,7 @@ struct AudioSourceConfig {
     max_distance: f32,
     rolloff_mode: u8,
     spatial_blend: f32,
+    has_native_clip: bool,
 }
 
 impl Default for AudioSourceConfig {
@@ -264,6 +265,7 @@ impl Default for AudioSourceConfig {
             max_distance: 25.0,
             rolloff_mode: 0,
             spatial_blend: 1.0,
+            has_native_clip: false,
         }
     }
 }
@@ -1504,27 +1506,49 @@ impl SharedEditorScene {
                         let p = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
                         (p, [0.0, 0.0, -1.0])
                     });
+                    crate::audio_bridge::set_native_listener(
+                        listener_pos[0],
+                        listener_pos[1],
+                        listener_pos[2],
+                        listener_fwd[0],
+                        listener_fwd[1],
+                        listener_fwd[2],
+                    );
                     for (&nid, src) in &self.audio_sources {
                         if src.enabled && src.play_on_start {
-                            let spatial_mult = if src.spatial {
-                                bbe_engine::compute_spatial_volume(
-                                    listener_pos,
-                                    listener_fwd,
-                                    src.position,
-                                    src.min_distance,
-                                    src.max_distance,
-                                    src.rolloff_mode,
-                                    src.spatial_blend,
-                                )
+                            if src.has_native_clip {
+                                let _ = crate::audio_bridge::play_native_clip(
+                                    nid as u32,
+                                    src.volume.clamp(0.0, 2.0),
+                                    src.pitch.clamp(0.25, 4.0),
+                                    src.looping,
+                                    if src.looping { 3 } else { 0 },
+                                    src.spatial,
+                                    src.position[0],
+                                    src.position[1],
+                                    src.position[2],
+                                );
                             } else {
-                                1.0
-                            };
-                            self.pending_audio_cues.push(AudioCueEvent {
-                                sound_id: nid as u32,
-                                volume: (src.volume * spatial_mult).clamp(0.0, 1.0),
-                                pitch: src.pitch,
-                                looping: src.looping,
-                            });
+                                let spatial_mult = if src.spatial {
+                                    bbe_engine::compute_spatial_volume(
+                                        listener_pos,
+                                        listener_fwd,
+                                        src.position,
+                                        src.min_distance,
+                                        src.max_distance,
+                                        src.rolloff_mode,
+                                        src.spatial_blend,
+                                    )
+                                } else {
+                                    1.0
+                                };
+                                self.pending_audio_cues.push(AudioCueEvent {
+                                    sound_id: nid as u32,
+                                    volume: (src.volume * spatial_mult).clamp(0.0, 1.0),
+                                    pitch: src.pitch,
+                                    looping: src.looping,
+                                });
+                            }
                         }
                     }
                     self.playtest = Some(session);
@@ -1552,6 +1576,7 @@ impl SharedEditorScene {
             if let Some(saved2d) = self.saved_nodes_2d.take() {
                 self.nodes_2d = saved2d;
             }
+            crate::audio_bridge::stop_all_native_audio();
             self.active_2d_overlaps.clear();
             self.pending_audio_cues.clear();
             self.pending_ui_updates.clear();
@@ -1702,31 +1727,53 @@ impl SharedEditorScene {
                         let p = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
                         (p, [0.0, 0.0, -1.0])
                     });
-                    let (volume, pitch, looping) = match src {
-                        Some(a) => {
-                            let spatial_mult = if a.spatial {
-                                bbe_engine::compute_spatial_volume(
-                                    listener_pos,
-                                    listener_fwd,
-                                    a.position,
-                                    a.min_distance,
-                                    a.max_distance,
-                                    a.rolloff_mode,
-                                    a.spatial_blend,
-                                )
-                            } else {
-                                1.0
-                            };
-                            ((a.volume * spatial_mult).clamp(0.0, 1.0), a.pitch, a.looping)
-                        }
-                        None => (0.85, 1.0, false),
-                    };
-                    self.pending_audio_cues.push(AudioCueEvent {
-                        sound_id: sound_id as u32,
-                        volume,
-                        pitch,
-                        looping,
-                    });
+                    crate::audio_bridge::set_native_listener(
+                        listener_pos[0],
+                        listener_pos[1],
+                        listener_pos[2],
+                        listener_fwd[0],
+                        listener_fwd[1],
+                        listener_fwd[2],
+                    );
+                    if let Some(a) = src.filter(|a| a.has_native_clip) {
+                        let _ = crate::audio_bridge::play_native_clip(
+                            sound_id as u32,
+                            a.volume.clamp(0.0, 2.0),
+                            a.pitch.clamp(0.25, 4.0),
+                            a.looping,
+                            if a.looping { 3 } else { 0 },
+                            a.spatial,
+                            a.position[0],
+                            a.position[1],
+                            a.position[2],
+                        );
+                    } else {
+                        let (volume, pitch, looping) = match src {
+                            Some(a) => {
+                                let spatial_mult = if a.spatial {
+                                    bbe_engine::compute_spatial_volume(
+                                        listener_pos,
+                                        listener_fwd,
+                                        a.position,
+                                        a.min_distance,
+                                        a.max_distance,
+                                        a.rolloff_mode,
+                                        a.spatial_blend,
+                                    )
+                                } else {
+                                    1.0
+                                };
+                                ((a.volume * spatial_mult).clamp(0.0, 1.0), a.pitch, a.looping)
+                            }
+                            None => (0.85, 1.0, false),
+                        };
+                        self.pending_audio_cues.push(AudioCueEvent {
+                            sound_id: sound_id as u32,
+                            volume,
+                            pitch,
+                            looping,
+                        });
+                    }
                 }
                 HostCommand::SetUiValue { id, value } => {
                     self.pending_ui_updates.push(UiUpdateEvent {
@@ -1796,7 +1843,13 @@ impl SharedEditorScene {
                 | HostCommand::NavMoveTo { .. }
                 | HostCommand::NavStop { .. }
                 | HostCommand::PhysicsExplosion { .. }
-                | HostCommand::JointSetMotor { .. } => {}
+                | HostCommand::JointSetMotor { .. }
+                | HostCommand::GrabProp { .. }
+                | HostCommand::UpdateHeldProp { .. }
+                | HostCommand::ReleaseProp { .. }
+                | HostCommand::AiRegister { .. }
+                | HostCommand::AiNotifySound { .. }
+                | HostCommand::AiSetPeek { .. } => {}
                 HostCommand::HotelGenerate { seed, floors, rooms_per_floor } => {
                     let _ = crate::net_bridge::generate_hotel_summary_json(seed, floors, rooms_per_floor);
                 }
@@ -1843,30 +1896,52 @@ impl SharedEditorScene {
                         let p = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
                         (p, [0.0, 0.0, -1.0])
                     });
+                    crate::audio_bridge::set_native_listener(
+                        listener_pos[0],
+                        listener_pos[1],
+                        listener_pos[2],
+                        listener_fwd[0],
+                        listener_fwd[1],
+                        listener_fwd[2],
+                    );
                     let src = self
                         .audio_sources
                         .get(&(sound_id as u64))
                         .copied()
                         .filter(|a| a.enabled);
-                    let (min_d, max_d, rolloff, blend, pitch, looping) = match src {
-                        Some(a) => (a.min_distance, a.max_distance, a.rolloff_mode, a.spatial_blend.max(0.5), a.pitch, a.looping),
-                        None => (1.5, 32.0, 1u8, 1.0, 1.0, false),
-                    };
-                    let spatial_mult = bbe_engine::compute_spatial_volume(
-                        listener_pos,
-                        listener_fwd,
-                        pos,
-                        min_d,
-                        max_d,
-                        rolloff,
-                        blend,
-                    );
-                    self.pending_audio_cues.push(AudioCueEvent {
-                        sound_id: sound_id as u32,
-                        volume: (base_vol * spatial_mult).clamp(0.0, 1.0),
-                        pitch,
-                        looping,
-                    });
+                    if let Some(a) = src.filter(|a| a.has_native_clip) {
+                        let _ = crate::audio_bridge::play_native_clip(
+                            sound_id as u32,
+                            (base_vol * a.volume).clamp(0.0, 2.0),
+                            a.pitch.clamp(0.25, 4.0),
+                            a.looping,
+                            0,
+                            true,
+                            pos[0],
+                            pos[1],
+                            pos[2],
+                        );
+                    } else {
+                        let (min_d, max_d, rolloff, blend, pitch, looping) = match src {
+                            Some(a) => (a.min_distance, a.max_distance, a.rolloff_mode, a.spatial_blend.max(0.5), a.pitch, a.looping),
+                            None => (1.5, 32.0, 1u8, 1.0, 1.0, false),
+                        };
+                        let spatial_mult = bbe_engine::compute_spatial_volume(
+                            listener_pos,
+                            listener_fwd,
+                            pos,
+                            min_d,
+                            max_d,
+                            rolloff,
+                            blend,
+                        );
+                        self.pending_audio_cues.push(AudioCueEvent {
+                            sound_id: sound_id as u32,
+                            volume: (base_vol * spatial_mult).clamp(0.0, 1.0),
+                            pitch,
+                            looping,
+                        });
+                    }
                 }
                 HostCommand::SetFov { node_id, fov_deg } => {
                     for (&nid, cam) in &mut self.camera_nodes {
@@ -2028,6 +2103,20 @@ impl SharedEditorScene {
             return None;
         }
         session.set_input(input_x, input_y, input_pressed_mask);
+        if let Some((lp, lf)) = self.audio_listener_pose {
+            crate::audio_bridge::set_native_listener(lp[0], lp[1], lp[2], lf[0], lf[1], lf[2]);
+        } else if let Some(cam) = self.params.active_camera_override {
+            let q = bbe_core::euler_yxz_deg_to_quat(cam.rotation_deg);
+            let fwd = (q * bbe_core::Vec3::NEG_Z).to_array();
+            crate::audio_bridge::set_native_listener(
+                cam.position[0],
+                cam.position[1],
+                cam.position[2],
+                fwd[0],
+                fwd[1],
+                fwd[2],
+            );
+        }
         match session.step(dt) {
             Ok(tick) => {
                 for update in &tick.body_updates {
@@ -4096,6 +4185,68 @@ on repeat(dt) {
 
         assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
         assert!((scene.params.time_of_day_hours - initial_time).abs() < 1e-4);
+    }
+
+    #[test]
+    fn playtest_native_wav_clip_routes_to_audio_bridge_without_fallback_beep() {
+        assert!(crate::audio_bridge::init_native_audio(48_000));
+        // Build a tiny valid 48kHz 16-bit mono WAV with a 440Hz tone (2400 samples = 50ms)
+        let num_samples: u32 = 2400;
+        let data_bytes = num_samples * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let s = ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 16_000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        assert!(crate::audio_bridge::load_native_clip(99, &wav, false));
+
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_audio_source(
+            99,
+            super::AudioSourceConfig {
+                volume: 0.9,
+                pitch: 1.0,
+                looping: false,
+                play_on_start: true,
+                enabled: true,
+                position: [0.0, 0.0, -1.0],
+                spatial: true,
+                min_distance: 1.0,
+                max_distance: 25.0,
+                rolloff_mode: 0,
+                spatial_blend: 1.0,
+                has_native_clip: true,
+            },
+        );
+        let msg = scene.set_playtest_mode(true, "fn on_update(dt: f64) {}");
+        assert!(msg.starts_with("OK:"), "unexpected playtest start: {msg}");
+        // Must NOT emit a fallback synthetic AudioCueEvent when a real native clip is loaded
+        assert!(scene.drain_audio_cues().is_empty());
+
+        let mut pcm = vec![0i16; 512];
+        crate::audio_bridge::render_native_pcm_i16(&mut pcm);
+        let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 100, "native audio bridge should render non-silent WAV PCM, peak={peak}");
+
+        // Stopping playtest must silence native audio
+        let _ = scene.set_playtest_mode(false, "");
+        pcm.fill(0);
+        crate::audio_bridge::render_native_pcm_i16(&mut pcm);
+        crate::audio_bridge::render_native_pcm_i16(&mut pcm);
+        let after_stop_peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(after_stop_peak < 10, "native audio should be silenced after playtest stop, peak={after_stop_peak}");
     }
 
     #[test]
