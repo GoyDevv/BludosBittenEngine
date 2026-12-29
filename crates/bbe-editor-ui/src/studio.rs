@@ -75,6 +75,10 @@ pub enum StudioAction {
     InstallExportedApk {
         apk_path: PathBuf,
     },
+    RotateSigningKey {
+        package_id: String,
+        app_name: String,
+    },
     TapPick3D(f32, f32),
     DragGizmo3D {
         start_nx: f32,
@@ -98,6 +102,14 @@ pub enum StudioAction {
         node_id: u32,
         pressed: bool,
         clicked: bool,
+    },
+    UiSliderChanged {
+        node_id: u32,
+        value: f32,
+    },
+    UiToggleChanged {
+        node_id: u32,
+        checked: bool,
     },
     UiTouch {
         node_id: u32,
@@ -519,6 +531,9 @@ pub struct BbeStudioUi {
     pub export_selected_target: ExportGameTarget,
     pub export_last_status: Option<Result<String, String>>,
     pub export_last_apk_path: Option<PathBuf>,
+    pub signing_key_vault_dir: Option<PathBuf>,
+    pub signing_key_info: Option<bbe_engine::signing::SigningKeyInfo>,
+    pub signing_key_checked_pkg: String,
     pub save_prefab_modal: bool,
     pub confirm_quit_open: bool,
     pub missing_camera_modal: bool,
@@ -720,6 +735,9 @@ impl BbeStudioUi {
             export_selected_target: ExportGameTarget::AndroidApk,
             export_last_status: None,
             export_last_apk_path: None,
+            signing_key_vault_dir: None,
+            signing_key_info: None,
+            signing_key_checked_pkg: String::new(),
             save_prefab_modal: false,
             confirm_quit_open: false,
             missing_camera_modal: false,
@@ -7574,6 +7592,7 @@ impl BbeStudioUi {
             let mut close_export = false;
             let mut trigger_export = false;
             let mut trigger_install: Option<PathBuf> = None;
+            let mut trigger_rotate_key = false;
             let mut settings_changed = false;
 
             let templates_dir = self.storage.templates_dir();
@@ -7868,6 +7887,92 @@ impl BbeStudioUi {
                                     {
                                         settings_changed = true;
                                     }
+
+                                    ui.add_space(8.0);
+                                    let vault_dir = self
+                                        .signing_key_vault_dir
+                                        .clone()
+                                        .unwrap_or_else(bbe_engine::signing::default_external_key_vault_dir);
+                                    let active_pkg = self.project_settings.package_id.trim().to_string();
+                                    if !active_pkg.is_empty() && self.signing_key_checked_pkg != active_pkg {
+                                        self.signing_key_checked_pkg = active_pkg.clone();
+                                        self.signing_key_info =
+                                            bbe_engine::signing::inspect_project_key(&vault_dir, &active_pkg);
+                                    }
+                                    egui::Frame::new()
+                                        .fill(Palette::BG_SURFACE)
+                                        .stroke(Stroke::new(1.0, Palette::BORDER))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("APK Signing Key (Unique Per Project · Outside App Data)")
+                                                        .size(10.0)
+                                                        .strong()
+                                                        .color(Palette::TEXT_PRIMARY),
+                                                );
+                                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                    let btn_label = if self.signing_key_info.is_some() {
+                                                        "Rotate Key"
+                                                    } else {
+                                                        "Generate Key"
+                                                    };
+                                                    if ui
+                                                        .add_enabled(
+                                                            !active_pkg.is_empty(),
+                                                            Button::new(
+                                                                RichText::new(btn_label)
+                                                                    .size(9.5)
+                                                                    .color(Palette::TEXT_PRIMARY),
+                                                            )
+                                                            .fill(Palette::BG_DEEP)
+                                                            .stroke(Stroke::new(1.0, Palette::BORDER))
+                                                            .corner_radius(CornerRadius::same(4))
+                                                            .min_size(vec2(78.0, 20.0)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        trigger_rotate_key = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.add_space(3.0);
+                                            if let Some(info) = &self.signing_key_info {
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "Encrypted key ready · {} · {}",
+                                                        info.alias, info.algorithm
+                                                    ))
+                                                    .size(9.5)
+                                                    .color(Palette::SUCCESS),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("SHA-256: {}", info.sha256_fingerprint))
+                                                        .size(8.5)
+                                                        .monospace()
+                                                        .color(Palette::TEXT_SECONDARY),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("Vault: {}", info.vault_file_path))
+                                                        .size(8.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "A unique encrypted ECDSA P-256 signing key will be auto-generated on export and saved outside app data so uninstalling never loses it.",
+                                                    )
+                                                    .size(9.0)
+                                                    .color(Palette::TEXT_SECONDARY),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("Vault Dir: {}", vault_dir.display()))
+                                                        .size(8.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
+                                            }
+                                        });
                                 }
                             } else if self.export_selected_target == ExportGameTarget::WindowsExe {
                                 ui.add_space(8.0);
@@ -8020,6 +8125,12 @@ impl BbeStudioUi {
                     use_gradle: self.project_settings.export_use_gradle,
                     template_path: tpl_path,
                     out_path,
+                });
+            }
+            if trigger_rotate_key {
+                actions.push(StudioAction::RotateSigningKey {
+                    package_id: self.project_settings.package_id.trim().to_string(),
+                    app_name: self.project_settings.app_name.trim().to_string(),
                 });
             }
             if let Some(apk_path) = trigger_install {

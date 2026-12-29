@@ -93,6 +93,9 @@ pub enum HostCommand {
     SetUiText { id: u64, text: String },
     SetUiColor { id: u64, rgba: [f32; 4] },
     SetUiPos { id: u64, x: f32, y: f32 },
+    SetUiChecked { id: u64, checked: bool },
+    PlayUiAnim { id: u64, preset: String },
+    StopUiAnim { id: u64 },
     LogText { text: String },
     SetVar { key: String, value: f64 },
     SetFov { node_id: u32, fov_deg: f32 },
@@ -229,6 +232,8 @@ pub struct Vm {
     host_save_vars: HashMap<String, f64>,
     host_save_strs: HashMap<String, String>,
     host_button_clicked: HashMap<u64, bool>,
+    host_ui_progress: HashMap<u64, f32>,
+    host_ui_checked: HashMap<u64, bool>,
     nav_remaining_map: HashMap<u32, f32>,
     host_dt: f64,
     host_next_spawn_id: u32,
@@ -287,6 +292,8 @@ impl Vm {
             host_save_vars: HashMap::new(),
             host_save_strs: HashMap::new(),
             host_button_clicked: HashMap::new(),
+            host_ui_progress: HashMap::new(),
+            host_ui_checked: HashMap::new(),
             nav_remaining_map: HashMap::new(),
             host_dt: 1.0 / 60.0,
             host_next_spawn_id: 100_000,
@@ -425,6 +432,14 @@ impl Vm {
 
     pub fn set_host_button_clicked(&mut self, id: u64, clicked: bool) {
         self.host_button_clicked.insert(id, clicked);
+    }
+
+    pub fn set_host_ui_progress(&mut self, id: u64, value: f32) {
+        self.host_ui_progress.insert(id, value);
+    }
+
+    pub fn set_host_ui_checked(&mut self, id: u64, checked: bool) {
+        self.host_ui_checked.insert(id, checked);
     }
 
     pub fn set_nav_remaining(&mut self, node_id: u32, dist: f32) {
@@ -1257,6 +1272,7 @@ impl Vm {
                         }
                         x if x == HostFn::SetUiProgress as u8 => {
                             let prog = f32_at(1).clamp(0.0, 1.0);
+                            self.host_ui_progress.insert(id_u64, prog);
                             self.host_commands.push(HostCommand::SetUiProgress { id: id_u64, progress: prog });
                             *regs.add(base + a) = Value::NIL;
                         }
@@ -2433,6 +2449,42 @@ impl Vm {
                         x if x == HostFn::GetDt as u8 => {
                             *regs.add(base + a) = Value::from_f64(self.host_dt);
                         }
+                        x if x == HostFn::GetUiProgress as u8 => {
+                            let val = self.host_ui_progress.get(&id_u64).copied().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(f64::from(val));
+                        }
+                        x if x == HostFn::GetUiChecked as u8 => {
+                            let chk = self.host_ui_checked.get(&id_u64).copied().unwrap_or(false);
+                            *regs.add(base + a) = Value::from_f64(if chk { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::SetUiChecked as u8 => {
+                            let arg1 = *regs.add(base + b + 1);
+                            let checked = if arg1.is_bool() {
+                                arg1.as_bool_unchecked()
+                            } else if arg1.is_i32() {
+                                arg1.as_i32_unchecked() != 0
+                            } else if arg1.is_f64() {
+                                arg1.as_f64_unchecked() != 0.0
+                            } else {
+                                false
+                            };
+                            self.host_ui_checked.insert(id_u64, checked);
+                            self.host_commands.push(HostCommand::SetUiChecked { id: id_u64, checked });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::PlayUiAnim as u8 => {
+                            let arg1 = *regs.add(base + b + 1);
+                            let preset = match arg1.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            self.host_commands.push(HostCommand::PlayUiAnim { id: id_u64, preset });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::StopUiAnim as u8 => {
+                            self.host_commands.push(HostCommand::StopUiAnim { id: id_u64 });
+                            *regs.add(base + a) = Value::NIL;
+                        }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
                 },
@@ -3293,5 +3345,34 @@ fn main() -> i32 {
         assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::CameraShake { .. })));
         assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::Vibrate { duration_ms: 120, .. })));
         assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::DestroyNode { node_id: 100_001 })));
+    }
+
+    #[test]
+    fn ui_progress_checked_and_anim_host_functions() {
+        let src = r#"
+fn main() -> f64 {
+    bite p0: f64 = get_ui_progress(10)
+    set_ui_progress(10, 0.75)
+    bite p1: f64 = get_ui_progress(10)
+    bite c0: f64 = get_ui_checked(11)
+    set_ui_checked(11, 1)
+    bite c1: f64 = get_ui_checked(11)
+    play_ui_anim(12, "bounce")
+    stop_ui_anim(12)
+    return p0 + p1 * 10.0 + c0 * 100.0 + c1 * 1000.0
+}
+"#;
+        let module = compile_source(src).expect("compile ui host fns");
+        let mut vm = Vm::new(module);
+        vm.set_host_ui_progress(10, 0.25);
+        vm.set_host_ui_checked(11, false);
+        let ret = vm.call("main", &[]).expect("run main").as_f64_unchecked();
+        // 0.25 + 7.5 + 0.0 + 1000.0 = 1007.75
+        assert!((ret - 1007.75).abs() < 1e-6, "unexpected ret: {ret}");
+        let cmds = vm.drain_host_commands();
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetUiProgress { id: 10, progress } if (*progress - 0.75).abs() < 1e-5)));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetUiChecked { id: 11, checked: true })));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::PlayUiAnim { id: 12, preset } if preset == "bounce")));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::StopUiAnim { id: 12 })));
     }
 }

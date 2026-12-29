@@ -138,6 +138,8 @@ object BbeNativeBridge {
     external fun engineSaveProfileJson(path: String, payloadJson: String): Boolean
     external fun engineLoadProfileJson(path: String): String
     external fun takePendingApkInstallPath(): String?
+    external fun setSigningKeyVaultDir(path: String)
+    external fun takePendingKeyMirrorPath(): String?
 }
 
 private sealed class ImportReadResult {
@@ -883,6 +885,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     runOnUiThread { installExportedApk(apkPath) }
                 }
             }
+            BbeNativeBridge.takePendingKeyMirrorPath()?.let { keyPath ->
+                if (keyPath.isNotBlank()) {
+                    SigningKeyStore.mirrorEncryptedKeyToDocuments(this, keyPath)
+                }
+            }
             if ((flags and BbeNativeBridge.FRAME_STATUS_IMPORT_REQUESTED) != 0) {
                 if (BbeNativeBridge.studioPollImportRequest()) {
                     runOnUiThread {
@@ -920,6 +927,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         super.onCreate(savedInstanceState)
         CrashHandler.install(this)
         BbeNativeBridge.studioSetPendingCrashDir(CrashHandler.pendingCrashesDir(this).absolutePath)
+        BbeNativeBridge.setSigningKeyVaultDir(SigningKeyStore.resolveVaultDir(this))
         val root = applyStorageRoot()
         CrashHandler.updateContext(this, root.absolutePath, "")
         CrashHandler.checkPreviousUncleanExit(this, root.absolutePath)

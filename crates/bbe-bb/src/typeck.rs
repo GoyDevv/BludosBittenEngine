@@ -266,6 +266,11 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("camera_shake".into(), FnSig { params: vec![Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("vibrate".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("get_dt".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_ui_progress".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_ui_checked".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_ui_checked".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("play_ui_anim".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("stop_ui_anim".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
 
     for item in &program.items {
         match item {

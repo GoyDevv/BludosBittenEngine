@@ -220,6 +220,11 @@ pub enum HostFn {
     CameraShake = 151,
     Vibrate = 152,
     GetDt = 153,
+    GetUiProgress = 154,
+    GetUiChecked = 155,
+    SetUiChecked = 156,
+    PlayUiAnim = 157,
+    StopUiAnim = 158,
 }
 
 #[inline]

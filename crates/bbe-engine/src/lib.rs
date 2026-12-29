@@ -5,6 +5,7 @@ pub mod coop_bridge;
 pub mod csg;
 pub mod desktop;
 pub mod export;
+pub mod signing;
 pub mod gizmo;
 pub mod hotel_gen;
 pub mod interaction;

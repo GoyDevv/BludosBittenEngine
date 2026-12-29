@@ -373,10 +373,14 @@ struct SharedEditorScene {
     project_action_bindings: Vec<bbe_engine::playtest::ProjectActionBinding>,
     playtest_keys_down: std::collections::HashSet<String>,
     pending_apk_install_path: Option<String>,
+    signing_key_vault_dir: Option<std::path::PathBuf>,
+    pending_key_mirror_path: Option<String>,
     wind_zones: Vec<WindZoneConfig>,
     pending_ui_text_updates: Vec<(u64, String)>,
     pending_ui_color_updates: Vec<(u64, [f32; 4])>,
     pending_ui_pos_updates: Vec<(u64, [f32; 2])>,
+    pending_ui_checked_updates: Vec<(u64, bool)>,
+    pending_ui_anim_updates: Vec<(u64, Option<String>)>,
     pending_active_camera: Option<u64>,
     pending_camera_pos_updates: Vec<(u64, [f32; 3])>,
     pending_camera_rot_updates: Vec<(u64, [f32; 3])>,
@@ -439,10 +443,14 @@ impl Default for SharedEditorScene {
             project_action_bindings: Vec::new(),
             playtest_keys_down: std::collections::HashSet::new(),
             pending_apk_install_path: None,
+            signing_key_vault_dir: None,
+            pending_key_mirror_path: None,
             wind_zones: Vec::new(),
             pending_ui_text_updates: Vec::new(),
             pending_ui_color_updates: Vec::new(),
             pending_ui_pos_updates: Vec::new(),
+            pending_ui_checked_updates: Vec::new(),
+            pending_ui_anim_updates: Vec::new(),
             pending_active_camera: None,
             pending_camera_pos_updates: Vec::new(),
             pending_camera_rot_updates: Vec::new(),
@@ -1077,6 +1085,40 @@ impl SharedEditorScene {
         self.apply_ui_host_commands(&cmds);
     }
 
+    pub fn dispatch_ui_slider(&mut self, node_id: u64, value: f32) {
+        let cmds = match self.playtest.as_mut() {
+            Some(session) => match session.set_ui_slider(node_id, value) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.pending_console_logs.push(format!("[.bb] {err}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.apply_ui_host_commands(&cmds);
+    }
+
+    pub fn dispatch_ui_toggle(&mut self, node_id: u64, checked: bool) {
+        let cmds = match self.playtest.as_mut() {
+            Some(session) => match session.set_ui_toggle(node_id, checked) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.pending_console_logs.push(format!("[.bb] {err}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.apply_ui_host_commands(&cmds);
+    }
+
+    pub fn sync_ui_control_state(&mut self, node_id: u64, progress: f32, checked: bool) {
+        if let Some(session) = self.playtest.as_mut() {
+            session.sync_ui_control_state(node_id, progress, checked);
+        }
+    }
+
     pub fn dispatch_ui_touch(&mut self, node_id: u64, phase: u8, x: f32, y: f32, dx: f32, dy: f32) {
         let touch_phase = match phase {
             0 => bbe_engine::playtest::UiTouchPhase::Down,
@@ -1159,6 +1201,15 @@ impl SharedEditorScene {
                 HostCommand::SetUiPos { id, x, y } => {
                     self.pending_ui_pos_updates.push((id, [x, y]));
                 }
+                HostCommand::SetUiChecked { id, checked } => {
+                    self.pending_ui_checked_updates.push((id, checked));
+                }
+                HostCommand::PlayUiAnim { id, ref preset } => {
+                    self.pending_ui_anim_updates.push((id, Some(preset.clone())));
+                }
+                HostCommand::StopUiAnim { id } => {
+                    self.pending_ui_anim_updates.push((id, None));
+                }
                 HostCommand::SetActiveCamera { node_id } => {
                     self.pending_active_camera = if node_id == 0 { None } else { Some(u64::from(node_id)) };
                 }
@@ -1190,6 +1241,14 @@ impl SharedEditorScene {
 
     fn drain_ui_pos_updates(&mut self) -> Vec<(u64, [f32; 2])> {
         std::mem::take(&mut self.pending_ui_pos_updates)
+    }
+
+    fn drain_ui_checked_updates(&mut self) -> Vec<(u64, bool)> {
+        std::mem::take(&mut self.pending_ui_checked_updates)
+    }
+
+    fn drain_ui_anim_updates(&mut self) -> Vec<(u64, Option<String>)> {
+        std::mem::take(&mut self.pending_ui_anim_updates)
     }
 
     fn take_pending_active_camera(&mut self) -> Option<u64> {
@@ -1511,6 +1570,8 @@ impl SharedEditorScene {
                     session.set_raw_keys_down(self.playtest_keys_down.clone());
                     session.set_wind_zones(self.wind_zones.clone());
                     self.pending_ui_text_updates.clear();
+                    self.pending_ui_checked_updates.clear();
+                    self.pending_ui_anim_updates.clear();
                     self.pending_ui_color_updates.clear();
                     self.pending_ui_pos_updates.clear();
                     self.pending_active_camera = None;
@@ -1927,6 +1988,15 @@ impl SharedEditorScene {
                 }
                 HostCommand::SetUiPos { id, x, y } => {
                     self.pending_ui_pos_updates.push((id, [x, y]));
+                }
+                HostCommand::SetUiChecked { id, checked } => {
+                    self.pending_ui_checked_updates.push((id, checked));
+                }
+                HostCommand::PlayUiAnim { id, ref preset } => {
+                    self.pending_ui_anim_updates.push((id, Some(preset.clone())));
+                }
+                HostCommand::StopUiAnim { id } => {
+                    self.pending_ui_anim_updates.push((id, None));
                 }
                 HostCommand::SetActiveCamera { node_id } => {
                     self.pending_active_camera = if node_id == 0 { None } else { Some(u64::from(node_id)) };
@@ -4203,6 +4273,43 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_takePendingApkInst
             .lock()
             .ok()
             .and_then(|mut s| s.pending_apk_install_path.take());
+        match path_opt {
+            Some(p) => unowned_env
+                .with_env(|env| env.new_string(p))
+                .resolve::<jni::errors::ThrowRuntimeExAndDefault>(),
+            None => JString::default(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setSigningKeyVaultDir<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) {
+    crate::crash_guard::run_guarded("setSigningKeyVaultDir", (), || {
+        let dir_str = unowned_env
+            .with_env(|env| path.try_to_string(env))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        if !dir_str.trim().is_empty() {
+            if let Ok(mut scene) = scene_state().lock() {
+                scene.signing_key_vault_dir = Some(std::path::PathBuf::from(dir_str.trim()));
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_takePendingKeyMirrorPath<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    crate::crash_guard::run_guarded("takePendingKeyMirrorPath", JString::default(), || {
+        let path_opt = scene_state()
+            .lock()
+            .ok()
+            .and_then(|mut s| s.pending_key_mirror_path.take());
         match path_opt {
             Some(p) => unowned_env
                 .with_env(|env| env.new_string(p))

@@ -406,6 +406,8 @@ pub struct PlatformExportReport {
     pub pak_bytes: usize,
     pub total_bytes: u64,
     pub entries_written: usize,
+    pub signing_fingerprint: Option<String>,
+    pub signing_key_vault_path: Option<String>,
 }
 
 /// Standard IEEE CRC-32 (used for ZIP local headers and central directory).
@@ -674,7 +676,44 @@ pub fn export_android_apk_from_template(
         pak_bytes: pak_bytes.len(),
         total_bytes: apk_bytes.len() as u64,
         entries_written: entries.len(),
+        signing_fingerprint: None,
+        signing_key_vault_path: None,
     })
+}
+
+
+/// Fast signed Android APK exporter:
+/// Packs `assets/game.bbpak` + metadata into the template APK with 16 KB `.so` alignment,
+/// loads or generates a unique per-project ECDSA P-256 signing key stored in `key_vault_dir`
+/// (outside app-private data), signs the APK using **Android APK Signature Scheme v2**,
+/// cryptographically verifies the v2 signature, and writes the signed APK to `output_apk_path`.
+pub fn export_android_apk_from_template_signed(
+    template_apk_path: &std::path::Path,
+    pak_bytes: &[u8],
+    spec: &ExportBuildSpec,
+    output_apk_path: &std::path::Path,
+    key_vault_dir: &std::path::Path,
+    stored_outside_app_data: bool,
+) -> Result<PlatformExportReport, String> {
+    let mut report =
+        export_android_apk_from_template(template_apk_path, pak_bytes, spec, output_apk_path)?;
+    let unsigned_apk = std::fs::read(output_apk_path)
+        .map_err(|e| format!("failed to read packed unsigned APK for signing: {e}"))?;
+    let (key, _created) = crate::signing::ensure_project_signing_key(
+        key_vault_dir,
+        &spec.package_id,
+        &spec.app_name,
+        None,
+        stored_outside_app_data,
+    )?;
+    let signed_apk = crate::signing::sign_apk_v2(&unsigned_apk, &key)?;
+    let verified = crate::signing::verify_apk_v2(&signed_apk)?;
+    std::fs::write(output_apk_path, &signed_apk)
+        .map_err(|e| format!("failed to write v2-signed APK: {e}"))?;
+    report.total_bytes = signed_apk.len() as u64;
+    report.signing_fingerprint = Some(verified.sha256_fingerprint);
+    report.signing_key_vault_path = Some(key.info.vault_file_path.clone());
+    Ok(report)
 }
 
 /// Generates a ready-to-build Gradle Android project scaffold inside `<output_dir>`
@@ -753,6 +792,8 @@ android {{
         pak_bytes: pak_bytes.len(),
         total_bytes: pak_bytes.len() as u64,
         entries_written: 4,
+        signing_fingerprint: None,
+        signing_key_vault_path: None,
     })
 }
 
@@ -794,6 +835,8 @@ pub fn export_windows_bundle_from_template(
         pak_bytes: pak_bytes.len(),
         total_bytes: exe_bytes + pak_bytes.len() as u64 + meta_json.len() as u64,
         entries_written: 3,
+        signing_fingerprint: None,
+        signing_key_vault_path: None,
     })
 }
 
@@ -1061,4 +1104,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn signed_apk_export_creates_unique_keys_per_project_and_verifies_v2_signature() {
+        let root = std::env::temp_dir().join(format!(
+            "bbe_signed_apk_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let vault_dir = root.join("Documents/BludosBittenKeys");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let tpl_entries = vec![
+            make_stored_zip_entry("AndroidManifest.xml", b"AXML_DUMMY".to_vec()),
+            make_stored_zip_entry("classes.dex", b"dex\n035\0".to_vec()),
+        ];
+        let tpl_apk = root.join("bbe-android-template.apk");
+        std::fs::write(&tpl_apk, write_aligned_zip(&tpl_entries)).unwrap();
+
+        let spec_a = ExportBuildSpec {
+            app_name: "HotelHorror".to_string(),
+            package_id: "com.bludosdev.hotel_horror".to_string(),
+            version_code: 1,
+            version_name: "1.0.0".to_string(),
+            permissions: vec!["android.permission.INTERNET".to_string()],
+            orientation: "Landscape".to_string(),
+            renderer_preference: "Vulkan".to_string(),
+            target_fps: 60,
+            use_gradle: false,
+        };
+        let spec_b = ExportBuildSpec {
+            app_name: "NeonDrift".to_string(),
+            package_id: "com.bludosdev.neon_drift".to_string(),
+            version_code: 1,
+            version_name: "1.0.0".to_string(),
+            permissions: vec!["android.permission.INTERNET".to_string()],
+            orientation: "Landscape".to_string(),
+            renderer_preference: "Vulkan".to_string(),
+            target_fps: 60,
+            use_gradle: false,
+        };
+
+        let apk_a = root.join("exports/hotel.apk");
+        let apk_b = root.join("exports/neon.apk");
+        let rep_a = export_android_apk_from_template_signed(
+            &tpl_apk,
+            b"BBPK_GAME_A",
+            &spec_a,
+            &apk_a,
+            &vault_dir,
+            true,
+        )
+        .expect("signed APK A");
+        let rep_b = export_android_apk_from_template_signed(
+            &tpl_apk,
+            b"BBPK_GAME_B",
+            &spec_b,
+            &apk_b,
+            &vault_dir,
+            true,
+        )
+        .expect("signed APK B");
+
+        let fp_a = rep_a.signing_fingerprint.clone().expect("fingerprint A");
+        let fp_b = rep_b.signing_fingerprint.clone().expect("fingerprint B");
+        assert_ne!(fp_a, fp_b, "Each exported APK must have its own unique signing key");
+
+        let bytes_a = std::fs::read(&apk_a).unwrap();
+        let bytes_b = std::fs::read(&apk_b).unwrap();
+        let ver_a = crate::signing::verify_apk_v2(&bytes_a).expect("verify APK A");
+        let ver_b = crate::signing::verify_apk_v2(&bytes_b).expect("verify APK B");
+        assert_eq!(ver_a.sha256_fingerprint, fp_a);
+        assert_eq!(ver_b.sha256_fingerprint, fp_b);
+
+        let apk_a2 = root.join("exports/hotel_v2.apk");
+        let rep_a2 = export_android_apk_from_template_signed(
+            &tpl_apk,
+            b"BBPK_GAME_A_V2",
+            &spec_a,
+            &apk_a2,
+            &vault_dir,
+            true,
+        )
+        .expect("signed APK A v2");
+        assert_eq!(rep_a2.signing_fingerprint.as_deref(), Some(fp_a.as_str()));
+
+        let rotated = crate::signing::rotate_project_signing_key(
+            &vault_dir,
+            &spec_a.package_id,
+            &spec_a.app_name,
+            None,
+            true,
+        )
+        .expect("rotate key");
+        assert_ne!(rotated.info.sha256_fingerprint, fp_a);
+        let has_backup = std::fs::read_dir(&vault_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".bbkey.bak."));
+        assert!(has_backup, "Rotating key must back up previous key file");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

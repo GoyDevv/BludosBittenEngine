@@ -2762,6 +2762,28 @@ pub enum UiAnimKind {
 }
 
 impl UiAnimKind {
+    pub fn from_script_name(name: &str) -> Self {
+        let normalized: String = name
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match normalized.as_str() {
+            "fadein" | "fade" => Self::FadeIn,
+            "fadeout" => Self::FadeOut,
+            "pulse" | "breathe" => Self::Pulse,
+            "slideinleft" | "slideleft" => Self::SlideInLeft,
+            "slideinright" | "slideright" => Self::SlideInRight,
+            "slideintop" | "slidetop" | "slideinup" => Self::SlideInTop,
+            "slideinbottom" | "slidebottom" | "slideindown" => Self::SlideInBottom,
+            "bounce" | "float" => Self::Bounce,
+            "shake" | "wiggle" => Self::Shake,
+            "scalepop" | "pop" | "zoom" => Self::ScalePop,
+            _ => Self::None,
+        }
+    }
+
     pub fn display_name(self) -> &'static str {
         match self {
             Self::None => "None",

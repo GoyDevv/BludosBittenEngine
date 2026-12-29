@@ -1610,6 +1610,7 @@ pub fn render_playtest_gui_overlay(
                                 if let Some(n) = studio.scene.node_by_id_mut(nid) {
                                     n.ui.progress = val;
                                 }
+                                actions.push(StudioAction::UiSliderChanged { node_id: nid, value: val });
                             }
                             NodeKind::UiFrame => {
                                 actions.push(StudioAction::UiTouch {
@@ -1653,6 +1654,7 @@ pub fn render_playtest_gui_overlay(
                                     if let Some(n) = studio.scene.node_by_id_mut(nid) {
                                         n.ui.progress = val;
                                     }
+                                    actions.push(StudioAction::UiSliderChanged { node_id: nid, value: val });
                                 }
                                 NodeKind::UiFrame => {
                                     if dx.abs() > 0.0 || dy.abs() > 0.0 {
@@ -1702,6 +1704,8 @@ pub fn render_playtest_gui_overlay(
                                     if !still_held && action == 1 && r.intersect(*clip).contains(pos) {
                                         if let Some(n) = studio.scene.node_by_id_mut(nid) {
                                             n.ui.checked = !n.ui.checked;
+                                            let checked = n.ui.checked;
+                                            actions.push(StudioAction::UiToggleChanged { node_id: nid, checked });
                                         }
                                     }
                                 }
@@ -1939,10 +1943,13 @@ pub fn render_playtest_gui_overlay(
         if let Some(n) = studio.scene.node_by_id_mut(nid) {
             n.ui.progress = val;
         }
+        actions.push(StudioAction::UiSliderChanged { node_id: nid, value: val });
     }
     for nid in toggle_flips {
         if let Some(n) = studio.scene.node_by_id_mut(nid) {
             n.ui.checked = !n.ui.checked;
+            let checked = n.ui.checked;
+            actions.push(StudioAction::UiToggleChanged { node_id: nid, checked });
         }
     }
 }

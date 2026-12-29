@@ -267,6 +267,8 @@ struct NodeScriptRuntime {
     on_touch_drag: Option<(u16, u8)>,
     on_touch_up: Option<(u16, u8)>,
     on_click: Option<(u16, u8)>,
+    on_slider_change: Option<(u16, u8)>,
+    on_toggle_change: Option<(u16, u8)>,
     on_joystick: Option<(u16, u8)>,
     on_collision: Option<(u16, u8)>,
     faulted: bool,
@@ -949,6 +951,109 @@ impl PlaytestSession {
         Ok(emitted)
     }
 
+    pub fn sync_ui_control_state(&mut self, node_id: u64, progress: f32, checked: bool) {
+        self.vm.set_host_ui_progress(node_id, progress);
+        self.vm.set_host_ui_checked(node_id, checked);
+        for ns in &mut self.node_scripts {
+            ns.vm.set_host_ui_progress(node_id, progress);
+            ns.vm.set_host_ui_checked(node_id, checked);
+            if ns.node_id == node_id {
+                ns.vm.set_host_ui_progress(0, progress);
+                ns.vm.set_host_ui_checked(0, checked);
+            }
+        }
+    }
+
+    pub fn set_ui_slider(&mut self, node_id: u64, value: f32) -> Result<Vec<HostCommand>, String> {
+        self.vm.set_host_ui_progress(node_id, value);
+        for ns in &mut self.node_scripts {
+            ns.vm.set_host_ui_progress(node_id, value);
+            if ns.node_id == node_id {
+                ns.vm.set_host_ui_progress(0, value);
+            }
+        }
+        let mut emitted = Vec::new();
+        for ns in &mut self.node_scripts {
+            if ns.node_id != node_id {
+                continue;
+            }
+            match ns.on_slider_change {
+                Some((id, 1)) => {
+                    ns.vm
+                        .call_id(id, &[Value::from_f64(f64::from(value))])
+                        .map_err(|err| {
+                            format!("Node #{}: {}", ns.node_id, format_vm_error("on_slider_change", err))
+                        })?;
+                    self.cmd_scratch.clear();
+                    ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
+                    for cmd in self.cmd_scratch.drain(..) {
+                        emitted.push(retarget_node_cmd(cmd, ns.node_id));
+                    }
+                }
+                Some((id, 0)) => {
+                    ns.vm.call_id(id, &[]).map_err(|err| {
+                        format!("Node #{}: {}", ns.node_id, format_vm_error("on_slider_change", err))
+                    })?;
+                    self.cmd_scratch.clear();
+                    ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
+                    for cmd in self.cmd_scratch.drain(..) {
+                        emitted.push(retarget_node_cmd(cmd, ns.node_id));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !emitted.is_empty() {
+            self.apply_commands_to_state_and_physics(&emitted);
+        }
+        Ok(emitted)
+    }
+
+    pub fn set_ui_toggle(&mut self, node_id: u64, checked: bool) -> Result<Vec<HostCommand>, String> {
+        self.vm.set_host_ui_checked(node_id, checked);
+        for ns in &mut self.node_scripts {
+            ns.vm.set_host_ui_checked(node_id, checked);
+            if ns.node_id == node_id {
+                ns.vm.set_host_ui_checked(0, checked);
+            }
+        }
+        let mut emitted = Vec::new();
+        for ns in &mut self.node_scripts {
+            if ns.node_id != node_id {
+                continue;
+            }
+            match ns.on_toggle_change {
+                Some((id, 1)) => {
+                    ns.vm
+                        .call_id(id, &[Value::from_f64(if checked { 1.0 } else { 0.0 })])
+                        .map_err(|err| {
+                            format!("Node #{}: {}", ns.node_id, format_vm_error("on_toggle_change", err))
+                        })?;
+                    self.cmd_scratch.clear();
+                    ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
+                    for cmd in self.cmd_scratch.drain(..) {
+                        emitted.push(retarget_node_cmd(cmd, ns.node_id));
+                    }
+                }
+                Some((id, 0)) => {
+                    ns.vm.call_id(id, &[]).map_err(|err| {
+                        format!("Node #{}: {}", ns.node_id, format_vm_error("on_toggle_change", err))
+                    })?;
+                    self.cmd_scratch.clear();
+                    ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
+                    for cmd in self.cmd_scratch.drain(..) {
+                        emitted.push(retarget_node_cmd(cmd, ns.node_id));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !emitted.is_empty() {
+            self.apply_commands_to_state_and_physics(&emitted);
+        }
+        Ok(emitted)
+    }
+
     pub fn fire_ui_touch(
         &mut self,
         node_id: u64,
@@ -1218,6 +1323,8 @@ impl PlaytestSession {
         ns.on_touch_drag = lookup_hook(&new_module, "on_touch_drag");
         ns.on_touch_up = lookup_hook(&new_module, "on_touch_up");
         ns.on_click = lookup_hook(&new_module, "on_click");
+        ns.on_slider_change = lookup_hook(&new_module, "on_slider_change");
+        ns.on_toggle_change = lookup_hook(&new_module, "on_toggle_change");
         ns.on_joystick = lookup_hook(&new_module, "on_joystick");
         ns.on_collision = lookup_hook(&new_module, "on_collision");
         ns.faulted = false;
@@ -1276,6 +1383,8 @@ impl PlaytestSession {
             let on_touch_drag = lookup_hook(&module, "on_touch_drag");
             let on_touch_up = lookup_hook(&module, "on_touch_up");
             let on_click = lookup_hook(&module, "on_click");
+            let on_slider_change = lookup_hook(&module, "on_slider_change");
+            let on_toggle_change = lookup_hook(&module, "on_toggle_change");
             let on_joystick = lookup_hook(&module, "on_joystick");
             let on_collision = lookup_hook(&module, "on_collision");
             let mut vm = Vm::new(module);
@@ -1327,6 +1436,8 @@ impl PlaytestSession {
                 on_touch_drag,
                 on_touch_up,
                 on_click,
+                on_slider_change,
+                on_toggle_change,
                 on_joystick,
                 on_collision,
                 faulted: false,
@@ -3513,6 +3624,9 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::RotateNode { id: 0, delta_deg } => HostCommand::RotateNode { id: owner_id, delta_deg },
         HostCommand::SetRot { id: 0, rot_deg } => HostCommand::SetRot { id: owner_id, rot_deg },
         HostCommand::SetScale { id: 0, scale } => HostCommand::SetScale { id: owner_id, scale },
+        HostCommand::SetUiChecked { id: 0, checked } => HostCommand::SetUiChecked { id: owner_id, checked },
+        HostCommand::PlayUiAnim { id: 0, preset } => HostCommand::PlayUiAnim { id: owner_id, preset },
+        HostCommand::StopUiAnim { id: 0 } => HostCommand::StopUiAnim { id: owner_id },
         HostCommand::SetFov { node_id: 0, fov_deg } => HostCommand::SetFov {
             node_id: owner_id.min(u32::MAX as u64) as u32,
             fov_deg,
@@ -5586,5 +5700,53 @@ on update(dt: f64) {
         // Frame 3 (0.2s): timer_done pulse cleared
         let out3 = session.step(0.2).expect("step 3");
         assert!(!out3.host_commands.iter().any(|c| matches!(c, HostCommand::LogText { text } if text == "ALARM_FIRED")));
+    }
+
+    #[test]
+    fn ui_slider_and_toggle_callbacks_dispatch_to_node_scripts() {
+        let slider_script = r#"
+fn on_slider_change(val: f64) {
+    if val > 0.5 {
+        play_ui_anim(0, "pulse")
+    } else {
+        stop_ui_anim(0)
+    }
+}
+"#;
+        let toggle_script = r#"
+fn on_toggle_change(checked: f64) {
+    if checked > 0.5 {
+        set_ui_text(0, "ON")
+    } else {
+        set_ui_text(0, "OFF")
+    }
+}
+"#;
+        let mut session = PlaytestSession::start("fn main() -> i32 { return 0 }", vec![])
+            .expect("start session");
+        session
+            .attach_node_scripts(vec![
+                NodeScriptAttachment {
+                    node_id: 40,
+                    source: slider_script.to_string(),
+                },
+                NodeScriptAttachment {
+                    node_id: 41,
+                    source: toggle_script.to_string(),
+                },
+            ])
+            .expect("attach UI node scripts");
+
+        let cmds1 = session.set_ui_slider(40, 0.8).expect("slider 0.8");
+        assert!(cmds1.iter().any(|c| matches!(c, HostCommand::PlayUiAnim { id: 40, preset } if preset == "pulse")));
+
+        let cmds2 = session.set_ui_slider(40, 0.2).expect("slider 0.2");
+        assert!(cmds2.iter().any(|c| matches!(c, HostCommand::StopUiAnim { id: 40 })));
+
+        let cmds3 = session.set_ui_toggle(41, true).expect("toggle true");
+        assert!(cmds3.iter().any(|c| matches!(c, HostCommand::SetUiText { id: 41, text } if text == "ON")));
+
+        let cmds4 = session.set_ui_toggle(41, false).expect("toggle false");
+        assert!(cmds4.iter().any(|c| matches!(c, HostCommand::SetUiText { id: 41, text } if text == "OFF")));
     }
 }

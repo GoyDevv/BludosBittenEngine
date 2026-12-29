@@ -15,8 +15,12 @@ use bbe_editor_ui::{
     TextureChannel, TextureFilterMode, TextureWrapMode, WorkspaceMode,
 };
 use bbe_engine::export::{
-    ExportBuildSpec, ExportManifestOptions, ExtraPakAsset, export_android_apk_from_template,
-    export_android_gradle_project, export_windows_bundle_from_template,
+    ExportBuildSpec, ExportManifestOptions, ExtraPakAsset,
+    export_android_apk_from_template_signed, export_android_gradle_project,
+    export_windows_bundle_from_template,
+};
+use bbe_engine::signing::{
+    default_external_key_vault_dir, inspect_project_key, rotate_project_signing_key,
 };
 use bbe_engine::gizmo::{
     GizmoMode, drag_gizmo_oriented, euler_yxz_deg_to_quat, quat_to_euler_yxz_deg,
@@ -6970,6 +6974,15 @@ impl StudioHost {
                                 .join("save_slot_0.json");
                             session.set_save_path(save_path);
                         }
+                        for node in &self.ui.scene.nodes {
+                            if node.kind.is_ui_node() {
+                                scene.sync_ui_control_state(
+                                    u64::from(node.id),
+                                    node.ui.progress,
+                                    node.ui.checked,
+                                );
+                            }
+                        }
                         scene.params.active_camera_override = self.ui.active_camera_3d().map(|cam| {
                             let wt = self.ui.scene.world_transform(cam.id);
                             let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {
@@ -7010,6 +7023,12 @@ impl StudioHost {
                 }
                 StudioAction::UiButton { node_id, pressed, clicked } => {
                     scene.dispatch_ui_button(u64::from(node_id), pressed, clicked);
+                }
+                StudioAction::UiSliderChanged { node_id, value } => {
+                    scene.dispatch_ui_slider(u64::from(node_id), value);
+                }
+                StudioAction::UiToggleChanged { node_id, checked } => {
+                    scene.dispatch_ui_toggle(u64::from(node_id), checked);
                 }
                 StudioAction::UiTouch { node_id, phase, x, y, dx, dy } => {
                     scene.dispatch_ui_touch(u64::from(node_id), phase, x, y, dx, dy);
@@ -7294,16 +7313,24 @@ impl StudioHost {
                         use_gradle,
                     };
 
+                    let vault_dir = scene
+                        .signing_key_vault_dir
+                        .clone()
+                        .unwrap_or_else(default_external_key_vault_dir);
+                    self.ui.signing_key_vault_dir = Some(vault_dir.clone());
+
                     let res = match target {
                         bbe_editor_ui::ExportGameTarget::AndroidApk => {
                             if use_gradle {
                                 export_android_gradle_project(&pak_bytes, &spec, &out_path)
                             } else {
-                                export_android_apk_from_template(
+                                export_android_apk_from_template_signed(
                                     &template_path,
                                     &pak_bytes,
                                     &spec,
                                     &out_path,
+                                    &vault_dir,
+                                    true,
                                 )
                             }
                         }
@@ -7321,12 +7348,26 @@ impl StudioHost {
                     match res {
                         Ok(rep) => {
                             let kb = (rep.total_bytes + 1023) / 1024;
-                            let ok = format!(
-                                "Export complete ({kb} KB) -> {}",
-                                rep.output_path.display()
-                            );
+                            let ok = if let Some(fp) = &rep.signing_fingerprint {
+                                format!(
+                                    "Signed APK export complete ({kb} KB · APK Sig v2 verified · SHA-256 {}) -> {}",
+                                    &fp[..fp.len().min(23)],
+                                    rep.output_path.display()
+                                )
+                            } else {
+                                format!(
+                                    "Export complete ({kb} KB) -> {}",
+                                    rep.output_path.display()
+                                )
+                            };
                             if target == bbe_editor_ui::ExportGameTarget::AndroidApk && !use_gradle {
                                 self.ui.export_last_apk_path = Some(rep.output_path.clone());
+                                if let Some(vault_file) = &rep.signing_key_vault_path {
+                                    scene.pending_key_mirror_path = Some(vault_file.clone());
+                                }
+                                self.ui.signing_key_checked_pkg = spec.package_id.clone();
+                                self.ui.signing_key_info =
+                                    inspect_project_key(&vault_dir, &spec.package_id);
                             } else {
                                 self.ui.export_last_apk_path = None;
                             }
@@ -7337,6 +7378,33 @@ impl StudioHost {
                             self.ui.export_last_apk_path = None;
                             self.ui.export_last_status = Some(Err(err.clone()));
                             self.ui.log_error(format!("Export failed: {err}"));
+                        }
+                    }
+                }
+                StudioAction::RotateSigningKey { package_id, app_name } => {
+                    let vault_dir = scene
+                        .signing_key_vault_dir
+                        .clone()
+                        .unwrap_or_else(default_external_key_vault_dir);
+                    self.ui.signing_key_vault_dir = Some(vault_dir.clone());
+                    match rotate_project_signing_key(&vault_dir, &package_id, &app_name, None, true) {
+                        Ok(key) => {
+                            scene.pending_key_mirror_path =
+                                Some(key.info.vault_file_path.clone());
+                            let msg = format!(
+                                "Generated unique encrypted signing key for {} (SHA-256 {}) saved outside app data at {}",
+                                key.info.package_id,
+                                &key.info.sha256_fingerprint[..key.info.sha256_fingerprint.len().min(23)],
+                                key.info.vault_file_path
+                            );
+                            self.ui.signing_key_checked_pkg = package_id;
+                            self.ui.signing_key_info = Some(key.info.clone());
+                            self.ui.export_last_status = Some(Ok(msg.clone()));
+                            self.ui.log_info(msg);
+                        }
+                        Err(err) => {
+                            self.ui.export_last_status = Some(Err(err.clone()));
+                            self.ui.log_error(format!("Signing key generation failed: {err}"));
                         }
                     }
                 }
@@ -7741,6 +7809,26 @@ impl StudioHost {
             if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
                 node.ui.pos_x = pos[0];
                 node.ui.pos_y = pos[1];
+            }
+        }
+        for (nid, checked) in scene.drain_ui_checked_updates() {
+            if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
+                node.ui.checked = checked;
+            }
+        }
+        for (nid, anim_opt) in scene.drain_ui_anim_updates() {
+            if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
+                match anim_opt {
+                    Some(preset) => {
+                        let kind = bbe_editor_ui::model::UiAnimKind::from_script_name(&preset);
+                        node.ui.animation.kind = kind;
+                        node.ui.animation.auto_play = kind != bbe_editor_ui::model::UiAnimKind::None;
+                    }
+                    None => {
+                        node.ui.animation.kind = bbe_editor_ui::model::UiAnimKind::None;
+                        node.ui.animation.auto_play = false;
+                    }
+                }
             }
         }
         if let Some(cam_id) = scene.take_pending_active_camera() {
@@ -8674,6 +8762,9 @@ impl StudioHost {
             .native_pixels_per_point = Some(ppp);
 
         let (yaw, pitch, camera_dist) = if let Ok(scene) = super::scene_state().lock() {
+            if self.ui.signing_key_vault_dir.is_none() {
+                self.ui.signing_key_vault_dir = scene.signing_key_vault_dir.clone();
+            }
             (
                 scene.params.camera_yaw,
                 scene.params.camera_pitch,
