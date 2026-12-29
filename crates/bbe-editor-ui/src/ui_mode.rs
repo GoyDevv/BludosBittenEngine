@@ -890,7 +890,7 @@ fn paint_ui_element_ex(
                 Color32::from_rgba_unmultiplied(255, 255, 255, (op * 255.0) as u8)
             };
             painter.circle_filled(thumb_center, thumb_r, thumb_col);
-            painter.circle_stroke(thumb_center, thumb_r, Stroke::new(1.5, fill_col));
+            painter.circle_stroke(thumb_center, thumb_r, Stroke::new(1.5_f32, fill_col));
             if ui_props.show_value_text {
                 let text_col = rgba_to_color32(ui_props.text_color, op);
                 let fsize = (10.0 * scale_factor).clamp(8.0, 20.0);

@@ -7684,7 +7684,7 @@ impl BbeStudioUi {
                                     } else {
                                         Palette::BG_SURFACE
                                     })
-                                    .stroke(Stroke::new(1.0, Palette::BORDER))
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                                     .corner_radius(CornerRadius::same(5))
                                     .min_size(vec2(110.0, 24.0)),
                                 )
@@ -7706,9 +7706,9 @@ impl BbeStudioUi {
                                     .color(Palette::TEXT_SECONDARY),
                             );
                             let app_stroke = if app_valid {
-                                Stroke::new(1.0, Palette::BORDER)
+                                Stroke::new(1.0_f32, Palette::BORDER)
                             } else {
-                                Stroke::new(1.5, Palette::DANGER)
+                                Stroke::new(1.5_f32, Palette::DANGER)
                             };
                             egui::Frame::NONE
                                 .stroke(app_stroke)
@@ -7779,9 +7779,9 @@ impl BbeStudioUi {
                                         .color(Palette::TEXT_SECONDARY),
                                 );
                                 let pkg_stroke = if pkg_valid {
-                                    Stroke::new(1.0, Palette::BORDER)
+                                    Stroke::new(1.0_f32, Palette::BORDER)
                                 } else {
-                                    Stroke::new(1.5, Palette::DANGER)
+                                    Stroke::new(1.5_f32, Palette::DANGER)
                                 };
                                 egui::Frame::NONE
                                     .stroke(pkg_stroke)
@@ -7901,7 +7901,7 @@ impl BbeStudioUi {
                                     }
                                     egui::Frame::new()
                                         .fill(Palette::BG_SURFACE)
-                                        .stroke(Stroke::new(1.0, Palette::BORDER))
+                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                                         .corner_radius(CornerRadius::same(6))
                                         .inner_margin(Margin::same(8))
                                         .show(ui, |ui| {
@@ -7927,7 +7927,7 @@ impl BbeStudioUi {
                                                                     .color(Palette::TEXT_PRIMARY),
                                                             )
                                                             .fill(Palette::BG_DEEP)
-                                                            .stroke(Stroke::new(1.0, Palette::BORDER))
+                                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                                                             .corner_radius(CornerRadius::same(4))
                                                             .min_size(vec2(78.0, 20.0)),
                                                         )
@@ -8183,9 +8183,9 @@ impl BbeStudioUi {
                     ui.add_space(3.0);
                     let name_err = name_validation.as_ref().err();
                     let name_frame_stroke = if name_err.is_some() {
-                        Stroke::new(1.5, Palette::DANGER)
+                        Stroke::new(1.5_f32, Palette::DANGER)
                     } else {
-                        Stroke::new(1.0, Palette::BORDER)
+                        Stroke::new(1.0_f32, Palette::BORDER)
                     };
                     egui::Frame::NONE
                         .stroke(name_frame_stroke)
@@ -8224,7 +8224,7 @@ impl BbeStudioUi {
                                             .color(Palette::TEXT_SECONDARY),
                                     )
                                     .fill(Palette::BG_SURFACE)
-                                    .stroke(Stroke::new(1.0, Palette::BORDER))
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                                     .corner_radius(CornerRadius::same(4))
                                     .min_size(vec2(52.0, 18.0)),
                                 )

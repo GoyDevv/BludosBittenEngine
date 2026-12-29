@@ -1404,7 +1404,7 @@ fn render_project_category_content(
             for (idx, action) in project_settings.input_map.iter_mut().enumerate() {
                 egui::Frame::NONE
                     .fill(Palette::BG_SURFACE)
-                    .stroke(Stroke::new(1.0, Palette::BORDER))
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
