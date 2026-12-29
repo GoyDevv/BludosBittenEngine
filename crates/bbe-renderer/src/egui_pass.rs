@@ -116,8 +116,11 @@ struct HostBuffer {
 struct FrameBuffers {
     vb: Option<HostBuffer>,
     ib: Option<HostBuffer>,
+    last_hash: u64,
+    cached_batches: Vec<DrawBatch>,
 }
 
+#[derive(Clone)]
 struct DrawBatch {
     primitive_index: usize,
     texture_id: egui::TextureId,
@@ -341,8 +344,8 @@ impl EguiVulkanPass {
             pending_frees: [Vec::new(), Vec::new()],
             pending_replaced: [Vec::new(), Vec::new()],
             frames: [
-                FrameBuffers { vb: None, ib: None },
-                FrameBuffers { vb: None, ib: None },
+                FrameBuffers { vb: None, ib: None, last_hash: 0, cached_batches: Vec::new() },
+                FrameBuffers { vb: None, ib: None, last_hash: 0, cached_batches: Vec::new() },
             ],
             draw_batches: Vec::new(),
             logical_extent: vk::Extent2D { width: 0, height: 0 },
@@ -635,6 +638,11 @@ impl EguiVulkanPass {
 
         let mut total_verts = 0usize;
         let mut total_indices = 0usize;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
         for clipped in primitives {
             if let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive {
                 if !mesh.vertices.is_empty()
@@ -643,17 +651,49 @@ impl EguiVulkanPass {
                 {
                     total_verts += mesh.vertices.len();
                     total_indices += mesh.indices.len();
+                    mix(mesh.vertices.len() as u64);
+                    mix(mesh.indices.len() as u64);
+                    mix(clipped.clip_rect.min.x.to_bits() as u64);
+                    mix(clipped.clip_rect.min.y.to_bits() as u64);
+                    mix(clipped.clip_rect.max.x.to_bits() as u64);
+                    mix(clipped.clip_rect.max.y.to_bits() as u64);
+                    let tex_tag = match mesh.texture_id {
+                        egui::TextureId::Managed(id) => id.wrapping_mul(2),
+                        egui::TextureId::User(id) => id.wrapping_mul(2).wrapping_add(1),
+                    };
+                    mix(tex_tag);
+                    // Hash first, middle, and last vertex to detect text/slider/color updates cheaply
+                    for &vi in &[0usize, mesh.vertices.len() / 2, mesh.vertices.len() - 1] {
+                        let v = &mesh.vertices[vi];
+                        mix(v.pos.x.to_bits() as u64);
+                        mix(v.pos.y.to_bits() as u64);
+                        mix(v.uv.x.to_bits() as u64);
+                        mix(v.uv.y.to_bits() as u64);
+                        mix(u32::from_le_bytes(v.color.to_array()) as u64);
+                    }
                 }
             }
         }
         if total_verts == 0 || total_indices == 0 {
             return Ok(0);
         }
+        if h == 0 {
+            h = 1;
+        }
+
+        let slot = frame_index % EGUI_FRAMES_IN_FLIGHT;
+        if self.frames[slot].last_hash == h
+            && self.frames[slot].vb.is_some()
+            && self.frames[slot].ib.is_some()
+            && !self.frames[slot].cached_batches.is_empty()
+        {
+            self.draw_batches.extend_from_slice(&self.frames[slot].cached_batches);
+            return Ok(self.draw_batches.len());
+        }
 
         let vb_bytes = (total_verts * size_of::<egui::epaint::Vertex>()) as u64;
         let ib_bytes = (total_indices * size_of::<u32>()) as u64;
 
-        let slot = frame_index % EGUI_FRAMES_IN_FLIGHT;
         ensure_host_buffer(
             device,
             &self.mem_props,
@@ -709,6 +749,10 @@ impl EguiVulkanPass {
                 }
             }
         }
+
+        self.frames[slot].last_hash = h;
+        self.frames[slot].cached_batches.clear();
+        self.frames[slot].cached_batches.extend_from_slice(&self.draw_batches);
 
         Ok(self.draw_batches.len())
     }

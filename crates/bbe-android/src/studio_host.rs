@@ -4537,20 +4537,25 @@ impl StudioHost {
         dst.soft_shadows = src.soft_shadows;
         dst.selected_node_id = src.selected_node_id;
         dst.selected_origin = src.selected_origin;
-        dst.selected_ids.clear();
-        dst.selected_ids.extend_from_slice(&src.selected_ids);
+        if dst.selected_ids != src.selected_ids {
+            dst.selected_ids.clone_from(&src.selected_ids);
+        }
         dst.highlight_selected = src.highlight_selected;
         dst.selected_has_collider = src.selected_has_collider;
-        dst.particles.clear();
-        dst.particles.extend_from_slice(&src.particles);
+        if !src.particles.is_empty() || !dst.particles.is_empty() {
+            dst.particles.clear();
+            dst.particles.extend_from_slice(&src.particles);
+        }
         dst.active_camera_override = src.active_camera_override;
         dst.viewport_rect_px = viewport_rect_px;
         dst.ui_pixels_per_point = src.ui_pixels_per_point;
         dst.gpu_profiler_enabled = src.gpu_profiler_enabled;
         dst.volumetric_fog = src.volumetric_fog.clone();
         dst.volumetric_clouds = src.volumetric_clouds.clone();
-        dst.volumetric_cloud_volumes.clear();
-        dst.volumetric_cloud_volumes.extend_from_slice(&src.volumetric_cloud_volumes);
+        if !src.volumetric_cloud_volumes.is_empty() || !dst.volumetric_cloud_volumes.is_empty() {
+            dst.volumetric_cloud_volumes.clear();
+            dst.volumetric_cloud_volumes.extend_from_slice(&src.volumetric_cloud_volumes);
+        }
         dst.cloud_wind_dir = src.cloud_wind_dir;
         dst.cloud_wind_vertical_speed = src.cloud_wind_vertical_speed;
         dst.cloud_drift_phase = src.cloud_drift_phase;
@@ -4559,7 +4564,9 @@ impl StudioHost {
         dst.wind_jet_box_extents = src.wind_jet_box_extents;
         dst.wind_jet_inv_rot = src.wind_jet_inv_rot;
         dst.wind_jet_gust_mod = src.wind_jet_gust_mod;
-        if dst.collider_wireframes != src.collider_wireframes {
+        if (!src.collider_wireframes.is_empty() || !dst.collider_wireframes.is_empty())
+            && dst.collider_wireframes != src.collider_wireframes
+        {
             dst.collider_wireframes.clone_from(&src.collider_wireframes);
         }
         dst.scene_revision = src.scene_revision;
@@ -8607,7 +8614,6 @@ impl StudioHost {
                     }
                     scene.params.ui_pixels_per_point = ppp;
                     scene.params.gpu_profiler_enabled = self.ui.show_stats;
-                scene.params.gpu_profiler_enabled = self.ui.show_stats;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                     self.append_wind_scale_box_wireframe(&mut scene.params);
@@ -8637,8 +8643,10 @@ impl StudioHost {
             let fg_shapes = base_shapes.split_off(split_at);
             let mut prims = self.egui_ctx.tessellate(base_shapes, ppp);
             let split = prims.len();
-            let fg_prims = self.egui_ctx.tessellate(fg_shapes, ppp);
-            prims.extend(fg_prims);
+            if !fg_shapes.is_empty() {
+                let fg_prims = self.egui_ctx.tessellate(fg_shapes, ppp);
+                prims.extend(fg_prims);
+            }
             (prims, Some(split))
         } else {
             (self.egui_ctx.tessellate(full_output.shapes, ppp), None)
