@@ -279,7 +279,11 @@ pub fn select_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
 }
 
 pub fn select_present_mode_mobile(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    if modes.contains(&vk::PresentModeKHR::FIFO) {
+    // Prefer MAILBOX (triple-buffered tear-free low latency) when supported by the Android driver
+    // to eliminate the 60->30fps FIFO VSync cliff without tearing or lowering any visual setting.
+    if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+        vk::PresentModeKHR::MAILBOX
+    } else if modes.contains(&vk::PresentModeKHR::FIFO) {
         vk::PresentModeKHR::FIFO
     } else {
         modes.first().copied().unwrap_or(vk::PresentModeKHR::FIFO)
@@ -810,7 +814,7 @@ mod tests {
                 vk::PresentModeKHR::MAILBOX,
                 vk::PresentModeKHR::FIFO,
             ]),
-            vk::PresentModeKHR::FIFO
+            vk::PresentModeKHR::MAILBOX
         );
         assert_eq!(super::select_present_mode_mobile(&[]), vk::PresentModeKHR::FIFO);
         assert_eq!(

@@ -1115,6 +1115,7 @@ pub struct GiVolumeCache {
     last_hash: u64,
     generation: u64,
     cached: Option<GiProbeVolume>,
+    cached_voxel_gpu: Option<crate::voxel_gi::VoxelGiVolumeGpu>,
 }
 
 impl GiVolumeCache {
@@ -1154,10 +1155,11 @@ impl GiVolumeCache {
             mix_f(&mut h, c);
         }
         mix_f(&mut h, gi.probe_range);
-        // Quantize focus_center to 0.5m cells so small camera nudges don't re-voxelize every frame.
-        mix(&mut h, (focus_center.x * 2.0).round() as i64 as u64);
-        mix(&mut h, (focus_center.y * 2.0).round() as i64 as u64);
-        mix(&mut h, (focus_center.z * 2.0).round() as i64 as u64);
+        // Quantize focus_center to 4.0m blocks so orbiting or walking inside a room triggers
+        // zero redundant CPU voxel rebuilds while still shifting across large open worlds.
+        mix(&mut h, (focus_center.x * 0.25).round() as i64 as u64);
+        mix(&mut h, (focus_center.y * 0.25).round() as i64 as u64);
+        mix(&mut h, (focus_center.z * 0.25).round() as i64 as u64);
         mix_f(&mut h, sun_dir.x);
         mix_f(&mut h, sun_dir.y);
         mix_f(&mut h, sun_dir.z);
@@ -1198,6 +1200,40 @@ impl GiVolumeCache {
         h
     }
 
+    pub fn voxel_gpu(&self) -> Option<&crate::voxel_gi::VoxelGiVolumeGpu> {
+        self.cached_voxel_gpu.as_ref()
+    }
+
+    pub fn solve_or_reuse_voxel(
+        &mut self,
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        lights: &[GiLightSample],
+    ) -> (&crate::voxel_gi::VoxelGiVolumeGpu, bool) {
+        let hash = Self::compute_hash(gi, sky_sh, focus_center, sun_dir, sun_color, surfaces, lights);
+        if self.cached_voxel_gpu.is_some() && self.last_hash == hash {
+            return (self.cached_voxel_gpu.as_ref().unwrap(), false);
+        }
+        let grid = crate::voxel_gi::VoxelGiGrid::build_from_scene(
+            gi,
+            sky_sh,
+            focus_center,
+            sun_dir,
+            sun_color,
+            surfaces,
+            lights,
+        );
+        let gpu_vol = grid.build_gpu_volume();
+        self.last_hash = hash;
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.cached_voxel_gpu = Some(gpu_vol);
+        (self.cached_voxel_gpu.as_ref().unwrap(), true)
+    }
+
     pub fn solve_or_reuse(
         &mut self,
         gi: &LiveGlobalIlluminationParams,
@@ -1212,10 +1248,21 @@ impl GiVolumeCache {
         if self.cached.is_some() && self.last_hash == hash {
             return (self.cached.as_ref().unwrap(), false);
         }
-        let vol = solve_world_gi_volume(gi, sky_sh, focus_center, sun_dir, sun_color, surfaces, lights);
+        let grid = crate::voxel_gi::VoxelGiGrid::build_from_scene(
+            gi,
+            sky_sh,
+            focus_center,
+            sun_dir,
+            sun_color,
+            surfaces,
+            lights,
+        );
+        let gpu_vol = grid.build_gpu_volume();
+        let vol = grid.to_probe_volume(gi, sky_sh);
         self.last_hash = hash;
         self.generation = self.generation.wrapping_add(1).max(1);
         self.cached = Some(vol);
+        self.cached_voxel_gpu = Some(gpu_vol);
         (self.cached.as_ref().unwrap(), true)
     }
 }

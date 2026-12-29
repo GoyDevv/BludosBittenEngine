@@ -28,7 +28,7 @@ pub use csm::compute_camera_following_shadow_matrix;
 pub use dynamic_res::DynamicResolutionScaler;
 pub use egui_pass::{EGUI_WGSL, EguiVulkanPass};
 pub use gi::{DFG_LUT_SIZE, DfgLut, IrradianceProbeGrid, ShL2};
-pub use voxel_gi::{VOXEL_DIRS, VoxelCell, VoxelGiGrid};
+pub use voxel_gi::{VOXEL_DIM_X, VOXEL_DIM_Y, VOXEL_DIM_Z, VOXEL_MIP_LEVELS, VoxelGiGrid, VoxelGiVolumeGpu, VoxelMipLevel};
 pub use gizmo_mesh::{
     GIZMO_AXIS_ALL, GIZMO_AXIS_NONE, GIZMO_AXIS_X, GIZMO_AXIS_XY, GIZMO_AXIS_XZ, GIZMO_AXIS_Y,
     GIZMO_AXIS_YZ, GIZMO_AXIS_Z, GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo,

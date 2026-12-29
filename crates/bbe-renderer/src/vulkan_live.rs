@@ -2472,10 +2472,13 @@ pub struct VulkanLiveRenderer {
     compiled_custom_postfx: HashMap<String, (String, Option<vk::Pipeline>)>,
     dfg_img: ImageAlloc,
     sky_env_img: ImageAlloc,
+    voxel_gi_img: ImageAlloc,
+    voxel_gi_uploaded_gen: u64,
     shadow_sampler: vk::Sampler,
     shadow_compare_sampler: vk::Sampler,
     dfg_sampler: vk::Sampler,
     sky_env_sampler: vk::Sampler,
+    voxel_gi_sampler: vk::Sampler,
     postfx_sampler: vk::Sampler,
     command_pool: vk::CommandPool,
     command_buffers: [vk::CommandBuffer; FRAMES_IN_FLIGHT],
@@ -3459,7 +3462,19 @@ impl VulkanLiveRenderer {
         let shadow_sampler = create_shadow_sampler(&device)?;
         let shadow_compare_sampler = create_shadow_compare_sampler(&device)?;
         let dfg_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
+        let voxel_gi_img = create_voxel_gi_3d_image(&instance, physical_device, &device)?;
+        let empty_voxel_gi = crate::voxel_gi::VoxelGiVolumeGpu::empty();
+        upload_voxel_gi_3d_mips(
+            &instance,
+            physical_device,
+            &device,
+            graphics_queue,
+            command_pool,
+            voxel_gi_img.image,
+            &empty_voxel_gi,
+        )?;
         let sky_env_sampler = create_sky_env_sampler(&device, quirks.use_nearest_sky_env_mips())?;
+        let voxel_gi_sampler = create_voxel_gi_sampler(&device)?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
 
         let pbr_bindings = [
@@ -3516,6 +3531,16 @@ impl VulkanLiveRenderer {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(10)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(11)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(12)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
@@ -4071,11 +4096,11 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 34)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 38)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + 20)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + 24)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
@@ -4243,6 +4268,11 @@ impl VulkanLiveRenderer {
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let sky_env_smp_info =
                 [vk::DescriptorImageInfo::default().sampler(sky_env_sampler)];
+            let voxel_gi_img_info = [vk::DescriptorImageInfo::default()
+                .image_view(voxel_gi_img.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let voxel_gi_smp_info =
+                [vk::DescriptorImageInfo::default().sampler(voxel_gi_sampler)];
             let gi_probe_info = [vk::DescriptorBufferInfo::default()
                 .buffer(gi_probe_bufs[i].buffer)
                 .offset(0)
@@ -4311,6 +4341,16 @@ impl VulkanLiveRenderer {
                     .dst_binding(10)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .buffer_info(&gi_probe_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(pbr_sets[i])
+                    .dst_binding(11)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&voxel_gi_img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(pbr_sets[i])
+                    .dst_binding(12)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&voxel_gi_smp_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(sky_sets[i])
                     .dst_binding(0)
@@ -5431,10 +5471,13 @@ impl VulkanLiveRenderer {
             compiled_custom_postfx: HashMap::new(),
             dfg_img,
             sky_env_img,
+            voxel_gi_img,
+            voxel_gi_uploaded_gen: 0,
             shadow_sampler,
             shadow_compare_sampler,
             dfg_sampler,
             sky_env_sampler,
+            voxel_gi_sampler,
             postfx_sampler,
             command_pool,
             command_buffers,
@@ -6992,6 +7035,25 @@ impl VulkanLiveRenderer {
             std::slice::from_ref(&scene_u),
         )?;
         let gi_gen = self.gi_cache.generation();
+        if gi_gen != 0 && self.voxel_gi_uploaded_gen != gi_gen {
+            if let Some(vgpu) = self.gi_cache.voxel_gpu() {
+                unsafe {
+                    self.device
+                        .wait_for_fences(&self.in_flight, true, u64::MAX)
+                        .map_err(RenderError::Vulkan)?;
+                }
+                upload_voxel_gi_3d_mips(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    self.graphics_queue,
+                    self.command_pool,
+                    self.voxel_gi_img.image,
+                    vgpu,
+                )?;
+                self.voxel_gi_uploaded_gen = gi_gen;
+            }
+        }
         if !self.gi_probes_scratch.is_empty() && self.gi_probe_buf_gen[fi] != gi_gen {
             let count = self.gi_probes_scratch.len().min(crate::gi::MAX_GI_PROBES);
             write_buffer_data(
@@ -10959,6 +11021,7 @@ impl Drop for VulkanLiveRenderer {
                 self.device.destroy_pipeline_cache(self.pipeline_cache, None);
             }
             self.device.destroy_sampler(self.postfx_sampler, None);
+            self.device.destroy_sampler(self.voxel_gi_sampler, None);
             self.device.destroy_sampler(self.sky_env_sampler, None);
             self.device.destroy_sampler(self.dfg_sampler, None);
             self.device.destroy_sampler(self.shadow_compare_sampler, None);
@@ -10991,6 +11054,7 @@ impl Drop for VulkanLiveRenderer {
             }
             destroy_image(&self.device, &self.dummy_depth_img);
             destroy_image(&self.device, &self.shadow_img);
+            destroy_image(&self.device, &self.voxel_gi_img);
             destroy_image(&self.device, &self.sky_env_img);
             destroy_image(&self.device, &self.dfg_img);
             self.texture_cache.destroy(&self.device);
@@ -12856,8 +12920,8 @@ fn build_uniforms_with_local_shadows_into(
                     });
                 }
             }
-            let (center_sh, origin, cell_size, dims, intensity) = if let Some(cache) = gi_cache {
-                let (vol, rebuilt) = cache.solve_or_reuse(
+            let (center_sh, grid_min, grid_extent, voxel_size) = if let Some(cache) = gi_cache {
+                let (vgpu, _rebuilt) = cache.solve_or_reuse_voxel(
                     &params.env_gi,
                     sky_sh,
                     focus_center,
@@ -12866,15 +12930,9 @@ fn build_uniforms_with_local_shadows_into(
                     &gi_surfs,
                     &gi_lights,
                 );
-                if rebuilt {
-                    if let Some(dst) = out_gi_probes {
-                        dst.clear();
-                        dst.extend_from_slice(&vol.probes);
-                    }
-                }
-                (vol.center_sh, vol.origin, vol.cell_size, vol.dims, vol.intensity)
+                (*sky_sh, vgpu.grid_min, vgpu.grid_extent, vgpu.voxel_size)
             } else {
-                let vol = crate::gi::solve_world_gi_volume(
+                let (vol, vgpu) = crate::voxel_gi::solve_voxel_gi_with_gpu(
                     &params.env_gi,
                     sky_sh,
                     focus_center,
@@ -12887,13 +12945,29 @@ fn build_uniforms_with_local_shadows_into(
                     dst.clear();
                     dst.extend_from_slice(&vol.probes);
                 }
-                (vol.center_sh, vol.origin, vol.cell_size, vol.dims, vol.intensity)
+                (vol.center_sh, vgpu.grid_min, vgpu.grid_extent, vgpu.voxel_size)
             };
+            let max_trace_dist = grid_extent.x.max(grid_extent.y).max(grid_extent.z).max(4.0);
             (
                 center_sh,
-                [origin.x, origin.y, origin.z, 1.0 / cell_size.x.max(1e-4)],
-                [cell_size.x, cell_size.y, cell_size.z, 1.0],
-                [dims[0] as f32, dims[1] as f32, dims[2] as f32, intensity],
+                [
+                    grid_min.x,
+                    grid_min.y,
+                    grid_min.z,
+                    1.0 / grid_extent.x.max(1e-4),
+                ],
+                [
+                    1.0 / grid_extent.y.max(1e-4),
+                    1.0 / grid_extent.z.max(1e-4),
+                    voxel_size.max(0.05),
+                    1.0,
+                ],
+                [
+                    params.env_gi.sky_strength.clamp(0.0, 4.0),
+                    params.env_gi.bounce_strength.clamp(0.0, 4.0),
+                    max_trace_dist,
+                    params.env_gi.intensity.clamp(0.0, 4.0),
+                ],
             )
         } else {
             if let Some(dst) = out_gi_probes {
@@ -15660,6 +15734,214 @@ fn upload_sky_env_mips(
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
         level_count: SKY_ENV_OCT_MIPS,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_dst = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+    let to_read = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+    unsafe {
+        device
+            .begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(RenderError::Vulkan)?;
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging.buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &regions,
+        );
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+        device
+            .end_command_buffer(cmd)
+            .map_err(RenderError::Vulkan)?;
+        let cmds = [cmd];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        device
+            .queue_submit(queue, &submit, fence)
+            .map_err(RenderError::Vulkan)?;
+        device
+            .wait_for_fences(&[fence], true, u64::MAX)
+            .map_err(RenderError::Vulkan)?;
+        device.destroy_fence(fence, None);
+        device.free_command_buffers(command_pool, &[cmd]);
+        destroy_buffer(device, &staging);
+    }
+    Ok(())
+}
+
+fn create_voxel_gi_3d_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+) -> Result<ImageAlloc, RenderError> {
+    let format = vk::Format::R16G16B16A16_SFLOAT;
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_3D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width: crate::voxel_gi::VOXEL_DIM_X as u32,
+            height: crate::voxel_gi::VOXEL_DIM_Y as u32,
+            depth: crate::voxel_gi::VOXEL_DIM_Z as u32,
+        })
+        .mip_levels(crate::voxel_gi::VOXEL_MIP_LEVELS)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.create_image(&info, None) }.map_err(RenderError::Vulkan)?;
+    let req = unsafe { device.get_image_memory_requirements(image) };
+    let mem_type = find_memory_type(
+        instance,
+        physical_device,
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(mem_type);
+    let memory = unsafe { device.allocate_memory(&alloc_info, None) }
+        .map_err(RenderError::Vulkan)?;
+    unsafe { device.bind_image_memory(image, memory, 0) }.map_err(RenderError::Vulkan)?;
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_3D)
+        .format(format)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: crate::voxel_gi::VOXEL_MIP_LEVELS,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let view = unsafe { device.create_image_view(&view_info, None) }
+        .map_err(RenderError::Vulkan)?;
+    Ok(ImageAlloc {
+        image,
+        memory,
+        view,
+    })
+}
+
+fn create_voxel_gi_sampler(device: &ash::Device) -> Result<vk::Sampler, RenderError> {
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .min_lod(0.0)
+        .max_lod((crate::voxel_gi::VOXEL_MIP_LEVELS.saturating_sub(1)) as f32)
+        .max_anisotropy(1.0);
+    unsafe { device.create_sampler(&info, None) }.map_err(RenderError::Vulkan)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_voxel_gi_3d_mips(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    image: vk::Image,
+    volume: &crate::voxel_gi::VoxelGiVolumeGpu,
+) -> Result<(), RenderError> {
+    let mut packed_bytes: Vec<u8> = Vec::new();
+    let mut regions: Vec<vk::BufferImageCopy> = Vec::with_capacity(volume.mips.len());
+    for (mip_level, mip) in volume.mips.iter().enumerate() {
+        // Align each mip offset to 16 bytes for Vulkan buffer-to-image copy rules
+        while !packed_bytes.len().is_multiple_of(16) {
+            packed_bytes.push(0);
+        }
+        let offset = packed_bytes.len() as u64;
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(
+                mip.rgba16f.as_ptr() as *const u8,
+                mip.rgba16f.len() * std::mem::size_of::<[u16; 4]>(),
+            )
+        };
+        packed_bytes.extend_from_slice(byte_slice);
+        regions.push(
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: mip_level as u32,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: mip.width,
+                    height: mip.height,
+                    depth: mip.depth,
+                }),
+        );
+    }
+    if packed_bytes.is_empty() || regions.is_empty() {
+        return Ok(());
+    }
+    let staging = create_buffer_with_data(
+        instance,
+        physical_device,
+        device,
+        &packed_bytes,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+    let cmd = unsafe {
+        device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .map_err(RenderError::Vulkan)?[0]
+    };
+    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+        .map_err(RenderError::Vulkan)?;
+    let subresource = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: crate::voxel_gi::VOXEL_MIP_LEVELS,
         base_array_layer: 0,
         layer_count: 1,
     };
