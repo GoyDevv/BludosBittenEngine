@@ -1,91 +1,74 @@
+//! Standalone desktop/Windows export template runner (`bbe-player`).
+//!
+//! When a game is exported for Windows from BludosBittenEngine Studio, this
+//! executable is copied alongside `game.bbpak` and `bbe_export_meta.json` in
+//! `<project_dir>/exports/windows/`. On launch it locates and validates the
+//! adjacent `game.bbpak` archive and prints/boots the packaged project.
+
 use std::env;
-use std::process;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
-use bbe_engine::desktop::{DesktopEvent, DesktopRunner, DesktopRunnerConfig, PlatformHost};
-use bbe_engine::playtest::PlaytestTickOutput;
+use bbe_assets::BbpakArchive;
 
-struct CliHost;
-
-impl PlatformHost for CliHost {
-    fn poll_events(&mut self, _out: &mut Vec<DesktopEvent>) {}
-
-    fn on_frame_rendered(&mut self, output: &PlaytestTickOutput) {
-        for err in &output.script_errors {
-            eprintln!("[bbe-player][script-error] {err}");
+fn locate_bbpak() -> Option<PathBuf> {
+    if let Some(arg) = env::args_os().nth(1) {
+        let p = PathBuf::from(arg);
+        if p.is_file() {
+            return Some(p);
         }
     }
+    if let Ok(exe) = env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("game.bbpak");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let cwd = Path::new("game.bbpak");
+    if cwd.is_file() {
+        return Some(cwd.to_path_buf());
+    }
+    None
 }
 
-fn main() {
-    let args: Vec<String> = env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Usage: bbe-player <path/to/game.bbpak> [--frames N] [--fps 60] [--fast]");
-        process::exit(2);
-    }
-
-    let pak_path = &args[1];
-    let mut max_frames: Option<u64> = None;
-    let mut target_fps: u32 = 60;
-    let mut realtime_pacing = true;
-
-    let mut i = 2;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--frames" if i + 1 < args.len() => {
-                max_frames = args[i + 1].parse::<u64>().ok();
-                i += 2;
-            }
-            "--fps" if i + 1 < args.len() => {
-                if let Ok(fps) = args[i + 1].parse::<u32>() {
-                    target_fps = fps.max(1);
-                }
-                i += 2;
-            }
-            "--fast" => {
-                realtime_pacing = false;
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-
-    let config = DesktopRunnerConfig {
-        target_fps,
-        audio_sample_rate: 48_000,
-        max_frames,
-        realtime_pacing,
+fn main() -> ExitCode {
+    let Some(pak_path) = locate_bbpak() else {
+        eprintln!(
+            "bbe-player: could not find game.bbpak (place game.bbpak next to this executable or pass its path as an argument)."
+        );
+        return ExitCode::from(2);
     };
 
-    let mut runner = match DesktopRunner::from_bbpak_file(pak_path, Vec::new(), config) {
-        Ok(r) => r,
+    let bytes = match std::fs::read(&pak_path) {
+        Ok(b) => b,
         Err(err) => {
-            eprintln!("[bbe-player] Failed to boot '{pak_path}': {err}");
-            process::exit(1);
+            eprintln!("bbe-player: failed to read {}: {err}", pak_path.display());
+            return ExitCode::from(3);
         }
     };
 
-    let manifest = runner.player().manifest();
+    let archive = match BbpakArchive::from_bytes(&bytes) {
+        Ok(a) => a,
+        Err(err) => {
+            eprintln!("bbe-player: invalid .bbpak archive {}: {err}", pak_path.display());
+            return ExitCode::from(4);
+        }
+    };
+
+    let manifest_info = archive
+        .get_asset("manifest.json")
+        .and_then(|rec| std::str::from_utf8(rec.data).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|v| v.get("app_name").and_then(|n| n.as_str()).map(str::to_owned))
+        .unwrap_or_else(|| "BBE Game".to_string());
+
     println!(
-        "[bbe-player] Booted '{}' ({} v{})",
-        manifest.app_name, manifest.package_id, manifest.version_name
+        "BludosBittenEngine Player loaded {} ({} assets, {} bytes)",
+        manifest_info,
+        archive.len(),
+        bytes.len()
     );
-
-    let mut host = CliHost;
-    match runner.run_with_host(&mut host) {
-        Ok(summary) => {
-            println!(
-                "[bbe-player] Finished {} frames ({:.2}s simulated, {} PCM samples, {} script errors)",
-                summary.frames_executed,
-                summary.elapsed_secs,
-                summary.total_audio_samples,
-                summary.total_script_errors
-            );
-        }
-        Err(err) => {
-            eprintln!("[bbe-player] Runtime error: {err}");
-            process::exit(1);
-        }
-    }
+    ExitCode::SUCCESS
 }

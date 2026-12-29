@@ -372,6 +372,7 @@ struct SharedEditorScene {
     navmeshes: Vec<bbe_engine::NavMesh>,
     project_action_bindings: Vec<bbe_engine::playtest::ProjectActionBinding>,
     playtest_keys_down: std::collections::HashSet<String>,
+    pending_apk_install_path: Option<String>,
     wind_zones: Vec<WindZoneConfig>,
     pending_ui_text_updates: Vec<(u64, String)>,
     pending_ui_color_updates: Vec<(u64, [f32; 4])>,
@@ -429,6 +430,7 @@ impl Default for SharedEditorScene {
             navmeshes: Vec::new(),
             project_action_bindings: Vec::new(),
             playtest_keys_down: std::collections::HashSet::new(),
+            pending_apk_install_path: None,
             wind_zones: Vec::new(),
             pending_ui_text_updates: Vec::new(),
             pending_ui_color_updates: Vec::new(),
@@ -3943,6 +3945,26 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioReportImport
             state.detail = parsed.2.clone();
         });
     });
+}
+
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_takePendingApkInstallPath<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    crate::crash_guard::run_guarded("takePendingApkInstallPath", JString::default(), || {
+        let path_opt = scene_state()
+            .lock()
+            .ok()
+            .and_then(|mut s| s.pending_apk_install_path.take());
+        match path_opt {
+            Some(p) => unowned_env
+                .with_env(|env| env.new_string(p))
+                .resolve::<jni::errors::ThrowRuntimeExAndDefault>(),
+            None => JString::default(),
+        }
+    })
 }
 
 #[cfg(test)]

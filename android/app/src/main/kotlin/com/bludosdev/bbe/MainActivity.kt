@@ -135,6 +135,7 @@ object BbeNativeBridge {
     external fun engineSetQualityPreset(presetId: Int): String
     external fun engineSaveProfileJson(path: String, payloadJson: String): Boolean
     external fun engineLoadProfileJson(path: String): String
+    external fun takePendingApkInstallPath(): String?
 }
 
 private sealed class ImportReadResult {
@@ -873,6 +874,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         looping = cues[idx + 3] > 0.5f
                     )
                     idx += 4
+                }
+            }
+            BbeNativeBridge.takePendingApkInstallPath()?.let { apkPath ->
+                if (apkPath.isNotBlank()) {
+                    runOnUiThread { installExportedApk(apkPath) }
                 }
             }
             if ((flags and BbeNativeBridge.FRAME_STATUS_IMPORT_REQUESTED) != 0) {
@@ -1690,4 +1696,57 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
     }
+    private fun installExportedApk(apkPath: String) {
+        try {
+            val apkFile = java.io.File(apkPath)
+            if (!apkFile.isFile) {
+                android.widget.Toast.makeText(this, "Exported APK not found: $apkPath", android.widget.Toast.LENGTH_LONG).show()
+                return
+            }
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
+                !packageManager.canRequestPackageInstalls()
+            ) {
+                val settingsIntent = android.content.Intent(
+                    android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    android.net.Uri.parse("package:$packageName")
+                )
+                startActivity(settingsIntent)
+                android.widget.Toast.makeText(
+                    this,
+                    "Allow installing apps from BludosBittenEngine, then tap Install APK again.",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+            val installer = packageManager.packageInstaller
+            val params = android.content.pm.PackageInstaller.SessionParams(
+                android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL
+            )
+            params.setSize(apkFile.length())
+            val sessionId = installer.createSession(params)
+            installer.openSession(sessionId).use { session ->
+                apkFile.inputStream().use { input ->
+                    session.openWrite("bbe_game.apk", 0, apkFile.length()).use { output ->
+                        input.copyTo(output)
+                        session.fsync(output)
+                    }
+                }
+                val callbackIntent = android.content.Intent(this, MainActivity::class.java)
+                val flags = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE
+                } else {
+                    android.app.PendingIntent.FLAG_UPDATE_CURRENT
+                }
+                val pending = android.app.PendingIntent.getActivity(this, sessionId, callbackIntent, flags)
+                session.commit(pending.intentSender)
+            }
+        } catch (t: Throwable) {
+            android.widget.Toast.makeText(
+                this,
+                "APK install failed: ${t.message ?: t.javaClass.simpleName}",
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
 }

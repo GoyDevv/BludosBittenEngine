@@ -14,7 +14,10 @@ use bbe_editor_ui::{
     NodeKind, SceneDocument, SceneNode, ScriptTab, ShadingMode, StudioAction, StudioFrameOutput,
     TextureChannel, TextureFilterMode, TextureWrapMode, WorkspaceMode,
 };
-use bbe_engine::export::{ExportManifestOptions, ExtraPakAsset};
+use bbe_engine::export::{
+    ExportBuildSpec, ExportManifestOptions, ExtraPakAsset, export_android_apk_from_template,
+    export_android_gradle_project, export_windows_bundle_from_template,
+};
 use bbe_engine::gizmo::{
     GizmoMode, drag_gizmo_oriented, euler_yxz_deg_to_quat, quat_to_euler_yxz_deg,
     world_delta_to_local,
@@ -7125,6 +7128,207 @@ impl StudioHost {
                     } else {
                         self.ui.log_error(msg);
                     }
+                }
+                StudioAction::ExportGame {
+                    target,
+                    app_name,
+                    package_id,
+                    version_code,
+                    version_name,
+                    permissions,
+                    use_gradle,
+                    template_path,
+                    out_path,
+                } => {
+                    // 1. Pack the active project into a temporary .bbpak (or direct output for BbpakArchive)
+                    if let Some(parent) = out_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let pak_tmp_path = if target == bbe_editor_ui::ExportGameTarget::BbpakArchive {
+                        out_path.clone()
+                    } else {
+                        out_path.with_extension("bbpak.tmp")
+                    };
+                    let pak_tmp_str = pak_tmp_path.to_string_lossy().to_string();
+                    self.ui.water_time_secs = self.elapsed_secs() as f32;
+                    self.ui.sync_to_live_params(&mut scene.params);
+                    self.sync_object_materials(&mut scene.params);
+                    let full_scene_json = self
+                        .ui
+                        .scene
+                        .to_json_pretty()
+                        .unwrap_or_else(|_| scene.serialize_scene_json());
+                    let mut extra_assets: Vec<ExtraPakAsset> = Vec::new();
+                    let active_proj = self.ui.active_project.clone();
+                    if let Some(proj_name) = active_proj.as_deref() {
+                        let proj_root = self.ui.storage.project_dir(proj_name);
+                        if let Ok(fm) = ProjectFileManager::new(proj_root.clone()) {
+                            for rel in fm.list_all_meshes() {
+                                if let Ok(bytes) = std::fs::read(proj_root.join(&rel)) {
+                                    extra_assets.push(ExtraPakAsset {
+                                        path: rel,
+                                        kind: AssetKind::Mesh,
+                                        bytes,
+                                    });
+                                }
+                            }
+                            for rel in fm.list_all_textures() {
+                                if let Ok(bytes) = std::fs::read(proj_root.join(&rel)) {
+                                    extra_assets.push(ExtraPakAsset {
+                                        path: rel,
+                                        kind: AssetKind::Texture,
+                                        bytes,
+                                    });
+                                }
+                            }
+                            for rel in fm.list_all_audio() {
+                                if let Ok(bytes) = std::fs::read(proj_root.join(&rel)) {
+                                    extra_assets.push(ExtraPakAsset {
+                                        path: rel,
+                                        kind: AssetKind::Audio,
+                                        bytes,
+                                    });
+                                }
+                            }
+                        }
+                        for scene_name in self.ui.storage.list_scenes(proj_name) {
+                            let spath = proj_root
+                                .join("scenes")
+                                .join(format!("{scene_name}.json"));
+                            if let Ok(bytes) = std::fs::read(&spath) {
+                                extra_assets.push(ExtraPakAsset {
+                                    path: format!("scenes/{scene_name}.json"),
+                                    kind: AssetKind::Script,
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                    self.ui.sync_active_script_to_disk_and_nodes();
+                    for node in &self.ui.scene.nodes {
+                        let resolved = if !node.script_source.trim().is_empty() {
+                            Some(node.script_source.clone())
+                        } else if let (Some(proj), Some(rel)) =
+                            (active_proj.as_deref(), node.script_path.as_deref())
+                        {
+                            self.ui
+                                .storage
+                                .read_project_script(proj, rel)
+                                .filter(|src| !src.trim().is_empty())
+                        } else {
+                            None
+                        };
+                        if let Some(src) = resolved {
+                            extra_assets.push(ExtraPakAsset {
+                                path: format!("scripts/node_{}.bb", node.id),
+                                kind: bbe_assets::AssetKind::Script,
+                                bytes: src.into_bytes(),
+                            });
+                        }
+                    }
+                    let options = ExportManifestOptions {
+                        orientation: Some(self.ui.project_settings.orientation.clone()),
+                        renderer_preference: Some(
+                            self.ui.project_settings.renderer_preference.clone(),
+                        ),
+                        target_fps: Some(self.ui.project_settings.target_fps),
+                    };
+                    let pak_msg = scene.export_project_pak_with_options(
+                        &app_name,
+                        &package_id,
+                        &pak_tmp_str,
+                        &full_scene_json,
+                        &self.ui.scene.main_script,
+                        &extra_assets,
+                        &options,
+                    );
+                    if !pak_msg.starts_with("OK:") {
+                        self.ui.export_last_status = Some(Err(pak_msg.clone()));
+                        self.ui.log_error(pak_msg);
+                        continue;
+                    }
+
+                    if target == bbe_editor_ui::ExportGameTarget::BbpakArchive {
+                        let ok = format!("Exported .bbpak to {}", out_path.display());
+                        self.ui.export_last_status = Some(Ok(ok.clone()));
+                        self.ui.export_last_apk_path = None;
+                        self.ui.log_info(ok);
+                        continue;
+                    }
+
+                    let pak_bytes = match std::fs::read(&pak_tmp_path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            let err = format!("failed to read packed .bbpak: {e}");
+                            self.ui.export_last_status = Some(Err(err.clone()));
+                            self.ui.log_error(err);
+                            continue;
+                        }
+                    };
+                    let _ = std::fs::remove_file(&pak_tmp_path);
+
+                    let spec = ExportBuildSpec {
+                        app_name: app_name.clone(),
+                        package_id: package_id.clone(),
+                        version_code,
+                        version_name: version_name.clone(),
+                        permissions,
+                        orientation: self.ui.project_settings.orientation.clone(),
+                        renderer_preference: self.ui.project_settings.renderer_preference.clone(),
+                        target_fps: self.ui.project_settings.target_fps,
+                        use_gradle,
+                    };
+
+                    let res = match target {
+                        bbe_editor_ui::ExportGameTarget::AndroidApk => {
+                            if use_gradle {
+                                export_android_gradle_project(&pak_bytes, &spec, &out_path)
+                            } else {
+                                export_android_apk_from_template(
+                                    &template_path,
+                                    &pak_bytes,
+                                    &spec,
+                                    &out_path,
+                                )
+                            }
+                        }
+                        bbe_editor_ui::ExportGameTarget::WindowsExe => {
+                            export_windows_bundle_from_template(
+                                &template_path,
+                                &pak_bytes,
+                                &spec,
+                                &out_path,
+                            )
+                        }
+                        bbe_editor_ui::ExportGameTarget::BbpakArchive => unreachable!(),
+                    };
+
+                    match res {
+                        Ok(rep) => {
+                            let kb = (rep.total_bytes + 1023) / 1024;
+                            let ok = format!(
+                                "Export complete ({kb} KB) -> {}",
+                                rep.output_path.display()
+                            );
+                            if target == bbe_editor_ui::ExportGameTarget::AndroidApk && !use_gradle {
+                                self.ui.export_last_apk_path = Some(rep.output_path.clone());
+                            } else {
+                                self.ui.export_last_apk_path = None;
+                            }
+                            self.ui.export_last_status = Some(Ok(ok.clone()));
+                            self.ui.log_info(ok);
+                        }
+                        Err(err) => {
+                            self.ui.export_last_apk_path = None;
+                            self.ui.export_last_status = Some(Err(err.clone()));
+                            self.ui.log_error(format!("Export failed: {err}"));
+                        }
+                    }
+                }
+                StudioAction::InstallExportedApk { apk_path } => {
+                    let path_str = apk_path.to_string_lossy().to_string();
+                    scene.pending_apk_install_path = Some(path_str.clone());
+                    self.ui.log_info(format!("Launching Android APK installer for {path_str}"));
                 }
             }
         }

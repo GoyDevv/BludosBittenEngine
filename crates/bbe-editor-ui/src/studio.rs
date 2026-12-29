@@ -36,6 +36,13 @@ use egui::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportGameTarget {
+    AndroidApk,
+    WindowsExe,
+    BbpakArchive,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum StudioAction {
     OrbitCamera(f32, f32),
@@ -53,6 +60,20 @@ pub enum StudioAction {
         app_name: String,
         package_id: String,
         out_path: PathBuf,
+    },
+    ExportGame {
+        target: ExportGameTarget,
+        app_name: String,
+        package_id: String,
+        version_code: u32,
+        version_name: String,
+        permissions: Vec<String>,
+        use_gradle: bool,
+        template_path: PathBuf,
+        out_path: PathBuf,
+    },
+    InstallExportedApk {
+        apk_path: PathBuf,
     },
     TapPick3D(f32, f32),
     DragGizmo3D {
@@ -490,6 +511,10 @@ pub struct BbeStudioUi {
     pub rename_scene_modal: Option<String>,
     pub rename_scene_buf: String,
     pub settings_modal: bool,
+    pub export_modal_open: bool,
+    pub export_selected_target: ExportGameTarget,
+    pub export_last_status: Option<Result<String, String>>,
+    pub export_last_apk_path: Option<PathBuf>,
     pub save_prefab_modal: bool,
     pub confirm_quit_open: bool,
     pub missing_camera_modal: bool,
@@ -683,6 +708,10 @@ impl BbeStudioUi {
             rename_scene_modal: None,
             rename_scene_buf: String::new(),
             settings_modal: false,
+            export_modal_open: false,
+            export_selected_target: ExportGameTarget::AndroidApk,
+            export_last_status: None,
+            export_last_apk_path: None,
             save_prefab_modal: false,
             confirm_quit_open: false,
             missing_camera_modal: false,
@@ -6571,6 +6600,46 @@ impl BbeStudioUi {
                     {
                         self.save_active_scene();
                     }
+                    ui.add_space(4.0);
+                    let (exp_rect, exp_resp) =
+                        ui.allocate_exact_size(vec2(bar_h, bar_h), Sense::click());
+                    let exp_fill = if self.export_modal_open {
+                        Palette::ACCENT.gamma_multiply(0.28)
+                    } else if exp_resp.hovered() {
+                        Palette::BG_ELEVATED
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let exp_stroke = if self.export_modal_open {
+                        Stroke::new(1.0_f32, Palette::ACCENT)
+                    } else if exp_resp.hovered() {
+                        Stroke::new(1.0_f32, Palette::BORDER)
+                    } else {
+                        Stroke::NONE
+                    };
+                    ui.painter()
+                        .rect_filled(exp_rect, CornerRadius::same(6), exp_fill);
+                    ui.painter().rect_stroke(
+                        exp_rect,
+                        CornerRadius::same(6),
+                        exp_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        exp_rect.center(),
+                        Align2::CENTER_CENTER,
+                        icons::PACKAGE,
+                        FontId::proportional(12.5),
+                        if self.export_modal_open || exp_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            Palette::TEXT_SECONDARY
+                        },
+                    );
+                    if exp_resp.on_hover_text("Export Game").clicked() {
+                        self.export_modal_open = true;
+                        self.export_last_status = None;
+                    }
 
                     let free_w = (ui.available_width() - right_reserved - center_cluster_w).max(0.0);
                     let center_pad = if compact {
@@ -7172,6 +7241,16 @@ impl BbeStudioUi {
 
                                 if hamburger_menu_row(
                                     ui,
+                                    icons::PACKAGE,
+                                    "Export Game...",
+                                    false,
+                                ) {
+                                    self.export_modal_open = true;
+                                    self.export_last_status = None;
+                                    close_menu = true;
+                                }
+                                if hamburger_menu_row(
+                                    ui,
                                     icons::SLIDERS_HORIZONTAL,
                                     "Project Settings",
                                     false,
@@ -7451,6 +7530,466 @@ impl BbeStudioUi {
                 self.start_playtest(actions);
             } else if close || outcome.closed {
                 self.missing_camera_modal = false;
+            }
+        }
+
+        if self.export_modal_open {
+            let mut close_export = false;
+            let mut trigger_export = false;
+            let mut trigger_install: Option<PathBuf> = None;
+            let mut settings_changed = false;
+
+            let templates_dir = self.storage.templates_dir();
+            let default_android_tpl = templates_dir.join("bbe-android-template.apk");
+            let default_windows_tpl = templates_dir.join("bbe-windows-template.exe");
+
+            let resolved_android_tpl = if self.project_settings.android_template_path.trim().is_empty() {
+                default_android_tpl.clone()
+            } else {
+                PathBuf::from(self.project_settings.android_template_path.trim())
+            };
+            let resolved_windows_tpl = if self.project_settings.windows_template_path.trim().is_empty() {
+                default_windows_tpl.clone()
+            } else {
+                PathBuf::from(self.project_settings.windows_template_path.trim())
+            };
+
+            let active_proj = self
+                .active_project
+                .clone()
+                .unwrap_or_else(|| self.project_settings.app_name.clone());
+            let exports_dir = self.storage.exports_dir(&active_proj);
+            let safe_app: String = self
+                .project_settings
+                .app_name
+                .trim()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .collect();
+            let safe_app = if safe_app.is_empty() { "BbeGame".to_string() } else { safe_app };
+            let ver_tag = self.project_settings.version_name.trim().to_string();
+            let ver_tag = if ver_tag.is_empty() { "1.0.0" } else { &ver_tag };
+
+            let out_path = match self.export_selected_target {
+                ExportGameTarget::AndroidApk => {
+                    if self.project_settings.export_use_gradle {
+                        exports_dir.join(format!("{safe_app}-android-gradle"))
+                    } else {
+                        exports_dir.join(format!("{safe_app}-v{ver_tag}.apk"))
+                    }
+                }
+                ExportGameTarget::WindowsExe => exports_dir.join(format!("{safe_app}-win64")),
+                ExportGameTarget::BbpakArchive => exports_dir.join(format!("{safe_app}-v{ver_tag}.bbpak")),
+            };
+
+            let pkg_valid = {
+                let pkg = self.project_settings.package_id.trim();
+                let segs: Vec<&str> = pkg.split('.').collect();
+                segs.len() >= 2
+                    && segs.iter().all(|seg| {
+                        !seg.is_empty()
+                            && seg.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                            && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+            };
+            let app_valid = !self.project_settings.app_name.trim().is_empty();
+            let can_export = app_valid && (self.export_selected_target != ExportGameTarget::AndroidApk || pkg_valid);
+
+            let outcome = show_draggable_modal(
+                ctx,
+                "bbe_export_game_modal",
+                "Export Game",
+                vec2(490.0, 460.0),
+                true,
+                |ui| {
+                    apply_input_visuals(ui);
+                    // Target platform tabs
+                    ui.horizontal(|ui| {
+                        for (tgt, label) in [
+                            (ExportGameTarget::AndroidApk, "Android (.apk)"),
+                            (ExportGameTarget::WindowsExe, "Windows (.exe)"),
+                            (ExportGameTarget::BbpakArchive, "BBE Pak (.bbpak)"),
+                        ] {
+                            let sel = self.export_selected_target == tgt;
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(label)
+                                            .size(10.5)
+                                            .strong()
+                                            .color(if sel {
+                                                Palette::BG_DEEP
+                                            } else {
+                                                Palette::TEXT_SECONDARY
+                                            }),
+                                    )
+                                    .fill(if sel {
+                                        Palette::ACCENT
+                                    } else {
+                                        Palette::BG_SURFACE
+                                    })
+                                    .stroke(Stroke::new(1.0, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(110.0, 24.0)),
+                                )
+                                .clicked()
+                            {
+                                self.export_selected_target = tgt;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+
+                    egui::ScrollArea::vertical()
+                        .max_height(330.0)
+                        .show(ui, |ui| {
+                            // Common identity fields
+                            ui.label(
+                                RichText::new("App Name")
+                                    .size(10.0)
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                            let app_stroke = if app_valid {
+                                Stroke::new(1.0, Palette::BORDER)
+                            } else {
+                                Stroke::new(1.5, Palette::DANGER)
+                            };
+                            egui::Frame::NONE
+                                .stroke(app_stroke)
+                                .corner_radius(CornerRadius::same(4))
+                                .show(ui, |ui| {
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.project_settings.app_name,
+                                            )
+                                            .desired_width(f32::INFINITY)
+                                            .frame(false)
+                                            .margin(egui::Margin::symmetric(8, 4)),
+                                        )
+                                        .changed()
+                                    {
+                                        settings_changed = true;
+                                    }
+                                });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Version Name")
+                                            .size(10.0)
+                                            .color(Palette::TEXT_SECONDARY),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.project_settings.version_name,
+                                            )
+                                            .desired_width(140.0),
+                                        )
+                                        .changed()
+                                    {
+                                        settings_changed = true;
+                                    }
+                                });
+                                ui.add_space(12.0);
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new("Version Code")
+                                            .size(10.0)
+                                            .color(Palette::TEXT_SECONDARY),
+                                    );
+                                    let mut vc = self.project_settings.version_code.max(1);
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut vc)
+                                                .range(1..=999_999)
+                                                .speed(1),
+                                        )
+                                        .changed()
+                                    {
+                                        self.project_settings.version_code = vc;
+                                        settings_changed = true;
+                                    }
+                                });
+                            });
+
+                            if self.export_selected_target == ExportGameTarget::AndroidApk {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Android Package Name")
+                                        .size(10.0)
+                                        .color(Palette::TEXT_SECONDARY),
+                                );
+                                let pkg_stroke = if pkg_valid {
+                                    Stroke::new(1.0, Palette::BORDER)
+                                } else {
+                                    Stroke::new(1.5, Palette::DANGER)
+                                };
+                                egui::Frame::NONE
+                                    .stroke(pkg_stroke)
+                                    .corner_radius(CornerRadius::same(4))
+                                    .show(ui, |ui| {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.project_settings.package_id,
+                                                )
+                                                .desired_width(f32::INFINITY)
+                                                .frame(false)
+                                                .margin(egui::Margin::symmetric(8, 4))
+                                                .hint_text("com.studio.mygame"),
+                                            )
+                                            .changed()
+                                        {
+                                            settings_changed = true;
+                                        }
+                                    });
+                                if !pkg_valid {
+                                    ui.label(
+                                        RichText::new("! Use reverse-DNS format like com.studio.mygame")
+                                            .size(9.5)
+                                            .color(Palette::DANGER),
+                                    );
+                                }
+
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Android Permissions")
+                                        .size(10.0)
+                                        .color(Palette::TEXT_SECONDARY),
+                                );
+                                const PERM_OPTIONS: &[(&str, &str)] = &[
+                                    ("INTERNET", "android.permission.INTERNET"),
+                                    ("VIBRATE", "android.permission.VIBRATE"),
+                                    ("RECORD_AUDIO (Voice)", "android.permission.RECORD_AUDIO"),
+                                    ("ACCESS_NETWORK_STATE", "android.permission.ACCESS_NETWORK_STATE"),
+                                    ("WAKE_LOCK", "android.permission.WAKE_LOCK"),
+                                ];
+                                ui.horizontal_wrapped(|ui| {
+                                    for &(label, perm) in PERM_OPTIONS {
+                                        let mut has = self
+                                            .project_settings
+                                            .android_permissions
+                                            .iter()
+                                            .any(|p| p == perm);
+                                        if ui.checkbox(&mut has, label).changed() {
+                                            if has {
+                                                self.project_settings
+                                                    .android_permissions
+                                                    .push(perm.to_string());
+                                            } else {
+                                                self.project_settings
+                                                    .android_permissions
+                                                    .retain(|p| p != perm);
+                                            }
+                                            settings_changed = true;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(8.0);
+                                if ui
+                                    .checkbox(
+                                        &mut self.project_settings.export_use_gradle,
+                                        "Export Gradle source project instead of fast (~5s) template APK",
+                                    )
+                                    .changed()
+                                {
+                                    settings_changed = true;
+                                }
+
+                                if !self.project_settings.export_use_gradle {
+                                    ui.add_space(4.0);
+                                    let exists = resolved_android_tpl.is_file();
+                                    ui.label(
+                                        RichText::new(if exists {
+                                            format!("Template ready: {}", resolved_android_tpl.display())
+                                        } else {
+                                            format!(
+                                                "Template missing: place bbe-android-template.apk at {}",
+                                                resolved_android_tpl.display()
+                                            )
+                                        })
+                                        .size(9.5)
+                                        .color(if exists {
+                                            Palette::SUCCESS
+                                        } else {
+                                            Palette::WARNING
+                                        }),
+                                    );
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.project_settings.android_template_path,
+                                            )
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Optional custom bbe-android-template.apk path..."),
+                                        )
+                                        .changed()
+                                    {
+                                        settings_changed = true;
+                                    }
+                                }
+                            } else if self.export_selected_target == ExportGameTarget::WindowsExe {
+                                ui.add_space(8.0);
+                                let exists = resolved_windows_tpl.is_file();
+                                ui.label(
+                                    RichText::new(if exists {
+                                        format!("Template ready: {}", resolved_windows_tpl.display())
+                                    } else {
+                                        format!(
+                                            "Template missing: place bbe-windows-template.exe at {}",
+                                            resolved_windows_tpl.display()
+                                        )
+                                    })
+                                    .size(9.5)
+                                    .color(if exists {
+                                        Palette::SUCCESS
+                                    } else {
+                                        Palette::WARNING
+                                    }),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.project_settings.windows_template_path,
+                                        )
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Optional custom bbe-windows-template.exe path..."),
+                                    )
+                                    .changed()
+                                {
+                                    settings_changed = true;
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!("Output: {}", out_path.display()))
+                                    .size(9.5)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+
+                            if let Some(status) = &self.export_last_status {
+                                ui.add_space(6.0);
+                                match status {
+                                    Ok(msg) => {
+                                        ui.label(
+                                            RichText::new(msg)
+                                                .size(10.0)
+                                                .color(Palette::SUCCESS),
+                                        );
+                                    }
+                                    Err(err) => {
+                                        ui.label(
+                                            RichText::new(format!("Export failed: {err}"))
+                                                .size(10.0)
+                                                .color(Palette::DANGER),
+                                        );
+                                    }
+                                }
+                            }
+                        });
+                },
+                |ui| {
+                    if ui
+                        .add_enabled(
+                            can_export,
+                            Button::new(
+                                RichText::new("Export Now")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(if can_export {
+                                        Palette::BG_DEEP
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if can_export {
+                                Palette::ACCENT
+                            } else {
+                                Palette::BG_SURFACE
+                            })
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(96.0, 26.0)),
+                        )
+                        .clicked()
+                        && can_export
+                    {
+                        trigger_export = true;
+                    }
+                    if let Some(apk_p) = self.export_last_apk_path.clone() {
+                        if apk_p.is_file()
+                            && ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Install APK")
+                                            .size(11.0)
+                                            .strong()
+                                            .color(Palette::BG_DEEP),
+                                    )
+                                    .fill(Palette::SUCCESS)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(vec2(92.0, 26.0)),
+                                )
+                                .clicked()
+                        {
+                            trigger_install = Some(apk_p);
+                        }
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Close")
+                                    .size(11.0)
+                                    .color(Palette::TEXT_SECONDARY),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(68.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        close_export = true;
+                    }
+                },
+            );
+            if outcome.closed {
+                close_export = true;
+            }
+            if settings_changed {
+                if let Some(proj) = self.active_project.clone() {
+                    let _ = self.storage.save_project_settings(&proj, &self.project_settings);
+                }
+            }
+            if trigger_export && can_export {
+                let tpl_path = match self.export_selected_target {
+                    ExportGameTarget::AndroidApk => resolved_android_tpl,
+                    ExportGameTarget::WindowsExe => resolved_windows_tpl,
+                    ExportGameTarget::BbpakArchive => PathBuf::new(),
+                };
+                actions.push(StudioAction::ExportGame {
+                    target: self.export_selected_target,
+                    app_name: self.project_settings.app_name.trim().to_string(),
+                    package_id: self.project_settings.package_id.trim().to_string(),
+                    version_code: self.project_settings.version_code.max(1),
+                    version_name: self.project_settings.version_name.trim().to_string(),
+                    permissions: self.project_settings.android_permissions.clone(),
+                    use_gradle: self.project_settings.export_use_gradle,
+                    template_path: tpl_path,
+                    out_path,
+                });
+            }
+            if let Some(apk_path) = trigger_install {
+                actions.push(StudioAction::InstallExportedApk { apk_path });
+            }
+            if close_export {
+                self.export_modal_open = false;
             }
         }
 

@@ -4034,6 +4034,33 @@ pub struct ProjectSettings {
     pub target_android: bool,
     #[serde(default = "default_project_input_map")]
     pub input_map: Vec<InputActionBinding>,
+    #[serde(default = "default_version_code")]
+    pub version_code: u32,
+    #[serde(default = "default_version_name")]
+    pub version_name: String,
+    #[serde(default = "default_android_permissions")]
+    pub android_permissions: Vec<String>,
+    #[serde(default)]
+    pub export_use_gradle: bool,
+    #[serde(default)]
+    pub android_template_path: String,
+    #[serde(default)]
+    pub windows_template_path: String,
+}
+
+fn default_version_code() -> u32 {
+    1
+}
+
+fn default_version_name() -> String {
+    "1.0.0".to_string()
+}
+
+pub fn default_android_permissions() -> Vec<String> {
+    vec![
+        "android.permission.INTERNET".to_string(),
+        "android.permission.VIBRATE".to_string(),
+    ]
 }
 
 fn default_target_platform_true() -> bool {
@@ -4132,6 +4159,12 @@ impl Default for ProjectSettings {
             target_desktop: true,
             target_android: true,
             input_map: default_project_input_map(),
+            version_code: default_version_code(),
+            version_name: default_version_name(),
+            android_permissions: default_android_permissions(),
+            export_use_gradle: false,
+            android_template_path: String::new(),
+            windows_template_path: String::new(),
         }
     }
 }
@@ -6115,6 +6148,14 @@ impl StorageManager {
 
     pub fn default_projects_dir(&self) -> PathBuf {
         self.projects_dir()
+    }
+
+    pub fn templates_dir(&self) -> PathBuf {
+        self.storage_root.join("templates")
+    }
+
+    pub fn exports_dir(&self, project: &str) -> PathBuf {
+        self.project_dir(project).join("exports")
     }
 
     fn project_locations_path(&self) -> PathBuf {

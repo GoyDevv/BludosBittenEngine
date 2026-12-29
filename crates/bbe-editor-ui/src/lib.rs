@@ -36,7 +36,7 @@ pub use modal::{
 pub use model::*;
 pub use studio::{
     BbeStudioUi, ProjectLoadStage, BottomTab, ConsoleEntry, ConsoleLevel, DockRects, DockSplitter, ImportRequestKind,
-    PanelLayoutState, ScriptTab, SettingsTab, StudioAction, StudioFrameOutput, compute_dock_rects,
+    PanelLayoutState, ScriptTab, SettingsTab, ExportGameTarget, StudioAction, StudioFrameOutput, compute_dock_rects,
 };
 pub use theme::{DockMetrics, Palette, apply_studio_theme};
 pub use ui_mode::UiGizmoMode;

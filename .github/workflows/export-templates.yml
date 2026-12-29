@@ -1,0 +1,128 @@
+name: Build Export Templates
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  android-template:
+    name: Android Export Template APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Install Android 37.2 SDK, Build-Tools 36, NDK r28c
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          SDKMANAGER="$(command -v sdkmanager || ls -d "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -n 1)"
+          if [ -z "${SDKMANAGER}" ] || [ ! -x "${SDKMANAGER}" ]; then
+            mkdir -p "${SDK_ROOT}/cmdline-tools"
+            curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-13114758_latest.zip -o "${RUNNER_TEMP}/cmdline-tools.zip"
+            unzip -q "${RUNNER_TEMP}/cmdline-tools.zip" -d "${RUNNER_TEMP}/cmdline-tools-extract"
+            mv "${RUNNER_TEMP}/cmdline-tools-extract/cmdline-tools" "${SDK_ROOT}/cmdline-tools/latest"
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          yes | "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" --licenses > /dev/null || true
+          "${SDKMANAGER}" --sdk_root="${SDK_ROOT}" "ndk;28.2.13676358" "platforms;android-37.2" "build-tools;36.0.0"
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --version 4.1.2 --locked
+      - name: Build Android native runtime libraries
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: |
+          cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 -o android/app/src/main/jniLibs build --release -p bbe-android
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for ABI in arm64-v8a x86_64; do
+            SO="android/app/src/main/jniLibs/${ABI}/libbbe_android.so"
+            "${READELF}" -W -l "${SO}" | awk '
+              $1 == "LOAD" {
+                found = 1
+                if ($NF != "0x4000") {
+                  printf "ERROR: %s LOAD segment alignment is %s (expected 0x4000)\n", so, $NF > "/dev/stderr"
+                  bad = 1
+                }
+              }
+              END {
+                if (!found || bad) exit 1
+              }
+            ' so="${SO}"
+          done
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.9.4
+      - name: Build Android export template APK
+        working-directory: android
+        run: |
+          gradle assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk "${RUNNER_TEMP}/bbe-android-template.apk"
+      - name: Verify 16 KB zipalign on Android template APK
+        run: |
+          ${ANDROID_HOME}/build-tools/36.0.0/zipalign -c -P 16 -v 4 "${RUNNER_TEMP}/bbe-android-template.apk"
+      - name: Upload Android export template artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bbe-android-template
+          path: ${{ runner.temp }}/bbe-android-template.apk
+          retention-days: 90
+          if-no-files-found: error
+
+  windows-template:
+    name: Windows Export Template EXE
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows player template binary
+        shell: pwsh
+        run: |
+          cargo build --release -p bbe-engine --bin bbe-player
+          Copy-Item "target/release/bbe-player.exe" "$env:RUNNER_TEMP/bbe-windows-template.exe"
+      - name: Upload Windows export template artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bbe-windows-template
+          path: ${{ runner.temp }}/bbe-windows-template.exe
+          retention-days: 90
+          if-no-files-found: error
+
+  publish-templates-release:
+    name: Publish Export Templates to GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [android-template, windows-template]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/templates
+          merge-multiple: true
+      - name: Upload export templates to Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "${RUNNER_TEMP}/templates/bbe-android-template.apk" \
+              "${RUNNER_TEMP}/templates/bbe-windows-template.exe" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "${RUNNER_TEMP}/templates/bbe-android-template.apk" \
+              "${RUNNER_TEMP}/templates/bbe-windows-template.exe" \
+              --title "BBE ${TAG} Export Templates" \
+              --notes "Prebuilt Android (16 KB aligned) and Windows export templates for BludosBittenEngine Studio."
+          fi
