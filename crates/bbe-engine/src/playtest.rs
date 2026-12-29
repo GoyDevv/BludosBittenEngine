@@ -310,6 +310,113 @@ pub struct ProjectActionBinding {
     pub gamepad_buttons: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TweenChannel {
+    Pos,
+    Rot,
+    Scale,
+}
+
+#[derive(Clone, Debug)]
+struct ActiveTween {
+    node_id: u64,
+    channel: TweenChannel,
+    start: [f32; 3],
+    target: [f32; 3],
+    elapsed: f32,
+    duration: f32,
+    ease: u8,
+}
+
+fn eval_ease(ease: u8, t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    match ease {
+        1 => t * t * t, // ease_in
+        2 => {
+            let u = 1.0 - t;
+            1.0 - u * u * u // ease_out
+        }
+        3 => t * t * (3.0 - 2.0 * t), // ease_in_out (smoothstep)
+        4 => {
+            // ease_out_bounce
+            let n1 = 7.5625;
+            let d1 = 2.75;
+            if t < 1.0 / d1 {
+                n1 * t * t
+            } else if t < 2.0 / d1 {
+                let x = t - 1.5 / d1;
+                n1 * x * x + 0.75
+            } else if t < 2.5 / d1 {
+                let x = t - 2.25 / d1;
+                n1 * x * x + 0.9375
+            } else {
+                let x = t - 2.625 / d1;
+                n1 * x * x + 0.984375
+            }
+        }
+        _ => t, // linear
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ScriptedAnimClip {
+    pos_keys: Vec<(f32, [f32; 3])>,
+    rot_keys: Vec<(f32, [f32; 3])>,
+    scale_keys: Vec<(f32, [f32; 3])>,
+}
+
+impl ScriptedAnimClip {
+    fn insert_key(track: &mut Vec<(f32, [f32; 3])>, time: f32, val: [f32; 3]) {
+        if let Some(existing) = track.iter_mut().find(|(t, _)| (*t - time).abs() < 1e-5) {
+            existing.1 = val;
+        } else {
+            track.push((time, val));
+            track.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+    }
+
+    fn duration(&self) -> f32 {
+        let p = self.pos_keys.last().map(|k| k.0).unwrap_or(0.0);
+        let r = self.rot_keys.last().map(|k| k.0).unwrap_or(0.0);
+        let s = self.scale_keys.last().map(|k| k.0).unwrap_or(0.0);
+        p.max(r).max(s)
+    }
+
+    fn sample(track: &[(f32, [f32; 3])], t: f32) -> Option<[f32; 3]> {
+        if track.is_empty() {
+            return None;
+        }
+        if track.len() == 1 || t <= track[0].0 {
+            return Some(track[0].1);
+        }
+        if t >= track[track.len() - 1].0 {
+            return Some(track[track.len() - 1].1);
+        }
+        for w in track.windows(2) {
+            let (t0, v0) = w[0];
+            let (t1, v1) = w[1];
+            if t >= t0 && t <= t1 {
+                let span = (t1 - t0).max(1e-6);
+                let alpha = ((t - t0) / span).clamp(0.0, 1.0);
+                return Some([
+                    v0[0] + (v1[0] - v0[0]) * alpha,
+                    v0[1] + (v1[1] - v0[1]) * alpha,
+                    v0[2] + (v1[2] - v0[2]) * alpha,
+                ]);
+            }
+        }
+        Some(track[track.len() - 1].1)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ActiveScriptedAnim {
+    clip_name: String,
+    time: f32,
+    speed: f32,
+    looping: bool,
+}
+
 pub struct PlaytestSession {
     state: PlaytestState,
     module: CompiledModule,
@@ -362,6 +469,14 @@ pub struct PlaytestSession {
     prev_actions_down: std::collections::HashSet<String>,
     last_input_x: f32,
     last_input_y: f32,
+    active_tweens: Vec<ActiveTween>,
+    scripted_anims: HashMap<String, ScriptedAnimClip>,
+    active_scripted_anims: HashMap<u64, ActiveScriptedAnim>,
+    next_spawn_id: u32,
+    script_timers: HashMap<String, f64>,
+    script_timers_done: HashSet<String>,
+    script_signals: HashMap<String, f64>,
+    pending_signals: HashMap<String, f64>,
 }
 
 impl PlaytestSession {
@@ -641,6 +756,14 @@ impl PlaytestSession {
             prev_actions_down: std::collections::HashSet::new(),
             last_input_x: 0.0,
             last_input_y: 0.0,
+            active_tweens: Vec::new(),
+            scripted_anims: HashMap::new(),
+            active_scripted_anims: HashMap::new(),
+            next_spawn_id: 100_000,
+            script_timers: HashMap::new(),
+            script_timers_done: HashSet::new(),
+            script_signals: HashMap::new(),
+            pending_signals: HashMap::new(),
         })
     }
 
@@ -1447,6 +1570,232 @@ impl PlaytestSession {
                         let _ = self.save_store.flush(path);
                     }
                 }
+                &HostCommand::TweenPos {
+                    node_id,
+                    target,
+                    duration,
+                    ease,
+                } => {
+                    let nid = u64::from(node_id);
+                    let start = self.node_positions.get(&nid).copied().unwrap_or([0.0; 3]);
+                    self.active_tweens
+                        .retain(|tw| !(tw.node_id == nid && tw.channel == TweenChannel::Pos));
+                    self.active_tweens.push(ActiveTween {
+                        node_id: nid,
+                        channel: TweenChannel::Pos,
+                        start,
+                        target,
+                        elapsed: 0.0,
+                        duration: duration.max(0.0),
+                        ease,
+                    });
+                }
+                &HostCommand::TweenRot {
+                    node_id,
+                    target_deg,
+                    duration,
+                    ease,
+                } => {
+                    let nid = u64::from(node_id);
+                    let start = self.node_rotations.get(&nid).copied().unwrap_or([0.0; 3]);
+                    self.active_tweens
+                        .retain(|tw| !(tw.node_id == nid && tw.channel == TweenChannel::Rot));
+                    self.active_tweens.push(ActiveTween {
+                        node_id: nid,
+                        channel: TweenChannel::Rot,
+                        start,
+                        target: target_deg,
+                        elapsed: 0.0,
+                        duration: duration.max(0.0),
+                        ease,
+                    });
+                }
+                &HostCommand::TweenScale {
+                    node_id,
+                    target,
+                    duration,
+                    ease,
+                } => {
+                    let nid = u64::from(node_id);
+                    let start = self.node_scales.get(&nid).copied().unwrap_or([1.0; 3]);
+                    self.active_tweens
+                        .retain(|tw| !(tw.node_id == nid && tw.channel == TweenChannel::Scale));
+                    self.active_tweens.push(ActiveTween {
+                        node_id: nid,
+                        channel: TweenChannel::Scale,
+                        start,
+                        target,
+                        elapsed: 0.0,
+                        duration: duration.max(0.0),
+                        ease,
+                    });
+                }
+                &HostCommand::StopTweens { node_id } => {
+                    let nid = u64::from(node_id);
+                    self.active_tweens.retain(|tw| tw.node_id != nid);
+                }
+                HostCommand::AnimCreate { clip_name } => {
+                    self.scripted_anims
+                        .insert(clip_name.clone(), ScriptedAnimClip::default());
+                }
+                HostCommand::AnimAddKeyPos {
+                    clip_name,
+                    time,
+                    pos,
+                } => {
+                    let clip = self.scripted_anims.entry(clip_name.clone()).or_default();
+                    ScriptedAnimClip::insert_key(&mut clip.pos_keys, *time, *pos);
+                }
+                HostCommand::AnimAddKeyRot {
+                    clip_name,
+                    time,
+                    rot_deg,
+                } => {
+                    let clip = self.scripted_anims.entry(clip_name.clone()).or_default();
+                    ScriptedAnimClip::insert_key(&mut clip.rot_keys, *time, *rot_deg);
+                }
+                HostCommand::AnimAddKeyScale {
+                    clip_name,
+                    time,
+                    scale,
+                } => {
+                    let clip = self.scripted_anims.entry(clip_name.clone()).or_default();
+                    ScriptedAnimClip::insert_key(&mut clip.scale_keys, *time, *scale);
+                }
+                HostCommand::AnimPlayScripted {
+                    node_id,
+                    clip_name,
+                    looping,
+                } => {
+                    self.active_scripted_anims.insert(
+                        u64::from(*node_id),
+                        ActiveScriptedAnim {
+                            clip_name: clip_name.clone(),
+                            time: 0.0,
+                            speed: 1.0,
+                            looping: *looping,
+                        },
+                    );
+                }
+                HostCommand::SpawnPrimitive {
+                    node_id,
+                    kind: _,
+                    pos,
+                    scale,
+                } => {
+                    let nid = u64::from(*node_id);
+                    self.next_spawn_id = self.next_spawn_id.max(node_id.saturating_add(1));
+                    self.node_positions.insert(nid, *pos);
+                    self.node_rotations.insert(nid, [0.0; 3]);
+                    self.node_scales.insert(nid, *scale);
+                    if !self.snapshots.iter().any(|s| s.id == nid) {
+                        self.snapshots.push(TransformSnapshot {
+                            id: nid,
+                            position: *pos,
+                            rotation_deg: [0.0; 3],
+                            scale: *scale,
+                            physics: PhysicsBodyConfig::default(),
+                        });
+                    }
+                    self.vm.set_host_position(nid, *pos);
+                    self.vm.set_host_rotation(nid, [0.0; 3]);
+                    self.vm.set_host_scale(nid, *scale);
+                    self.vm.set_host_next_spawn_id(self.next_spawn_id);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_position(nid, *pos);
+                        ns.vm.set_host_rotation(nid, [0.0; 3]);
+                        ns.vm.set_host_scale(nid, *scale);
+                        ns.vm.set_host_next_spawn_id(self.next_spawn_id);
+                    }
+                }
+                &HostCommand::CloneNode {
+                    new_node_id,
+                    src_node_id,
+                    pos,
+                } => {
+                    let nid = u64::from(new_node_id);
+                    let src_id = u64::from(src_node_id);
+                    self.next_spawn_id = self.next_spawn_id.max(new_node_id.saturating_add(1));
+                    let rot = self.node_rotations.get(&src_id).copied().unwrap_or([0.0; 3]);
+                    let scale = self.node_scales.get(&src_id).copied().unwrap_or([1.0; 3]);
+                    self.node_positions.insert(nid, pos);
+                    self.node_rotations.insert(nid, rot);
+                    self.node_scales.insert(nid, scale);
+                    if !self.snapshots.iter().any(|s| s.id == nid) {
+                        self.snapshots.push(TransformSnapshot {
+                            id: nid,
+                            position: pos,
+                            rotation_deg: rot,
+                            scale,
+                            physics: PhysicsBodyConfig::default(),
+                        });
+                    }
+                    self.vm.set_host_position(nid, pos);
+                    self.vm.set_host_rotation(nid, rot);
+                    self.vm.set_host_scale(nid, scale);
+                    self.vm.set_host_next_spawn_id(self.next_spawn_id);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_position(nid, pos);
+                        ns.vm.set_host_rotation(nid, rot);
+                        ns.vm.set_host_scale(nid, scale);
+                        ns.vm.set_host_next_spawn_id(self.next_spawn_id);
+                    }
+                }
+                &HostCommand::DestroyNode { node_id } => {
+                    let nid = u64::from(node_id);
+                    self.node_positions.remove(&nid);
+                    self.node_rotations.remove(&nid);
+                    self.node_scales.remove(&nid);
+                    self.node_parents.remove(&nid);
+                    self.node_parents.retain(|_, p| *p != nid);
+                    self.active_tweens.retain(|tw| tw.node_id != nid);
+                    self.active_scripted_anims.remove(&nid);
+                    self.snapshots.retain(|s| s.id != nid);
+                    self.vm.remove_host_node(nid);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.remove_host_node(nid);
+                    }
+                }
+                &HostCommand::SetParent {
+                    child_id,
+                    parent_id,
+                } => {
+                    let cid = u64::from(child_id);
+                    if parent_id == 0 {
+                        self.node_parents.remove(&cid);
+                        self.vm.clear_host_node_parent(cid);
+                        for ns in &mut self.node_scripts {
+                            ns.vm.clear_host_node_parent(cid);
+                        }
+                    } else {
+                        let pid = u64::from(parent_id);
+                        self.node_parents.insert(cid, pid);
+                        self.vm.set_host_node_parent(cid, pid);
+                        for ns in &mut self.node_scripts {
+                            ns.vm.set_host_node_parent(cid, pid);
+                        }
+                    }
+                }
+                HostCommand::TimerSet { name, duration } => {
+                    self.script_timers.insert(name.clone(), f64::from(*duration));
+                    self.script_timers_done.remove(name);
+                    self.vm
+                        .set_host_timers(self.script_timers.clone(), self.script_timers_done.clone());
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_timers(
+                            self.script_timers.clone(),
+                            self.script_timers_done.clone(),
+                        );
+                    }
+                }
+                HostCommand::EmitSignal { name, value } => {
+                    self.script_signals.insert(name.clone(), *value);
+                    self.pending_signals.insert(name.clone(), *value);
+                    self.vm.set_host_signals(self.script_signals.clone());
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_signals(self.script_signals.clone());
+                    }
+                }
                 &HostCommand::SetScale { id, scale } => {
                     let clamped = [scale[0].max(0.05), scale[1].max(0.05), scale[2].max(0.05)];
                     self.node_scales.insert(id, clamped);
@@ -1677,13 +2026,40 @@ impl PlaytestSession {
             self.last_step_dt = clamped_dt;
         }
         self.elapsed_secs += clamped_dt;
-        self.vm.set_elapsed_secs(self.elapsed_secs);
-        for ns in &mut self.node_scripts {
-            ns.vm.set_elapsed_secs(self.elapsed_secs);
-        }
+        // Signals emitted during the previous step are visible throughout this step.
+        self.script_signals = std::mem::take(&mut self.pending_signals);
 
         let mut host_commands = std::mem::take(&mut self.pending_commands);
         self.apply_commands_to_state_and_physics(&host_commands);
+
+        // Tick active timers (including any created in on_once) by clamped_dt.
+        self.script_timers_done.clear();
+        let mut finished_timers = Vec::new();
+        for (tname, left) in self.script_timers.iter_mut() {
+            *left -= f64::from(clamped_dt);
+            if *left <= 0.0 {
+                finished_timers.push(tname.clone());
+            }
+        }
+        for tname in finished_timers {
+            self.script_timers.remove(&tname);
+            self.script_timers_done.insert(tname);
+        }
+
+        self.vm.set_elapsed_secs(self.elapsed_secs);
+        self.vm.set_host_dt(f64::from(clamped_dt));
+        self.vm.set_host_next_spawn_id(self.next_spawn_id);
+        self.vm
+            .set_host_timers(self.script_timers.clone(), self.script_timers_done.clone());
+        self.vm.set_host_signals(self.script_signals.clone());
+        for ns in &mut self.node_scripts {
+            ns.vm.set_elapsed_secs(self.elapsed_secs);
+            ns.vm.set_host_dt(f64::from(clamped_dt));
+            ns.vm.set_host_next_spawn_id(self.next_spawn_id);
+            ns.vm
+                .set_host_timers(self.script_timers.clone(), self.script_timers_done.clone());
+            ns.vm.set_host_signals(self.script_signals.clone());
+        }
 
         self.sync_input_to_vms();
         let mut script_errors: Vec<String> = Vec::new();
@@ -2526,9 +2902,13 @@ impl PlaytestSession {
                     });
                 }
                 HostCommand::StopAnim { node_id } => {
+                    self.active_scripted_anims.remove(&u64::from(*node_id));
                     anim_requests.push(PlaytestAnimRequest::Stop { node_id: *node_id });
                 }
                 HostCommand::SetAnimSpeed { node_id, speed } => {
+                    if let Some(active) = self.active_scripted_anims.get_mut(&u64::from(*node_id)) {
+                        active.speed = *speed;
+                    }
                     anim_requests.push(PlaytestAnimRequest::SetSpeed {
                         node_id: *node_id,
                         speed: *speed,
@@ -2623,6 +3003,160 @@ impl PlaytestSession {
                 if ns.node_id == nid as u64 {
                     ns.vm.set_nav_remaining(0, dist);
                 }
+            }
+        }
+
+        // Advance active tweens and emit transform commands.
+        if !self.active_tweens.is_empty() && clamped_dt > 0.0 {
+            let mut completed_indices = Vec::new();
+            for (idx, tw) in self.active_tweens.iter_mut().enumerate() {
+                tw.elapsed += clamped_dt;
+                let raw_t = if tw.duration <= 1e-6 {
+                    1.0
+                } else {
+                    (tw.elapsed / tw.duration).clamp(0.0, 1.0)
+                };
+                let e = eval_ease(tw.ease, raw_t);
+                let val = [
+                    tw.start[0] + (tw.target[0] - tw.start[0]) * e,
+                    tw.start[1] + (tw.target[1] - tw.start[1]) * e,
+                    tw.start[2] + (tw.target[2] - tw.start[2]) * e,
+                ];
+                let nid = tw.node_id;
+                match tw.channel {
+                    TweenChannel::Pos => {
+                        self.node_positions.insert(nid, val);
+                        if let Some(sn) = self.snapshots.iter_mut().find(|s| s.id == nid) {
+                            sn.position = val;
+                        }
+                        self.vm.set_host_position(nid, val);
+                        for ns in &mut self.node_scripts {
+                            ns.vm.set_host_position(nid, val);
+                            if ns.node_id == nid {
+                                ns.vm.set_host_position(0, val);
+                            }
+                        }
+                        host_commands.push(HostCommand::SetPos { id: nid, pos: val });
+                    }
+                    TweenChannel::Rot => {
+                        self.node_rotations.insert(nid, val);
+                        if let Some(sn) = self.snapshots.iter_mut().find(|s| s.id == nid) {
+                            sn.rotation_deg = val;
+                        }
+                        self.vm.set_host_rotation(nid, val);
+                        for ns in &mut self.node_scripts {
+                            ns.vm.set_host_rotation(nid, val);
+                            if ns.node_id == nid {
+                                ns.vm.set_host_rotation(0, val);
+                            }
+                        }
+                        host_commands.push(HostCommand::SetRot { id: nid, rot_deg: val });
+                    }
+                    TweenChannel::Scale => {
+                        let clamped = [val[0].max(0.001), val[1].max(0.001), val[2].max(0.001)];
+                        self.node_scales.insert(nid, clamped);
+                        if let Some(sn) = self.snapshots.iter_mut().find(|s| s.id == nid) {
+                            sn.scale = clamped;
+                        }
+                        self.vm.set_host_scale(nid, clamped);
+                        for ns in &mut self.node_scripts {
+                            ns.vm.set_host_scale(nid, clamped);
+                            if ns.node_id == nid {
+                                ns.vm.set_host_scale(0, clamped);
+                            }
+                        }
+                        host_commands.push(HostCommand::SetScale {
+                            id: nid,
+                            scale: clamped,
+                        });
+                    }
+                }
+                if raw_t >= 1.0 {
+                    completed_indices.push(idx);
+                }
+            }
+            for idx in completed_indices.into_iter().rev() {
+                self.active_tweens.swap_remove(idx);
+            }
+        }
+
+        // Advance active scripted keyframe animation clips and emit transform commands.
+        if !self.active_scripted_anims.is_empty() && clamped_dt > 0.0 {
+            let mut finished_anims = Vec::new();
+            let anim_nodes: Vec<u64> = self.active_scripted_anims.keys().copied().collect();
+            for nid in anim_nodes {
+                let Some(active) = self.active_scripted_anims.get_mut(&nid) else {
+                    continue;
+                };
+                let Some(clip) = self.scripted_anims.get(&active.clip_name) else {
+                    finished_anims.push(nid);
+                    continue;
+                };
+                let dur = clip.duration();
+                active.time += clamped_dt * active.speed;
+                if dur > 1e-6 {
+                    if active.looping {
+                        active.time = active.time.rem_euclid(dur);
+                    } else if active.time >= dur {
+                        active.time = dur;
+                        finished_anims.push(nid);
+                    }
+                } else if !active.looping {
+                    finished_anims.push(nid);
+                }
+                let sample_t = active.time;
+                if let Some(pos) = ScriptedAnimClip::sample(&clip.pos_keys, sample_t) {
+                    self.node_positions.insert(nid, pos);
+                    if let Some(sn) = self.snapshots.iter_mut().find(|s| s.id == nid) {
+                        sn.position = pos;
+                    }
+                    self.vm.set_host_position(nid, pos);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_position(nid, pos);
+                        if ns.node_id == nid {
+                            ns.vm.set_host_position(0, pos);
+                        }
+                    }
+                    host_commands.push(HostCommand::SetPos { id: nid, pos });
+                }
+                if let Some(rot) = ScriptedAnimClip::sample(&clip.rot_keys, sample_t) {
+                    self.node_rotations.insert(nid, rot);
+                    if let Some(sn) = self.snapshots.iter_mut().find(|s| s.id == nid) {
+                        sn.rotation_deg = rot;
+                    }
+                    self.vm.set_host_rotation(nid, rot);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_rotation(nid, rot);
+                        if ns.node_id == nid {
+                            ns.vm.set_host_rotation(0, rot);
+                        }
+                    }
+                    host_commands.push(HostCommand::SetRot {
+                        id: nid,
+                        rot_deg: rot,
+                    });
+                }
+                if let Some(scale) = ScriptedAnimClip::sample(&clip.scale_keys, sample_t) {
+                    let clamped = [scale[0].max(0.001), scale[1].max(0.001), scale[2].max(0.001)];
+                    self.node_scales.insert(nid, clamped);
+                    if let Some(sn) = self.snapshots.iter_mut().find(|s| s.id == nid) {
+                        sn.scale = clamped;
+                    }
+                    self.vm.set_host_scale(nid, clamped);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_scale(nid, clamped);
+                        if ns.node_id == nid {
+                            ns.vm.set_host_scale(0, clamped);
+                        }
+                    }
+                    host_commands.push(HostCommand::SetScale {
+                        id: nid,
+                        scale: clamped,
+                    });
+                }
+            }
+            for nid in finished_anims {
+                self.active_scripted_anims.remove(&nid);
             }
         }
 
@@ -3062,6 +3596,92 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::SetUiText { id: 0, text } => HostCommand::SetUiText { id: owner_id, text },
         HostCommand::SetUiColor { id: 0, rgba } => HostCommand::SetUiColor { id: owner_id, rgba },
         HostCommand::SetUiPos { id: 0, x, y } => HostCommand::SetUiPos { id: owner_id, x, y },
+        HostCommand::TweenPos {
+            node_id: 0,
+            target,
+            duration,
+            ease,
+        } => HostCommand::TweenPos {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            target,
+            duration,
+            ease,
+        },
+        HostCommand::TweenRot {
+            node_id: 0,
+            target_deg,
+            duration,
+            ease,
+        } => HostCommand::TweenRot {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            target_deg,
+            duration,
+            ease,
+        },
+        HostCommand::TweenScale {
+            node_id: 0,
+            target,
+            duration,
+            ease,
+        } => HostCommand::TweenScale {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            target,
+            duration,
+            ease,
+        },
+        HostCommand::StopTweens { node_id: 0 } => HostCommand::StopTweens {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+        },
+        HostCommand::AnimPlayScripted {
+            node_id: 0,
+            clip_name,
+            looping,
+        } => HostCommand::AnimPlayScripted {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            clip_name,
+            looping,
+        },
+        HostCommand::CloneNode {
+            new_node_id,
+            src_node_id: 0,
+            pos,
+        } => HostCommand::CloneNode {
+            new_node_id,
+            src_node_id: owner_id.min(u32::MAX as u64) as u32,
+            pos,
+        },
+        HostCommand::DestroyNode { node_id: 0 } => HostCommand::DestroyNode {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+        },
+        HostCommand::SetParent {
+            child_id: 0,
+            parent_id,
+        } => HostCommand::SetParent {
+            child_id: owner_id.min(u32::MAX as u64) as u32,
+            parent_id,
+        },
+        HostCommand::SetMaterialColor { node_id: 0, rgba } => HostCommand::SetMaterialColor {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            rgba,
+        },
+        HostCommand::SetMaterialPbr {
+            node_id: 0,
+            metallic,
+            roughness,
+        } => HostCommand::SetMaterialPbr {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            metallic,
+            roughness,
+        },
+        HostCommand::SetEmissive {
+            node_id: 0,
+            color,
+            strength,
+        } => HostCommand::SetEmissive {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            color,
+            strength,
+        },
         HostCommand::SetLightEnabled { node_id: 0, enabled } => HostCommand::SetLightEnabled {
             node_id: owner_id.min(u32::MAX as u64) as u32,
             enabled,
@@ -4874,5 +5494,97 @@ on update(dt: f64) {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playtest_tweens_and_scripted_keyframe_animations_interpolate_live() {
+        let src = r#"
+on once() {
+    tween_pos(1, 10.0, 0.0, 0.0, 1.0, 0)
+    anim_create("bob")
+    anim_add_key_pos("bob", 0.0, 0.0, 0.0, 0.0)
+    anim_add_key_pos("bob", 1.0, 0.0, 4.0, 0.0)
+    anim_add_key_rot("bob", 0.0, 0.0, 0.0, 0.0)
+    anim_add_key_rot("bob", 1.0, 0.0, 90.0, 0.0)
+    anim_play_scripted(2, "bob", 1)
+}
+on update(dt: f64) {}
+"#;
+        let snaps = vec![
+            TransformSnapshot {
+                id: 1,
+                position: [0.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                physics: PhysicsBodyConfig::default(),
+            },
+            TransformSnapshot {
+                id: 2,
+                position: [0.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                physics: PhysicsBodyConfig::default(),
+            },
+        ];
+        let mut session = PlaytestSession::start(src, snaps).expect("start playtest");
+        let out1 = session.step(0.5).expect("step 0.5s");
+        let p1 = out1.host_commands.iter().rev().find_map(|c| match *c {
+            HostCommand::SetPos { id: 1, pos } => Some(pos),
+            _ => None,
+        }).expect("node 1 tween SetPos");
+        assert!((p1[0] - 5.0).abs() < 0.05, "tween half-way x expected ~5.0, got {}", p1[0]);
+
+        let p2 = out1.host_commands.iter().rev().find_map(|c| match *c {
+            HostCommand::SetPos { id: 2, pos } => Some(pos),
+            _ => None,
+        }).expect("node 2 scripted anim SetPos");
+        assert!((p2[1] - 2.0).abs() < 0.05, "scripted anim half-way y expected ~2.0, got {}", p2[1]);
+
+        let r2 = out1.host_commands.iter().rev().find_map(|c| match *c {
+            HostCommand::SetRot { id: 2, rot_deg } => Some(rot_deg),
+            _ => None,
+        }).expect("node 2 scripted anim SetRot");
+        assert!((r2[1] - 45.0).abs() < 0.5, "scripted anim half-way yaw expected ~45, got {}", r2[1]);
+
+        let out2 = session.step(0.5).expect("step another 0.5s");
+        let p1_end = out2.host_commands.iter().rev().find_map(|c| match *c {
+            HostCommand::SetPos { id: 1, pos } => Some(pos),
+            _ => None,
+        }).expect("node 1 tween final SetPos");
+        assert!((p1_end[0] - 10.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn playtest_spawn_clone_destroy_hierarchy_timers_and_signals() {
+        let src = r#"
+on once() {
+    let root: i32 = spawn_primitive("cube", 1.0, 2.0, 3.0, 1.0, 1.0, 1.0)
+    let child: i32 = clone_node(root, 4.0, 5.0, 6.0)
+    set_parent(child, root)
+    timer_set("alarm", 0.3)
+    emit_signal("power_out", 99.0)
+}
+on update(dt: f64) {
+    if has_signal("power_out") > 0.5 {
+        log(get_signal("power_out"))
+    }
+    if timer_done("alarm") > 0.5 {
+        log_text("ALARM_FIRED")
+    }
+}
+"#;
+        let mut session = PlaytestSession::start(src, vec![]).expect("start session");
+        // Frame 1 (0.2s): signal from on_once is active, timer still has 0.1s left
+        let out1 = session.step(0.2).expect("step 1");
+        assert!(out1.host_commands.iter().any(|c| matches!(c, HostCommand::LogValue { value } if (*value - 99.0).abs() < 1e-6)));
+        assert!(!out1.host_commands.iter().any(|c| matches!(c, HostCommand::LogText { text } if text == "ALARM_FIRED")));
+
+        // Frame 2 (0.2s): timer finishes (0.1 - 0.2 <= 0) -> ALARM_FIRED!
+        let out2 = session.step(0.2).expect("step 2");
+        assert!(out2.host_commands.iter().any(|c| matches!(c, HostCommand::LogText { text } if text == "ALARM_FIRED")));
+
+        // Frame 3 (0.2s): timer_done pulse cleared
+        let out3 = session.step(0.2).expect("step 3");
+        assert!(!out3.host_commands.iter().any(|c| matches!(c, HostCommand::LogText { text } if text == "ALARM_FIRED")));
     }
 }

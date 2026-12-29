@@ -63,6 +63,7 @@ const OP_LIST_PUSH: u8 = Op::ListPush as u8;
 const OP_LIST_POP: u8 = Op::ListPop as u8;
 const OP_STR_LEN: u8 = Op::StrLen as u8;
 const OP_STR_CONCAT: u8 = Op::StrConcat as u8;
+const OP_EQ_STR: u8 = Op::EqStr as u8;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCommand {
@@ -120,6 +121,29 @@ pub enum HostCommand {
     SaveVar { key: String, value: f64 },
     DeleteSaveVar { key: String },
     SaveStr { key: String, value: String },
+    TweenPos { node_id: u32, target: [f32; 3], duration: f32, ease: u8 },
+    TweenRot { node_id: u32, target_deg: [f32; 3], duration: f32, ease: u8 },
+    TweenScale { node_id: u32, target: [f32; 3], duration: f32, ease: u8 },
+    StopTweens { node_id: u32 },
+    AnimCreate { clip_name: String },
+    AnimAddKeyPos { clip_name: String, time: f32, pos: [f32; 3] },
+    AnimAddKeyRot { clip_name: String, time: f32, rot_deg: [f32; 3] },
+    AnimAddKeyScale { clip_name: String, time: f32, scale: [f32; 3] },
+    AnimPlayScripted { node_id: u32, clip_name: String, looping: bool },
+    SpawnPrimitive { node_id: u32, kind: String, pos: [f32; 3], scale: [f32; 3] },
+    CloneNode { new_node_id: u32, src_node_id: u32, pos: [f32; 3] },
+    DestroyNode { node_id: u32 },
+    SetParent { child_id: u32, parent_id: u32 },
+    SetMaterialColor { node_id: u32, rgba: [f32; 4] },
+    SetMaterialPbr { node_id: u32, metallic: f32, roughness: f32 },
+    SetEmissive { node_id: u32, color: [f32; 3], strength: f32 },
+    SetFog { enabled: bool, density: f32, color: [f32; 3] },
+    SetPostfxParam { slot: u32, value: f32 },
+    SetSkyExposure { exposure: f32 },
+    TimerSet { name: String, duration: f32 },
+    EmitSignal { name: String, value: f64 },
+    CameraShake { intensity: f32, duration: f32 },
+    Vibrate { duration_ms: u32, amplitude: f32 },
 }
 
 pub type HostRaycastFn<'a> = &'a dyn Fn([f32; 3], [f32; 3], f32, f32) -> Option<(u64, f32)>;
@@ -206,6 +230,11 @@ pub struct Vm {
     host_save_strs: HashMap<String, String>,
     host_button_clicked: HashMap<u64, bool>,
     nav_remaining_map: HashMap<u32, f32>,
+    host_dt: f64,
+    host_next_spawn_id: u32,
+    host_timers: HashMap<String, f64>,
+    host_timers_done: std::collections::HashSet<String>,
+    host_signals: HashMap<String, f64>,
     last_error_location: Option<(String, u32)>,
 }
 
@@ -259,6 +288,11 @@ impl Vm {
             host_save_strs: HashMap::new(),
             host_button_clicked: HashMap::new(),
             nav_remaining_map: HashMap::new(),
+            host_dt: 1.0 / 60.0,
+            host_next_spawn_id: 100_000,
+            host_timers: HashMap::new(),
+            host_timers_done: std::collections::HashSet::new(),
+            host_signals: HashMap::new(),
             last_error_location: None,
         }
     }
@@ -403,6 +437,44 @@ impl Vm {
 
     pub fn clear_host_button_clicks(&mut self) {
         self.host_button_clicked.clear();
+    }
+
+    pub fn set_host_dt(&mut self, dt: f64) {
+        self.host_dt = dt.max(0.0);
+    }
+
+    pub fn set_host_next_spawn_id(&mut self, next_id: u32) {
+        self.host_next_spawn_id = next_id;
+    }
+
+    pub fn host_next_spawn_id(&self) -> u32 {
+        self.host_next_spawn_id
+    }
+
+    pub fn set_host_timers(
+        &mut self,
+        timers: HashMap<String, f64>,
+        done: std::collections::HashSet<String>,
+    ) {
+        self.host_timers = timers;
+        self.host_timers_done = done;
+    }
+
+    pub fn set_host_signals(&mut self, signals: HashMap<String, f64>) {
+        self.host_signals = signals;
+    }
+
+    pub fn remove_host_node(&mut self, id: u64) {
+        self.host_positions.remove(&id);
+        self.host_rotations.remove(&id);
+        self.host_scales.remove(&id);
+        self.host_velocities.remove(&id);
+        self.host_node_parents.remove(&id);
+        self.host_node_parents.retain(|_, parent| *parent != id);
+    }
+
+    pub fn clear_host_node_parent(&mut self, id: u64) {
+        self.host_node_parents.remove(&id);
     }
 
     fn up_from_euler_deg(rot_deg: [f32; 3]) -> [f64; 3] {
@@ -1009,6 +1081,23 @@ impl Vm {
                     let out_h = self.heap.alloc_string(&combined);
                     unsafe {
                         *regs.add(base + a) = Value::from_handle(out_h);
+                    }
+                }
+                OP_EQ_STR => {
+                    let h1 = unsafe { *regs.add(base + b) }
+                        .as_handle()
+                        .ok_or_else(|| self.record_err(fn_id, pc, VmError::IndexOutOfBounds))?;
+                    let h2 = unsafe { *regs.add(base + c) }
+                        .as_handle()
+                        .ok_or_else(|| self.record_err(fn_id, pc, VmError::IndexOutOfBounds))?;
+                    let (Some(ObjKind::String(s1)), Some(ObjKind::String(s2))) =
+                        (self.heap.get(h1), self.heap.get(h2))
+                    else {
+                        return Err(self.record_err(fn_id, pc, VmError::IndexOutOfBounds));
+                    };
+                    let eq = s1 == s2;
+                    unsafe {
+                        *regs.add(base + a) = Value::from_bool(eq);
                     }
                 }
                 OP_VEC3_NEW => unsafe {
@@ -1945,6 +2034,405 @@ impl Vm {
                             let handle = self.heap.alloc_string(&val);
                             *regs.add(base + a) = Value::from_handle(handle);
                         }
+                        x if x == HostFn::TweenPos as u8 => {
+                            let node_id = id_u64 as u32;
+                            let target = [f64_at(1) as f32, f64_at(2) as f32, f64_at(3) as f32];
+                            let duration = (f64_at(4) as f32).max(0.0);
+                            let ease = (f64_at(5).round() as i32).clamp(0, 4) as u8;
+                            self.host_commands.push(HostCommand::TweenPos {
+                                node_id,
+                                target,
+                                duration,
+                                ease,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::TweenRot as u8 => {
+                            let node_id = id_u64 as u32;
+                            let target_deg = [f64_at(1) as f32, f64_at(2) as f32, f64_at(3) as f32];
+                            let duration = (f64_at(4) as f32).max(0.0);
+                            let ease = (f64_at(5).round() as i32).clamp(0, 4) as u8;
+                            self.host_commands.push(HostCommand::TweenRot {
+                                node_id,
+                                target_deg,
+                                duration,
+                                ease,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::TweenScale as u8 => {
+                            let node_id = id_u64 as u32;
+                            let target = [f64_at(1) as f32, f64_at(2) as f32, f64_at(3) as f32];
+                            let duration = (f64_at(4) as f32).max(0.0);
+                            let ease = (f64_at(5).round() as i32).clamp(0, 4) as u8;
+                            self.host_commands.push(HostCommand::TweenScale {
+                                node_id,
+                                target,
+                                duration,
+                                ease,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::StopTweens as u8 => {
+                            self.host_commands.push(HostCommand::StopTweens {
+                                node_id: id_u64 as u32,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::AnimCreate as u8 => {
+                            let clip_name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            if !clip_name.is_empty() {
+                                self.host_commands.push(HostCommand::AnimCreate { clip_name });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::AnimAddKeyPos as u8 => {
+                            let clip_name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let time = (f64_at(1) as f32).max(0.0);
+                            let pos = [f64_at(2) as f32, f64_at(3) as f32, f64_at(4) as f32];
+                            if !clip_name.is_empty() {
+                                self.host_commands.push(HostCommand::AnimAddKeyPos {
+                                    clip_name,
+                                    time,
+                                    pos,
+                                });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::AnimAddKeyRot as u8 => {
+                            let clip_name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let time = (f64_at(1) as f32).max(0.0);
+                            let rot_deg = [f64_at(2) as f32, f64_at(3) as f32, f64_at(4) as f32];
+                            if !clip_name.is_empty() {
+                                self.host_commands.push(HostCommand::AnimAddKeyRot {
+                                    clip_name,
+                                    time,
+                                    rot_deg,
+                                });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::AnimAddKeyScale as u8 => {
+                            let clip_name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let time = (f64_at(1) as f32).max(0.0);
+                            let scale = [f64_at(2) as f32, f64_at(3) as f32, f64_at(4) as f32];
+                            if !clip_name.is_empty() {
+                                self.host_commands.push(HostCommand::AnimAddKeyScale {
+                                    clip_name,
+                                    time,
+                                    scale,
+                                });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::AnimPlayScripted as u8 => {
+                            let node_id = id_u64 as u32;
+                            let clip_name = match (*regs.add(base + b + 1))
+                                .as_handle()
+                                .and_then(|h| self.heap.get(h))
+                            {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let looping = f64_at(2) != 0.0;
+                            if !clip_name.is_empty() {
+                                self.host_commands.push(HostCommand::AnimPlayScripted {
+                                    node_id,
+                                    clip_name,
+                                    looping,
+                                });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SpawnPrimitive as u8 => {
+                            let kind = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => "box".to_string(),
+                            };
+                            let pos = [f64_at(1) as f32, f64_at(2) as f32, f64_at(3) as f32];
+                            let scale = [
+                                (f64_at(4) as f32).max(0.001),
+                                (f64_at(5) as f32).max(0.001),
+                                (f64_at(6) as f32).max(0.001),
+                            ];
+                            let node_id = self.host_next_spawn_id;
+                            self.host_next_spawn_id = self.host_next_spawn_id.saturating_add(1);
+                            self.host_positions.insert(u64::from(node_id), pos);
+                            self.host_rotations.insert(u64::from(node_id), [0.0, 0.0, 0.0]);
+                            self.host_scales.insert(u64::from(node_id), scale);
+                            self.host_commands.push(HostCommand::SpawnPrimitive {
+                                node_id,
+                                kind,
+                                pos,
+                                scale,
+                            });
+                            *regs.add(base + a) = Value::from_i32(node_id as i32);
+                        }
+                        x if x == HostFn::CloneNode as u8 => {
+                            let src_node_id = id_u64 as u32;
+                            let pos = [f64_at(1) as f32, f64_at(2) as f32, f64_at(3) as f32];
+                            let new_node_id = self.host_next_spawn_id;
+                            self.host_next_spawn_id = self.host_next_spawn_id.saturating_add(1);
+                            let rot = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            let scale = self.host_scales.get(&id_u64).copied().unwrap_or([1.0; 3]);
+                            self.host_positions.insert(u64::from(new_node_id), pos);
+                            self.host_rotations.insert(u64::from(new_node_id), rot);
+                            self.host_scales.insert(u64::from(new_node_id), scale);
+                            self.host_commands.push(HostCommand::CloneNode {
+                                new_node_id,
+                                src_node_id,
+                                pos,
+                            });
+                            *regs.add(base + a) = Value::from_i32(new_node_id as i32);
+                        }
+                        x if x == HostFn::DestroyNode as u8 => {
+                            let node_id = id_u64 as u32;
+                            self.remove_host_node(id_u64);
+                            self.host_commands.push(HostCommand::DestroyNode { node_id });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetParent as u8 => {
+                            let child_id = id_u64 as u32;
+                            let parent_id = f64_at(1).max(0.0) as u32;
+                            if parent_id == 0 {
+                                self.host_node_parents.remove(&u64::from(child_id));
+                            } else {
+                                self.host_node_parents.insert(u64::from(child_id), u64::from(parent_id));
+                            }
+                            self.host_commands.push(HostCommand::SetParent {
+                                child_id,
+                                parent_id,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetChildCount as u8 => {
+                            let parent_u64 = id_u64;
+                            let count = self
+                                .host_node_parents
+                                .values()
+                                .filter(|&&p| p == parent_u64)
+                                .count() as i32;
+                            *regs.add(base + a) = Value::from_i32(count);
+                        }
+                        x if x == HostFn::GetChild as u8 => {
+                            let parent_u64 = id_u64;
+                            let idx = f64_at(1) as i32;
+                            let mut children: Vec<u64> = self
+                                .host_node_parents
+                                .iter()
+                                .filter_map(|(&c, &p)| if p == parent_u64 { Some(c) } else { None })
+                                .collect();
+                            children.sort_unstable();
+                            let found = if idx >= 0 {
+                                children.get(idx as usize).copied().map(|v| v as i32).unwrap_or(-1)
+                            } else {
+                                -1
+                            };
+                            *regs.add(base + a) = Value::from_i32(found);
+                        }
+                        x if x == HostFn::SetMaterialColor as u8 => {
+                            let node_id = id_u64 as u32;
+                            let rgba = [
+                                (f64_at(1) as f32).clamp(0.0, 1.0),
+                                (f64_at(2) as f32).clamp(0.0, 1.0),
+                                (f64_at(3) as f32).clamp(0.0, 1.0),
+                                (f64_at(4) as f32).clamp(0.0, 1.0),
+                            ];
+                            self.host_commands.push(HostCommand::SetMaterialColor { node_id, rgba });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetMaterialPbr as u8 => {
+                            let node_id = id_u64 as u32;
+                            let metallic = (f64_at(1) as f32).clamp(0.0, 1.0);
+                            let roughness = (f64_at(2) as f32).clamp(0.0, 1.0);
+                            self.host_commands.push(HostCommand::SetMaterialPbr {
+                                node_id,
+                                metallic,
+                                roughness,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetEmissive as u8 => {
+                            let node_id = id_u64 as u32;
+                            let color = [
+                                (f64_at(1) as f32).clamp(0.0, 1.0),
+                                (f64_at(2) as f32).clamp(0.0, 1.0),
+                                (f64_at(3) as f32).clamp(0.0, 1.0),
+                            ];
+                            let strength = (f64_at(4) as f32).max(0.0);
+                            self.host_commands.push(HostCommand::SetEmissive {
+                                node_id,
+                                color,
+                                strength,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetFog as u8 => {
+                            let enabled = id_u64 != 0;
+                            let density = (f64_at(1) as f32).max(0.0);
+                            let color = [
+                                (f64_at(2) as f32).clamp(0.0, 1.0),
+                                (f64_at(3) as f32).clamp(0.0, 1.0),
+                                (f64_at(4) as f32).clamp(0.0, 1.0),
+                            ];
+                            self.host_commands.push(HostCommand::SetFog {
+                                enabled,
+                                density,
+                                color,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetPostfxParam as u8 => {
+                            let slot = id_u64 as u32;
+                            let value = f64_at(1) as f32;
+                            self.host_commands.push(HostCommand::SetPostfxParam { slot, value });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetSkyExposure as u8 => {
+                            let exposure = (f64_at(0) as f32).max(0.0);
+                            self.host_commands.push(HostCommand::SetSkyExposure { exposure });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::ToStr as u8 => {
+                            let formatted = if arg0.is_i32() {
+                                format!("{}", arg0.as_i32_unchecked())
+                            } else if arg0.is_f64() {
+                                let v = arg0.as_f64_unchecked();
+                                if v.fract() == 0.0 && v.abs() < 1e15 {
+                                    format!("{}", v as i64)
+                                } else {
+                                    format!("{v}")
+                                }
+                            } else if arg0.is_bool() {
+                                if arg0.as_bool_unchecked() { "true".to_string() } else { "false".to_string() }
+                            } else if let Some(h) = arg0.as_handle() {
+                                match self.heap.get(h) {
+                                    Some(ObjKind::String(s)) => s.clone(),
+                                    _ => String::new(),
+                                }
+                            } else {
+                                String::new()
+                            };
+                            let handle = self.heap.alloc_string(&formatted);
+                            *regs.add(base + a) = Value::from_handle(handle);
+                        }
+                        x if x == HostFn::StrContains as u8 => {
+                            let hay = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let needle = match (*regs.add(base + b + 1))
+                                .as_handle()
+                                .and_then(|h| self.heap.get(h))
+                            {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            *regs.add(base + a) =
+                                Value::from_f64(if hay.contains(needle) { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::RandRange as u8 => {
+                            let lo = f64_at(0);
+                            let hi = f64_at(1);
+                            let mut s = self.rng_state;
+                            s ^= s << 13;
+                            s ^= s >> 7;
+                            s ^= s << 17;
+                            self.rng_state = s;
+                            let unit = ((s >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                            let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                            *regs.add(base + a) = Value::from_f64(min_v + (max_v - min_v) * unit);
+                        }
+                        x if x == HostFn::TimerSet as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let duration = (f64_at(1) as f32).max(0.0);
+                            if !name.is_empty() {
+                                self.host_timers.insert(name.clone(), f64::from(duration));
+                                self.host_timers_done.remove(&name);
+                                self.host_commands.push(HostCommand::TimerSet { name, duration });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::TimerLeft as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let left = self.host_timers.get(name).copied().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(left);
+                        }
+                        x if x == HostFn::TimerDone as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let done = self.host_timers_done.contains(name);
+                            *regs.add(base + a) = Value::from_f64(if done { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::EmitSignal as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let value = f64_at(1);
+                            if !name.is_empty() {
+                                self.host_signals.insert(name.clone(), value);
+                                self.host_commands.push(HostCommand::EmitSignal { name, value });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::HasSignal as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let has = self.host_signals.contains_key(name);
+                            *regs.add(base + a) = Value::from_f64(if has { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::GetSignal as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let val = self.host_signals.get(name).copied().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(val);
+                        }
+                        x if x == HostFn::CameraShake as u8 => {
+                            let intensity = (f64_at(0) as f32).max(0.0);
+                            let duration = (f64_at(1) as f32).max(0.0);
+                            self.host_commands.push(HostCommand::CameraShake {
+                                intensity,
+                                duration,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::Vibrate as u8 => {
+                            let duration_ms = id_u64.min(10_000) as u32;
+                            let amplitude = (f64_at(1) as f32).clamp(0.0, 1.0);
+                            self.host_commands.push(HostCommand::Vibrate {
+                                duration_ms,
+                                amplitude,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetDt as u8 => {
+                            *regs.add(base + a) = Value::from_f64(self.host_dt);
+                        }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
                 },
@@ -2724,5 +3212,86 @@ on once {
                 fz: -1.0
             }
         );
+    }
+
+    #[test]
+    fn bb_string_eq_neq_concat_to_str_contains_and_rand_range() {
+        let src = r#"
+fn main() -> f64 {
+    let a: str = "hotel" + "_" + to_str(402.0)
+    bite eq_ok: f64 = 0.0
+    if a == "hotel_402" {
+        eq_ok = 1.0
+    }
+    bite neq_ok: f64 = 0.0
+    if a != "hotel_403" {
+        neq_ok = 1.0
+    }
+    let has_sub: f64 = str_contains(a, "402")
+    let r: f64 = rand_range(10.0, 20.0)
+    bite r_ok: f64 = 0.0
+    if r >= 10.0 and r <= 20.0 {
+        r_ok = 1.0
+    }
+    let dt: f64 = get_dt()
+    return eq_ok + neq_ok + has_sub + r_ok + dt
+}
+"#;
+        let module = crate::compile_source(src).expect("compile string & math helpers");
+        let mut vm = Vm::new(module);
+        vm.set_host_dt(0.25);
+        let res = vm.call("main", &[]).expect("run main").as_f64_unchecked();
+        assert!((res - 4.25).abs() < 1e-6, "expected 4.25, got {res}");
+    }
+
+    #[test]
+    fn bb_scripted_anim_tweens_spawn_hierarchy_materials_timers_signals_and_fx() {
+        let src = r#"
+fn main() -> i32 {
+    tween_pos(1, 5.0, 6.0, 7.0, 1.5, 3)
+    tween_rot(1, 0.0, 90.0, 0.0, 1.0, 2)
+    tween_scale(1, 2.0, 2.0, 2.0, 0.5, 4)
+    stop_tweens(1)
+    anim_create("flicker")
+    anim_add_key_pos("flicker", 0.0, 0.0, 0.0, 0.0)
+    anim_add_key_rot("flicker", 1.0, 0.0, 180.0, 0.0)
+    anim_add_key_scale("flicker", 1.0, 1.5, 1.5, 1.5)
+    anim_play_scripted(1, "flicker", 1)
+    let p: i32 = spawn_primitive("cube", 1.0, 2.0, 3.0, 1.0, 1.0, 1.0)
+    let c: i32 = clone_node(p, 4.0, 5.0, 6.0)
+    set_parent(c, p)
+    let cnt: i32 = get_child_count(p)
+    let first: i32 = get_child(p, 0)
+    set_material_color(p, 0.8, 0.1, 0.1, 1.0)
+    set_material_pbr(p, 0.5, 0.3)
+    set_emissive(p, 1.0, 0.2, 0.0, 3.5)
+    set_fog(1, 0.08, 0.05, 0.06, 0.07)
+    set_postfx_param(3, 0.75)
+    set_sky_exposure(0.6)
+    timer_set("chase", 2.5)
+    emit_signal("door_open", 7.0)
+    camera_shake(0.35, 0.4)
+    vibrate(120, 0.8)
+    destroy_node(c)
+    if cnt == 1 and first == c {
+        return p
+    }
+    return -1
+}
+"#;
+        let module = crate::compile_source(src).expect("compile all 33 new builtins");
+        let mut vm = Vm::new(module);
+        let ret = vm.call("main", &[]).expect("run main").as_i32_unchecked();
+        assert_eq!(ret, 100_000);
+        let cmds = vm.drain_host_commands();
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::TweenPos { node_id: 1, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::AnimPlayScripted { node_id: 1, looping: true, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SpawnPrimitive { node_id: 100_000, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::CloneNode { new_node_id: 100_001, src_node_id: 100_000, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetMaterialColor { node_id: 100_000, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetFog { enabled: true, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::CameraShake { .. })));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::Vibrate { duration_ms: 120, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::DestroyNode { node_id: 100_001 })));
     }
 }

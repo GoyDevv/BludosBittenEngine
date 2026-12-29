@@ -773,6 +773,16 @@ impl<'a> FnCompiler<'a> {
                         self.code.push(encode_abc(Op::EqII, dst, lr, rr));
                         self.code.push(encode_abc(Op::Not, dst, dst, 0));
                     }
+                    (BinOp::Eq, Ty::Str, Ty::Str) => {
+                        self.code.push(encode_abc(Op::EqStr, dst, lr, rr));
+                    }
+                    (BinOp::Neq, Ty::Str, Ty::Str) => {
+                        self.code.push(encode_abc(Op::EqStr, dst, lr, rr));
+                        self.code.push(encode_abc(Op::Not, dst, dst, 0));
+                    }
+                    (BinOp::Add, Ty::Str, Ty::Str) => {
+                        self.code.push(encode_abc(Op::StrConcat, dst, lr, rr));
+                    }
                     _ => {
                         let opcode = match (op, &lt) {
                             (BinOp::Add, Ty::I32) => Op::AddII,
@@ -912,7 +922,7 @@ impl<'a> FnCompiler<'a> {
                     | "set_var" | "get_var"
                     | "get_up_x" | "get_up_y" | "get_up_z"
                     | "get_scale_x" | "get_scale_y" | "get_scale_z"
-                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" | "nav_move_to" | "nav_stop" | "nav_remaining" | "physics_explosion" | "joint_set_motor" | "hotel_generate" | "coop_place_prop" | "coop_snap_photo" | "quality_set_preset" | "set_light_enabled" | "set_light_intensity" | "set_light_color" | "set_light_range" | "restart_scene" | "stop_sound" | "play_sound_3d" | "grab_prop" | "update_held_prop" | "release_prop" | "ai_register" | "ai_notify_sound" | "ai_set_peek" | "ai_get_state" | "is_action_down" | "is_action_just_pressed" | "action_strength" | "is_key_down" | "is_key_just_pressed" | "nav_add_link" | "save_var" | "load_var" | "has_save_var" | "delete_save_var" | "save_str" | "load_str" => {
+                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" | "nav_move_to" | "nav_stop" | "nav_remaining" | "physics_explosion" | "joint_set_motor" | "hotel_generate" | "coop_place_prop" | "coop_snap_photo" | "quality_set_preset" | "set_light_enabled" | "set_light_intensity" | "set_light_color" | "set_light_range" | "restart_scene" | "stop_sound" | "play_sound_3d" | "grab_prop" | "update_held_prop" | "release_prop" | "ai_register" | "ai_notify_sound" | "ai_set_peek" | "ai_get_state" | "is_action_down" | "is_action_just_pressed" | "action_strength" | "is_key_down" | "is_key_just_pressed" | "nav_add_link" | "save_var" | "load_var" | "has_save_var" | "delete_save_var" | "save_str" | "load_str" | "tween_pos" | "tween_rot" | "tween_scale" | "stop_tweens" | "anim_create" | "anim_add_key_pos" | "anim_add_key_rot" | "anim_add_key_scale" | "anim_play_scripted" | "spawn_primitive" | "clone_node" | "destroy_node" | "set_parent" | "get_child_count" | "get_child" | "set_material_color" | "set_material_pbr" | "set_emissive" | "set_fog" | "set_postfx_param" | "set_sky_exposure" | "to_str" | "str_contains" | "rand_range" | "timer_set" | "timer_left" | "timer_done" | "emit_signal" | "has_signal" | "get_signal" | "camera_shake" | "vibrate" | "get_dt" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -1035,6 +1045,39 @@ impl<'a> FnCompiler<'a> {
                             "delete_save_var" => HostFn::DeleteSaveVar,
                             "save_str" => HostFn::SaveStr,
                             "load_str" => HostFn::LoadStr,
+                            "tween_pos" => HostFn::TweenPos,
+                            "tween_rot" => HostFn::TweenRot,
+                            "tween_scale" => HostFn::TweenScale,
+                            "stop_tweens" => HostFn::StopTweens,
+                            "anim_create" => HostFn::AnimCreate,
+                            "anim_add_key_pos" => HostFn::AnimAddKeyPos,
+                            "anim_add_key_rot" => HostFn::AnimAddKeyRot,
+                            "anim_add_key_scale" => HostFn::AnimAddKeyScale,
+                            "anim_play_scripted" => HostFn::AnimPlayScripted,
+                            "spawn_primitive" => HostFn::SpawnPrimitive,
+                            "clone_node" => HostFn::CloneNode,
+                            "destroy_node" => HostFn::DestroyNode,
+                            "set_parent" => HostFn::SetParent,
+                            "get_child_count" => HostFn::GetChildCount,
+                            "get_child" => HostFn::GetChild,
+                            "set_material_color" => HostFn::SetMaterialColor,
+                            "set_material_pbr" => HostFn::SetMaterialPbr,
+                            "set_emissive" => HostFn::SetEmissive,
+                            "set_fog" => HostFn::SetFog,
+                            "set_postfx_param" => HostFn::SetPostfxParam,
+                            "set_sky_exposure" => HostFn::SetSkyExposure,
+                            "to_str" => HostFn::ToStr,
+                            "str_contains" => HostFn::StrContains,
+                            "rand_range" => HostFn::RandRange,
+                            "timer_set" => HostFn::TimerSet,
+                            "timer_left" => HostFn::TimerLeft,
+                            "timer_done" => HostFn::TimerDone,
+                            "emit_signal" => HostFn::EmitSignal,
+                            "has_signal" => HostFn::HasSignal,
+                            "get_signal" => HostFn::GetSignal,
+                            "camera_shake" => HostFn::CameraShake,
+                            "vibrate" => HostFn::Vibrate,
+                            "get_dt" => HostFn::GetDt,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,

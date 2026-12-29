@@ -396,6 +396,14 @@ struct SharedEditorScene {
     physics_fixed_timestep_hz: u32,
     custom_mesh_bounds: HashMap<String, ([f32; 3], [f32; 3])>,
     non_mesh_physics_transforms: HashMap<u64, ([f32; 3], [f32; 3], [f32; 3])>,
+    saved_playtest_objects: Option<Vec<LiveSceneObject>>,
+    saved_parent_map: Option<HashMap<u64, u64>>,
+    saved_playtest_env: Option<(bool, f32, [f32; 3], f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)>,
+    camera_shake_intensity: f32,
+    camera_shake_duration: f32,
+    camera_shake_remaining: f32,
+    camera_shake_phase: f32,
+    pending_haptics: Vec<(u32, f32)>,
 }
 
 impl Default for SharedEditorScene {
@@ -454,6 +462,14 @@ impl Default for SharedEditorScene {
             physics_fixed_timestep_hz: 60,
             custom_mesh_bounds: HashMap::new(),
             non_mesh_physics_transforms: HashMap::new(),
+            saved_playtest_objects: None,
+            saved_parent_map: None,
+            saved_playtest_env: None,
+            camera_shake_intensity: 0.0,
+            camera_shake_duration: 0.0,
+            camera_shake_remaining: 0.0,
+            camera_shake_phase: 0.0,
+            pending_haptics: Vec::new(),
         }
     }
 }
@@ -1375,8 +1391,20 @@ impl SharedEditorScene {
                 } else {
                     None
                 };
+                let shake_off = if self.camera_shake_remaining > 0.0 && self.camera_shake_duration > 1e-4 {
+                    let decay = (self.camera_shake_remaining / self.camera_shake_duration).clamp(0.0, 1.0);
+                    let amp = self.camera_shake_intensity * decay * decay;
+                    let ph = self.camera_shake_phase;
+                    [
+                        (ph * 37.0).sin() * amp,
+                        (ph * 53.0 + 1.3).cos() * amp,
+                        (ph * 29.0 + 2.7).sin() * amp * 0.5,
+                    ]
+                } else {
+                    [0.0; 3]
+                };
                 out.active_camera_override = Some(PlaytestCameraOverride {
-                    position: wp,
+                    position: [wp[0] + shake_off[0], wp[1] + shake_off[1], wp[2] + shake_off[2]],
                     rotation_deg: wr,
                     fov_deg: cam.fov_deg,
                     near_clip: cam.near_clip,
@@ -1489,6 +1517,26 @@ impl SharedEditorScene {
                     self.pending_camera_pos_updates.clear();
                     self.pending_camera_rot_updates.clear();
                     self.saved_time_of_day = Some(self.params.time_of_day_hours);
+                    self.saved_playtest_objects = Some(self.params.objects.clone());
+                    self.saved_parent_map = Some(self.parent_map.clone());
+                    self.saved_playtest_env = Some((
+                        self.params.fog_enabled,
+                        self.params.fog_density,
+                        self.params.fog_color,
+                        self.params.exposure,
+                        self.params.pp_exposure,
+                        self.params.contrast,
+                        self.params.saturation,
+                        self.params.vignette_intensity,
+                        self.params.bloom_intensity,
+                        self.params.grain_intensity,
+                        self.params.chromatic_intensity,
+                        self.params.sharpen_strength,
+                        self.params.temperature,
+                        self.params.tint,
+                        self.params.lens_distortion,
+                        self.params.motion_blur_intensity,
+                    ));
                     let attachments: Vec<NodeScriptAttachment> = self
                         .node_scripts
                         .iter()
@@ -1591,6 +1639,39 @@ impl SharedEditorScene {
             if let Some(t) = self.saved_time_of_day.take() {
                 self.params.time_of_day_hours = t;
             }
+            if let Some(objs) = self.saved_playtest_objects.take() {
+                self.params.objects = objs;
+            }
+            if let Some(pmap) = self.saved_parent_map.take() {
+                self.parent_map = pmap;
+            }
+            if let Some((
+                fog_en, fog_den, fog_col, exp, pp_exp, con, sat, vig, bloom, grain, chroma,
+                sharp, temp, tint, lens, mblur,
+            )) = self.saved_playtest_env.take()
+            {
+                self.params.fog_enabled = fog_en;
+                self.params.fog_density = fog_den;
+                self.params.fog_color = fog_col;
+                self.params.exposure = exp;
+                self.params.pp_exposure = pp_exp;
+                self.params.contrast = con;
+                self.params.saturation = sat;
+                self.params.vignette_intensity = vig;
+                self.params.bloom_intensity = bloom;
+                self.params.grain_intensity = grain;
+                self.params.chromatic_intensity = chroma;
+                self.params.sharpen_strength = sharp;
+                self.params.temperature = temp;
+                self.params.tint = tint;
+                self.params.lens_distortion = lens;
+                self.params.motion_blur_intensity = mblur;
+            }
+            self.camera_shake_intensity = 0.0;
+            self.camera_shake_duration = 0.0;
+            self.camera_shake_remaining = 0.0;
+            self.camera_shake_phase = 0.0;
+            self.pending_haptics.clear();
             if let Some(saved2d) = self.saved_nodes_2d.take() {
                 self.nodes_2d = saved2d;
             }
@@ -1971,7 +2052,158 @@ impl SharedEditorScene {
                 }
                 HostCommand::SaveVar { .. }
                 | HostCommand::DeleteSaveVar { .. }
-                | HostCommand::SaveStr { .. } => {}
+                | HostCommand::SaveStr { .. }
+                | HostCommand::TweenPos { .. }
+                | HostCommand::TweenRot { .. }
+                | HostCommand::TweenScale { .. }
+                | HostCommand::StopTweens { .. }
+                | HostCommand::AnimCreate { .. }
+                | HostCommand::AnimAddKeyPos { .. }
+                | HostCommand::AnimAddKeyRot { .. }
+                | HostCommand::AnimAddKeyScale { .. }
+                | HostCommand::AnimPlayScripted { .. }
+                | HostCommand::TimerSet { .. }
+                | HostCommand::EmitSignal { .. } => {}
+                HostCommand::SpawnPrimitive {
+                    node_id,
+                    ref kind,
+                    pos,
+                    scale,
+                } => {
+                    let shape = match kind.to_ascii_lowercase().as_str() {
+                        "sphere" | "ball" => PrimitiveShape::Sphere,
+                        "plane" | "floor" => PrimitiveShape::Plane,
+                        "cylinder" => PrimitiveShape::Cylinder,
+                        "capsule" => PrimitiveShape::Capsule,
+                        _ => PrimitiveShape::Cube,
+                    };
+                    let obj = LiveSceneObject {
+                        id: u64::from(node_id),
+                        shape,
+                        position: pos,
+                        rotation_deg: [0.0; 3],
+                        scale: [scale[0].max(0.05), scale[1].max(0.05), scale[2].max(0.05)],
+                        ..LiveSceneObject::default()
+                    };
+                    if let Some(existing) = self.params.objects.iter_mut().find(|o| o.id == obj.id) {
+                        *existing = obj;
+                    } else {
+                        self.params.objects.push(obj);
+                    }
+                }
+                HostCommand::CloneNode {
+                    new_node_id,
+                    src_node_id,
+                    pos,
+                } => {
+                    let cloned = self
+                        .params
+                        .objects
+                        .iter()
+                        .find(|o| o.id == u64::from(src_node_id))
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut obj = cloned;
+                    obj.id = u64::from(new_node_id);
+                    obj.position = pos;
+                    obj.world_matrix = None;
+                    self.params.objects.push(obj);
+                }
+                HostCommand::DestroyNode { node_id } => {
+                    let nid = u64::from(node_id);
+                    self.params.objects.retain(|o| o.id != nid);
+                    self.parent_map.remove(&nid);
+                    self.parent_map.retain(|_, p| *p != nid);
+                    self.camera_nodes.remove(&nid);
+                }
+                HostCommand::SetParent {
+                    child_id,
+                    parent_id,
+                } => {
+                    let cid = u64::from(child_id);
+                    if parent_id == 0 {
+                        self.parent_map.remove(&cid);
+                    } else {
+                        self.parent_map.insert(cid, u64::from(parent_id));
+                    }
+                }
+                HostCommand::SetMaterialColor { node_id, rgba } => {
+                    let nid = u64::from(node_id);
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (node_id == 0 || obj.id == nid) {
+                            obj.base_color = [rgba[0], rgba[1], rgba[2]];
+                            obj.opacity = rgba[3].clamp(0.0, 1.0);
+                        }
+                    }
+                }
+                HostCommand::SetMaterialPbr {
+                    node_id,
+                    metallic,
+                    roughness,
+                } => {
+                    let nid = u64::from(node_id);
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (node_id == 0 || obj.id == nid) {
+                            obj.metallic = metallic.clamp(0.0, 1.0);
+                            obj.roughness = roughness.clamp(0.04, 1.0);
+                        }
+                    }
+                }
+                HostCommand::SetEmissive {
+                    node_id,
+                    color,
+                    strength,
+                } => {
+                    let nid = u64::from(node_id);
+                    let s = strength.max(0.0);
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (node_id == 0 || obj.id == nid) {
+                            obj.emissive = [color[0] * s, color[1] * s, color[2] * s];
+                        }
+                    }
+                }
+                HostCommand::SetFog {
+                    enabled,
+                    density,
+                    color,
+                } => {
+                    self.params.fog_enabled = enabled;
+                    self.params.fog_density = density.max(0.0);
+                    self.params.fog_color = color;
+                }
+                HostCommand::SetPostfxParam { slot, value } => match slot {
+                    0 => self.params.pp_exposure = value.clamp(0.1, 3.0),
+                    1 => self.params.contrast = value.clamp(0.4, 2.0),
+                    2 => self.params.saturation = value.clamp(0.0, 2.5),
+                    3 => self.params.vignette_intensity = value.clamp(0.0, 1.0),
+                    4 => self.params.bloom_intensity = value.clamp(0.0, 2.5),
+                    5 => self.params.grain_intensity = value.clamp(0.0, 1.0),
+                    6 => self.params.chromatic_intensity = value.clamp(0.0, 1.0),
+                    7 => self.params.sharpen_strength = value.clamp(0.0, 1.0),
+                    8 => self.params.temperature = value.clamp(-1.0, 1.0),
+                    9 => self.params.tint = value.clamp(-1.0, 1.0),
+                    10 => self.params.lens_distortion = value.clamp(-1.0, 1.0),
+                    11 => self.params.motion_blur_intensity = value.clamp(0.0, 1.0),
+                    _ => {}
+                },
+                HostCommand::SetSkyExposure { exposure } => {
+                    self.params.exposure = exposure.clamp(0.05, 4.0);
+                }
+                HostCommand::CameraShake {
+                    intensity,
+                    duration,
+                } => {
+                    let dur = duration.max(0.01);
+                    self.camera_shake_intensity = self.camera_shake_intensity.max(intensity.max(0.0));
+                    self.camera_shake_duration = dur;
+                    self.camera_shake_remaining = dur;
+                }
+                HostCommand::Vibrate {
+                    duration_ms,
+                    amplitude,
+                } => {
+                    self.pending_haptics.push((duration_ms, amplitude.clamp(0.0, 1.0)));
+                }
             }
         }
     }
@@ -2117,6 +2349,13 @@ impl SharedEditorScene {
     }
 
     fn step_playtest_if_active(&mut self, dt: f32) -> Option<LiveSceneParams> {
+        if self.camera_shake_remaining > 0.0 && dt.is_finite() && dt > 0.0 {
+            self.camera_shake_remaining = (self.camera_shake_remaining - dt).max(0.0);
+            self.camera_shake_phase += dt;
+            if self.camera_shake_remaining <= 0.0 {
+                self.camera_shake_intensity = 0.0;
+            }
+        }
         let input_x = self.input_x;
         let input_y = self.input_y;
         let input_pressed_mask = self.input_pressed_mask;
@@ -4780,5 +5019,95 @@ on repeat(dt) {
         assert!(ui_updates.iter().any(|u| u.node_id == 101 && (u.value - 1.0).abs() < 1e-5));
         assert!(ui_updates.iter().any(|u| u.node_id == 102 && (u.value - 2.0).abs() < 1e-5));
         assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+    }
+
+    #[test]
+    fn playtest_runtime_spawn_material_fog_postfx_shake_and_clean_stop_restore() {
+        use super::{CameraNodeConfig, LiveSceneObject, PrimitiveShape};
+        let mut scene = SharedEditorScene::default();
+        scene.params.objects.push(LiveSceneObject {
+            id: 1,
+            shape: PrimitiveShape::Cube,
+            position: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            base_color: [0.5, 0.5, 0.5],
+            metallic: 0.0,
+            roughness: 0.8,
+            emissive: [0.0, 0.0, 0.0],
+            ..LiveSceneObject::default()
+        });
+        scene.camera_nodes.insert(
+            2,
+            CameraNodeConfig {
+                node_id: 2,
+                position: [0.0, 2.0, 5.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                fov_deg: 60.0,
+                is_main: true,
+                enabled: true,
+                priority: 0,
+                near_clip: 0.1,
+                far_clip: 100.0,
+                cull_mask: u32::MAX,
+                orthographic: false,
+                ortho_size: 5.0,
+                clear_color: [0.08, 0.10, 0.14],
+            },
+        );
+        let orig_fog_enabled = scene.params.fog_enabled;
+        let orig_exposure = scene.params.exposure;
+        let orig_vignette = scene.params.vignette_intensity;
+
+        let script = r#"
+on once() {
+    let sp: i32 = spawn_primitive("sphere", 3.0, 1.0, -2.0, 1.0, 1.0, 1.0)
+    set_material_color(1, 0.9, 0.1, 0.1, 0.75)
+    set_material_pbr(1, 0.85, 0.2)
+    set_emissive(1, 1.0, 0.5, 0.0, 2.0)
+    set_fog(1, 0.12, 0.04, 0.05, 0.06)
+    set_postfx_param(3, 0.8)
+    set_sky_exposure(0.45)
+    camera_shake(0.5, 0.5)
+    vibrate(150, 0.9)
+}
+on update(dt: f64) {}
+"#;
+        assert_eq!(scene.set_playtest_mode(true, script), "OK: Playing");
+        let rp = scene
+            .step_playtest_frame_for_test(0.05)
+            .expect("step playtest");
+
+        // Spawned sphere present
+        assert!(rp.objects.iter().any(|o| o.id == 100_000 && o.shape == PrimitiveShape::Sphere));
+        // Material & emissive updated on node 1
+        let n1 = rp.objects.iter().find(|o| o.id == 1).expect("node 1");
+        assert!((n1.base_color[0] - 0.9).abs() < 1e-4);
+        assert!((n1.opacity - 0.75).abs() < 1e-4);
+        assert!((n1.metallic - 0.85).abs() < 1e-4);
+        assert!((n1.roughness - 0.2).abs() < 1e-4);
+        assert!((n1.emissive[0] - 2.0).abs() < 1e-4);
+        // Fog, post-FX, exposure updated
+        assert!(rp.fog_enabled);
+        assert!((rp.fog_density - 0.12).abs() < 1e-4);
+        assert!((rp.vignette_intensity - 0.8).abs() < 1e-4);
+        assert!((rp.exposure - 0.45).abs() < 1e-4);
+        // Camera shake displaced active camera
+        let cam = rp.active_camera_override.expect("active camera");
+        let displaced = (cam.position[0] - 0.0).abs() > 1e-4
+            || (cam.position[1] - 2.0).abs() > 1e-4
+            || (cam.position[2] - 5.0).abs() > 1e-4;
+        assert!(displaced, "camera_shake must displace active playtest camera");
+        // Haptic queued
+        assert_eq!(scene.pending_haptics, vec![(150, 0.9)]);
+
+        // Stop playtest -> everything cleanly restored
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        assert!(!scene.params.objects.iter().any(|o| o.id == 100_000));
+        let n1_restored = scene.params.objects.iter().find(|o| o.id == 1).unwrap();
+        assert!((n1_restored.base_color[0] - 0.5).abs() < 1e-4);
+        assert_eq!(scene.params.fog_enabled, orig_fog_enabled);
+        assert!((scene.params.exposure - orig_exposure).abs() < 1e-4);
+        assert!((scene.params.vignette_intensity - orig_vignette).abs() < 1e-4);
+        assert!(scene.pending_haptics.is_empty());
     }
 }

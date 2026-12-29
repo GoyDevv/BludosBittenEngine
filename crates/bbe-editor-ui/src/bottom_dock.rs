@@ -1837,6 +1837,39 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "delete_save_var"
             | "save_str"
             | "load_str"
+            | "tween_pos"
+            | "tween_rot"
+            | "tween_scale"
+            | "stop_tweens"
+            | "anim_create"
+            | "anim_add_key_pos"
+            | "anim_add_key_rot"
+            | "anim_add_key_scale"
+            | "anim_play_scripted"
+            | "spawn_primitive"
+            | "clone_node"
+            | "destroy_node"
+            | "set_parent"
+            | "get_child_count"
+            | "get_child"
+            | "set_material_color"
+            | "set_material_pbr"
+            | "set_emissive"
+            | "set_fog"
+            | "set_postfx_param"
+            | "set_sky_exposure"
+            | "to_str"
+            | "str_contains"
+            | "rand_range"
+            | "timer_set"
+            | "timer_left"
+            | "timer_done"
+            | "emit_signal"
+            | "has_signal"
+            | "get_signal"
+            | "camera_shake"
+            | "vibrate"
+            | "get_dt"
             | "play_anim"
             | "stop_anim"
             | "set_anim_speed"
@@ -2372,6 +2405,39 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         ("delete_save_var(key)", "delete_save_var(", "Delete a saved key from disk"),
         ("save_str(key, text)", "save_str(", "Persist a string atomically to disk with checksum & backup"),
         ("load_str(key, default)", "load_str(", "Load a saved string from disk (or default if missing)"),
+        ("tween_pos(id, x, y, z, dur, ease)", "tween_pos(", "Smoothly tween node position (ease 0=linear,1=in,2=out,3=in_out,4=bounce)"),
+        ("tween_rot(id, rx, ry, rz, dur, ease)", "tween_rot(", "Smoothly tween node Euler rotation in degrees"),
+        ("tween_scale(id, sx, sy, sz, dur, ease)", "tween_scale(", "Smoothly tween node scale"),
+        ("stop_tweens(id)", "stop_tweens(", "Cancel all active tweens on a node"),
+        ("anim_create(clip)", "anim_create(", "Create or reset a procedural keyframe animation clip"),
+        ("anim_add_key_pos(clip, t, x, y, z)", "anim_add_key_pos(", "Add a position keyframe at time t (seconds) to a scripted clip"),
+        ("anim_add_key_rot(clip, t, rx, ry, rz)", "anim_add_key_rot(", "Add a rotation keyframe (degrees) at time t to a scripted clip"),
+        ("anim_add_key_scale(clip, t, sx, sy, sz)", "anim_add_key_scale(", "Add a scale keyframe at time t to a scripted clip"),
+        ("anim_play_scripted(id, clip, loop)", "anim_play_scripted(", "Play a procedural scripted animation clip on a node (loop: 1/0)"),
+        ("spawn_primitive(kind, x, y, z, sx, sy, sz)", "spawn_primitive(", "Spawn a runtime primitive (cube/sphere/plane/cylinder/capsule) -> node id"),
+        ("clone_node(src_id, x, y, z)", "clone_node(", "Clone an existing scene node at a new position -> new node id"),
+        ("destroy_node(id)", "destroy_node(", "Destroy a runtime node and detach its children"),
+        ("set_parent(child, parent)", "set_parent(", "Reparent a node at runtime (0 detaches to root)"),
+        ("get_child_count(id)", "get_child_count(", "Return number of direct children of a node"),
+        ("get_child(id, idx)", "get_child(", "Return child node id at index idx (or -1 if out of bounds)"),
+        ("set_material_color(id, r, g, b, a)", "set_material_color(", "Set node PBR albedo color and opacity (0..1)"),
+        ("set_material_pbr(id, metallic, roughness)", "set_material_pbr(", "Set node PBR metallic and roughness (0..1)"),
+        ("set_emissive(id, r, g, b, strength)", "set_emissive(", "Set node emissive glow color and HDR strength"),
+        ("set_fog(enabled, density, r, g, b)", "set_fog(", "Toggle and configure atmospheric distance fog at runtime"),
+        ("set_postfx_param(slot, value)", "set_postfx_param(", "Set post-processing parameter slot (0=exp,1=contrast,2=sat,3=vig,4=bloom,5=grain,6=chroma,7=sharp)"),
+        ("set_sky_exposure(exposure)", "set_sky_exposure(", "Set sky/environment exposure at runtime"),
+        ("to_str(val)", "to_str(", "Convert a number to a string"),
+        ("str_contains(haystack, needle)", "str_contains(", "1.0 if haystack contains needle substring"),
+        ("rand_range(min, max)", "rand_range(", "Random f64 uniformly distributed in [min, max)"),
+        ("timer_set(name, dur)", "timer_set(", "Start or reset a named countdown timer (seconds)"),
+        ("timer_left(name)", "timer_left(", "Remaining seconds on a named timer (0.0 if expired)"),
+        ("timer_done(name)", "timer_done(", "1.0 on the frame a named timer finishes"),
+        ("emit_signal(name, val)", "emit_signal(", "Broadcast a named frame signal with a numeric payload"),
+        ("has_signal(name)", "has_signal(", "1.0 if a named signal was emitted"),
+        ("get_signal(name)", "get_signal(", "Read payload value of a named signal (0.0 if absent)"),
+        ("camera_shake(intensity, dur)", "camera_shake(", "Trigger damped procedural camera shake"),
+        ("vibrate(ms, amplitude)", "vibrate(", "Trigger Android haptic vibration (duration ms, amplitude 0..1)"),
+        ("get_dt()", "get_dt(", "Return current frame delta time in seconds"),
     ];
     for &(sig, ins, doc) in BUILTINS {
         let split_at = sig.find('(').unwrap_or(sig.len());
