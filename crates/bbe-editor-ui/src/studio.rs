@@ -1971,11 +1971,14 @@ impl BbeStudioUi {
         self.scene.select_node(Some(id));
         self.explorer_state.multi_selected_ids.clear();
         self.explorer_state.multi_selected_ids.insert(id);
-        if self.scene.node_by_id(id).is_some_and(|n| n.kind.is_ui_node()) {
+        if !self.game_mode_active
+            && !self.playtest_running
+            && self.scene.node_by_id(id).is_some_and(|n| n.kind.is_ui_node())
+        {
             self.ui_mode_active = true;
             self.script_mode_active = false;
             self.shader_mode_active = false;
-            self.top_ribbon_tab = 2;
+            self.top_ribbon_tab = 1;
         }
         self.bump_scene_revision();
     }
@@ -4839,10 +4842,20 @@ impl BbeStudioUi {
                         }
                         WorkspaceMode::Mode2D => {
                             center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
-                            if !self.playtest_running {
+                            if self.playtest_running {
+                                if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                                    render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
+                                }
+                            } else {
                                 render_2d_canvas(self, ui, vp_rect, false, &mut actions);
-                            } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
-                                render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
+                                if self.game_mode_active {
+                                    crate::playtest::render_docked_game_preview_overlay(
+                                        self,
+                                        ui,
+                                        vp_rect,
+                                        &mut actions,
+                                    );
+                                }
                             }
                         }
                     }

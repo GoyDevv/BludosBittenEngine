@@ -2175,7 +2175,18 @@ mod tests {
         studio.ui_mode_active = false;
         studio.select_single_node(gui_id);
         assert!(studio.ui_mode_active);
+        assert_eq!(studio.top_ribbon_tab, 1);
+
+        // Selecting a UI node while on the Game tab must keep the user on the Game tab.
+        studio.ui_mode_active = false;
+        studio.game_mode_active = true;
+        studio.top_ribbon_tab = 2;
+        studio.select_single_node(btn_id);
+        assert!(studio.game_mode_active);
+        assert!(!studio.ui_mode_active);
         assert_eq!(studio.top_ribbon_tab, 2);
+        studio.game_mode_active = false;
+        studio.ui_mode_active = true;
 
         let ctx = egui::Context::default();
         let out = run_headless_frame(&mut studio, &ctx, [1280, 720], 1.0);

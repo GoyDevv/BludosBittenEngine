@@ -156,10 +156,51 @@ pub fn register_ui_image_rgba(
     Some(tex)
 }
 
+fn resolve_ui_image_path(path: &str, project_root: Option<&std::path::Path>) -> std::path::PathBuf {
+    let trimmed = path.trim();
+    let raw = std::path::Path::new(trimmed);
+    if raw.is_absolute() || raw.exists() {
+        raw.to_path_buf()
+    } else if let Some(root) = project_root {
+        let cand = root.join(trimmed);
+        if cand.exists() {
+            cand
+        } else {
+            let assets_cand = root.join("assets").join(trimmed);
+            if assets_cand.exists() {
+                assets_cand
+            } else {
+                cand
+            }
+        }
+    } else {
+        raw.to_path_buf()
+    }
+}
+
 /// Clears any cached UI texture entry for `path` so it will reload on next paint.
 pub fn invalidate_ui_image_cache(ctx: &egui::Context, path: &str) {
-    let id = Id::new(("bbe_ui_image_tex", path));
-    ctx.data_mut(|d| d.remove::<Option<egui::TextureHandle>>(id));
+    let proj_root = ctx
+        .data(|d| d.get_temp::<Option<std::path::PathBuf>>(Id::new("bbe_active_project_root")))
+        .flatten();
+    invalidate_ui_image_cache_in_project(ctx, path, proj_root.as_deref());
+}
+
+pub fn invalidate_ui_image_cache_in_project(
+    ctx: &egui::Context,
+    path: &str,
+    project_root: Option<&std::path::Path>,
+) {
+    let trimmed = path.trim();
+    let raw_id = Id::new(("bbe_ui_image_tex", trimmed));
+    let resolved_key = resolve_ui_image_path(trimmed, project_root)
+        .to_string_lossy()
+        .to_string();
+    let res_id = Id::new(("bbe_ui_image_tex", resolved_key.as_str()));
+    ctx.data_mut(|d| {
+        d.remove::<Option<egui::TextureHandle>>(raw_id);
+        d.remove::<Option<egui::TextureHandle>>(res_id);
+    });
 }
 
 pub fn load_ui_image_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
@@ -175,26 +216,7 @@ pub fn load_ui_image_texture_in_project(
     if trimmed.is_empty() {
         return None;
     }
-    let resolved = {
-        let raw = std::path::Path::new(trimmed);
-        if raw.is_absolute() || raw.exists() {
-            raw.to_path_buf()
-        } else if let Some(root) = project_root {
-            let cand = root.join(trimmed);
-            if cand.exists() {
-                cand
-            } else {
-                let assets_cand = root.join("assets").join(trimmed);
-                if assets_cand.exists() {
-                    assets_cand
-                } else {
-                    cand
-                }
-            }
-        } else {
-            raw.to_path_buf()
-        }
-    };
+    let resolved = resolve_ui_image_path(trimmed, project_root);
     let cache_key = resolved.to_string_lossy().to_string();
     let id = Id::new(("bbe_ui_image_tex", cache_key.as_str()));
     if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
@@ -628,18 +650,6 @@ pub fn eval_ui_animation(
             (scale_rect(base, fac), (raw_u * 2.5).clamp(0.0, 1.0))
         }
     }
-}
-
-fn paint_ui_element(
-    painter: &egui::Painter,
-    node_kind: NodeKind,
-    rect: Rect,
-    ui_props: &crate::model::UiElementProps,
-    knob_offset: [f32; 2],
-    pressed: bool,
-    scale_factor: f32,
-) {
-    paint_ui_element_ex(painter, node_kind, rect, ui_props, knob_offset, pressed, false, 1.0, scale_factor);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1560,6 +1570,8 @@ pub fn render_playtest_gui_overlay(
                             NodeKind::UiJoyStick
                             | NodeKind::UiTextButton
                             | NodeKind::UiImageButton
+                            | NodeKind::UiSlider
+                            | NodeKind::UiToggle
                             | NodeKind::UiFrame => props.interactive && !props.pass_through,
                             _ => false,
                         };
@@ -1588,6 +1600,16 @@ pub fn render_playtest_gui_overlay(
                                     pressed: true,
                                     clicked: false,
                                 });
+                            }
+                            NodeKind::UiSlider => {
+                                let thumb_r = (r.height() * 0.42).clamp(6.0, 20.0);
+                                let left = r.left() + thumb_r;
+                                let right = (r.right() - thumb_r).max(left + 1.0);
+                                let frac = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
+                                let val = props.min_value + frac * (props.max_value - props.min_value);
+                                if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                                    n.ui.progress = val;
+                                }
                             }
                             NodeKind::UiFrame => {
                                 actions.push(StudioAction::UiTouch {
@@ -1621,6 +1643,16 @@ pub fn render_playtest_gui_overlay(
                                         x: axis[0],
                                         y: axis[1],
                                     });
+                                }
+                                NodeKind::UiSlider => {
+                                    let thumb_r = (r.height() * 0.42).clamp(6.0, 20.0);
+                                    let left = r.left() + thumb_r;
+                                    let right = (r.right() - thumb_r).max(left + 1.0);
+                                    let frac = ((pos.x - left) / (right - left)).clamp(0.0, 1.0);
+                                    let val = props.min_value + frac * (props.max_value - props.min_value);
+                                    if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                                        n.ui.progress = val;
+                                    }
                                 }
                                 NodeKind::UiFrame => {
                                     if dx.abs() > 0.0 || dy.abs() > 0.0 {
@@ -1664,6 +1696,13 @@ pub fn render_playtest_gui_overlay(
                                             pressed: false,
                                             clicked,
                                         });
+                                    }
+                                }
+                                NodeKind::UiToggle => {
+                                    if !still_held && action == 1 && r.intersect(*clip).contains(pos) {
+                                        if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                                            n.ui.checked = !n.ui.checked;
+                                        }
                                     }
                                 }
                                 NodeKind::UiFrame => {
@@ -1718,13 +1757,20 @@ pub fn render_playtest_gui_overlay(
                     let pressed = studio.runtime_button_states.get(nid).copied().unwrap_or(false);
                     paint_ui_element_ex(&item_painter, *kind, ar, props, [0.0, 0.0], pressed, false, aa, scale_factor);
                 }
+                NodeKind::UiSlider | NodeKind::UiToggle => {
+                    let live_props = studio
+                        .scene
+                        .node_by_id(*nid)
+                        .map(|n| &n.ui)
+                        .unwrap_or(props);
+                    let active = studio.playtest_touch_captures.values().any(|&v| v == *nid);
+                    paint_ui_element_ex(&item_painter, *kind, ar, live_props, [0.0, 0.0], active, false, aa, scale_factor);
+                }
                 NodeKind::UiFrame
                 | NodeKind::UiPanel
                 | NodeKind::UiTextView
                 | NodeKind::UiImageView
-                | NodeKind::UiProgressBar
-                | NodeKind::UiSlider
-                | NodeKind::UiToggle => {
+                | NodeKind::UiProgressBar => {
                     paint_ui_element_ex(&item_painter, *kind, ar, props, [0.0, 0.0], false, false, aa, scale_factor);
                 }
                 _ => {}
@@ -1775,13 +1821,15 @@ pub fn render_playtest_gui_overlay(
                     .get(nid)
                     .copied()
                     .unwrap_or([0.0, 0.0]);
-                paint_ui_element(
+                paint_ui_element_ex(
                     &item_painter,
                     *kind,
                     r,
                     props,
                     [live_axis[0], -live_axis[1]],
                     joy_dragged,
+                    false,
+                    anim_a,
                     scale_factor,
                 );
             }
@@ -1806,7 +1854,7 @@ pub fn render_playtest_gui_overlay(
                 paint_ui_element_ex(&item_painter, *kind, r, props, [0.0, 0.0], pressed, hovered, anim_a, scale_factor);
             }
             NodeKind::UiFrame => {
-                paint_ui_element(&item_painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
+                paint_ui_element_ex(&item_painter, *kind, r, props, [0.0, 0.0], false, false, anim_a, scale_factor);
                 if props.interactive && !props.pass_through && hit_r.width() > 1.0 && hit_r.height() > 1.0 {
                     let resp = ui.interact(hit_r, Id::new(("bbe_pt_frame", *nid)), Sense::click_and_drag());
                     if resp.drag_started() {

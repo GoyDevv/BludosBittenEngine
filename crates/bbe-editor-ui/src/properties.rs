@@ -1220,7 +1220,7 @@ pub fn render_properties_card_with_all_assets(
                                                                     let is_sel = node.ui.image_path.as_deref() == Some(tex_path.as_str());
                                                                     if ui.selectable_label(is_sel, tex_path).clicked() {
                                                                         node.ui.image_path = Some(tex_path.clone());
-                                                                        crate::ui_mode::invalidate_ui_image_cache(ui.ctx(), tex_path);
+                                                                        crate::ui_mode::invalidate_ui_image_cache_in_project(ui.ctx(), tex_path, project_root.as_deref());
                                                                         t.mark_discrete();
                                                                     }
                                                                 }
@@ -1240,6 +1240,11 @@ pub fn render_properties_card_with_all_assets(
                                                 let mut path_buf = node.ui.image_path.clone().unwrap_or_default();
                                                 kv_row(ui, split_x, "Image Path", |ui| {
                                                     if ui.text_edit_singleline(&mut path_buf).changed() {
+                                                        crate::ui_mode::invalidate_ui_image_cache_in_project(
+                                                            ui.ctx(),
+                                                            &path_buf,
+                                                            project_root.as_deref(),
+                                                        );
                                                         node.ui.image_path = if path_buf.trim().is_empty() {
                                                             None
                                                         } else {
