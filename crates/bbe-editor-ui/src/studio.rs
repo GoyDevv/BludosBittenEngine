@@ -1057,6 +1057,7 @@ impl BbeStudioUi {
             || self.confirm_quit_open
             || self.missing_camera_modal
             || self.mcp_modal_open
+            || self.export_modal_open
     }
 
     pub fn handle_back_pressed(
@@ -1119,6 +1120,10 @@ impl BbeStudioUi {
         if self.mcp_modal_open {
             self.mcp_modal_open = false;
             self.mcp_confirm_rotate = false;
+            return true;
+        }
+        if self.export_modal_open {
+            self.export_modal_open = false;
             return true;
         }
         if self.settings_modal {
