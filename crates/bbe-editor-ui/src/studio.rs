@@ -540,6 +540,9 @@ pub struct BbeStudioUi {
     pub signing_key_info: Option<bbe_engine::signing::SigningKeyInfo>,
     pub signing_key_checked_pkg: String,
     pub mcp_modal_open: bool,
+    pub mcp_modal_tab: u8,
+    pub mcp_token_visible: bool,
+    pub mcp_confirm_rotate: bool,
     pub mcp_identity: Option<bbe_engine::mcp::McpDeviceIdentity>,
     pub mcp_stats: bbe_engine::mcp::McpServerStats,
     pub mcp_relay_url_buf: String,
@@ -751,6 +754,9 @@ impl BbeStudioUi {
             signing_key_info: None,
             signing_key_checked_pkg: String::new(),
             mcp_modal_open: false,
+            mcp_modal_tab: 0,
+            mcp_token_visible: false,
+            mcp_confirm_rotate: false,
             mcp_identity: None,
             mcp_stats: bbe_engine::mcp::McpServerStats::default(),
             mcp_relay_url_buf: String::new(),
@@ -1050,6 +1056,7 @@ impl BbeStudioUi {
             || self.save_prefab_modal
             || self.confirm_quit_open
             || self.missing_camera_modal
+            || self.mcp_modal_open
     }
 
     pub fn handle_back_pressed(
@@ -1107,6 +1114,11 @@ impl BbeStudioUi {
         }
         if self.project_settings_open {
             self.project_settings_open = false;
+            return true;
+        }
+        if self.mcp_modal_open {
+            self.mcp_modal_open = false;
+            self.mcp_confirm_rotate = false;
             return true;
         }
         if self.settings_modal {
@@ -8180,290 +8192,875 @@ impl BbeStudioUi {
             let mut toggle_enabled: Option<bool> = None;
             let mut save_relay_url: Option<String> = None;
             let mut rotate_token = false;
+            let prev_status_notice = self.mcp_status_notice.clone();
+            let mut next_status_notice: Option<String> = None;
 
-            let win_w = (ctx.screen_rect().width() - 32.0).clamp(320.0, 540.0);
-            let win_h = (ctx.screen_rect().height() - 48.0).clamp(280.0, 480.0);
-            egui::Window::new("MCP Server (Permanent AI Link)")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-                .fixed_size(vec2(win_w, win_h))
-                .frame(
-                    Frame::window(&ctx.style())
-                        .fill(Palette::BG_ELEVATED)
-                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
-                        .corner_radius(CornerRadius::same(10)),
-                )
-                .show(ctx, |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("bbe_mcp_modal_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (dot_col, status_txt) = if self.mcp_stats.running {
-                                    (
-                                        Palette::SUCCESS,
-                                        format!("LIVE · Port {}", self.mcp_stats.bound_port),
-                                    )
-                                } else {
-                                    (Palette::TEXT_MUTED, "STOPPED".to_string())
-                                };
-                                Frame::new()
-                                    .fill(Color32::from_rgba_unmultiplied(
-                                        dot_col.r(),
-                                        dot_col.g(),
-                                        dot_col.b(),
-                                        28,
-                                    ))
-                                    .stroke(Stroke::new(1.0_f32, dot_col))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(status_txt)
-                                                .size(10.5)
-                                                .strong()
-                                                .color(dot_col),
+            let title = format!("{}  MCP Server", icons::SERVER);
+            let is_running = self.mcp_stats.running;
+            let bound_port = self.mcp_stats.bound_port;
+            let total_requests = self.mcp_stats.total_requests;
+            let last_tool = self.mcp_stats.last_tool.clone();
+            let last_error = self.mcp_stats.last_error.clone();
+            let relay_connected = self.mcp_stats.relay_connected;
+            let lan_ip = if self.mcp_stats.lan_ip.is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                self.mcp_stats.lan_ip.clone()
+            };
+
+            let effective_id = self.mcp_identity.clone().map(|mut id| {
+                if bound_port != 0 {
+                    id.port = bound_port;
+                }
+                id
+            });
+
+            let outcome = show_draggable_modal(
+                ctx,
+                "bbe_mcp_modal",
+                &title,
+                vec2(620.0, 396.0),
+                false,
+                |ui| {
+                    let body_rect = ui.max_rect();
+                    let sidebar_w = if body_rect.width() < 460.0 {
+                        116.0_f32
+                    } else {
+                        136.0_f32
+                    };
+                    let sidebar_rect = Rect::from_min_max(
+                        body_rect.min,
+                        pos2(
+                            (body_rect.left() + sidebar_w).min(body_rect.right() - 140.0),
+                            body_rect.max.y,
+                        ),
+                    );
+                    let divider_x = sidebar_rect.right() + 6.0;
+                    let content_rect = Rect::from_min_max(
+                        pos2((divider_x + 8.0).min(body_rect.right()), body_rect.min.y),
+                        body_rect.max,
+                    );
+
+                    ui.painter().line_segment(
+                        [
+                            pos2(divider_x, body_rect.top()),
+                            pos2(divider_x, body_rect.bottom()),
+                        ],
+                        Stroke::new(1.0_f32, Palette::BORDER),
+                    );
+
+                    // Left sidebar: Live status card + 3 clean tabs
+                    ui.scope_builder(UiBuilder::new().max_rect(sidebar_rect), |ui| {
+                        ui.shrink_clip_rect(sidebar_rect);
+                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                        let status_col = if is_running {
+                            Palette::SUCCESS
+                        } else {
+                            Palette::TEXT_MUTED
+                        };
+                        Frame::new()
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (dot_r, _) =
+                                        ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                                    ui.painter().circle_filled(dot_r.center(), 3.5, status_col);
+                                    ui.label(
+                                        RichText::new(if is_running { "LIVE" } else { "OFFLINE" })
+                                            .size(10.5)
+                                            .strong()
+                                            .color(status_col),
+                                    );
+                                    if is_running && bound_port != 0 {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!(":{bound_port}"))
+                                                        .size(10.0)
+                                                        .monospace()
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
+                                            },
                                         );
-                                    });
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Calls: {}{}",
-                                        self.mcp_stats.total_requests,
-                                        if self.mcp_stats.last_tool.is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" · Last: {}", self.mcp_stats.last_tool)
-                                        }
-                                    ))
-                                    .size(10.5)
-                                    .color(Palette::TEXT_SECONDARY),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let is_on = self
-                                        .mcp_identity
-                                        .as_ref()
-                                        .map(|i| i.enabled)
-                                        .unwrap_or(self.mcp_stats.running);
-                                    let lbl = if is_on { "Disable" } else { "Enable" };
-                                    if ui.button(RichText::new(lbl).size(11.0)).clicked() {
-                                        toggle_enabled = Some(!is_on);
                                     }
                                 });
-                            });
-
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(
-                                    "Each device gets a permanent unique MCP endpoint stored outside app data (Documents/BludosBittenKeys/mcp_device_identity.json). Real-time access to all project files, script verification, scene tree, node properties, camera, UI, and playtest — zero Cloudflare.",
-                                )
-                                .size(10.5)
-                                .color(Palette::TEXT_SECONDARY),
-                            );
-                            ui.add_space(8.0);
-
-                            if let Some(id) = self.mcp_identity.clone() {
-                                let lan_ip = if self.mcp_stats.lan_ip.is_empty() {
-                                    "127.0.0.1".to_string()
-                                } else {
-                                    self.mcp_stats.lan_ip.clone()
-                                };
-                                let mut effective_id = id.clone();
-                                if self.mcp_stats.bound_port != 0 {
-                                    effective_id.port = self.mcp_stats.bound_port;
-                                }
-                                let primary_url = effective_id.primary_permanent_url(&lan_ip);
-                                let local_url = effective_id.permanent_local_url(&lan_ip);
-                                let claude_json = effective_id.claude_config_json(&lan_ip);
-
-                                Frame::new()
-                                    .fill(Palette::BG_PANEL)
-                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("Permanent Device ID:")
-                                                    .size(10.5)
-                                                    .color(Palette::TEXT_MUTED),
-                                            );
-                                            ui.label(
-                                                RichText::new(&effective_id.device_id)
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .monospace()
-                                                    .color(Palette::ACCENT),
-                                            );
-                                        });
-                                        if !effective_id.vault_file_path.is_empty() {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Vault: {}",
-                                                    effective_id.vault_file_path
-                                                ))
-                                                .size(9.5)
-                                                .monospace()
-                                                .color(Palette::TEXT_MUTED),
-                                            );
-                                        }
-                                        ui.add_space(6.0);
-                                        ui.label(
-                                            RichText::new("Permanent MCP Link (Claude / Cursor / Gemini CLI)")
-                                                .size(10.5)
-                                                .strong()
-                                                .color(Palette::TEXT_PRIMARY),
-                                        );
-                                        let mut url_ro = primary_url.clone();
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut url_ro)
-                                                .font(FontId::monospace(10.5))
-                                                .desired_width(f32::INFINITY),
-                                        );
-                                        if effective_id.permanent_relay_url().is_some() {
-                                            ui.label(
-                                                RichText::new(format!("Direct LAN: {local_url}"))
-                                                    .size(9.5)
-                                                    .monospace()
-                                                    .color(Palette::TEXT_MUTED),
-                                            );
-                                        }
-                                        ui.add_space(6.0);
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .button(
-                                                    RichText::new(format!(
-                                                        "{} Copy Permanent Link",
-                                                        icons::COPY
-                                                    ))
-                                                    .size(11.0),
-                                                )
-                                                .clicked()
-                                            {
-                                                ctx.copy_text(primary_url.clone());
-                                                self.mcp_status_notice = Some(
-                                                    "Copied permanent MCP link to clipboard."
-                                                        .to_string(),
-                                                );
-                                            }
-                                            if ui
-                                                .button(
-                                                    RichText::new(format!(
-                                                        "{} Copy Claude JSON",
-                                                        icons::COPY
-                                                    ))
-                                                    .size(11.0),
-                                                )
-                                                .clicked()
-                                            {
-                                                ctx.copy_text(claude_json);
-                                                self.mcp_status_notice = Some(
-                                                    "Copied Claude MCP config JSON to clipboard."
-                                                        .to_string(),
-                                                );
-                                            }
-                                            if ui
-                                                .button(
-                                                    RichText::new(format!(
-                                                        "{} Rotate Token",
-                                                        icons::REFRESH_CW
-                                                    ))
-                                                    .size(11.0),
-                                                )
-                                                .clicked()
-                                            {
-                                                rotate_token = true;
-                                            }
-                                        });
-                                    });
-
-                                ui.add_space(8.0);
-                                Frame::new()
-                                    .fill(Palette::BG_PANEL)
-                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(
-                                                    "Optional Self-Hosted Relay URL (Zero Cloudflare)",
-                                                )
-                                                .size(10.5)
-                                                .strong()
-                                                .color(Palette::TEXT_PRIMARY),
-                                            );
-                                            if self.mcp_stats.relay_connected {
-                                                ui.label(
-                                                    RichText::new("· Connected")
-                                                        .size(10.0)
-                                                        .strong()
-                                                        .color(Palette::SUCCESS),
-                                                );
-                                            }
-                                        });
-                                        ui.label(
-                                            RichText::new(
-                                                "Leave blank for direct local/LAN HTTP. For remote public HTTPS without Cloudflare, host `bbe-mcp-relay` on your own server and paste its base URL (e.g. https://mcp.yourdomain.com).",
-                                            )
-                                            .size(9.5)
-                                            .color(Palette::TEXT_MUTED),
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.mcp_relay_url_buf,
-                                                )
-                                                .hint_text("https://mcp.yourdomain.com (optional)")
-                                                .font(FontId::monospace(10.5))
-                                                .desired_width(ui.available_width() - 88.0),
-                                            );
-                                            if ui
-                                                .button(RichText::new("Save Relay").size(11.0))
-                                                .clicked()
-                                            {
-                                                save_relay_url = Some(
-                                                    self.mcp_relay_url_buf.trim().to_string(),
-                                                );
-                                            }
-                                        });
-                                    });
-                            } else {
+                                ui.add_space(2.0);
                                 ui.label(
-                                    RichText::new("Initializing permanent device MCP identity...")
-                                        .size(11.0)
+                                    RichText::new("43 Tools · 7 Docs")
+                                        .size(9.5)
+                                        .color(Palette::TEXT_SECONDARY),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Calls: {total_requests}"))
+                                        .size(9.5)
+                                        .monospace()
                                         .color(Palette::TEXT_MUTED),
                                 );
-                            }
-
-                            if let Some(err) = &self.mcp_stats.last_error {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(format!("Error: {err}"))
-                                        .size(10.5)
-                                        .color(Palette::DANGER),
-                                );
-                            }
-                            if let Some(notice) = &self.mcp_status_notice {
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(notice)
-                                        .size(10.5)
-                                        .color(Palette::SUCCESS),
-                                );
-                            }
-
-                            ui.add_space(10.0);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button(RichText::new("Close").size(11.5)).clicked() {
-                                    close_mcp = true;
+                                if !last_tool.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("Last: {last_tool}"))
+                                            .size(9.0)
+                                            .monospace()
+                                            .color(Palette::ACCENT),
+                                    );
                                 }
                             });
-                        });
-                });
 
+                        ui.add_space(4.0);
+                        let tabs: [(u8, &str, &str); 3] = [
+                            (0, icons::LINK, "Connect"),
+                            (1, icons::TERMINAL, "AI Clients"),
+                            (2, icons::SHIELD, "Relay & Key"),
+                        ];
+                        for (idx, icon, label) in tabs {
+                            let selected = self.mcp_modal_tab == idx;
+                            let row_w = ui.available_width();
+                            let (btn_rect, resp) =
+                                ui.allocate_exact_size(vec2(row_w, 28.0), Sense::click());
+                            let fill = if selected {
+                                Palette::BG_ACTIVE
+                            } else if resp.hovered() {
+                                Palette::BG_HOVER
+                            } else {
+                                Palette::BG_PANEL
+                            };
+                            ui.painter()
+                                .rect_filled(btn_rect, CornerRadius::same(6), fill);
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    btn_rect,
+                                    CornerRadius::same(6),
+                                    Stroke::new(1.0_f32, Palette::BORDER_BRIGHT),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let fg = if selected {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::TEXT_SECONDARY
+                            };
+                            ui.painter().text(
+                                pos2(btn_rect.left() + 10.0, btn_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                icon,
+                                FontId::proportional(11.5),
+                                if selected { Palette::ACCENT } else { fg },
+                            );
+                            ui.painter().text(
+                                pos2(btn_rect.left() + 28.0, btn_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(11.0),
+                                fg,
+                            );
+                            if resp.clicked() {
+                                self.mcp_modal_tab = idx;
+                                self.mcp_confirm_rotate = false;
+                            }
+                        }
+                    });
+
+                    // Right content area
+                    if content_rect.width() > 40.0 {
+                        ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
+                            ui.shrink_clip_rect(content_rect);
+                            ScrollArea::vertical()
+                                .id_salt(("bbe_mcp_content_scroll", self.mcp_modal_tab))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width((ui.available_width() - 4.0).max(180.0));
+                                    ui.spacing_mut().item_spacing.y = 8.0;
+
+                                    let Some(id) = effective_id.as_ref() else {
+                                        Frame::new()
+                                            .fill(Palette::BG_SURFACE)
+                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::same(12))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(
+                                                        "Initializing permanent device MCP identity...",
+                                                    )
+                                                    .size(11.5)
+                                                    .color(Palette::TEXT_SECONDARY),
+                                                );
+                                            });
+                                        return;
+                                    };
+
+                                    let primary_url = id.primary_permanent_url(&lan_ip);
+                                    let local_url = id.permanent_local_url(&lan_ip);
+                                    let claude_json = id.claude_config_json(&lan_ip);
+                                    let masked_url = {
+                                        if let Some((base, _tok)) = primary_url.split_once("?token=") {
+                                            format!("{base}?token=••••••••••••••••")
+                                        } else {
+                                            primary_url.clone()
+                                        }
+                                    };
+                                    let displayed_url = if self.mcp_token_visible {
+                                        primary_url.clone()
+                                    } else {
+                                        masked_url
+                                    };
+
+                                    match self.mcp_modal_tab {
+                                        0 => {
+                                            // TAB 0: CONNECT
+                                            Frame::new()
+                                                .fill(Palette::BG_SURFACE)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::same(10))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                                            ui.label(
+                                                                RichText::new(if is_running {
+                                                                    "MCP Server Running"
+                                                                } else {
+                                                                    "MCP Server Stopped"
+                                                                })
+                                                                .size(11.5)
+                                                                .strong()
+                                                                .color(Palette::TEXT_PRIMARY),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "LAN {lan_ip} · Port {} · HTTP + SSE",
+                                                                    id.port
+                                                                ))
+                                                                .size(9.5)
+                                                                .monospace()
+                                                                .color(Palette::TEXT_MUTED),
+                                                            );
+                                                        });
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                let is_on = id.enabled || is_running;
+                                                                let (btn_lbl, btn_fill, btn_stroke, btn_fg) = if is_on {
+                                                                    (
+                                                                        format!("{} Stop Server", icons::POWER),
+                                                                        Color32::from_rgba_unmultiplied(
+                                                                            Palette::DANGER.r(),
+                                                                            Palette::DANGER.g(),
+                                                                            Palette::DANGER.b(),
+                                                                            32,
+                                                                        ),
+                                                                        Palette::DANGER,
+                                                                        Palette::DANGER,
+                                                                    )
+                                                                } else {
+                                                                    (
+                                                                        format!("{} Start Server", icons::POWER),
+                                                                        Color32::from_rgba_unmultiplied(
+                                                                            Palette::SUCCESS.r(),
+                                                                            Palette::SUCCESS.g(),
+                                                                            Palette::SUCCESS.b(),
+                                                                            34,
+                                                                        ),
+                                                                        Palette::SUCCESS,
+                                                                        Palette::SUCCESS,
+                                                                    )
+                                                                };
+                                                                let pwr_btn = Button::new(
+                                                                    RichText::new(btn_lbl)
+                                                                        .size(10.5)
+                                                                        .strong()
+                                                                        .color(btn_fg),
+                                                                )
+                                                                .fill(btn_fill)
+                                                                .stroke(Stroke::new(1.0_f32, btn_stroke))
+                                                                .corner_radius(CornerRadius::same(6));
+                                                                if ui
+                                                                    .add_sized(vec2(104.0, 28.0), pwr_btn)
+                                                                    .clicked()
+                                                                {
+                                                                    toggle_enabled = Some(!is_on);
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                });
+
+                                            Frame::new()
+                                                .fill(Palette::BG_SURFACE)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::same(10))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new("Permanent Endpoint")
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(Palette::TEXT_PRIMARY),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        Frame::new()
+                                                            .fill(Palette::BG_DEEP)
+                                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                            .corner_radius(CornerRadius::same(4))
+                                                            .inner_margin(Margin::symmetric(6, 1))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(&id.device_id)
+                                                                        .size(10.0)
+                                                                        .monospace()
+                                                                        .strong()
+                                                                        .color(Palette::ACCENT),
+                                                                );
+                                                            });
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                let eye_icon = if self.mcp_token_visible {
+                                                                    icons::EYE_OFF
+                                                                } else {
+                                                                    icons::EYE
+                                                                };
+                                                                let eye_lbl = if self.mcp_token_visible {
+                                                                    format!("{eye_icon} Hide")
+                                                                } else {
+                                                                    format!("{eye_icon} Reveal")
+                                                                };
+                                                                let eye_btn = Button::new(
+                                                                    RichText::new(eye_lbl)
+                                                                        .size(10.0)
+                                                                        .color(Palette::TEXT_SECONDARY),
+                                                                )
+                                                                .fill(Palette::BG_PANEL)
+                                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                                .corner_radius(CornerRadius::same(5));
+                                                                if ui
+                                                                    .add_sized(vec2(66.0, 24.0), eye_btn)
+                                                                    .clicked()
+                                                                {
+                                                                    self.mcp_token_visible =
+                                                                        !self.mcp_token_visible;
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+
+                                                    ui.add_space(4.0);
+                                                    Frame::new()
+                                                        .fill(Palette::BG_DEEP)
+                                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                        .corner_radius(CornerRadius::same(6))
+                                                        .inner_margin(Margin::symmetric(8, 6))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(ui.available_width());
+                                                            ScrollArea::horizontal()
+                                                                .id_salt("bbe_mcp_url_hscroll")
+                                                                .show(ui, |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(&displayed_url)
+                                                                            .size(10.5)
+                                                                            .monospace()
+                                                                            .color(Palette::TEXT_PRIMARY),
+                                                                    );
+                                                                });
+                                                        });
+
+                                                    ui.add_space(6.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        let copy_link_btn = Button::new(
+                                                            RichText::new(format!(
+                                                                "{} Copy MCP Link",
+                                                                icons::COPY
+                                                            ))
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(Palette::BG_DEEP),
+                                                        )
+                                                        .fill(Palette::ACCENT)
+                                                        .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                                                        .corner_radius(CornerRadius::same(6));
+                                                        if ui
+                                                            .add_sized(vec2(138.0, 30.0), copy_link_btn)
+                                                            .clicked()
+                                                        {
+                                                            ctx.copy_text(primary_url.clone());
+                                                            next_status_notice = Some(
+                                                                "Copied permanent MCP link to clipboard."
+                                                                    .to_string(),
+                                                            );
+                                                        }
+
+                                                        let copy_json_btn = Button::new(
+                                                            RichText::new(format!(
+                                                                "{} Copy Claude JSON",
+                                                                icons::CODE
+                                                            ))
+                                                            .size(10.5)
+                                                            .color(Palette::TEXT_PRIMARY),
+                                                        )
+                                                        .fill(Palette::BG_PANEL)
+                                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                                                        .corner_radius(CornerRadius::same(6));
+                                                        if ui
+                                                            .add_sized(vec2(142.0, 30.0), copy_json_btn)
+                                                            .clicked()
+                                                        {
+                                                            ctx.copy_text(claude_json.clone());
+                                                            next_status_notice = Some(
+                                                                "Copied Claude MCP JSON to clipboard."
+                                                                    .to_string(),
+                                                            );
+                                                        }
+
+                                                        let copy_id_btn = Button::new(
+                                                            RichText::new(format!(
+                                                                "{} ID",
+                                                                icons::COPY
+                                                            ))
+                                                            .size(10.0)
+                                                            .color(Palette::TEXT_SECONDARY),
+                                                        )
+                                                        .fill(Palette::BG_PANEL)
+                                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                        .corner_radius(CornerRadius::same(6));
+                                                        if ui
+                                                            .add_sized(vec2(52.0, 30.0), copy_id_btn)
+                                                            .clicked()
+                                                        {
+                                                            ctx.copy_text(id.device_id.clone());
+                                                            next_status_notice = Some(
+                                                                "Copied Device ID to clipboard."
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                    });
+
+                                                    if id.permanent_relay_url().is_some() {
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "Direct LAN: http://{lan_ip}:{}/mcp/{}",
+                                                                    id.port, id.device_id
+                                                                ))
+                                                                .size(9.5)
+                                                                .monospace()
+                                                                .color(Palette::TEXT_MUTED),
+                                                            );
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(Align::Center),
+                                                                |ui| {
+                                                                    let lan_btn = Button::new(
+                                                                        RichText::new("Copy LAN")
+                                                                            .size(9.5)
+                                                                            .color(Palette::TEXT_SECONDARY),
+                                                                    )
+                                                                    .fill(Palette::BG_PANEL)
+                                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                                    .corner_radius(CornerRadius::same(4));
+                                                                    if ui.add_sized(vec2(66.0, 22.0), lan_btn).clicked() {
+                                                                        ctx.copy_text(local_url.clone());
+                                                                        next_status_notice = Some(
+                                                                            "Copied direct LAN MCP link to clipboard."
+                                                                                .to_string(),
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    }
+
+                                                    ui.add_space(2.0);
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} Saved outside app data (Documents/BludosBittenKeys) — survives uninstall.",
+                                                            icons::LOCK
+                                                        ))
+                                                        .size(9.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                    );
+                                                });
+                                        }
+                                        1 => {
+                                            // TAB 1: AI CLIENTS
+                                            ui.label(
+                                                RichText::new(
+                                                    "1-tap configs for AI tools. Full .bb scripting & 43-tool docs load automatically on connect.",
+                                                )
+                                                .size(10.0)
+                                                .color(Palette::TEXT_SECONDARY),
+                                            );
+
+                                            let cursor_json = format!(
+                                                "{{\n  \"mcpServers\": {{\n    \"bludos-bitten-engine\": {{\n      \"url\": \"{primary_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
+                                                id.bearer_token
+                                            );
+                                            let gemini_json = format!(
+                                                "{{\n  \"mcpServers\": {{\n    \"bludos-bitten-engine\": {{\n      \"httpUrl\": \"{primary_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
+                                                id.bearer_token
+                                            );
+                                            let curl_cmd = format!(
+                                                "curl -sS -X POST \"{primary_url}\" -H \"Content-Type: application/json\" -H \"Authorization: Bearer {}\" -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}'",
+                                                id.bearer_token
+                                            );
+
+                                            let cards: [(&str, &str, &str, String, &str); 4] = [
+                                                (
+                                                    "Claude Desktop / Claude.ai",
+                                                    "Paste into claude_desktop_config.json or add URL in Connectors.",
+                                                    "Copy JSON",
+                                                    claude_json.clone(),
+                                                    "Copied Claude MCP JSON to clipboard.",
+                                                ),
+                                                (
+                                                    "Cursor / Windsurf",
+                                                    "Paste into ~/.cursor/mcp.json (Streamable HTTP).",
+                                                    "Copy JSON",
+                                                    cursor_json,
+                                                    "Copied Cursor/Windsurf MCP JSON to clipboard.",
+                                                ),
+                                                (
+                                                    "Gemini CLI",
+                                                    "Paste into ~/.gemini/settings.json under mcpServers.",
+                                                    "Copy JSON",
+                                                    gemini_json,
+                                                    "Copied Gemini CLI MCP JSON to clipboard.",
+                                                ),
+                                                (
+                                                    "Terminal Ping (cURL)",
+                                                    "Quick JSON-RPC initialize test from any PC on your Wi-Fi.",
+                                                    "Copy cURL",
+                                                    curl_cmd,
+                                                    "Copied cURL test command to clipboard.",
+                                                ),
+                                            ];
+
+                                            for (card_title, card_desc, btn_txt, payload, notice) in cards {
+                                                Frame::new()
+                                                    .fill(Palette::BG_SURFACE)
+                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                    .corner_radius(CornerRadius::same(7))
+                                                    .inner_margin(Margin::symmetric(10, 8))
+                                                    .show(ui, |ui| {
+                                                        ui.set_width(ui.available_width());
+                                                        ui.horizontal(|ui| {
+                                                            ui.vertical(|ui| {
+                                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                                ui.label(
+                                                                    RichText::new(card_title)
+                                                                        .size(11.0)
+                                                                        .strong()
+                                                                        .color(Palette::TEXT_PRIMARY),
+                                                                );
+                                                                ui.label(
+                                                                    RichText::new(card_desc)
+                                                                        .size(9.5)
+                                                                        .color(Palette::TEXT_MUTED),
+                                                                );
+                                                            });
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(Align::Center),
+                                                                |ui| {
+                                                                    let copy_btn = Button::new(
+                                                                        RichText::new(format!(
+                                                                            "{} {btn_txt}",
+                                                                            icons::COPY
+                                                                        ))
+                                                                        .size(10.0)
+                                                                        .color(Palette::TEXT_PRIMARY),
+                                                                    )
+                                                                    .fill(Palette::BG_PANEL)
+                                                                    .stroke(Stroke::new(
+                                                                        1.0_f32,
+                                                                        Palette::BORDER_BRIGHT,
+                                                                    ))
+                                                                    .corner_radius(CornerRadius::same(5));
+                                                                    if ui
+                                                                        .add_sized(vec2(92.0, 26.0), copy_btn)
+                                                                        .clicked()
+                                                                    {
+                                                                        ctx.copy_text(payload);
+                                                                        next_status_notice =
+                                                                            Some(notice.to_string());
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    });
+                                            }
+                                        }
+                                        _ => {
+                                            // TAB 2: RELAY & KEY
+                                            Frame::new()
+                                                .fill(Palette::BG_SURFACE)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::same(10))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new("Self-Hosted Relay (Zero Cloudflare)")
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(Palette::TEXT_PRIMARY),
+                                                        );
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                let (badge_col, badge_txt) = if relay_connected {
+                                                                    (Palette::SUCCESS, "CONNECTED")
+                                                                } else if id.permanent_relay_url().is_some() {
+                                                                    (Palette::WARNING, "CONNECTING")
+                                                                } else {
+                                                                    (Palette::TEXT_MUTED, "LAN ONLY")
+                                                                };
+                                                                ui.label(
+                                                                    RichText::new(badge_txt)
+                                                                        .size(9.5)
+                                                                        .strong()
+                                                                        .color(badge_col),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Optional: run bbe-mcp-relay on your own VPS/PC for a permanent public HTTPS URL without Cloudflare.",
+                                                        )
+                                                        .size(9.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.mcp_relay_url_buf,
+                                                        )
+                                                        .hint_text("https://mcp.yourdomain.com")
+                                                        .font(FontId::monospace(10.5))
+                                                        .desired_width(f32::INFINITY),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal(|ui| {
+                                                        let save_btn = Button::new(
+                                                            RichText::new(format!(
+                                                                "{} Save Relay",
+                                                                icons::CHECK
+                                                            ))
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(Palette::BG_DEEP),
+                                                        )
+                                                        .fill(Palette::ACCENT)
+                                                        .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                                                        .corner_radius(CornerRadius::same(5));
+                                                        if ui.add_sized(vec2(104.0, 26.0), save_btn).clicked() {
+                                                            save_relay_url = Some(
+                                                                self.mcp_relay_url_buf.trim().to_string(),
+                                                            );
+                                                        }
+
+                                                        if !self.mcp_relay_url_buf.trim().is_empty()
+                                                            || id.permanent_relay_url().is_some()
+                                                        {
+                                                            let clear_btn = Button::new(
+                                                                RichText::new("Clear Relay")
+                                                                    .size(10.0)
+                                                                    .color(Palette::TEXT_SECONDARY),
+                                                            )
+                                                            .fill(Palette::BG_PANEL)
+                                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                            .corner_radius(CornerRadius::same(5));
+                                                            if ui
+                                                                .add_sized(vec2(86.0, 26.0), clear_btn)
+                                                                .clicked()
+                                                            {
+                                                                self.mcp_relay_url_buf.clear();
+                                                                save_relay_url = Some(String::new());
+                                                            }
+                                                        }
+                                                    });
+                                                });
+
+                                            Frame::new()
+                                                .fill(Palette::BG_SURFACE)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::same(10))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.label(
+                                                        RichText::new("Token Security & External Vault")
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(Palette::TEXT_PRIMARY),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Rotating generates a new 256-bit secret token while preserving your permanent Device ID.",
+                                                        )
+                                                        .size(9.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal(|ui| {
+                                                        if self.mcp_confirm_rotate {
+                                                            let confirm_btn = Button::new(
+                                                                RichText::new(format!(
+                                                                    "{} Confirm Rotate Token",
+                                                                    icons::REFRESH_CW
+                                                                ))
+                                                                .size(10.5)
+                                                                .strong()
+                                                                .color(Palette::BG_DEEP),
+                                                            )
+                                                            .fill(Palette::WARNING)
+                                                            .stroke(Stroke::new(1.0_f32, Palette::WARNING))
+                                                            .corner_radius(CornerRadius::same(5));
+                                                            if ui
+                                                                .add_sized(vec2(162.0, 28.0), confirm_btn)
+                                                                .clicked()
+                                                            {
+                                                                self.mcp_confirm_rotate = false;
+                                                                rotate_token = true;
+                                                            }
+                                                            let cancel_btn = Button::new(
+                                                                RichText::new("Cancel")
+                                                                    .size(10.0)
+                                                                    .color(Palette::TEXT_SECONDARY),
+                                                            )
+                                                            .fill(Palette::BG_PANEL)
+                                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                            .corner_radius(CornerRadius::same(5));
+                                                            if ui
+                                                                .add_sized(vec2(64.0, 28.0), cancel_btn)
+                                                                .clicked()
+                                                            {
+                                                                self.mcp_confirm_rotate = false;
+                                                            }
+                                                        } else {
+                                                            let rot_btn = Button::new(
+                                                                RichText::new(format!(
+                                                                    "{} Rotate Secret Token",
+                                                                    icons::REFRESH_CW
+                                                                ))
+                                                                .size(10.5)
+                                                                .color(Palette::TEXT_PRIMARY),
+                                                            )
+                                                            .fill(Palette::BG_PANEL)
+                                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                                                            .corner_radius(CornerRadius::same(5));
+                                                            if ui
+                                                                .add_sized(vec2(154.0, 28.0), rot_btn)
+                                                                .clicked()
+                                                            {
+                                                                self.mcp_confirm_rotate = true;
+                                                            }
+                                                        }
+                                                    });
+
+                                                    if !id.vault_file_path.is_empty() {
+                                                        ui.add_space(6.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(
+                                                                    "Vault: Documents/BludosBittenKeys/mcp_device_identity.json",
+                                                                )
+                                                                .size(9.5)
+                                                                .monospace()
+                                                                .color(Palette::TEXT_MUTED),
+                                                            );
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(Align::Center),
+                                                                |ui| {
+                                                                    let cp_btn = Button::new(
+                                                                        RichText::new("Copy Path")
+                                                                            .size(9.5)
+                                                                            .color(Palette::TEXT_SECONDARY),
+                                                                    )
+                                                                    .fill(Palette::BG_PANEL)
+                                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                                    .corner_radius(CornerRadius::same(4));
+                                                                    if ui
+                                                                        .add_sized(vec2(68.0, 22.0), cp_btn)
+                                                                        .clicked()
+                                                                    {
+                                                                        ctx.copy_text(
+                                                                            id.vault_file_path.clone(),
+                                                                        );
+                                                                        next_status_notice = Some(
+                                                                            "Copied vault path to clipboard."
+                                                                                .to_string(),
+                                                                        );
+                                                                    }
+                                                                },
+                                                            );
+                                                        });
+                                                    }
+                                                });
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                });
+                        });
+                    }
+                },
+                |ui| {
+                    let done_btn = Button::new(
+                        RichText::new("Done")
+                            .size(10.5)
+                            .strong()
+                            .color(Palette::BG_DEEP),
+                    )
+                    .fill(Palette::ACCENT)
+                    .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add_sized(vec2(68.0, 26.0), done_btn).clicked() {
+                        close_mcp = true;
+                    }
+
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if let Some(err) = &last_error {
+                            ui.label(
+                                RichText::new(format!("Error: {err}"))
+                                    .size(10.0)
+                                    .color(Palette::DANGER),
+                            );
+                        } else if let Some(notice) = &prev_status_notice {
+                            ui.label(
+                                RichText::new(format!("{} {notice}", icons::CHECK))
+                                    .size(10.0)
+                                    .color(Palette::SUCCESS),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Zero Cloudflare · Permanent per-device MCP endpoint")
+                                    .size(10.0)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        }
+                    });
+                },
+            );
+
+            if let Some(notice) = next_status_notice {
+                self.mcp_status_notice = Some(notice);
+                ctx.request_repaint();
+            }
+            if outcome.closed {
+                close_mcp = true;
+            }
             if let Some(en) = toggle_enabled {
                 actions.push(StudioAction::McpSetEnabled(en));
             }
@@ -8475,9 +9072,9 @@ impl BbeStudioUi {
             }
             if close_mcp {
                 self.mcp_modal_open = false;
+                self.mcp_confirm_rotate = false;
             }
         }
-
         if self.create_project_modal {
             let mut close = false;
             let mut create_now = false;

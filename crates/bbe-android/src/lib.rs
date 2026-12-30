@@ -377,6 +377,7 @@ struct SharedEditorScene {
     android_template_apk_path: Option<std::path::PathBuf>,
     standalone_game_pak_path: Option<std::path::PathBuf>,
     pending_key_mirror_path: Option<String>,
+    pending_clipboard_text: Option<String>,
     wind_zones: Vec<WindZoneConfig>,
     pending_ui_text_updates: Vec<(u64, String)>,
     pending_ui_color_updates: Vec<(u64, [f32; 4])>,
@@ -449,6 +450,7 @@ impl Default for SharedEditorScene {
             android_template_apk_path: None,
             standalone_game_pak_path: None,
             pending_key_mirror_path: None,
+            pending_clipboard_text: None,
             wind_zones: Vec::new(),
             pending_ui_text_updates: Vec::new(),
             pending_ui_color_updates: Vec::new(),
@@ -4355,6 +4357,25 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_takePendingKeyMirr
         match path_opt {
             Some(p) => unowned_env
                 .with_env(|env| env.new_string(p))
+                .resolve::<jni::errors::ThrowRuntimeExAndDefault>(),
+            None => JString::default(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_takePendingClipboardText<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    crate::crash_guard::run_guarded("takePendingClipboardText", JString::default(), || {
+        let text_opt = scene_state()
+            .lock()
+            .ok()
+            .and_then(|mut s| s.pending_clipboard_text.take());
+        match text_opt {
+            Some(t) => unowned_env
+                .with_env(|env| env.new_string(t))
                 .resolve::<jni::errors::ThrowRuntimeExAndDefault>(),
             None => JString::default(),
         }

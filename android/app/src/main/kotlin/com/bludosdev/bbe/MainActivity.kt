@@ -1,6 +1,8 @@
 package com.bludosdev.bbe
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -142,6 +144,7 @@ object BbeNativeBridge {
     external fun setAndroidTemplateApkPath(path: String)
     external fun setStandaloneGamePakPath(path: String)
     external fun takePendingKeyMirrorPath(): String?
+    external fun takePendingClipboardText(): String?
 }
 
 private sealed class ImportReadResult {
@@ -890,6 +893,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             BbeNativeBridge.takePendingKeyMirrorPath()?.let { keyPath ->
                 if (keyPath.isNotBlank()) {
                     SigningKeyStore.mirrorEncryptedKeyToDocuments(this, keyPath)
+                }
+            }
+            BbeNativeBridge.takePendingClipboardText()?.let { clipText ->
+                if (clipText.isNotEmpty()) {
+                    runOnUiThread {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("BludosBittenEngine", clipText))
+                    }
                 }
             }
             if ((flags and BbeNativeBridge.FRAME_STATUS_IMPORT_REQUESTED) != 0) {

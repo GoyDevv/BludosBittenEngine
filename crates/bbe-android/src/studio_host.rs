@@ -10614,6 +10614,13 @@ impl StudioHost {
 
         let mut has_audio_cues = false;
         if let Ok(mut scene) = super::scene_state().lock() {
+            for cmd in &full_output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = cmd {
+                    if !text.is_empty() {
+                        scene.pending_clipboard_text = Some(text.clone());
+                    }
+                }
+            }
             if !self.standalone_booted {
                 if let Some(pak_path) = scene.standalone_game_pak_path.clone() {
                     self.standalone_booted = true;
@@ -11037,9 +11044,7 @@ impl StudioHost {
 
         let joy_allowed = !self.ui.playtest_running
             && self.ui.workspace_mode == WorkspaceMode::Mode3D
-            && !self.ui.settings_modal
-            && !self.ui.project_settings_open
-            && !self.ui.save_prefab_modal
+            && !self.ui.any_modal_open()
             && self.ui.active_project.is_some();
         let post_insets = crate::input_queue::atomic_insets();
         post_insets.set_viewport_rect_with_ppp(
