@@ -4306,15 +4306,16 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setSigningKeyVault
     });
 }
 
-#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setAndroidTemplateApkPath<'local>(
-    mut env: jni::JNIEnv<'local>,
-    _class: jni::objects::JClass<'local>,
-    path: jni::objects::JString<'local>,
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
 ) {
     crate::crash_guard::run_guarded("setAndroidTemplateApkPath", (), || {
-        let dir_str: String = env.get_string(&path).map(Into::into).unwrap_or_default();
+        let dir_str = unowned_env
+            .with_env(|env| path.try_to_string(env))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
         if !dir_str.trim().is_empty() {
             if let Ok(mut scene) = scene_state().lock() {
                 scene.android_template_apk_path = Some(std::path::PathBuf::from(dir_str.trim()));
@@ -4323,15 +4324,16 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setAndroidTemplate
     });
 }
 
-#[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setStandaloneGamePakPath<'local>(
-    mut env: jni::JNIEnv<'local>,
-    _class: jni::objects::JClass<'local>,
-    path: jni::objects::JString<'local>,
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
 ) {
     crate::crash_guard::run_guarded("setStandaloneGamePakPath", (), || {
-        let pak_str: String = env.get_string(&path).map(Into::into).unwrap_or_default();
+        let pak_str = unowned_env
+            .with_env(|env| path.try_to_string(env))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
         if !pak_str.trim().is_empty() {
             if let Ok(mut scene) = scene_state().lock() {
                 scene.standalone_game_pak_path = Some(std::path::PathBuf::from(pak_str.trim()));
