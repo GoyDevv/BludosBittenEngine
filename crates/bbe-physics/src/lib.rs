@@ -1488,6 +1488,57 @@ impl PhysicsWorld {
         })
     }
 
+    /// Casts a ray while excluding a specific rigid body (e.g. a vehicle chassis or character).
+    #[allow(clippy::too_many_arguments)]
+    pub fn raycast_excluding_body(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        solid: bool,
+        exclude_body: BodyHandle,
+        collision_layer: u32,
+        collision_mask: u32,
+        exclude_sensors: bool,
+    ) -> Option<RaycastHit> {
+        if !origin.is_finite() || !direction.is_finite() {
+            return None;
+        }
+        let dir_norm = direction.try_normalize()?;
+        if !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        let ray = Ray::new(to_rapier_vec(origin), to_rapier_vec(dir_norm));
+        let mut filter = QueryFilter::default()
+            .exclude_rigid_body(exclude_body.0)
+            .groups(InteractionGroups::new(
+                Group::from_bits_truncate(collision_layer),
+                Group::from_bits_truncate(collision_mask),
+                InteractionTestMode::And,
+            ));
+        if exclude_sensors {
+            filter = filter.exclude_sensors();
+        }
+        let (collider_handle, intersection) =
+            self.inner
+                .cast_ray_and_get_normal(&ray, max_distance, solid, filter)?;
+        let parent_body = self
+            .inner
+            .colliders
+            .get(collider_handle)
+            .and_then(|c| c.parent())
+            .map(BodyHandle);
+        let distance = intersection.time_of_impact;
+        let point = origin + dir_norm * distance;
+        Some(RaycastHit {
+            body: parent_body,
+            collider: ColliderId(collider_handle),
+            distance,
+            point,
+            normal: from_rapier_vec(intersection.normal),
+        })
+    }
+
     pub fn body_handle_for_node(&self, node_id: u64) -> Option<BodyHandle> {
         self.node_to_body.get(&node_id).copied()
     }
@@ -2238,6 +2289,47 @@ impl PhysicsWorld {
         RagdollRig { bodies, joints }
     }
 
+    /// Spawns a raycast-suspension vehicle chassis and initializes its wheel state.
+    pub fn spawn_raycast_vehicle(
+        &mut self,
+        desc: &RaycastVehicleDesc,
+        position: Vec3,
+        rotation: Quat,
+    ) -> RaycastVehicle {
+        let rot = if rotation.length_squared() > 1e-12 {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let mut rb_desc = RigidBodyDesc::dynamic(position);
+        rb_desc.rotation = rot;
+        rb_desc.linear_damping = 0.08;
+        rb_desc.angular_damping = 0.45;
+        rb_desc.can_sleep = false;
+
+        let mut col_desc = ColliderDesc::cuboid(desc.chassis_half_extents);
+        col_desc.mass_override = Some(sanitize_pos(desc.chassis_mass, 1200.0));
+        col_desc.friction = 0.4;
+        col_desc.restitution = 0.05;
+        col_desc.collision_layer = desc.collision_layer;
+        col_desc.collision_mask = desc.collision_mask;
+
+        let (chassis, _) = self.add_body_with_collider(rb_desc, col_desc);
+        let wheel_count = desc.wheels.len();
+        RaycastVehicle {
+            chassis,
+            wheels: desc.wheels.clone(),
+            wheel_states: vec![WheelState::default(); wheel_count],
+            prev_compressions: vec![0.0; wheel_count],
+            max_engine_force: sanitize_nonneg(desc.max_engine_force),
+            max_brake_force: sanitize_nonneg(desc.max_brake_force),
+            max_steer_angle_rad: desc.max_steer_angle_deg.clamp(1.0, 65.0).to_radians(),
+            anti_roll_stiffness: sanitize_nonneg(desc.anti_roll_stiffness),
+            collision_layer: desc.collision_layer,
+            collision_mask: desc.collision_mask,
+        }
+    }
+
     fn check_breakable_joints(&mut self) {
         if self.breakable_joints.is_empty() {
             return;
@@ -2376,6 +2468,327 @@ impl RagdollRig {
         for bh in self.bodies {
             world.remove_body(bh);
         }
+    }
+}
+
+
+/// Configuration for a single wheel on a `RaycastVehicle`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelDesc {
+    /// Local attachment point on the chassis body (meters).
+    pub chassis_connection_point: Vec3,
+    /// Uncompressed suspension travel length (meters).
+    pub suspension_rest_length: f32,
+    /// Tire radius (meters).
+    pub wheel_radius: f32,
+    /// Spring stiffness `k` (N/m).
+    pub suspension_stiffness: f32,
+    /// Damper coefficient `c` (N*s/m).
+    pub suspension_damping: f32,
+    /// Clamp on single-wheel vertical suspension force (N).
+    pub max_suspension_force: f32,
+    /// Lateral tire friction coefficient (`mu_lat`).
+    pub lateral_grip: f32,
+    /// Longitudinal tire friction coefficient (`mu_long`).
+    pub longitudinal_grip: f32,
+    pub is_steerable: bool,
+    pub is_driven: bool,
+}
+
+/// Per-wheel telemetry updated every `RaycastVehicle::step` (for wheel rendering, skid audio, and VFX).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WheelState {
+    pub in_contact: bool,
+    /// Normalized suspension compression in `[0.0, 1.0]`.
+    pub compression: f32,
+    pub suspension_length: f32,
+    pub contact_point: Vec3,
+    pub contact_normal: Vec3,
+    pub steering_angle_rad: f32,
+    pub spin_angle_rad: f32,
+    pub angular_velocity_rad_s: f32,
+    pub lateral_slip_speed: f32,
+}
+
+/// Driver control inputs for `RaycastVehicle::step`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VehicleInput {
+    /// Throttle in `[-1.0, 1.0]` (negative = reverse).
+    pub throttle: f32,
+    /// Service brake in `[0.0, 1.0]`.
+    pub brake: f32,
+    /// Steering in `[-1.0, 1.0]`.
+    pub steer: f32,
+    /// Locks rear wheels and reduces rear lateral grip for drifting.
+    pub handbrake: bool,
+}
+
+/// Full vehicle chassis + wheel descriptor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RaycastVehicleDesc {
+    pub chassis_half_extents: Vec3,
+    pub chassis_mass: f32,
+    pub max_engine_force: f32,
+    pub max_brake_force: f32,
+    pub max_steer_angle_deg: f32,
+    pub anti_roll_stiffness: f32,
+    pub wheels: Vec<WheelDesc>,
+    pub collision_layer: u32,
+    pub collision_mask: u32,
+}
+
+impl RaycastVehicleDesc {
+    /// Ready-to-drive 4-wheel RWD/AWD-tunable sedan preset (~1200 kg, balanced spring/damper).
+    pub fn sedan_preset() -> Self {
+        let mk_wheel = |x: f32, z: f32, steerable: bool, driven: bool| WheelDesc {
+            chassis_connection_point: Vec3::new(x, -0.15, z),
+            suspension_rest_length: 0.35,
+            wheel_radius: 0.34,
+            suspension_stiffness: 28_000.0,
+            suspension_damping: 3_400.0,
+            max_suspension_force: 40_000.0,
+            lateral_grip: 1.25,
+            longitudinal_grip: 1.1,
+            is_steerable: steerable,
+            is_driven: driven,
+        };
+        Self {
+            chassis_half_extents: Vec3::new(0.92, 0.34, 2.15),
+            chassis_mass: 1_200.0,
+            max_engine_force: 9_000.0,
+            max_brake_force: 12_000.0,
+            max_steer_angle_deg: 32.0,
+            anti_roll_stiffness: 6_500.0,
+            wheels: vec![
+                mk_wheel(-0.82, 1.35, true, false),  // Front-Left
+                mk_wheel(0.82, 1.35, true, false),   // Front-Right
+                mk_wheel(-0.82, -1.35, false, true), // Rear-Left
+                mk_wheel(0.82, -1.35, false, true),  // Rear-Right
+            ],
+            collision_layer: 1,
+            collision_mask: u32::MAX,
+        }
+    }
+}
+
+/// Zero-allocation-per-step raycast suspension + tire-friction vehicle controller.
+#[derive(Debug, Clone)]
+pub struct RaycastVehicle {
+    pub chassis: BodyHandle,
+    pub wheels: Vec<WheelDesc>,
+    pub wheel_states: Vec<WheelState>,
+    prev_compressions: Vec<f32>,
+    pub max_engine_force: f32,
+    pub max_brake_force: f32,
+    pub max_steer_angle_rad: f32,
+    pub anti_roll_stiffness: f32,
+    pub collision_layer: u32,
+    pub collision_mask: u32,
+}
+
+impl RaycastVehicle {
+    /// Steps suspension raycasts, spring-damper forces, longitudinal drive/brake forces, lateral
+    /// tire grip, and axle anti-roll bars with zero heap allocations.
+    pub fn step(&mut self, world: &mut PhysicsWorld, dt: f32, input: VehicleInput) {
+        if !dt.is_finite() || dt <= 1e-6 || self.wheels.is_empty() {
+            return;
+        }
+        world.sync_query_pipeline();
+        let Some(tf) = world.body_transform(self.chassis) else {
+            return;
+        };
+        let pos = tf.position;
+        let rot = tf.rotation;
+        let linvel = tf.linear_velocity;
+        let angvel = tf.angular_velocity;
+        let up_w = rot * Vec3::Y;
+        let down_w = -up_w;
+        let chassis_fwd = rot * Vec3::Z;
+        let chassis_right = rot * Vec3::X;
+
+        let throttle = if input.throttle.is_finite() {
+            input.throttle.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let brake = if input.brake.is_finite() {
+            input.brake.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let steer = if input.steer.is_finite() {
+            input.steer.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let steer_angle = steer * self.max_steer_angle_rad;
+
+        let driven_count = self.wheels.iter().filter(|w| w.is_driven).count().max(1) as f32;
+        let total_wheels = self.wheels.len().max(1) as f32;
+        let inv_dt = 1.0 / dt;
+        let chassis_mass = world.body_mass(self.chassis).unwrap_or(1_200.0).max(1.0);
+
+        for i in 0..self.wheels.len() {
+            let w = self.wheels[i];
+            let rest = sanitize_pos(w.suspension_rest_length, 0.35);
+            let radius = sanitize_pos(w.wheel_radius, 0.34);
+            let attach_w = pos + rot * w.chassis_connection_point;
+            let w_steer = if w.is_steerable { steer_angle } else { 0.0 };
+            let steer_q = Quat::from_axis_angle(up_w, w_steer);
+            let w_fwd = (steer_q * chassis_fwd).normalize_or_zero();
+            let w_right = (steer_q * chassis_right).normalize_or_zero();
+
+            let ray_len = rest + radius;
+            let hit = world.raycast_excluding_body(
+                attach_w,
+                down_w,
+                ray_len,
+                true,
+                self.chassis,
+                self.collision_layer,
+                self.collision_mask,
+                true,
+            );
+
+            let state = &mut self.wheel_states[i];
+            state.steering_angle_rad = w_steer;
+
+            if let Some(hit) = hit {
+                let susp_len = (hit.distance - radius).clamp(0.0, rest);
+                let compression = rest - susp_len;
+                let comp_vel = (compression - self.prev_compressions[i]) * inv_dt;
+                self.prev_compressions[i] = compression;
+
+                let f_susp = (w.suspension_stiffness * compression
+                    + w.suspension_damping * comp_vel)
+                    .clamp(0.0, w.max_suspension_force.max(0.0));
+
+                let r_contact = hit.point - pos;
+                let v_contact = linvel + angvel.cross(r_contact);
+                let v_fwd = v_contact.dot(w_fwd);
+                let v_lat = v_contact.dot(w_right);
+
+                // Longitudinal drive + braking + rolling resistance
+                let mut f_long = 0.0f32;
+                if w.is_driven && throttle.abs() > 1e-4 {
+                    f_long += (self.max_engine_force / driven_count) * throttle;
+                }
+                let brake_strength = if input.handbrake && !w.is_steerable {
+                    1.0
+                } else {
+                    brake
+                };
+                if brake_strength > 1e-4 && v_fwd.abs() > 0.02 {
+                    let max_b = (self.max_brake_force / total_wheels) * brake_strength;
+                    let stop_force = (v_fwd.abs() * (chassis_mass / total_wheels) * inv_dt).min(max_b);
+                    f_long -= v_fwd.signum() * stop_force;
+                } else {
+                    // Subtle rolling resistance
+                    f_long -= v_fwd * (chassis_mass * 0.04 / total_wheels);
+                }
+
+                // Lateral tire grip (reduced on non-steerable rear wheels under handbrake)
+                let lat_mu = if input.handbrake && !w.is_steerable {
+                    w.lateral_grip * 0.35
+                } else {
+                    w.lateral_grip
+                };
+                let desired_lat_force = -v_lat * (chassis_mass / total_wheels) * 7.5;
+                let max_lat_force = lat_mu.max(0.0) * f_susp;
+                let f_lat = desired_lat_force.clamp(-max_lat_force, max_lat_force);
+
+                let max_long_force = w.longitudinal_grip.max(0.0) * f_susp;
+                let f_long = f_long.clamp(-max_long_force, max_long_force);
+
+                let total_force = hit.normal * f_susp + w_fwd * f_long + w_right * f_lat;
+                if total_force.is_finite() {
+                    world.apply_impulse_at_point(self.chassis, total_force * dt, hit.point);
+                }
+
+                state.in_contact = true;
+                state.compression = (compression / rest).clamp(0.0, 1.0);
+                state.suspension_length = susp_len;
+                state.contact_point = hit.point;
+                state.contact_normal = hit.normal;
+                state.lateral_slip_speed = v_lat;
+                state.angular_velocity_rad_s = v_fwd / radius;
+                state.spin_angle_rad =
+                    (state.spin_angle_rad + state.angular_velocity_rad_s * dt)
+                        .rem_euclid(std::f32::consts::TAU);
+            } else {
+                self.prev_compressions[i] = 0.0;
+                state.in_contact = false;
+                state.compression = 0.0;
+                state.suspension_length = rest;
+                state.contact_point = attach_w + down_w * ray_len;
+                state.contact_normal = up_w;
+                state.lateral_slip_speed = 0.0;
+                state.angular_velocity_rad_s *= (1.0 - 2.0 * dt).max(0.0);
+                state.spin_angle_rad =
+                    (state.spin_angle_rad + state.angular_velocity_rad_s * dt)
+                        .rem_euclid(std::f32::consts::TAU);
+            }
+        }
+
+        // Anti-roll bars across paired left/right wheels: (0, 1), (2, 3), ...
+        if self.anti_roll_stiffness > 0.0 {
+            let pairs = self.wheels.len() / 2;
+            for p in 0..pairs {
+                let l = p * 2;
+                let r = p * 2 + 1;
+                let comp_l = self.wheel_states[l].compression;
+                let comp_r = self.wheel_states[r].compression;
+                let anti_roll_force = (comp_l - comp_r) * self.anti_roll_stiffness;
+                if anti_roll_force.abs() > 1e-3 {
+                    if self.wheel_states[l].in_contact {
+                        let pt_l = pos + rot * self.wheels[l].chassis_connection_point;
+                        world.apply_impulse_at_point(
+                            self.chassis,
+                            -up_w * (anti_roll_force * dt),
+                            pt_l,
+                        );
+                    }
+                    if self.wheel_states[r].in_contact {
+                        let pt_r = pos + rot * self.wheels[r].chassis_connection_point;
+                        world.apply_impulse_at_point(
+                            self.chassis,
+                            up_w * (anti_roll_force * dt),
+                            pt_r,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns signed forward speed in meters per second along the chassis `+Z` axis.
+    pub fn speed_mps(&self, world: &PhysicsWorld) -> f32 {
+        let Some(tf) = world.body_transform(self.chassis) else {
+            return 0.0;
+        };
+        let fwd = tf.rotation * Vec3::Z;
+        tf.linear_velocity.dot(fwd)
+    }
+
+    /// Computes world-space `(position, rotation)` for rendering wheel `wheel_idx`.
+    pub fn wheel_world_pose(&self, world: &PhysicsWorld, wheel_idx: usize) -> Option<(Vec3, Quat)> {
+        let w = self.wheels.get(wheel_idx)?;
+        let st = self.wheel_states.get(wheel_idx)?;
+        let tf = world.body_transform(self.chassis)?;
+        let down_w = tf.rotation * Vec3::NEG_Y;
+        let wheel_pos = tf.position + tf.rotation * w.chassis_connection_point + down_w * st.suspension_length;
+        let steer_q = Quat::from_rotation_y(st.steering_angle_rad);
+        let spin_q = Quat::from_rotation_x(st.spin_angle_rad);
+        let wheel_rot = (tf.rotation * steer_q * spin_q).normalize();
+        Some((wheel_pos, wheel_rot))
+    }
+
+    pub fn set_enabled(&self, world: &mut PhysicsWorld, enabled: bool) -> bool {
+        world.set_body_enabled(self.chassis, enabled)
+    }
+
+    pub fn destroy(self, world: &mut PhysicsWorld) {
+        world.remove_body(self.chassis);
     }
 }
 
@@ -4422,6 +4835,64 @@ mod tests {
 
         // Destroy ragdoll and confirm only the floor body remains
         ragdoll.destroy(&mut world);
+        assert_eq!(world.body_count(), 1);
+    }
+
+    #[test]
+    fn raycast_vehicle_suspends_accelerates_steers_and_brakes_on_ground() {
+        let mut world = PhysicsWorld::default();
+        world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(200.0, 0.5, 200.0)),
+        );
+
+        let desc = RaycastVehicleDesc::sedan_preset();
+        let mut car = world.spawn_raycast_vehicle(&desc, Vec3::new(0.0, 0.75, 0.0), Quat::IDENTITY);
+        let dt = 1.0 / 60.0;
+
+        // 1. Settle on suspension
+        for _ in 0..60 {
+            car.step(&mut world, dt, VehicleInput::default());
+            world.step(dt);
+        }
+        assert!(car.wheel_states.iter().all(|w| w.in_contact), "all 4 wheels must contact ground");
+        let rested_y = world.body_transform(car.chassis).unwrap().position.y;
+        assert!(rested_y > 0.35 && rested_y < 1.1, "chassis should ride on suspension: y={rested_y}");
+
+        // 2. Accelerate forward
+        let start_z = world.body_transform(car.chassis).unwrap().position.z;
+        for _ in 0..90 {
+            car.step(&mut world, dt, VehicleInput { throttle: 1.0, ..Default::default() });
+            world.step(dt);
+        }
+        let accel_speed = car.speed_mps(&world);
+        let accel_z = world.body_transform(car.chassis).unwrap().position.z;
+        assert!(accel_speed > 5.0, "vehicle must accelerate under throttle: speed={accel_speed}");
+        assert!(accel_z > start_z + 3.0, "vehicle must travel forward: dz={}", accel_z - start_z);
+        assert!(car.wheel_world_pose(&world, 0).is_some());
+
+        // 3. Steer right/left and confirm lateral displacement
+        let pre_steer_x = world.body_transform(car.chassis).unwrap().position.x;
+        for _ in 0..60 {
+            car.step(&mut world, dt, VehicleInput { throttle: 0.6, steer: 0.8, ..Default::default() });
+            world.step(dt);
+        }
+        let post_steer_x = world.body_transform(car.chassis).unwrap().position.x;
+        assert!((post_steer_x - pre_steer_x).abs() > 0.5, "steering must turn vehicle laterally");
+
+        // 4. Brake to slow down
+        let pre_brake_speed = car.speed_mps(&world);
+        for _ in 0..90 {
+            car.step(&mut world, dt, VehicleInput { brake: 1.0, ..Default::default() });
+            world.step(dt);
+        }
+        let post_brake_speed = car.speed_mps(&world);
+        assert!(
+            post_brake_speed < pre_brake_speed * 0.5,
+            "braking must decelerate vehicle: before={pre_brake_speed}, after={post_brake_speed}"
+        );
+
+        car.destroy(&mut world);
         assert_eq!(world.body_count(), 1);
     }
 }
