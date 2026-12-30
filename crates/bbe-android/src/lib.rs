@@ -2044,11 +2044,6 @@ impl SharedEditorScene {
                     self.params.render_scale = q.render_scale;
                     self.params.shadow_distance = q.shadow_distance;
                     self.params.max_lights = u32::from(q.max_dynamic_lights);
-                    self.params.dynamic_resolution_enabled = matches!(
-                        preset,
-                        bbe_engine::MobileQualityPreset::LowEndMobile
-                            | bbe_engine::MobileQualityPreset::BalancedMobile
-                    );
                     self.params.dynamic_resolution_target_fps = q.target_fps;
                 }
                 HostCommand::SetLightEnabled { node_id, enabled } => {

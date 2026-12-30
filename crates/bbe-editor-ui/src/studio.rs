@@ -8439,15 +8439,34 @@ impl BbeStudioUi {
                                                                 .strong()
                                                                 .color(Palette::TEXT_PRIMARY),
                                                             );
+                                                            let is_public_https = primary_url.starts_with("https://");
                                                             ui.label(
-                                                                RichText::new(format!(
-                                                                    "LAN {lan_ip} · Port {} · HTTP + SSE",
-                                                                    id.port
-                                                                ))
+                                                                RichText::new(if is_public_https {
+                                                                    format!(
+                                                                        "PUBLIC HTTPS · Relay {} · Port {}",
+                                                                        if relay_connected { "LIVE" } else { "CONNECTING" },
+                                                                        id.port
+                                                                    )
+                                                                } else {
+                                                                    format!("LAN ONLY ({lan_ip}:{}) · PC / Same Wi-Fi Only", id.port)
+                                                                })
                                                                 .size(9.5)
                                                                 .monospace()
-                                                                .color(Palette::TEXT_MUTED),
+                                                                .color(if is_public_https && relay_connected {
+                                                                    Palette::SUCCESS
+                                                                } else {
+                                                                    Palette::WARNING
+                                                                }),
                                                             );
+                                                            if !is_public_https {
+                                                                ui.label(
+                                                                    RichText::new(
+                                                                        "Gemini Web & Claude Mobile cannot reach 192.168.x.x. Add a public https:// Relay URL in Relay & Key.",
+                                                                    )
+                                                                    .size(9.0)
+                                                                    .color(Palette::TEXT_SECONDARY),
+                                                                );
+                                                            }
                                                         });
                                                         ui.with_layout(
                                                             Layout::right_to_left(Align::Center),

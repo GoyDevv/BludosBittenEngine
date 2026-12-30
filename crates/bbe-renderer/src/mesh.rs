@@ -20,7 +20,7 @@ pub(crate) fn srgb_to_linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
 }
 
 #[repr(u32)]
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Hash)]
 pub enum PrimitiveShape {
     Cube = 0,
     Sphere = 1,

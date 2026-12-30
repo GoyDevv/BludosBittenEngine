@@ -1131,6 +1131,25 @@ impl McpServerHandle {
         }
     }
 
+    pub fn current_identity(&self) -> McpDeviceIdentity {
+        self.identity.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Directly evaluates a JSON-RPC payload string against the live engine channel.
+    /// Used by native platform HTTPS relay workers (e.g. Android HttpsURLConnection).
+    pub fn dispatch_jsonrpc_sync(&self, payload_json: &str) -> Option<String> {
+        let val: Value = serde_json::from_str(payload_json).ok()?;
+        let id = self.current_identity();
+        // Forward via local loopback endpoint to reuse the exact live tx channel
+        let addr = format!("127.0.0.1:{}", self.bound_port);
+        let path = format!("/mcp/{}", id.device_id);
+        let body = val.to_string();
+        match http_plain_request(&addr, "POST", &path, &id.bearer_token, Some(&body), 20) {
+            Ok((200, resp)) if !resp.trim().is_empty() => Some(resp),
+            _ => None,
+        }
+    }
+
     pub fn stats(&self) -> McpServerStats {
         McpServerStats {
             running: !self.shutdown.load(Ordering::Relaxed),
@@ -1204,7 +1223,7 @@ fn handle_http_connection(
     }
 
     if method == "OPTIONS" {
-        return write_http_response(&mut stream, 204, "text/plain", "");
+        return write_http_response_with_session(&mut stream, 204, "text/plain", "", None);
     }
 
     let id_snapshot = identity
@@ -1213,18 +1232,28 @@ fn handle_http_connection(
         .unwrap_or_default();
 
     let expected_prefix = format!("/mcp/{}", id_snapshot.device_id);
-    if path == "/health" || (method == "GET" && path == expected_prefix) {
+    if path == "/health" {
         let info = json!({
             "server": "BludosBittenEngine MCP",
             "device_id": id_snapshot.device_id,
             "protocol": "2025-03-26",
             "status": "ok"
         });
-        return write_http_response(&mut stream, 200, "application/json", &info.to_string());
+        return write_http_response_with_session(&mut stream, 200, "application/json", &info.to_string(), None);
     }
 
     if !path.starts_with(&expected_prefix) {
-        return write_http_response(&mut stream, 404, "application/json", r#"{"error":"unknown device endpoint"}"#);
+        return write_http_response_with_session(&mut stream, 404, "application/json", r#"{"error":"unknown device endpoint"}"#, None);
+    }
+
+    if method == "HEAD" && path == expected_prefix {
+        return write_http_response_with_session(
+            &mut stream,
+            200,
+            "application/json",
+            "",
+            Some(&id_snapshot.device_id),
+        );
     }
 
     // Authenticate via Authorization: Bearer <token> OR ?token=<token>
@@ -1234,17 +1263,59 @@ fn handle_http_connection(
         .map(|s| s.trim().to_string())
         .or_else(|| query.get("token").cloned())
         .unwrap_or_default();
-    if !constant_time_eq(&auth_token, &id_snapshot.bearer_token) {
-        return write_http_response(&mut stream, 401, "application/json", r#"{"error":"unauthorized"}"#);
+    let authed = constant_time_eq(&auth_token, &id_snapshot.bearer_token);
+
+    // Unauthenticated health probe on GET /mcp/<device_id> (non-SSE) returns JSON status
+    let accepts_sse = headers
+        .get("accept")
+        .map(|a| a.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+    if method == "GET" && path == expected_prefix && !accepts_sse {
+        let info = json!({
+            "server": "BludosBittenEngine MCP",
+            "device_id": id_snapshot.device_id,
+            "protocol": "2025-03-26",
+            "status": "ok"
+        });
+        return write_http_response_with_session(
+            &mut stream,
+            200,
+            "application/json",
+            &info.to_string(),
+            Some(&id_snapshot.device_id),
+        );
     }
 
-    // Legacy SSE stream endpoint for older MCP clients
-    let sse_path = format!("{expected_prefix}/sse");
-    if method == "GET" && path == sse_path {
-        let msg_endpoint = format!("{expected_prefix}/messages?token={}", id_snapshot.bearer_token);
-        let hdr = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\nevent: endpoint\ndata: {msg_endpoint}\n\n"
+    if !authed {
+        return write_http_response_with_session(&mut stream, 401, "application/json", r#"{"error":"unauthorized"}"#, None);
+    }
+
+    // Streamable HTTP 2025-03-26 session close (`DELETE /mcp/<device_id>`)
+    if method == "DELETE" && path == expected_prefix {
+        return write_http_response_with_session(
+            &mut stream,
+            204,
+            "text/plain",
+            "",
+            Some(&id_snapshot.device_id),
         );
+    }
+
+    // Streamable HTTP 2025-03-26 SSE channel (`GET /mcp/<device_id>` with Accept: text/event-stream)
+    // AND Legacy SSE stream endpoint (`GET /mcp/<device_id>/sse`)
+    let sse_path = format!("{expected_prefix}/sse");
+    if method == "GET" && (path == sse_path || (path == expected_prefix && accepts_sse)) {
+        let is_legacy = path == sse_path;
+        let session_id = &id_snapshot.device_id;
+        let mut hdr = format!(
+            "HTTP/1.1 200 OK\r\n             Content-Type: text/event-stream\r\n             Cache-Control: no-cache\r\n             Connection: keep-alive\r\n             Mcp-Session-Id: {session_id}\r\n             Access-Control-Allow-Origin: *\r\n             Access-Control-Expose-Headers: Mcp-Session-Id\r\n\r\n"
+        );
+        if is_legacy {
+            let msg_endpoint = format!("{expected_prefix}/messages?token={}", id_snapshot.bearer_token);
+            hdr.push_str(&format!("event: endpoint\ndata: {msg_endpoint}\n\n"));
+        } else {
+            hdr.push_str(": connected\n\n");
+        }
         stream.write_all(hdr.as_bytes())?;
         stream.flush()?;
         while !shutdown.load(Ordering::Relaxed) {
@@ -1259,15 +1330,24 @@ fn handle_http_connection(
     // Streamable HTTP (`POST /mcp/<device_id>`) & Legacy SSE messages (`POST /mcp/<device_id>/messages`)
     let msg_path = format!("{expected_prefix}/messages");
     if method == "POST" && (path == expected_prefix || path == msg_path) {
-        let content_len: usize = headers
-            .get("content-length")
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-            .min(8 * 1024 * 1024);
-        let mut body_bytes = vec![0u8; content_len];
-        if content_len > 0 {
-            reader.read_exact(&mut body_bytes)?;
-        }
+        let is_chunked = headers
+            .get("transfer-encoding")
+            .map(|v| v.to_ascii_lowercase().contains("chunked"))
+            .unwrap_or(false);
+        let body_bytes = if is_chunked {
+            read_chunked_body(&mut reader, 8 * 1024 * 1024)?
+        } else {
+            let content_len: usize = headers
+                .get("content-length")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+                .min(8 * 1024 * 1024);
+            let mut buf = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut buf)?;
+            }
+            buf
+        };
         let body_val: Value = match serde_json::from_slice(&body_bytes) {
             Ok(v) => v,
             Err(e) => {
@@ -1276,17 +1356,93 @@ fn handle_http_connection(
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("Parse error: {e}") }
                 });
-                return write_http_response(&mut stream, 400, "application/json", &err_resp.to_string());
+                return write_http_response_with_session(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    &err_resp.to_string(),
+                    Some(&id_snapshot.device_id),
+                );
             }
         };
+        if let Some(arr) = body_val.as_array() {
+            let mut replies = Vec::with_capacity(arr.len());
+            for item in arr {
+                if let Some(r) = handle_mcp_jsonrpc(item, req_tx, last_tool, req_counter) {
+                    replies.push(r);
+                }
+            }
+            if replies.is_empty() {
+                return write_http_response_with_session(
+                    &mut stream,
+                    202,
+                    "application/json",
+                    "",
+                    Some(&id_snapshot.device_id),
+                );
+            }
+            return write_http_response_with_session(
+                &mut stream,
+                200,
+                "application/json",
+                &Value::Array(replies).to_string(),
+                Some(&id_snapshot.device_id),
+            );
+        }
         if let Some(resp_val) = handle_mcp_jsonrpc(&body_val, req_tx, last_tool, req_counter) {
-            return write_http_response(&mut stream, 200, "application/json", &resp_val.to_string());
+            return write_http_response_with_session(
+                &mut stream,
+                200,
+                "application/json",
+                &resp_val.to_string(),
+                Some(&id_snapshot.device_id),
+            );
         } else {
-            return write_http_response(&mut stream, 202, "application/json", "");
+            return write_http_response_with_session(
+                &mut stream,
+                202,
+                "application/json",
+                "",
+                Some(&id_snapshot.device_id),
+            );
         }
     }
 
-    write_http_response(&mut stream, 405, "application/json", r#"{"error":"method not allowed"}"#)
+    write_http_response_with_session(&mut stream, 405, "application/json", r#"{"error":"method not allowed"}"#, None)
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line)? == 0 {
+            break;
+        }
+        let hex_part = size_line
+            .trim()
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_size = usize::from_str_radix(hex_part, 16).unwrap_or(0);
+        if chunk_size == 0 {
+            let mut trailer = String::new();
+            let _ = reader.read_line(&mut trailer);
+            break;
+        }
+        if out.len().saturating_add(chunk_size) > max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "chunked body exceeds 8 MiB limit",
+            ));
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader.read_exact(&mut out[start..])?;
+        let mut crlf = [0u8; 2];
+        let _ = reader.read_exact(&mut crlf);
+    }
+    Ok(out)
 }
 
 fn write_http_response(
@@ -1294,6 +1450,16 @@ fn write_http_response(
     status: u16,
     content_type: &str,
     body: &str,
+) -> std::io::Result<()> {
+    write_http_response_with_session(stream, status, content_type, body, None)
+}
+
+fn write_http_response_with_session(
+    stream: &mut TcpStream,
+    status: u16,
+    content_type: &str,
+    body: &str,
+    session_id: Option<&str>,
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -1305,15 +1471,12 @@ fn write_http_response(
         405 => "Method Not Allowed",
         _ => "Error",
     };
+    let session_hdr = match session_id {
+        Some(sid) if !sid.is_empty() => format!("Mcp-Session-Id: {sid}\r\n"),
+        _ => String::new(),
+    };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, Mcp-Session-Id\r\n\
-         Connection: close\r\n\r\n\
-         {body}",
+        "HTTP/1.1 {status} {reason}\r\n         Content-Type: {content_type}\r\n         Content-Length: {}\r\n         {session_hdr}         Access-Control-Allow-Origin: *\r\n         Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n         Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\n         Access-Control-Expose-Headers: Mcp-Session-Id\r\n         Connection: close\r\n\r\n         {body}",
         body.len()
     );
     stream.write_all(resp.as_bytes())?;
@@ -1321,7 +1484,7 @@ fn write_http_response(
 }
 
 /// Optional zero-Cloudflare self-hosted reverse-tunnel client.
-/// Connects over HTTP to a user-hosted `bbe-mcp-relay` instance (`http://host:port`) when configured.
+/// Connects over HTTP or HTTPS to a user-hosted `bbe-mcp-relay` instance when configured.
 fn run_self_hosted_relay_loop(
     shutdown: &Arc<AtomicBool>,
     identity: &Arc<Mutex<McpDeviceIdentity>>,
@@ -1333,20 +1496,14 @@ fn run_self_hosted_relay_loop(
     while !shutdown.load(Ordering::Relaxed) {
         let id_snap = identity.lock().map(|g| g.clone()).unwrap_or_default();
         let base = id_snap.relay_base_url.trim().trim_end_matches('/').to_string();
-        if base.is_empty() || !base.starts_with("http://") {
+        if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
             relay_connected.store(false, Ordering::Relaxed);
             thread::sleep(Duration::from_secs(2));
             continue;
         }
-        let host_port = base.trim_start_matches("http://").split('/').next().unwrap_or("");
-        let addr = if host_port.contains(':') {
-            host_port.to_string()
-        } else {
-            format!("{host_port}:80")
-        };
-
         let poll_path = format!("/tunnel/poll/{}", id_snap.device_id);
-        match http_plain_request(&addr, "GET", &poll_path, &id_snap.bearer_token, None, 25) {
+        let poll_res = relay_http_request(&base, "GET", &poll_path, &id_snap.bearer_token, None, 25);
+        match poll_res {
             Ok((200, body)) if !body.trim().is_empty() => {
                 relay_connected.store(true, Ordering::Relaxed);
                 if let Ok(envelope) = serde_json::from_str::<Value>(&body) {
@@ -1360,8 +1517,8 @@ fn run_self_hosted_relay_loop(
                         .unwrap_or_else(|| json!({}));
                     if !req_id.is_empty() {
                         let reply_path = format!("/tunnel/reply/{req_id}");
-                        let _ = http_plain_request(
-                            &addr,
+                        let _ = relay_http_request(
+                            &base,
                             "POST",
                             &reply_path,
                             &id_snap.bearer_token,
@@ -1381,6 +1538,61 @@ fn run_self_hosted_relay_loop(
         }
     }
     relay_connected.store(false, Ordering::Relaxed);
+}
+
+fn relay_http_request(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    bearer_token: &str,
+    body: Option<&str>,
+    timeout_secs: u64,
+) -> std::io::Result<(u16, String)> {
+    if let Some(rest) = base_url.strip_prefix("http://") {
+        let host_port = rest.split('/').next().unwrap_or("");
+        let base_path = rest.strip_prefix(host_port).unwrap_or("");
+        let addr = if host_port.contains(':') {
+            host_port.to_string()
+        } else {
+            format!("{host_port}:80")
+        };
+        let full_path = format!("{base_path}{path}");
+        return http_plain_request(&addr, method, &full_path, bearer_token, body, timeout_secs);
+    }
+    if base_url.starts_with("https://") {
+        let full_url = format!("{base_url}{path}");
+        let mut cmd = std::process::Command::new("curl");
+        cmd.arg("-sS")
+            .arg("--max-time")
+            .arg(timeout_secs.to_string())
+            .arg("-X")
+            .arg(method)
+            .arg("-H")
+            .arg(format!("Authorization: Bearer {bearer_token}"))
+            .arg("-H")
+            .arg("Content-Type: application/json")
+            .arg("-w")
+            .arg("\n%{http_code}");
+        if let Some(b) = body {
+            cmd.arg("--data-raw").arg(b);
+        }
+        cmd.arg(&full_url);
+        let output = cmd.output()?;
+        if !output.status.success() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            ));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (resp_body, code_str) = text.rsplit_once('\n').unwrap_or(("", text.trim()));
+        let status = code_str.trim().parse::<u16>().unwrap_or(500);
+        return Ok((status, resp_body.to_string()));
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "relay URL must start with http:// or https://",
+    ))
 }
 
 fn http_plain_request(
@@ -1527,5 +1739,38 @@ mod tests {
         let _ = req.reply_tx.send(Ok(json!({ "fps": 60, "nodes": 5 })));
 
         client_handle.join().expect("client assertions passed");
+    }
+
+    #[test]
+    fn mcp_streamable_http_supports_chunked_post_head_delete_and_session_header() {
+        let mut id = McpDeviceIdentity::default();
+        id.port = 0;
+        let server = McpServerHandle::start(id.clone()).expect("start mcp server");
+        let port = server.bound_port;
+        let addr = format!("127.0.0.1:{port}");
+        let path = format!("/mcp/{}", id.device_id);
+
+        // 1. Chunked POST ping
+        let mut s = TcpStream::connect(&addr).expect("connect");
+        let payload = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let chunked = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{:x}\r\n{payload}\r\n0\r\n\r\n",
+            id.bearer_token,
+            payload.len()
+        );
+        s.write_all(chunked.as_bytes()).unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "unexpected chunked resp: {raw}");
+        assert!(raw.contains(&format!("Mcp-Session-Id: {}", id.device_id)));
+        assert!(raw.contains(r#""id":7"#));
+
+        // 2. HEAD probe
+        let (st_head, _) = http_plain_request(&addr, "HEAD", &path, "", None, 5).unwrap();
+        assert_eq!(st_head, 200);
+
+        // 3. DELETE session
+        let (st_del, _) = http_plain_request(&addr, "DELETE", &path, &id.bearer_token, None, 5).unwrap();
+        assert_eq!(st_del, 204);
     }
 }

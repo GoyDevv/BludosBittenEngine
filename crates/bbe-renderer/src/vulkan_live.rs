@@ -2183,6 +2183,7 @@ struct CachedCustomDrawMeta {
     lod_ib: [vk::Buffer; 3],
     lod_index_type: [vk::IndexType; 3],
     lod_index_count: [u32; 3],
+    current_lod: u8,
 }
 
 struct DeferredCustomMeshDestroy {
@@ -2551,7 +2552,6 @@ pub struct VulkanLiveRenderer {
     cached_batch_slots: [Vec<(usize, Option<usize>)>; FRAMES_IN_FLIGHT],
     cached_custom_meta_rev: Option<(u64, u64, usize)>,
     cached_custom_meta: Vec<Option<CachedCustomDrawMeta>>,
-    custom_lod_state: HashMap<u64, u8>,
     scratch_shadow_custom_draws: Vec<(usize, usize)>,
     scratch_shadow_alpha_custom_draws: Vec<(usize, usize, usize)>,
     synced_custom_meshes_version: u64,
@@ -5581,7 +5581,6 @@ impl VulkanLiveRenderer {
             cached_batch_slots: std::array::from_fn(|_| Vec::new()),
             cached_custom_meta_rev: None,
             cached_custom_meta: Vec::new(),
-            custom_lod_state: HashMap::new(),
             scratch_shadow_custom_draws: Vec::new(),
             scratch_shadow_alpha_custom_draws: Vec::new(),
             synced_custom_meshes_version: u64::MAX,
@@ -7014,7 +7013,7 @@ impl VulkanLiveRenderer {
         } else {
             self.params.camera_target()
         };
-        let shadow_hyst = (self.params.shadow_distance.clamp(12.0, 120.0) * 0.04).clamp(0.5, 4.0);
+        let shadow_hyst = (self.params.shadow_distance.clamp(4.0, 500.0) * 0.04).clamp(0.5, 4.0);
         let stable_shadow_focus = match self.last_shadow_focus {
             Some(prev)
                 if !self.shadow_dirty
@@ -7401,6 +7400,7 @@ impl VulkanLiveRenderer {
                                     cached.lod1_index_count,
                                     cached.lod2_index_count,
                                 ],
+                                current_lod: 0,
                             });
                         }
                     }
@@ -7452,21 +7452,23 @@ impl VulkanLiveRenderer {
                     let has_l2 = meta.lod_index_count[2] > 0;
                     if has_l1 || has_l2 {
                         let obj = &self.params.objects[obj_idx];
-                        let dist = (meta.center - lod_cam_pos).length();
-                        let prev = self.custom_lod_state.get(&obj.id).copied().unwrap_or(0);
-                        let lod = crate::lod::select_lod_level(
-                            dist,
+                        let dist_sq = (meta.center - lod_cam_pos).length_squared();
+                        let prev = meta.current_lod;
+                        let lod = crate::lod::select_lod_level_sq(
+                            dist_sq,
                             meta.radius,
                             obj.lod_bias,
                             prev,
                             has_l1,
                             has_l2,
                         );
-                        self.custom_lod_state.insert(obj.id, lod);
-                        let li = lod as usize;
-                        meta.mesh_ib = meta.lod_ib[li];
-                        meta.mesh_index_type = meta.lod_index_type[li];
-                        meta.mesh_index_count = meta.lod_index_count[li];
+                        if lod != prev {
+                            meta.current_lod = lod;
+                            let li = lod as usize;
+                            meta.mesh_ib = meta.lod_ib[li];
+                            meta.mesh_index_type = meta.lod_index_type[li];
+                            meta.mesh_index_count = meta.lod_index_count[li];
+                        }
                     }
                 }
             }
@@ -12965,7 +12967,7 @@ fn build_uniforms_with_local_shadows_into(
             focus_center
         }
     });
-    let shadow_dist = params.shadow_distance.clamp(12.0, 120.0);
+    let shadow_dist = params.shadow_distance.clamp(4.0, 500.0);
     let shadow_res = actual_shadow_res.unwrap_or(params.shadow_resolution).clamp(256, 4096);
     let shadow_radius = ((shadow_dist * 0.5) * 4.0).ceil() / 4.0;
     let shadow_texel_world = (2.0 * shadow_radius) / shadow_res as f32;
@@ -12980,8 +12982,8 @@ fn build_uniforms_with_local_shadows_into(
     let gi_scale = exposure;
     let (mut scaled_sh, gi_grid_origin_inv_x, gi_grid_cell_size_enabled, gi_grid_dims_intensity) =
         if params.env_gi.enabled && params.env_gi.intensity > 1e-4 {
-            let mut gi_surfs = Vec::with_capacity(params.objects.len().min(96));
-            for obj in params.objects.iter().take(96) {
+            let mut gi_surfs = Vec::with_capacity(params.objects.len());
+            for obj in &params.objects {
                 gi_surfs.push(crate::gi::GiSurfaceSample {
                     position: Vec3::from_array(obj.position),
                     half_extents: Vec3::new(
@@ -12993,8 +12995,8 @@ fn build_uniforms_with_local_shadows_into(
                     emissive: Vec3::from_array(obj.emissive),
                 });
             }
-            let mut gi_lights = Vec::with_capacity(params.lights.len().min(32));
-            for l in params.lights.iter().take(32) {
+            let mut gi_lights = Vec::with_capacity(params.lights.len());
+            for l in &params.lights {
                 if l.intensity > 1e-4 && l.range > 1e-3 {
                     gi_lights.push(crate::gi::GiLightSample {
                         position: Vec3::from_array(l.position),

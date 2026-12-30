@@ -2,14 +2,21 @@ use std::collections::{HashMap, HashSet};
 
 pub const MIN_LOD_TRIANGLES: usize = 192;
 
+const LOD2_ENTER_SQ: f32 = 0.026 * 0.026;
+const LOD2_EXIT_SQ: f32 = 0.036 * 0.036;
+const LOD1_ENTER_SQ: f32 = 0.072 * 0.072;
+const LOD1_EXIT_SQ: f32 = 0.092 * 0.092;
+
 #[derive(Clone, Debug, Default)]
 pub struct MeshLodIndices {
     pub lod1: Option<Vec<u32>>,
     pub lod2: Option<Vec<u32>>,
 }
 
-pub fn select_lod_level(
-    dist: f32,
+/// Algebraically equivalent squared-distance LOD selector (zero `sqrt` per object per frame).
+#[inline]
+pub fn select_lod_level_sq(
+    dist_sq: f32,
     radius: f32,
     lod_bias: f32,
     prev_lod: u8,
@@ -19,32 +26,33 @@ pub fn select_lod_level(
     if !has_lod1 && !has_lod2 {
         return 0;
     }
-    if !dist.is_finite() || !radius.is_finite() {
+    if !dist_sq.is_finite() || !radius.is_finite() {
         return 0;
     }
-    let safe_dist = dist.max(0.01);
+    let safe_dist_sq = dist_sq.max(0.01 * 0.01);
     let safe_radius = radius.max(0.05);
     let bias = if lod_bias.is_finite() {
         lod_bias.clamp(0.05, 16.0)
     } else {
         1.0
     };
-    let screen_ratio = (safe_radius / safe_dist) * bias;
+    let scaled_r = safe_radius * bias;
+    let screen_ratio_sq = (scaled_r * scaled_r) / safe_dist_sq;
 
-    let lod = match prev_lod {
+    match prev_lod {
         0 => {
-            if has_lod2 && screen_ratio < 0.026 {
+            if has_lod2 && screen_ratio_sq < LOD2_ENTER_SQ {
                 2
-            } else if has_lod1 && screen_ratio < 0.072 {
+            } else if has_lod1 && screen_ratio_sq < LOD1_ENTER_SQ {
                 1
             } else {
                 0
             }
         }
         1 => {
-            if screen_ratio > 0.092 {
+            if screen_ratio_sq > LOD1_EXIT_SQ {
                 0
-            } else if has_lod2 && screen_ratio < 0.026 {
+            } else if has_lod2 && screen_ratio_sq < LOD2_ENTER_SQ {
                 2
             } else if has_lod1 {
                 1
@@ -53,9 +61,9 @@ pub fn select_lod_level(
             }
         }
         _ => {
-            if screen_ratio > 0.092 {
+            if screen_ratio_sq > LOD1_EXIT_SQ {
                 0
-            } else if screen_ratio > 0.036 {
+            } else if screen_ratio_sq > LOD2_EXIT_SQ {
                 if has_lod1 { 1 } else { 0 }
             } else if has_lod2 {
                 2
@@ -65,18 +73,49 @@ pub fn select_lod_level(
                 0
             }
         }
-    };
-    lod
+    }
 }
 
-fn cluster_decimate_indices(
-    positions: &[[f32; 3]],
-    indices: &[u32],
-    grid_divisions: u32,
-) -> Vec<u32> {
-    if positions.is_empty() || indices.len() < 3 || grid_divisions < 2 {
-        return Vec::new();
+#[inline]
+pub fn select_lod_level(
+    dist: f32,
+    radius: f32,
+    lod_bias: f32,
+    prev_lod: u8,
+    has_lod1: bool,
+    has_lod2: bool,
+) -> u8 {
+    if !dist.is_finite() {
+        return 0;
     }
+    let safe_dist = dist.max(0.01);
+    select_lod_level_sq(
+        safe_dist * safe_dist,
+        radius,
+        lod_bias,
+        prev_lod,
+        has_lod1,
+        has_lod2,
+    )
+}
+
+#[inline]
+fn pack_cell_key(cx: i32, cy: i32, cz: i32) -> u64 {
+    const MASK21: u64 = (1u64 << 21) - 1;
+    let ux = (cx as i64 as u64) & MASK21;
+    let uy = (cy as i64 as u64) & MASK21;
+    let uz = (cz as i64 as u64) & MASK21;
+    (ux << 42) | (uy << 21) | uz
+}
+
+struct CellAccum {
+    sum: [f64; 3],
+    count: u32,
+    rep_vert: u32,
+    rep_dist_sq: f32,
+}
+
+fn compute_positions_bounds(positions: &[[f32; 3]]) -> Option<([f32; 3], f32)> {
     let mut bmin = [f32::INFINITY; 3];
     let mut bmax = [f32::NEG_INFINITY; 3];
     for p in positions {
@@ -94,70 +133,121 @@ fn cluster_decimate_indices(
         || !bmax[1].is_finite()
         || !bmax[2].is_finite()
     {
+        return None;
+    }
+    let extent0 = (bmax[0] - bmin[0]).max(1e-4);
+    let extent1 = (bmax[1] - bmin[1]).max(1e-4);
+    let extent2 = (bmax[2] - bmin[2]).max(1e-4);
+    Some((bmin, extent0.max(extent1).max(extent2)))
+}
+
+struct DecimateScratch {
+    cell_to_dense: HashMap<u64, u32>,
+    cells: Vec<CellAccum>,
+    vert_dense_cell: Vec<u32>,
+    remap: Vec<u32>,
+    seen: HashSet<(u32, u32, u32)>,
+}
+
+impl DecimateScratch {
+    fn with_capacity(num_verts: usize, num_indices: usize) -> Self {
+        Self {
+            cell_to_dense: HashMap::with_capacity(num_verts / 2),
+            cells: Vec::with_capacity(num_verts / 2),
+            vert_dense_cell: Vec::with_capacity(num_verts),
+            remap: Vec::with_capacity(num_verts),
+            seen: HashSet::with_capacity(num_indices / 6),
+        }
+    }
+}
+
+fn cluster_decimate_indices_with_bounds(
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    grid_divisions: u32,
+    bmin: [f32; 3],
+    max_ext: f32,
+    scratch: &mut DecimateScratch,
+) -> Vec<u32> {
+    if positions.is_empty() || indices.len() < 3 || grid_divisions < 2 {
         return Vec::new();
     }
-    let extent = [
-        (bmax[0] - bmin[0]).max(1e-4),
-        (bmax[1] - bmin[1]).max(1e-4),
-        (bmax[2] - bmin[2]).max(1e-4),
-    ];
-    let max_ext = extent[0].max(extent[1]).max(extent[2]);
     let cell_size = (max_ext / grid_divisions as f32).max(1e-4);
     let inv_cell = 1.0 / cell_size;
 
-    let mut cell_accum: HashMap<(i32, i32, i32), ([f64; 3], u32, u32)> =
-        HashMap::with_capacity(positions.len() / 2);
-    let mut vert_cell: Vec<(i32, i32, i32)> = Vec::with_capacity(positions.len());
+    scratch.cell_to_dense.clear();
+    scratch.cells.clear();
+    scratch.vert_dense_cell.clear();
 
     for (vi, p) in positions.iter().enumerate() {
         let cx = ((p[0] - bmin[0]) * inv_cell).floor() as i32;
         let cy = ((p[1] - bmin[1]) * inv_cell).floor() as i32;
         let cz = ((p[2] - bmin[2]) * inv_cell).floor() as i32;
-        let key = (cx, cy, cz);
-        vert_cell.push(key);
-        let entry = cell_accum
-            .entry(key)
-            .or_insert(([0.0; 3], 0, vi as u32));
-        entry.0[0] += p[0] as f64;
-        entry.0[1] += p[1] as f64;
-        entry.0[2] += p[2] as f64;
-        entry.1 += 1;
+        let key = pack_cell_key(cx, cy, cz);
+        let dense_idx = match scratch.cell_to_dense.get(&key) {
+            Some(&idx) => idx,
+            None => {
+                let idx = scratch.cells.len() as u32;
+                scratch.cell_to_dense.insert(key, idx);
+                scratch.cells.push(CellAccum {
+                    sum: [0.0; 3],
+                    count: 0,
+                    rep_vert: vi as u32,
+                    rep_dist_sq: f32::INFINITY,
+                });
+                idx
+            }
+        };
+        scratch.vert_dense_cell.push(dense_idx);
+        let cell = &mut scratch.cells[dense_idx as usize];
+        cell.sum[0] += p[0] as f64;
+        cell.sum[1] += p[1] as f64;
+        cell.sum[2] += p[2] as f64;
+        cell.count += 1;
     }
 
-    let mut cell_rep: HashMap<(i32, i32, i32), (u32, f32)> =
-        HashMap::with_capacity(cell_accum.len());
-    for (vi, (&key, p)) in vert_cell.iter().zip(positions.iter()).enumerate() {
-        if let Some(&(sum, count, _)) = cell_accum.get(&key) {
-            let inv_c = 1.0 / (count.max(1) as f64);
-            let dx = p[0] - (sum[0] * inv_c) as f32;
-            let dy = p[1] - (sum[1] * inv_c) as f32;
-            let dz = p[2] - (sum[2] * inv_c) as f32;
-            let dist_sq = dx * dx + dy * dy + dz * dz;
-            let e = cell_rep.entry(key).or_insert((vi as u32, f32::INFINITY));
-            if dist_sq < e.1 {
-                *e = (vi as u32, dist_sq);
-            }
+    // Precompute cell centroids in-place so vertex loop does zero divisions and zero HashMap lookups
+    for cell in &mut scratch.cells {
+        let inv_c = 1.0 / (cell.count.max(1) as f64);
+        cell.sum[0] *= inv_c;
+        cell.sum[1] *= inv_c;
+        cell.sum[2] *= inv_c;
+    }
+
+    for (vi, (&dense_idx, p)) in scratch
+        .vert_dense_cell
+        .iter()
+        .zip(positions.iter())
+        .enumerate()
+    {
+        let cell = &mut scratch.cells[dense_idx as usize];
+        let dx = p[0] - cell.sum[0] as f32;
+        let dy = p[1] - cell.sum[1] as f32;
+        let dz = p[2] - cell.sum[2] as f32;
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if dist_sq < cell.rep_dist_sq {
+            cell.rep_dist_sq = dist_sq;
+            cell.rep_vert = vi as u32;
         }
     }
 
-    let mut remap: Vec<u32> = Vec::with_capacity(positions.len());
-    for (vi, &key) in vert_cell.iter().enumerate() {
-        let rep = cell_rep.get(&key).map(|&(r, _)| r).unwrap_or(vi as u32);
-        remap.push(rep);
+    scratch.remap.clear();
+    for &dense_idx in &scratch.vert_dense_cell {
+        scratch.remap.push(scratch.cells[dense_idx as usize].rep_vert);
     }
 
     let mut out = Vec::with_capacity(indices.len() / 2);
-    let mut seen: HashSet<(u32, u32, u32)> = HashSet::with_capacity(indices.len() / 6);
+    scratch.seen.clear();
     for tri in indices.chunks_exact(3) {
-        let a = remap.get(tri[0] as usize).copied().unwrap_or(tri[0]);
-        let b = remap.get(tri[1] as usize).copied().unwrap_or(tri[1]);
-        let c = remap.get(tri[2] as usize).copied().unwrap_or(tri[2]);
+        let a = scratch.remap.get(tri[0] as usize).copied().unwrap_or(tri[0]);
+        let b = scratch.remap.get(tri[1] as usize).copied().unwrap_or(tri[1]);
+        let c = scratch.remap.get(tri[2] as usize).copied().unwrap_or(tri[2]);
         if a == b || b == c || c == a {
             continue;
         }
         let mut sorted = [a, b, c];
         sorted.sort_unstable();
-        if seen.insert((sorted[0], sorted[1], sorted[2])) {
+        if scratch.seen.insert((sorted[0], sorted[1], sorted[2])) {
             out.push(a);
             out.push(b);
             out.push(c);
@@ -171,6 +261,9 @@ fn build_lod_target(
     indices: &[u32],
     target_ratio: f32,
     max_ratio: f32,
+    bmin: [f32; 3],
+    max_ext: f32,
+    scratch: &mut DecimateScratch,
 ) -> Option<Vec<u32>> {
     let base_tris = indices.len() / 3;
     if base_tris < MIN_LOD_TRIANGLES {
@@ -187,7 +280,8 @@ fn build_lod_target(
             break;
         }
         let mid = lo + (hi - lo) / 2;
-        let cand = cluster_decimate_indices(positions, indices, mid);
+        let cand =
+            cluster_decimate_indices_with_bounds(positions, indices, mid, bmin, max_ext, scratch);
         let tris = cand.len() / 3;
         if tris >= 12 && tris <= max_tris {
             let err = tris.abs_diff(target_tris);
@@ -212,13 +306,17 @@ pub fn generate_mesh_lods(positions: &[[f32; 3]], indices: &[u32]) -> MeshLodInd
     if base_tris < MIN_LOD_TRIANGLES {
         return MeshLodIndices::default();
     }
-    let lod1 = build_lod_target(positions, indices, 0.48, 0.78);
+    let Some((bmin, max_ext)) = compute_positions_bounds(positions) else {
+        return MeshLodIndices::default();
+    };
+    let mut scratch = DecimateScratch::with_capacity(positions.len(), indices.len());
+    let lod1 = build_lod_target(positions, indices, 0.48, 0.78, bmin, max_ext, &mut scratch);
     let lod2_max = lod1
         .as_ref()
         .map(|v| ((v.len() / 3) as f32 / base_tris as f32) * 0.75)
         .unwrap_or(0.45)
         .clamp(0.18, 0.55);
-    let lod2 = build_lod_target(positions, indices, 0.22, lod2_max);
+    let lod2 = build_lod_target(positions, indices, 0.22, lod2_max, bmin, max_ext, &mut scratch);
     MeshLodIndices { lod1, lod2 }
 }
 

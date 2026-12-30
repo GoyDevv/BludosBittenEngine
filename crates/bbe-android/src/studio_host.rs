@@ -4779,7 +4779,7 @@ impl StudioHost {
             params.cast_shadows =
                 self.ui.settings.shadow_enabled && self.ui.project_settings.shadows_enabled;
             params.shadow_bias = self.ui.project_settings.shadow_bias.clamp(0.0001, 0.02);
-            params.shadow_distance = self.ui.project_settings.shadow_distance.clamp(12.0, 120.0);
+            params.shadow_distance = self.ui.project_settings.shadow_distance.clamp(4.0, 500.0);
         }
         params.shadow_resolution = self.ui.project_settings.shadow_resolution.clamp(256, 4096);
         params.soft_shadows = self.ui.project_settings.soft_shadows;
