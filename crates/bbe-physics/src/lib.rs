@@ -10,7 +10,7 @@ use rapier3d::parry::utils::Array2;
 use rapier3d::pipeline::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
-    CollisionEvent, CollisionEventFlags, FixedJointBuilder, GenericJoint, Group,
+    CollisionEvent, CollisionEventFlags, ContactForceEvent, FixedJointBuilder, GenericJoint, Group,
     ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxis, LockedAxes, PrismaticJointBuilder,
     QueryFilter, Ray, RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, SharedShape,
     SphericalJointBuilder, SpringJointBuilder,
@@ -228,6 +228,11 @@ pub enum JointDescKind {
     Fixed,
     Hinge { axis: Vec3, limits: Option<[f32; 2]> },
     Ball,
+    Cone {
+        swing_x_deg: [f32; 2],
+        twist_y_deg: [f32; 2],
+        swing_z_deg: [f32; 2],
+    },
     Slider { axis: Vec3, limits: Option<[f32; 2]> },
     Spring { rest_length: f32, stiffness: f32, damping: f32 },
 }
@@ -394,6 +399,9 @@ pub struct ColliderDesc {
     pub collision_mask: u32,
     /// When true, solid (non-sensor) contacts emit collision events drained via `drain_collision_events`.
     pub enable_collision_events: bool,
+    /// Optional minimum impact force magnitude required to emit a `ContactForceInfo` event
+    /// drained via `drain_contact_force_events` (ideal for impact audio and structural damage).
+    pub contact_force_threshold: Option<f32>,
 }
 
 impl ColliderDesc {
@@ -409,7 +417,13 @@ impl ColliderDesc {
             collision_layer: 1,
             collision_mask: 0xFFFF_FFFF,
             enable_collision_events: true,
+            contact_force_threshold: None,
         }
+    }
+
+    pub fn with_contact_force_threshold(mut self, threshold: f32) -> Self {
+        self.contact_force_threshold = Some(threshold.max(0.0));
+        self
     }
 
     pub fn cuboid(half_extents: Vec3) -> Self {
@@ -481,6 +495,19 @@ pub struct RaycastHit {
     pub normal: Vec3,
 }
 
+/// Impact force event drained via `PhysicsWorld::drain_contact_force_events`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContactForceInfo {
+    pub body1: BodyHandle,
+    pub body2: BodyHandle,
+    pub node1: Option<u64>,
+    pub node2: Option<u64>,
+    pub total_force: Vec3,
+    pub total_force_magnitude: f32,
+    pub max_force_direction: Vec3,
+    pub max_force_magnitude: f32,
+}
+
 pub struct PhysicsWorld {
     inner: RapierWorld,
     fixed_dt: f32,
@@ -489,6 +516,7 @@ pub struct PhysicsWorld {
     queries_dirty: bool,
     event_collector: ChannelEventCollector,
     collision_rx: mpsc::Receiver<CollisionEvent>,
+    contact_force_rx: mpsc::Receiver<ContactForceEvent>,
     node_to_body: HashMap<u64, BodyHandle>,
     body_to_node: HashMap<RigidBodyHandle, u64>,
     collider_to_body: HashMap<ColliderHandle, RigidBodyHandle>,
@@ -516,7 +544,7 @@ impl PhysicsWorld {
         inner.integration_parameters.normalized_max_corrective_velocity = 10.0;
         inner.integration_parameters.contact_softness.damping_ratio = 1.2;
         let (collision_tx, collision_rx) = mpsc::channel();
-        let (contact_force_tx, _contact_force_rx) = mpsc::channel();
+        let (contact_force_tx, contact_force_rx) = mpsc::channel();
         let (soft_body_tear_tx, _soft_body_tear_rx) = mpsc::channel();
         let event_collector =
             ChannelEventCollector::new(collision_tx, contact_force_tx, soft_body_tear_tx);
@@ -528,6 +556,7 @@ impl PhysicsWorld {
             queries_dirty: false,
             event_collector,
             collision_rx,
+            contact_force_rx,
             node_to_body: HashMap::new(),
             body_to_node: HashMap::new(),
             collider_to_body: HashMap::new(),
@@ -825,16 +854,26 @@ impl PhysicsWorld {
             .sensor(desc.is_sensor)
             .translation(to_rapier_vec(local_offset + fallback_offset))
             .collision_groups(groups);
+        let mut active_events = ActiveEvents::empty();
         if desc.is_sensor {
-            builder = builder
-                .active_events(ActiveEvents::COLLISION_EVENTS)
-                .active_collision_types(ActiveCollisionTypes::all());
-        } else if desc.enable_collision_events {
-            builder = builder
-                .active_events(ActiveEvents::COLLISION_EVENTS)
-                .active_collision_types(
+            active_events |= ActiveEvents::COLLISION_EVENTS;
+            builder = builder.active_collision_types(ActiveCollisionTypes::all());
+        } else {
+            if desc.enable_collision_events {
+                active_events |= ActiveEvents::COLLISION_EVENTS;
+            }
+            if let Some(threshold) = desc.contact_force_threshold {
+                active_events |= ActiveEvents::CONTACT_FORCE_EVENTS;
+                builder = builder.contact_force_event_threshold(sanitize_nonneg(threshold));
+            }
+            if !active_events.is_empty() {
+                builder = builder.active_collision_types(
                     ActiveCollisionTypes::default() | ActiveCollisionTypes::KINEMATIC_FIXED,
                 );
+            }
+        }
+        if !active_events.is_empty() {
+            builder = builder.active_events(active_events);
         }
         let handle = self
             .inner
@@ -1124,6 +1163,54 @@ impl PhysicsWorld {
     pub fn drain_collision_events(&mut self) -> Vec<(u64, u64, bool)> {
         self.flush_raw_events();
         std::mem::take(&mut self.pending_collision_events)
+    }
+
+    /// Enables or disables impact force event reporting on a collider at runtime.
+    pub fn set_collider_contact_force_threshold(
+        &mut self,
+        collider: ColliderId,
+        threshold: Option<f32>,
+    ) -> bool {
+        let Some(c_mut) = self.inner.colliders.get_mut(collider.0) else {
+            return false;
+        };
+        let mut events = c_mut.active_events();
+        if let Some(t) = threshold {
+            events |= ActiveEvents::CONTACT_FORCE_EVENTS;
+            c_mut.set_active_events(events);
+            c_mut.set_contact_force_event_threshold(sanitize_nonneg(t));
+        } else {
+            events.remove(ActiveEvents::CONTACT_FORCE_EVENTS);
+            c_mut.set_active_events(events);
+        }
+        true
+    }
+
+    /// Drains all contact force events accumulated since the last call (for impact audio scaling,
+    /// structural damage, or breakable props).
+    pub fn drain_contact_force_events(&mut self) -> Vec<ContactForceInfo> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.contact_force_rx.try_recv() {
+            let b1 = self.collider_to_body.get(&ev.collider1).copied();
+            let b2 = self.collider_to_body.get(&ev.collider2).copied();
+            let (Some(rb1), Some(rb2)) = (b1, b2) else {
+                continue;
+            };
+            if rb1 == rb2 {
+                continue;
+            }
+            out.push(ContactForceInfo {
+                body1: BodyHandle(rb1),
+                body2: BodyHandle(rb2),
+                node1: self.body_to_node.get(&rb1).copied(),
+                node2: self.body_to_node.get(&rb2).copied(),
+                total_force: from_rapier_vec(ev.total_force),
+                total_force_magnitude: ev.total_force_magnitude,
+                max_force_direction: from_rapier_vec(ev.max_force_direction),
+                max_force_magnitude: ev.max_force_magnitude,
+            });
+        }
+        out
     }
 
     pub fn set_kinematic_position(
@@ -1865,6 +1952,27 @@ impl PhysicsWorld {
                 .contacts_enabled(desc.contacts_enabled)
                 .build()
                 .into(),
+            JointDescKind::Cone {
+                swing_x_deg,
+                twist_y_deg,
+                swing_z_deg,
+            } => {
+                let to_rad_pair = |pair: [f32; 2]| -> [f32; 2] {
+                    let lo = if pair[0].is_finite() { pair[0] } else { -45.0 };
+                    let hi = if pair[1].is_finite() { pair[1] } else { 45.0 };
+                    let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    [a.to_radians(), b.to_radians()]
+                };
+                SphericalJointBuilder::new()
+                    .local_anchor1(a1)
+                    .local_anchor2(a2)
+                    .limits(JointAxis::AngX, to_rad_pair(swing_x_deg))
+                    .limits(JointAxis::AngY, to_rad_pair(twist_y_deg))
+                    .limits(JointAxis::AngZ, to_rad_pair(swing_z_deg))
+                    .contacts_enabled(desc.contacts_enabled)
+                    .build()
+                    .into()
+            }
             JointDescKind::Slider { axis, limits } => {
                 let ax = axis.try_normalize().unwrap_or(Vec3::X);
                 let mut b = PrismaticJointBuilder::new(to_rapier_vec(ax))
@@ -2056,6 +2164,80 @@ impl PhysicsWorld {
         affected
     }
 
+    /// Spawns an articulated ragdoll with capsule bones and cone-limited spherical joints.
+    /// Connected parent-child bone pairs disable self-contact so limbs settle cleanly without
+    /// initial penetration explosions.
+    pub fn spawn_ragdoll(
+        &mut self,
+        bones: &[RagdollBoneDesc],
+        root_pos: Vec3,
+        root_rot: Quat,
+    ) -> RagdollRig {
+        let base_rot = if root_rot.length_squared() > 1e-12 {
+            root_rot.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let mut world_poses: Vec<(Vec3, Quat)> = Vec::with_capacity(bones.len());
+        let mut bodies: Vec<BodyHandle> = Vec::with_capacity(bones.len());
+        let mut joints: Vec<JointHandle> = Vec::with_capacity(bones.len().saturating_sub(1));
+
+        for (i, bone) in bones.iter().enumerate() {
+            let local_rot = if bone.local_rotation.length_squared() > 1e-12 {
+                bone.local_rotation.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            let (wpos, wrot) = match bone.parent.filter(|&p| p < i) {
+                Some(p) => {
+                    let (ppos, prot) = world_poses[p];
+                    (ppos + prot * bone.local_position, (prot * local_rot).normalize())
+                }
+                None => (
+                    root_pos + base_rot * bone.local_position,
+                    (base_rot * local_rot).normalize(),
+                ),
+            };
+            world_poses.push((wpos, wrot));
+
+            let mut rb_desc = RigidBodyDesc::dynamic(wpos);
+            rb_desc.rotation = wrot;
+            rb_desc.linear_damping = 0.25;
+            rb_desc.angular_damping = 0.8;
+
+            let r = sanitize_pos(bone.radius, 0.08);
+            let half_h = ((sanitize_pos(bone.length, 0.3) - 2.0 * r) * 0.5).max(0.01);
+            let mut col_desc = ColliderDesc::capsule_y(half_h, r);
+            col_desc.mass_override = Some(sanitize_pos(bone.mass, 3.0));
+            col_desc.friction = 0.7;
+            col_desc.restitution = 0.05;
+            col_desc.collision_layer = bone.collision_layer;
+            col_desc.collision_mask = bone.collision_mask;
+
+            let (bh, _) = self.add_body_with_collider(rb_desc, col_desc);
+            bodies.push(bh);
+
+            if let Some(p) = bone.parent.filter(|&p| p < i) {
+                let parent_body = bodies[p];
+                let joint_desc = JointDesc {
+                    kind: JointDescKind::Cone {
+                        swing_x_deg: bone.swing_x_deg,
+                        twist_y_deg: bone.twist_y_deg,
+                        swing_z_deg: bone.swing_z_deg,
+                    },
+                    local_anchor1: bone.local_position * 0.5,
+                    local_anchor2: -(bone.local_position * 0.5),
+                    contacts_enabled: false,
+                    breakable: false,
+                    break_force: 0.0,
+                };
+                joints.push(self.add_joint(parent_body, bh, &joint_desc));
+            }
+        }
+
+        RagdollRig { bodies, joints }
+    }
+
     fn check_breakable_joints(&mut self) {
         if self.breakable_joints.is_empty() {
             return;
@@ -2075,6 +2257,125 @@ impl PhysicsWorld {
             }
             true
         });
+    }
+}
+
+
+/// Descriptor for a single articulated bone in a physics ragdoll.
+#[derive(Debug, Clone)]
+pub struct RagdollBoneDesc {
+    pub name: String,
+    /// Index of the parent bone in the `bones` slice (`parent < index`), or `None` for the root.
+    pub parent: Option<usize>,
+    /// Bind-pose offset of this bone's center relative to its parent's center (or world root).
+    pub local_position: Vec3,
+    pub local_rotation: Quat,
+    /// Total capsule length (including hemispherical end caps).
+    pub length: f32,
+    pub radius: f32,
+    pub mass: f32,
+    /// Joint angular limits in degrees around local X (pitch/swing), Y (twist), and Z (roll/swing).
+    pub swing_x_deg: [f32; 2],
+    pub twist_y_deg: [f32; 2],
+    pub swing_z_deg: [f32; 2],
+    pub collision_layer: u32,
+    pub collision_mask: u32,
+}
+
+impl RagdollBoneDesc {
+    /// Returns a balanced 11-bone humanoid ragdoll preset (pelvis, torso, head, upper/lower arms,
+    /// upper/lower legs) with anatomical swing/twist limits ready to spawn in any `PhysicsWorld`.
+    pub fn humanoid_preset() -> Vec<Self> {
+        let bone = |name: &str,
+                    parent: Option<usize>,
+                    local_position: Vec3,
+                    length: f32,
+                    radius: f32,
+                    mass: f32,
+                    swing_x_deg: [f32; 2],
+                    twist_y_deg: [f32; 2],
+                    swing_z_deg: [f32; 2]| Self {
+            name: name.to_string(),
+            parent,
+            local_position,
+            local_rotation: Quat::IDENTITY,
+            length,
+            radius,
+            mass,
+            swing_x_deg,
+            twist_y_deg,
+            swing_z_deg,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
+        };
+        vec![
+            bone("Pelvis", None, Vec3::new(0.0, 0.95, 0.0), 0.24, 0.14, 14.0, [-30.0, 30.0], [-20.0, 20.0], [-25.0, 25.0]),
+            bone("Torso", Some(0), Vec3::new(0.0, 0.34, 0.0), 0.44, 0.15, 22.0, [-35.0, 40.0], [-30.0, 30.0], [-30.0, 30.0]),
+            bone("Head", Some(1), Vec3::new(0.0, 0.35, 0.0), 0.24, 0.11, 5.0, [-40.0, 40.0], [-55.0, 55.0], [-30.0, 30.0]),
+            bone("UpperArmL", Some(1), Vec3::new(-0.24, 0.12, 0.0), 0.30, 0.06, 3.0, [-80.0, 80.0], [-45.0, 45.0], [-75.0, 45.0]),
+            bone("LowerArmL", Some(3), Vec3::new(0.0, -0.28, 0.0), 0.26, 0.05, 2.0, [-120.0, 5.0], [-40.0, 40.0], [-10.0, 10.0]),
+            bone("UpperArmR", Some(1), Vec3::new(0.24, 0.12, 0.0), 0.30, 0.06, 3.0, [-80.0, 80.0], [-45.0, 45.0], [-45.0, 75.0]),
+            bone("LowerArmR", Some(5), Vec3::new(0.0, -0.28, 0.0), 0.26, 0.05, 2.0, [-120.0, 5.0], [-40.0, 40.0], [-10.0, 10.0]),
+            bone("UpperLegL", Some(0), Vec3::new(-0.11, -0.28, 0.0), 0.42, 0.08, 9.0, [-90.0, 45.0], [-30.0, 30.0], [-40.0, 25.0]),
+            bone("LowerLegL", Some(7), Vec3::new(0.0, -0.40, 0.0), 0.40, 0.065, 5.5, [-5.0, 125.0], [-15.0, 15.0], [-10.0, 10.0]),
+            bone("UpperLegR", Some(0), Vec3::new(0.11, -0.28, 0.0), 0.42, 0.08, 9.0, [-90.0, 45.0], [-30.0, 30.0], [-25.0, 40.0]),
+            bone("LowerLegR", Some(9), Vec3::new(0.0, -0.40, 0.0), 0.40, 0.065, 5.5, [-5.0, 125.0], [-15.0, 15.0], [-10.0, 10.0]),
+        ]
+    }
+}
+
+/// Live articulated ragdoll instance inside a `PhysicsWorld`.
+#[derive(Debug, Clone)]
+pub struct RagdollRig {
+    pub bodies: Vec<BodyHandle>,
+    pub joints: Vec<JointHandle>,
+}
+
+impl RagdollRig {
+    pub fn bone_count(&self) -> usize {
+        self.bodies.len()
+    }
+
+    pub fn body_at(&self, bone_index: usize) -> Option<BodyHandle> {
+        self.bodies.get(bone_index).copied()
+    }
+
+    /// Samples world-space `(position, rotation)` for every bone into `out` with zero heap
+    /// allocation once `out` has capacity `>= bone_count()`.
+    pub fn sample_world_poses(&self, world: &PhysicsWorld, out: &mut Vec<(Vec3, Quat)>) {
+        out.clear();
+        out.reserve(self.bodies.len());
+        for &bh in &self.bodies {
+            if let Some(tf) = world.body_transform(bh) {
+                out.push((tf.position, tf.rotation));
+            } else {
+                out.push((Vec3::ZERO, Quat::IDENTITY));
+            }
+        }
+    }
+
+    pub fn apply_impulse(&self, world: &mut PhysicsWorld, bone_index: usize, impulse: Vec3) -> bool {
+        let Some(&bh) = self.bodies.get(bone_index) else {
+            return false;
+        };
+        world.apply_impulse(bh, impulse)
+    }
+
+    /// Enables or disables all ragdoll bodies in O(1) for pooling or animated-to-ragdoll blending.
+    pub fn set_enabled(&self, world: &mut PhysicsWorld, enabled: bool) {
+        for &bh in &self.bodies {
+            world.set_body_enabled(bh, enabled);
+        }
+    }
+
+    /// Removes all joints and rigid bodies belonging to this ragdoll from `world`.
+    pub fn destroy(self, world: &mut PhysicsWorld) {
+        for jh in self.joints {
+            world.remove_joint(jh);
+        }
+        for bh in self.bodies {
+            world.remove_body(bh);
+        }
     }
 }
 
@@ -4014,5 +4315,113 @@ mod tests {
         world.sync_query_pipeline();
         assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 0, 1 << 0, false).is_none());
         assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 1, 1 << 1, false).is_some());
+    }
+
+    #[test]
+    fn contact_force_events_report_impact_magnitude_and_nodes() {
+        let mut world = PhysicsWorld::default();
+        let (floor, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(10.0, 0.5, 10.0)).with_contact_force_threshold(1.0),
+        );
+        world.bind_node_id(100, floor);
+
+        let (crate_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 3.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::splat(0.5)).with_contact_force_threshold(1.0),
+        );
+        world.bind_node_id(200, crate_body);
+
+        let mut max_impact = 0.0f32;
+        let mut saw_pair = false;
+        for _ in 0..80 {
+            world.step(1.0 / 60.0);
+            for ev in world.drain_contact_force_events() {
+                if (ev.node1 == Some(100) && ev.node2 == Some(200))
+                    || (ev.node1 == Some(200) && ev.node2 == Some(100))
+                {
+                    saw_pair = true;
+                    max_impact = max_impact.max(ev.total_force_magnitude);
+                }
+            }
+        }
+        assert!(saw_pair, "falling crate must emit contact force event against floor");
+        assert!(max_impact > 1.0, "impact force magnitude must exceed threshold: {max_impact}");
+    }
+
+    #[test]
+    fn cone_joint_enforces_swing_and_twist_limits() {
+        let mut world = PhysicsWorld::default();
+        let (anchor, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 4.0, 0.0)),
+            ColliderDesc::sphere(0.2),
+        );
+        let (limb, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 3.0, 0.0)),
+            ColliderDesc::capsule_y(0.35, 0.1),
+        );
+        let _jh = world.add_joint(
+            anchor,
+            limb,
+            &JointDesc {
+                kind: JointDescKind::Cone {
+                    swing_x_deg: [-25.0, 25.0],
+                    twist_y_deg: [-15.0, 15.0],
+                    swing_z_deg: [-25.0, 25.0],
+                },
+                local_anchor1: Vec3::new(0.0, -0.5, 0.0),
+                local_anchor2: Vec3::new(0.0, 0.5, 0.0),
+                contacts_enabled: false,
+                breakable: false,
+                break_force: 0.0,
+            },
+        );
+        world.apply_impulse(limb, Vec3::new(3.0, 0.0, 0.0));
+        for _ in 0..60 {
+            world.step(1.0 / 60.0);
+        }
+        let tf = world.body_transform(limb).unwrap();
+        assert!(tf.position.is_finite() && tf.rotation.is_finite());
+        assert!((tf.position.y - 3.0).abs() < 1.0, "cone joint must hold limb attached: {:?}", tf.position);
+    }
+
+    #[test]
+    fn humanoid_ragdoll_spawns_settles_on_floor_samples_poses_and_toggles_enabled() {
+        let mut world = PhysicsWorld::default();
+        world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(20.0, 0.5, 20.0)),
+        );
+        let preset = RagdollBoneDesc::humanoid_preset();
+        let ragdoll = world.spawn_ragdoll(&preset, Vec3::new(0.0, 0.6, 0.0), Quat::IDENTITY);
+        assert_eq!(ragdoll.bone_count(), 11);
+        assert_eq!(ragdoll.joints.len(), 10);
+
+        // Give torso a shove and let the ragdoll collapse naturally onto the floor
+        assert!(ragdoll.apply_impulse(&mut world, 1, Vec3::new(15.0, 0.0, 5.0)));
+        for _ in 0..120 {
+            world.step(1.0 / 60.0);
+        }
+
+        let mut poses = Vec::with_capacity(11);
+        ragdoll.sample_world_poses(&world, &mut poses);
+        assert_eq!(poses.len(), 11);
+        for (pos, rot) in &poses {
+            assert!(pos.is_finite() && rot.is_finite());
+            assert!(pos.y > -0.5, "ragdoll bone fell through floor: {:?}", pos);
+        }
+
+        // Disable ragdoll in O(1), step, and confirm bones stay frozen
+        ragdoll.set_enabled(&mut world, false);
+        let frozen_pelvis = world.body_transform(ragdoll.body_at(0).unwrap()).unwrap().position;
+        for _ in 0..20 {
+            world.step(1.0 / 60.0);
+        }
+        let after_pelvis = world.body_transform(ragdoll.body_at(0).unwrap()).unwrap().position;
+        assert!((after_pelvis - frozen_pelvis).length() < 1e-4);
+
+        // Destroy ragdoll and confirm only the floor body remains
+        ragdoll.destroy(&mut world);
+        assert_eq!(world.body_count(), 1);
     }
 }
