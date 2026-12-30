@@ -16,5 +16,6 @@ bbe-assets = { workspace = true }
 bbe-anim = { workspace = true }
 bbe-input = { workspace = true }
 bbe-net = { workspace = true }
+flate2 = "1.1.11"
 serde = { workspace = true }
 serde_json = { workspace = true }

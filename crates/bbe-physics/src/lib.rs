@@ -859,22 +859,51 @@ impl PhysicsWorld {
     }
 
     pub fn remove_body(&mut self, body: BodyHandle) -> bool {
+        // Collect this body's colliders and contacting neighbor bodies BEFORE removal so cleanup
+        // is O(k) (k = colliders on this body) instead of scanning all colliders and waking the
+        // entire physics world.
+        let mut owned_colliders: Vec<ColliderHandle> = Vec::new();
+        let mut neighbors_to_wake: Vec<RigidBodyHandle> = Vec::new();
+        if let Some(rb) = self.inner.bodies.get(body.0) {
+            let cols = rb.colliders();
+            owned_colliders.extend_from_slice(cols);
+            for &col in cols {
+                for pair in self.inner.narrow_phase.contact_pairs_with(col) {
+                    let other_col = if pair.collider1 == col {
+                        pair.collider2
+                    } else {
+                        pair.collider1
+                    };
+                    if let Some(other_rb) = self
+                        .inner
+                        .colliders
+                        .get(other_col)
+                        .and_then(|c| c.parent())
+                    {
+                        if other_rb != body.0 && !neighbors_to_wake.contains(&other_rb) {
+                            neighbors_to_wake.push(other_rb);
+                        }
+                    }
+                }
+            }
+        }
         let removed = self.inner.remove_body(body.0).is_some();
         if removed {
             if let Some(node_id) = self.body_to_node.remove(&body.0) {
                 self.node_to_body.remove(&node_id);
             }
-            self.collider_to_body.retain(|col, rb| {
-                let keep = *rb != body.0;
-                if !keep {
-                    self.sensor_colliders.remove(col);
-                }
-                keep
-            });
-            for (_, rb) in self.inner.bodies.iter_mut() {
-                if rb.is_dynamic() {
-                    rb.wake_up(true);
-                }
+            for col in owned_colliders {
+                self.collider_to_body.remove(&col);
+                self.sensor_colliders.remove(&col);
+            }
+            if !self.breakable_joints.is_empty() {
+                self.breakable_joints
+                    .retain(|&(_, b1, b2, _)| b1 != body.0 && b2 != body.0);
+            }
+            // Wake only the contacting neighbor islands (e.g. a sleeping stack resting on a
+            // removed floor) instead of triggering a full-world wake storm.
+            for neighbor in neighbors_to_wake {
+                self.inner.islands.wake_up(&mut self.inner.bodies, neighbor, true);
             }
             self.queries_dirty = true;
         }
@@ -967,6 +996,7 @@ impl PhysicsWorld {
                 to_rapier_vec(position),
                 to_rapier_rot(rotation),
             ));
+            self.queries_dirty = true;
             true
         } else {
             false
@@ -1890,21 +1920,20 @@ impl PhysicsWorld {
             return;
         }
         let inv_dt = 1.0 / self.fixed_dt.max(1e-4);
-        let mut to_break = Vec::new();
-        for &(jh, b1, b2, break_force) in &self.breakable_joints {
-            if let (Some(rb1), Some(rb2)) = (self.inner.bodies.get(b1), self.inner.bodies.get(b2)) {
+        let inner = &mut self.inner;
+        self.breakable_joints.retain(|&(jh, b1, b2, break_force)| {
+            if let (Some(rb1), Some(rb2)) = (inner.bodies.get(b1), inner.bodies.get(b2)) {
                 let rel_v = from_rapier_vec(rb1.linvel()) - from_rapier_vec(rb2.linvel());
                 let eff_mass = rb1.mass().max(rb2.mass()).max(1.0);
-                let est_force = rel_v.length() * eff_mass * inv_dt;
-                if est_force > break_force {
-                    to_break.push(jh);
+                let scale = eff_mass * inv_dt;
+                // Algebraically equivalent to `rel_v.length() * scale > break_force` without sqrt.
+                if rel_v.length_squared() * (scale * scale) > break_force * break_force {
+                    let _ = inner.remove_impulse_joint(jh);
+                    return false;
                 }
             }
-        }
-        for jh in to_break {
-            let _ = self.inner.remove_impulse_joint(jh);
-            self.breakable_joints.retain(|(h, _, _, _)| *h != jh);
-        }
+            true
+        });
     }
 }
 

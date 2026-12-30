@@ -621,16 +621,473 @@ fn make_stored_zip_entry(name: &str, data: Vec<u8>) -> RawZipEntry {
     }
 }
 
-/// Fast ~5s Android APK exporter (no Gradle required):
-/// Takes a prebuilt `bbe-android-template.apk`, strips template signatures, injects
-/// `assets/game.bbpak` + `assets/bbe_export_meta.json`, preserves 16KB `.so` alignment,
-/// and writes the finished APK into `<output_apk_path>`.
-pub fn export_android_apk_from_template(
+
+// ============================================================================
+// Android Binary XML (AXML) Manifest Patcher (RFC-clean pure Rust)
+// ============================================================================
+
+const RES_STRING_POOL_TYPE: u16 = 0x0001;
+const RES_XML_TYPE: u16 = 0x0003;
+const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102;
+const RES_XML_RESOURCE_MAP_TYPE: u16 = 0x0180;
+const AXML_SORTED_FLAG: u32 = 0x0001;
+const AXML_UTF8_FLAG: u32 = 0x0100;
+const ATTR_TYPE_STRING: u8 = 0x03;
+const ATTR_TYPE_INT_DEC: u8 = 0x10;
+const ATTR_TYPE_INT_HEX: u8 = 0x11;
+
+const ANDROID_ATTR_LABEL: u32 = 0x0101_0001;
+const ANDROID_ATTR_NAME: u32 = 0x0101_0003;
+const ANDROID_ATTR_AUTHORITIES: u32 = 0x0101_0018;
+const ANDROID_ATTR_VERSION_CODE: u32 = 0x0101_021b;
+const ANDROID_ATTR_VERSION_NAME: u32 = 0x0101_021c;
+
+fn axml_u16(b: &[u8], off: usize) -> Result<u16, String> {
+    b.get(off..off + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .ok_or_else(|| format!("AXML truncated u16 at offset {off}"))
+}
+
+fn axml_u32(b: &[u8], off: usize) -> Result<u32, String> {
+    b.get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or_else(|| format!("AXML truncated u32 at offset {off}"))
+}
+
+fn axml_i32(b: &[u8], off: usize) -> Result<i32, String> {
+    Ok(axml_u32(b, off)? as i32)
+}
+
+fn decode_utf8_len(data: &[u8], pos: &mut usize) -> Result<usize, String> {
+    let b0 = *data.get(*pos).ok_or_else(|| "AXML truncated UTF-8 length".to_string())?;
+    *pos += 1;
+    if (b0 & 0x80) == 0 {
+        Ok(b0 as usize)
+    } else {
+        let b1 = *data.get(*pos).ok_or_else(|| "AXML truncated UTF-8 length2".to_string())?;
+        *pos += 1;
+        Ok((((b0 & 0x7F) as usize) << 8) | (b1 as usize))
+    }
+}
+
+fn encode_utf8_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x80 {
+        out.push(len as u8);
+    } else {
+        out.push(((len >> 8) as u8) | 0x80);
+        out.push((len & 0xFF) as u8);
+    }
+}
+
+fn decode_utf16_len(data: &[u8], pos: &mut usize) -> Result<usize, String> {
+    let w0 = axml_u16(data, *pos)?;
+    *pos += 2;
+    if (w0 & 0x8000) == 0 {
+        Ok(w0 as usize)
+    } else {
+        let w1 = axml_u16(data, *pos)?;
+        *pos += 2;
+        Ok((((w0 & 0x7FFF) as usize) << 16) | (w1 as usize))
+    }
+}
+
+fn encode_utf16_len(out: &mut Vec<u8>, len: usize) {
+    if len < 0x8000 {
+        out.extend_from_slice(&(len as u16).to_le_bytes());
+    } else {
+        let hi = ((len >> 16) as u16) | 0x8000;
+        let lo = (len & 0xFFFF) as u16;
+        out.extend_from_slice(&hi.to_le_bytes());
+        out.extend_from_slice(&lo.to_le_bytes());
+    }
+}
+
+fn decode_axml_string(data: &[u8], offset: usize, is_utf8: bool) -> Result<String, String> {
+    let mut pos = offset;
+    if is_utf8 {
+        let _utf16_len = decode_utf8_len(data, &mut pos)?;
+        let byte_len = decode_utf8_len(data, &mut pos)?;
+        let slice = data
+            .get(pos..pos + byte_len)
+            .ok_or_else(|| "AXML UTF-8 string out of bounds".to_string())?;
+        Ok(String::from_utf8_lossy(slice).into_owned())
+    } else {
+        let char_len = decode_utf16_len(data, &mut pos)?;
+        let byte_len = char_len.saturating_mul(2);
+        let slice = data
+            .get(pos..pos + byte_len)
+            .ok_or_else(|| "AXML UTF-16 string out of bounds".to_string())?;
+        let mut units = Vec::with_capacity(char_len);
+        for chunk in slice.chunks_exact(2) {
+            units.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+        }
+        Ok(String::from_utf16_lossy(&units))
+    }
+}
+
+fn encode_axml_string(out: &mut Vec<u8>, s: &str, is_utf8: bool) {
+    if is_utf8 {
+        let utf16_len = s.encode_utf16().count();
+        let bytes = s.as_bytes();
+        encode_utf8_len(out, utf16_len);
+        encode_utf8_len(out, bytes.len());
+        out.extend_from_slice(bytes);
+        out.push(0);
+    } else {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        encode_utf16_len(out, units.len());
+        for u in units {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        out.extend_from_slice(&0u16.to_le_bytes());
+    }
+}
+
+/// Patches a compiled Android Binary XML (`AndroidManifest.xml`) in place for standalone APK export:
+/// - `<manifest package="...">` -> `spec.package_id`
+/// - `<manifest android:versionCode="...">` -> `spec.version_code`
+/// - `<manifest android:versionName="...">` -> `spec.version_name`
+/// - `<application android:label="...">` -> `spec.app_name` (works for both literal & `@string/` refs)
+/// - `<provider android:authorities="<old_pkg>.*">` -> `<spec.package_id>.*`
+/// - `<permission>` / `<uses-permission android:name="<old_pkg>.*">` -> `<spec.package_id>.*`
+///
+/// Activity/Service/Receiver class names (e.g. `com.bludosdev.bbe.MainActivity`) are never rewritten,
+/// so the compiled Kotlin classes in `classes.dex` remain directly launchable under the new package ID.
+pub fn patch_android_binary_manifest(
+    axml: &[u8],
+    spec: &ExportBuildSpec,
+) -> Result<Vec<u8>, String> {
+    if axml.len() < 8 {
+        return Ok(axml.to_vec());
+    }
+    let root_type = axml_u16(axml, 0)?;
+    let root_hdr_size = axml_u16(axml, 2)? as usize;
+    if root_type != RES_XML_TYPE || root_hdr_size < 8 || root_hdr_size > axml.len() {
+        // Non-binary placeholder manifest (e.g. synthetic test fixture) — leave untouched.
+        return Ok(axml.to_vec());
+    }
+
+    let sp_offset = root_hdr_size;
+    if sp_offset + 28 > axml.len() || axml_u16(axml, sp_offset)? != RES_STRING_POOL_TYPE {
+        return Err("AXML missing leading string pool chunk".to_string());
+    }
+    let sp_hdr_size = axml_u16(axml, sp_offset + 2)? as usize;
+    let sp_chunk_size = axml_u32(axml, sp_offset + 4)? as usize;
+    if sp_hdr_size < 28 || sp_offset + sp_chunk_size > axml.len() {
+        return Err("AXML string pool chunk header out of bounds".to_string());
+    }
+    let sp_chunk = &axml[sp_offset..sp_offset + sp_chunk_size];
+    let string_count = axml_u32(sp_chunk, 8)? as usize;
+    let style_count = axml_u32(sp_chunk, 12)? as usize;
+    let sp_flags = axml_u32(sp_chunk, 16)?;
+    let strings_start = axml_u32(sp_chunk, 20)? as usize;
+    let styles_start = axml_u32(sp_chunk, 24)? as usize;
+    let is_utf8 = (sp_flags & AXML_UTF8_FLAG) != 0;
+
+    let mut strings = Vec::with_capacity(string_count + 8);
+    let strings_end = if style_count > 0 && styles_start >= strings_start {
+        styles_start.min(sp_chunk.len())
+    } else {
+        sp_chunk.len()
+    };
+    if strings_start > strings_end {
+        return Err("AXML string pool strings_start invalid".to_string());
+    }
+    let strings_blob = &sp_chunk[strings_start..strings_end];
+    for i in 0..string_count {
+        let rel_off = axml_u32(sp_chunk, sp_hdr_size + i * 4)? as usize;
+        strings.push(decode_axml_string(strings_blob, rel_off, is_utf8)?);
+    }
+
+    let style_offsets_start = sp_hdr_size + string_count * 4;
+    let style_offsets_end = style_offsets_start + style_count * 4;
+    let style_offsets_raw = if style_count > 0 && style_offsets_end <= sp_chunk.len() {
+        &sp_chunk[style_offsets_start..style_offsets_end]
+    } else {
+        &[]
+    };
+    let styles_raw = if style_count > 0 && styles_start > 0 && styles_start <= sp_chunk.len() {
+        &sp_chunk[styles_start..]
+    } else {
+        &[]
+    };
+
+    // Copy remaining chunks (resource map + XML element stream) into a mutable buffer
+    let rest_start = sp_offset + sp_chunk_size;
+    let mut rest = axml[rest_start..].to_vec();
+
+    // First pass over rest: locate RES_XML_RESOURCE_MAP_TYPE and detect original package ID
+    let mut res_map: Vec<u32> = Vec::new();
+    let mut old_package_id: Option<String> = None;
+    {
+        let mut cursor = 0usize;
+        while cursor + 8 <= rest.len() {
+            let ctype = axml_u16(&rest, cursor)?;
+            let chdr = axml_u16(&rest, cursor + 2)? as usize;
+            let csize = axml_u32(&rest, cursor + 4)? as usize;
+            if csize < 8 || cursor + csize > rest.len() {
+                break;
+            }
+            if ctype == RES_XML_RESOURCE_MAP_TYPE && chdr <= csize {
+                let count = (csize - chdr) / 4;
+                res_map.reserve(count);
+                for i in 0..count {
+                    res_map.push(axml_u32(&rest, cursor + chdr + i * 4)?);
+                }
+            } else if ctype == RES_XML_START_ELEMENT_TYPE && cursor + 36 <= rest.len() {
+                let elem_name_idx = axml_i32(&rest, cursor + 20)?;
+                let elem_name = usize::try_from(elem_name_idx)
+                    .ok()
+                    .and_then(|i| strings.get(i))
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                if elem_name == "manifest" {
+                    let attr_start = axml_u16(&rest, cursor + 24)? as usize;
+                    let attr_size = axml_u16(&rest, cursor + 26)? as usize;
+                    let attr_count = axml_u16(&rest, cursor + 28)? as usize;
+                    let attrs_base = cursor + 16 + attr_start;
+                    for a in 0..attr_count {
+                        let aoff = attrs_base + a * attr_size;
+                        if aoff + 20 > cursor + csize {
+                            break;
+                        }
+                        let aname_idx = axml_i32(&rest, aoff + 4)?;
+                        let aname = usize::try_from(aname_idx)
+                            .ok()
+                            .and_then(|i| strings.get(i))
+                            .map(|s| s.as_str())
+                            .unwrap_or("");
+                        if aname == "package" {
+                            let dtype = rest[aoff + 15];
+                            let dval = axml_u32(&rest, aoff + 16)? as usize;
+                            if dtype == ATTR_TYPE_STRING {
+                                if let Some(pkg) = strings.get(dval) {
+                                    old_package_id = Some(pkg.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cursor += csize;
+        }
+    }
+
+    let old_pkg_prefix = old_package_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s}."));
+
+    fn push_str(strings: &mut Vec<String>, val: String) -> u32 {
+        let idx = strings.len() as u32;
+        strings.push(val);
+        idx
+    }
+
+    // Second pass: patch target attributes in place (pointing string attributes at appended indices
+    // so existing string pool indices, resource map indices, and style indices remain untouched).
+    let mut cursor = 0usize;
+    while cursor + 8 <= rest.len() {
+        let ctype = axml_u16(&rest, cursor)?;
+        let csize = axml_u32(&rest, cursor + 4)? as usize;
+        if csize < 8 || cursor + csize > rest.len() {
+            break;
+        }
+        if ctype == RES_XML_START_ELEMENT_TYPE && cursor + 36 <= rest.len() {
+            let elem_name_idx = axml_i32(&rest, cursor + 20)?;
+            let elem_name = usize::try_from(elem_name_idx)
+                .ok()
+                .and_then(|i| strings.get(i))
+                .cloned()
+                .unwrap_or_default();
+            let attr_start = axml_u16(&rest, cursor + 24)? as usize;
+            let attr_size = axml_u16(&rest, cursor + 26)? as usize;
+            let attr_count = axml_u16(&rest, cursor + 28)? as usize;
+            let attrs_base = cursor + 16 + attr_start;
+
+            for a in 0..attr_count {
+                let aoff = attrs_base + a * attr_size;
+                if aoff + 20 > cursor + csize {
+                    break;
+                }
+                let aname_idx = axml_i32(&rest, aoff + 4)?;
+                let aname_u = usize::try_from(aname_idx).ok();
+                let res_id = aname_u.and_then(|i| res_map.get(i).copied()).unwrap_or(0);
+                let aname = aname_u
+                    .and_then(|i| strings.get(i))
+                    .cloned()
+                    .unwrap_or_default();
+                let dtype = rest[aoff + 15];
+                let dval = axml_u32(&rest, aoff + 16)?;
+
+                if elem_name == "manifest" {
+                    if aname == "package" && !spec.package_id.is_empty() {
+                        let new_idx = push_str(&mut strings, spec.package_id.clone());
+                        rest[aoff + 8..aoff + 12].copy_from_slice(&(new_idx as i32).to_le_bytes());
+                        rest[aoff + 15] = ATTR_TYPE_STRING;
+                        rest[aoff + 16..aoff + 20].copy_from_slice(&new_idx.to_le_bytes());
+                    } else if (res_id == ANDROID_ATTR_VERSION_CODE || aname == "versionCode")
+                        && (dtype == ATTR_TYPE_INT_DEC || dtype == ATTR_TYPE_INT_HEX)
+                    {
+                        rest[aoff + 16..aoff + 20].copy_from_slice(&spec.version_code.to_le_bytes());
+                    } else if (res_id == ANDROID_ATTR_VERSION_NAME || aname == "versionName")
+                        && !spec.version_name.is_empty()
+                    {
+                        let new_idx = push_str(&mut strings, spec.version_name.clone());
+                        rest[aoff + 8..aoff + 12].copy_from_slice(&(new_idx as i32).to_le_bytes());
+                        rest[aoff + 15] = ATTR_TYPE_STRING;
+                        rest[aoff + 16..aoff + 20].copy_from_slice(&new_idx.to_le_bytes());
+                    }
+                } else if elem_name == "application"
+                    && (res_id == ANDROID_ATTR_LABEL || aname == "label")
+                    && !spec.app_name.is_empty()
+                {
+                    let new_idx = push_str(&mut strings, spec.app_name.clone());
+                    rest[aoff + 8..aoff + 12].copy_from_slice(&(new_idx as i32).to_le_bytes());
+                    rest[aoff + 15] = ATTR_TYPE_STRING;
+                    rest[aoff + 16..aoff + 20].copy_from_slice(&new_idx.to_le_bytes());
+                } else if elem_name == "provider"
+                    && (res_id == ANDROID_ATTR_AUTHORITIES || aname == "authorities")
+                    && dtype == ATTR_TYPE_STRING
+                {
+                    if let Some(new_auth) = old_pkg_prefix.as_deref().and_then(|prefix| {
+                        strings
+                            .get(dval as usize)
+                            .and_then(|cur| cur.strip_prefix(prefix))
+                            .map(|suffix| format!("{}.{}", spec.package_id, suffix))
+                    }) {
+                        let new_idx = push_str(&mut strings, new_auth);
+                        rest[aoff + 8..aoff + 12]
+                            .copy_from_slice(&(new_idx as i32).to_le_bytes());
+                        rest[aoff + 16..aoff + 20].copy_from_slice(&new_idx.to_le_bytes());
+                    }
+                } else if (elem_name == "permission" || elem_name == "uses-permission")
+                    && (res_id == ANDROID_ATTR_NAME || aname == "name")
+                    && dtype == ATTR_TYPE_STRING
+                {
+                    if let Some(new_perm) = old_pkg_prefix.as_deref().and_then(|prefix| {
+                        strings
+                            .get(dval as usize)
+                            .and_then(|cur| cur.strip_prefix(prefix))
+                            .map(|suffix| format!("{}.{}", spec.package_id, suffix))
+                    }) {
+                        let new_idx = push_str(&mut strings, new_perm);
+                        rest[aoff + 8..aoff + 12]
+                            .copy_from_slice(&(new_idx as i32).to_le_bytes());
+                        rest[aoff + 16..aoff + 20].copy_from_slice(&new_idx.to_le_bytes());
+                    }
+                }
+            }
+        }
+        cursor += csize;
+    }
+
+    // Rebuild RES_STRING_POOL_TYPE chunk
+    let mut new_offsets: Vec<u32> = Vec::with_capacity(strings.len());
+    let mut new_strings_blob: Vec<u8> = Vec::with_capacity(strings_blob.len() + 256);
+    for s in &strings {
+        new_offsets.push(new_strings_blob.len() as u32);
+        encode_axml_string(&mut new_strings_blob, s, is_utf8);
+    }
+    while (new_strings_blob.len() % 4) != 0 {
+        new_strings_blob.push(0);
+    }
+
+    let new_sp_hdr_size: u16 = 28;
+    let new_strings_start =
+        (new_sp_hdr_size as usize) + new_offsets.len() * 4 + style_offsets_raw.len();
+    let new_styles_start = if style_count > 0 && !styles_raw.is_empty() {
+        new_strings_start + new_strings_blob.len()
+    } else {
+        0
+    };
+    let mut new_sp_chunk = Vec::with_capacity(
+        new_strings_start + new_strings_blob.len() + styles_raw.len(),
+    );
+    let new_sp_size =
+        (new_strings_start + new_strings_blob.len() + styles_raw.len()) as u32;
+    let new_sp_flags = sp_flags & !AXML_SORTED_FLAG;
+
+    new_sp_chunk.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+    new_sp_chunk.extend_from_slice(&new_sp_hdr_size.to_le_bytes());
+    new_sp_chunk.extend_from_slice(&new_sp_size.to_le_bytes());
+    new_sp_chunk.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    new_sp_chunk.extend_from_slice(&(style_count as u32).to_le_bytes());
+    new_sp_chunk.extend_from_slice(&new_sp_flags.to_le_bytes());
+    new_sp_chunk.extend_from_slice(&(new_strings_start as u32).to_le_bytes());
+    new_sp_chunk.extend_from_slice(&(new_styles_start as u32).to_le_bytes());
+    for off in &new_offsets {
+        new_sp_chunk.extend_from_slice(&off.to_le_bytes());
+    }
+    new_sp_chunk.extend_from_slice(style_offsets_raw);
+    new_sp_chunk.extend_from_slice(&new_strings_blob);
+    new_sp_chunk.extend_from_slice(styles_raw);
+
+    let total_size = (root_hdr_size + new_sp_chunk.len() + rest.len()) as u32;
+    let mut out = Vec::with_capacity(total_size as usize);
+    out.extend_from_slice(&axml[..root_hdr_size]);
+    out[4..8].copy_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&new_sp_chunk);
+    out.extend_from_slice(&rest);
+    Ok(out)
+}
+
+fn patch_manifest_zip_entry(entry: &mut RawZipEntry, spec: &ExportBuildSpec) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let raw_xml = match entry.method {
+        0 => entry.data.clone(),
+        8 => {
+            let mut decoder = flate2::read::DeflateDecoder::new(entry.data.as_slice());
+            let mut buf = Vec::with_capacity(entry.uncomp_size as usize);
+            decoder
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed to inflate template AndroidManifest.xml: {e}"))?;
+            buf
+        }
+        other => {
+            return Err(format!(
+                "unsupported compression method {other} on template AndroidManifest.xml"
+            ));
+        }
+    };
+
+    let patched = patch_android_binary_manifest(&raw_xml, spec)?;
+    let crc = zip_crc32(&patched);
+    let uncomp_len = patched.len() as u32;
+
+    if entry.method == 8 {
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(&patched)
+            .map_err(|e| format!("failed to deflate patched AndroidManifest.xml: {e}"))?;
+        let deflated = encoder
+            .finish()
+            .map_err(|e| format!("failed to finish deflating AndroidManifest.xml: {e}"))?;
+        entry.comp_size = deflated.len() as u32;
+        entry.uncomp_size = uncomp_len;
+        entry.crc32 = crc;
+        entry.flags &= !0x0008;
+        entry.data = deflated;
+    } else {
+        entry.comp_size = uncomp_len;
+        entry.uncomp_size = uncomp_len;
+        entry.crc32 = crc;
+        entry.flags &= !0x0008;
+        entry.data = patched;
+    }
+    Ok(())
+}
+
+/// Packs the unsigned Android APK in memory: patches `AndroidManifest.xml` (package ID, app name,
+/// versionCode, versionName, FileProvider authorities & app-scoped permissions), strips template
+/// signatures, injects `assets/game.bbpak` + `assets/bbe_export_meta.json`, and preserves
+/// 4-byte / 16 KB `.so` alignment.
+fn pack_android_apk_bytes(
     template_apk_path: &std::path::Path,
     pak_bytes: &[u8],
     spec: &ExportBuildSpec,
-    output_apk_path: &std::path::Path,
-) -> Result<PlatformExportReport, String> {
+) -> Result<(Vec<u8>, usize), String> {
     if !template_apk_path.is_file() {
         return Err(format!(
             "Android export template not found at '{}'. Download bbe-android-template.apk from GitHub Releases into your templates folder.",
@@ -649,6 +1106,15 @@ pub fn export_android_apk_from_template(
             && e.name != "assets/bbe_export_meta.json"
     });
 
+    // Patch AndroidManifest.xml so exported games install side-by-side with Studio
+    // under their own package_id, app_name, version_code, version_name, and provider authorities.
+    for entry in &mut entries {
+        if entry.name == "AndroidManifest.xml" {
+            patch_manifest_zip_entry(entry, spec)?;
+            break;
+        }
+    }
+
     let meta_json = serde_json::to_vec_pretty(spec)
         .map_err(|e| format!("failed to serialize export metadata: {e}"))?;
     entries.push(make_stored_zip_entry("assets/game.bbpak", pak_bytes.to_vec()));
@@ -663,7 +1129,23 @@ pub fn export_android_apk_from_template(
         manifest_mf.into_bytes(),
     ));
 
+    let entries_written = entries.len();
     let apk_bytes = write_aligned_zip(&entries);
+    Ok((apk_bytes, entries_written))
+}
+
+/// Fast ~5s Android APK exporter (no Gradle required):
+/// Takes a prebuilt `bbe-android-template.apk`, patches `AndroidManifest.xml` for the target
+/// `package_id`/`app_name`/`versionCode`/`versionName`/authorities, strips template signatures,
+/// injects `assets/game.bbpak` + `assets/bbe_export_meta.json`, preserves 16KB `.so` alignment,
+/// and writes the finished APK into `<output_apk_path>`.
+pub fn export_android_apk_from_template(
+    template_apk_path: &std::path::Path,
+    pak_bytes: &[u8],
+    spec: &ExportBuildSpec,
+    output_apk_path: &std::path::Path,
+) -> Result<PlatformExportReport, String> {
+    let (apk_bytes, entries_written) = pack_android_apk_bytes(template_apk_path, pak_bytes, spec)?;
     if let Some(parent) = output_apk_path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("failed to create exports dir: {e}"))?;
     }
@@ -675,18 +1157,18 @@ pub fn export_android_apk_from_template(
         output_path: output_apk_path.to_path_buf(),
         pak_bytes: pak_bytes.len(),
         total_bytes: apk_bytes.len() as u64,
-        entries_written: entries.len(),
+        entries_written,
         signing_fingerprint: None,
         signing_key_vault_path: None,
     })
 }
 
-
-/// Fast signed Android APK exporter:
-/// Packs `assets/game.bbpak` + metadata into the template APK with 16 KB `.so` alignment,
-/// loads or generates a unique per-project ECDSA P-256 signing key stored in `key_vault_dir`
-/// (outside app-private data), signs the APK using **Android APK Signature Scheme v2**,
-/// cryptographically verifies the v2 signature, and writes the signed APK to `output_apk_path`.
+/// Fast signed Android APK exporter (single-write in-memory pipeline):
+/// Patches `AndroidManifest.xml`, packs `assets/game.bbpak` + metadata into the template APK in
+/// memory with 16 KB `.so` alignment, loads or generates a unique per-project ECDSA P-256 signing
+/// key stored in `key_vault_dir` (outside app-private data), signs the APK using **Android APK
+/// Signature Scheme v2**, cryptographically verifies the v2 signature, and writes the signed APK
+/// once to `output_apk_path`.
 pub fn export_android_apk_from_template_signed(
     template_apk_path: &std::path::Path,
     pak_bytes: &[u8],
@@ -695,10 +1177,8 @@ pub fn export_android_apk_from_template_signed(
     key_vault_dir: &std::path::Path,
     stored_outside_app_data: bool,
 ) -> Result<PlatformExportReport, String> {
-    let mut report =
-        export_android_apk_from_template(template_apk_path, pak_bytes, spec, output_apk_path)?;
-    let unsigned_apk = std::fs::read(output_apk_path)
-        .map_err(|e| format!("failed to read packed unsigned APK for signing: {e}"))?;
+    let (unsigned_apk, entries_written) =
+        pack_android_apk_bytes(template_apk_path, pak_bytes, spec)?;
     let (key, _created) = crate::signing::ensure_project_signing_key(
         key_vault_dir,
         &spec.package_id,
@@ -708,12 +1188,21 @@ pub fn export_android_apk_from_template_signed(
     )?;
     let signed_apk = crate::signing::sign_apk_v2(&unsigned_apk, &key)?;
     let verified = crate::signing::verify_apk_v2(&signed_apk)?;
+    if let Some(parent) = output_apk_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("failed to create exports dir: {e}"))?;
+    }
     std::fs::write(output_apk_path, &signed_apk)
         .map_err(|e| format!("failed to write v2-signed APK: {e}"))?;
-    report.total_bytes = signed_apk.len() as u64;
-    report.signing_fingerprint = Some(verified.sha256_fingerprint);
-    report.signing_key_vault_path = Some(key.info.vault_file_path.clone());
-    Ok(report)
+
+    Ok(PlatformExportReport {
+        target: ExportTarget::AndroidApk,
+        output_path: output_apk_path.to_path_buf(),
+        pak_bytes: pak_bytes.len(),
+        total_bytes: signed_apk.len() as u64,
+        entries_written,
+        signing_fingerprint: Some(verified.sha256_fingerprint),
+        signing_key_vault_path: Some(key.info.vault_file_path.clone()),
+    })
 }
 
 /// Generates a ready-to-build Gradle Android project scaffold inside `<output_dir>`
@@ -1207,5 +1696,193 @@ mod tests {
         assert!(has_backup, "Rotating key must back up previous key file");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn build_synthetic_axml(is_utf8: bool) -> Vec<u8> {
+        let strings: Vec<&str> = vec![
+            "label",                                                    // 0 -> 0x01010001
+            "name",                                                     // 1 -> 0x01010003
+            "authorities",                                              // 2 -> 0x01010018
+            "versionCode",                                              // 3 -> 0x0101021b
+            "versionName",                                              // 4 -> 0x0101021c
+            "manifest",                                                 // 5
+            "package",                                                  // 6
+            "com.bludosdev.bbe",                                        // 7
+            "1.0.0",                                                    // 8
+            "application",                                              // 9
+            "BludosBittenEngine",                                       // 10
+            "activity",                                                 // 11
+            "com.bludosdev.bbe.MainActivity",                           // 12
+            "provider",                                                 // 13
+            "com.bludosdev.bbe.fileprovider",                           // 14
+            "permission",                                               // 15
+            "com.bludosdev.bbe.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION", // 16
+        ];
+        let mut offsets = Vec::new();
+        let mut blob = Vec::new();
+        for s in &strings {
+            offsets.push(blob.len() as u32);
+            encode_axml_string(&mut blob, s, is_utf8);
+        }
+        while blob.len() % 4 != 0 {
+            blob.push(0);
+        }
+        let sp_hdr: u16 = 28;
+        let strings_start = sp_hdr as u32 + (offsets.len() * 4) as u32;
+        let sp_size = strings_start + blob.len() as u32;
+        let mut sp = Vec::new();
+        sp.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+        sp.extend_from_slice(&sp_hdr.to_le_bytes());
+        sp.extend_from_slice(&sp_size.to_le_bytes());
+        sp.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        sp.extend_from_slice(&0u32.to_le_bytes()); // style_count
+        sp.extend_from_slice(&(if is_utf8 { AXML_UTF8_FLAG } else { 0 }).to_le_bytes());
+        sp.extend_from_slice(&strings_start.to_le_bytes());
+        sp.extend_from_slice(&0u32.to_le_bytes()); // styles_start
+        for off in &offsets {
+            sp.extend_from_slice(&off.to_le_bytes());
+        }
+        sp.extend_from_slice(&blob);
+
+        let res_ids: [u32; 5] = [
+            ANDROID_ATTR_LABEL,
+            ANDROID_ATTR_NAME,
+            ANDROID_ATTR_AUTHORITIES,
+            ANDROID_ATTR_VERSION_CODE,
+            ANDROID_ATTR_VERSION_NAME,
+        ];
+        let mut rmap = Vec::new();
+        rmap.extend_from_slice(&RES_XML_RESOURCE_MAP_TYPE.to_le_bytes());
+        rmap.extend_from_slice(&8u16.to_le_bytes());
+        rmap.extend_from_slice(&(8 + res_ids.len() as u32 * 4).to_le_bytes());
+        for id in res_ids {
+            rmap.extend_from_slice(&id.to_le_bytes());
+        }
+
+        let make_elem = |name_idx: i32, attrs: &[(i32, i32, u8, u32)]| -> Vec<u8> {
+            let chunk_size = 36 + attrs.len() * 20;
+            let mut c = Vec::with_capacity(chunk_size);
+            c.extend_from_slice(&RES_XML_START_ELEMENT_TYPE.to_le_bytes());
+            c.extend_from_slice(&16u16.to_le_bytes());
+            c.extend_from_slice(&(chunk_size as u32).to_le_bytes());
+            c.extend_from_slice(&1u32.to_le_bytes()); // line
+            c.extend_from_slice(&(-1i32).to_le_bytes()); // comment
+            c.extend_from_slice(&(-1i32).to_le_bytes()); // ns
+            c.extend_from_slice(&name_idx.to_le_bytes());
+            c.extend_from_slice(&20u16.to_le_bytes()); // attr_start
+            c.extend_from_slice(&20u16.to_le_bytes()); // attr_size
+            c.extend_from_slice(&(attrs.len() as u16).to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            c.extend_from_slice(&0u16.to_le_bytes());
+            for &(aname, raw_val, dtype, data) in attrs {
+                c.extend_from_slice(&(-1i32).to_le_bytes());
+                c.extend_from_slice(&aname.to_le_bytes());
+                c.extend_from_slice(&raw_val.to_le_bytes());
+                c.extend_from_slice(&8u16.to_le_bytes());
+                c.push(0);
+                c.push(dtype);
+                c.extend_from_slice(&data.to_le_bytes());
+            }
+            c
+        };
+
+        let mut rest = Vec::new();
+        rest.extend_from_slice(&rmap);
+        rest.extend_from_slice(&make_elem(
+            5, // manifest
+            &[
+                (6, 7, ATTR_TYPE_STRING, 7),
+                (3, -1, ATTR_TYPE_INT_DEC, 1),
+                (4, 8, ATTR_TYPE_STRING, 8),
+            ],
+        ));
+        rest.extend_from_slice(&make_elem(9, &[(0, 10, ATTR_TYPE_STRING, 10)])); // application
+        rest.extend_from_slice(&make_elem(11, &[(1, 12, ATTR_TYPE_STRING, 12)])); // activity
+        rest.extend_from_slice(&make_elem(13, &[(2, 14, ATTR_TYPE_STRING, 14)])); // provider
+        rest.extend_from_slice(&make_elem(15, &[(1, 16, ATTR_TYPE_STRING, 16)])); // permission
+
+        let total_size = (8 + sp.len() + rest.len()) as u32;
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(&RES_XML_TYPE.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&sp);
+        out.extend_from_slice(&rest);
+        out
+    }
+
+    #[test]
+    fn axml_manifest_patcher_rewrites_identity_and_preserves_activity_class_in_utf8_and_utf16() {
+        let spec = ExportBuildSpec {
+            app_name: "Rotting Hotel".to_string(),
+            package_id: "com.goydevv.rottinghotel".to_string(),
+            version_code: 42,
+            version_name: "2.3.1".to_string(),
+            permissions: vec!["android.permission.INTERNET".to_string()],
+            orientation: "Landscape".to_string(),
+            renderer_preference: "Vulkan".to_string(),
+            target_fps: 60,
+            use_gradle: false,
+        };
+
+        for is_utf8 in [false, true] {
+            let orig = build_synthetic_axml(is_utf8);
+            let patched = patch_android_binary_manifest(&orig, &spec).expect("patch AXML");
+            assert_eq!(axml_u32(&patched, 4).unwrap() as usize, patched.len());
+
+            // Decode patched string pool
+            let sp_size = axml_u32(&patched, 12).unwrap() as usize;
+            let sp = &patched[8..8 + sp_size];
+            let scount = axml_u32(sp, 8).unwrap() as usize;
+            let sflags = axml_u32(sp, 16).unwrap();
+            let sstart = axml_u32(sp, 20).unwrap() as usize;
+            let utf8 = (sflags & AXML_UTF8_FLAG) != 0;
+            let mut decoded = Vec::with_capacity(scount);
+            for i in 0..scount {
+                let off = axml_u32(sp, 28 + i * 4).unwrap() as usize;
+                decoded.push(decode_axml_string(&sp[sstart..], off, utf8).unwrap());
+            }
+
+            assert!(decoded.contains(&"com.goydevv.rottinghotel".to_string()));
+            assert!(decoded.contains(&"Rotting Hotel".to_string()));
+            assert!(decoded.contains(&"2.3.1".to_string()));
+            assert!(decoded.contains(&"com.goydevv.rottinghotel.fileprovider".to_string()));
+            assert!(decoded.contains(
+                &"com.goydevv.rottinghotel.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION".to_string()
+            ));
+            // Activity class name MUST stay untouched!
+            assert!(decoded.contains(&"com.bludosdev.bbe.MainActivity".to_string()));
+
+            // Verify versionCode integer attribute updated to 42 and activity still points to MainActivity
+            let rest = &patched[8 + sp_size..];
+            let mut cursor = 0usize;
+            let mut saw_version_code = false;
+            let mut saw_activity_unchanged = false;
+            while cursor + 8 <= rest.len() {
+                let ctype = axml_u16(rest, cursor).unwrap();
+                let csize = axml_u32(rest, cursor + 4).unwrap() as usize;
+                if ctype == RES_XML_START_ELEMENT_TYPE {
+                    let ename = &decoded[axml_i32(rest, cursor + 20).unwrap() as usize];
+                    let acount = axml_u16(rest, cursor + 28).unwrap() as usize;
+                    for a in 0..acount {
+                        let aoff = cursor + 36 + a * 20;
+                        let aname = &decoded[axml_i32(rest, aoff + 4).unwrap() as usize];
+                        let dval = axml_u32(rest, aoff + 16).unwrap();
+                        if ename == "manifest" && aname == "versionCode" {
+                            assert_eq!(dval, 42);
+                            saw_version_code = true;
+                        }
+                        if ename == "activity" && aname == "name" {
+                            assert_eq!(decoded[dval as usize], "com.bludosdev.bbe.MainActivity");
+                            saw_activity_unchanged = true;
+                        }
+                    }
+                }
+                cursor += csize;
+            }
+            assert!(saw_version_code);
+            assert!(saw_activity_unchanged);
+        }
     }
 }
