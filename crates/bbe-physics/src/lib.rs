@@ -910,6 +910,147 @@ impl PhysicsWorld {
         removed
     }
 
+    fn collect_contact_neighbors(&self, colliders: &[ColliderHandle], exclude_body: Option<RigidBodyHandle>) -> Vec<RigidBodyHandle> {
+        let mut neighbors = Vec::new();
+        for &col in colliders {
+            for pair in self.inner.narrow_phase.contact_pairs_with(col) {
+                let other_col = if pair.collider1 == col {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                if let Some(other_rb) = self
+                    .inner
+                    .colliders
+                    .get(other_col)
+                    .and_then(|c| c.parent())
+                {
+                    if Some(other_rb) != exclude_body && !neighbors.contains(&other_rb) {
+                        neighbors.push(other_rb);
+                    }
+                }
+            }
+        }
+        neighbors
+    }
+
+    /// Enables or disables a rigid body and its attached colliders in O(1) for zero-alloc object
+    /// pooling. When disabling, wakes only contacting neighbor islands (e.g. a sleeping stack
+    /// resting on a disabled floor) without disturbing unrelated sleeping bodies.
+    pub fn set_body_enabled(&mut self, body: BodyHandle, enabled: bool) -> bool {
+        let Some(rb) = self.inner.bodies.get(body.0) else {
+            return false;
+        };
+        if rb.is_enabled() == enabled {
+            return true;
+        }
+        let cols: Vec<ColliderHandle> = rb.colliders().to_vec();
+        let neighbors_to_wake = if !enabled {
+            self.collect_contact_neighbors(&cols, Some(body.0))
+        } else {
+            Vec::new()
+        };
+        if let Some(rb_mut) = self.inner.bodies.get_mut(body.0) {
+            rb_mut.set_enabled(enabled);
+            if enabled && rb_mut.is_dynamic() {
+                rb_mut.wake_up(true);
+            }
+        }
+        for col in cols {
+            if let Some(c) = self.inner.colliders.get_mut(col) {
+                c.set_enabled(enabled);
+            }
+        }
+        for neighbor in neighbors_to_wake {
+            self.inner.islands.wake_up(&mut self.inner.bodies, neighbor, true);
+        }
+        self.queries_dirty = true;
+        true
+    }
+
+    pub fn is_body_enabled(&self, body: BodyHandle) -> Option<bool> {
+        self.inner.bodies.get(body.0).map(|rb| rb.is_enabled())
+    }
+
+    pub fn set_body_enabled_by_node(&mut self, node_id: u64, enabled: bool) -> bool {
+        let Some(&body) = self.node_to_body.get(&node_id) else {
+            return false;
+        };
+        self.set_body_enabled(body, enabled)
+    }
+
+    /// Enables or disables a single collider in O(1) without removing it from the world.
+    pub fn set_collider_enabled(&mut self, collider: ColliderId, enabled: bool) -> bool {
+        let Some(col) = self.inner.colliders.get(collider.0) else {
+            return false;
+        };
+        if col.is_enabled() == enabled {
+            return true;
+        }
+        let parent = col.parent();
+        let neighbors_to_wake = if !enabled {
+            self.collect_contact_neighbors(&[collider.0], parent)
+        } else {
+            Vec::new()
+        };
+        if let Some(c_mut) = self.inner.colliders.get_mut(collider.0) {
+            c_mut.set_enabled(enabled);
+        }
+        for neighbor in neighbors_to_wake {
+            self.inner.islands.wake_up(&mut self.inner.bodies, neighbor, true);
+        }
+        self.queries_dirty = true;
+        true
+    }
+
+    pub fn is_collider_enabled(&self, collider: ColliderId) -> Option<bool> {
+        self.inner.colliders.get(collider.0).map(|c| c.is_enabled())
+    }
+
+    /// Updates a collider's collision layer and mask bitfields at runtime in O(1).
+    pub fn set_collision_groups(&mut self, collider: ColliderId, layer: u32, mask: u32) -> bool {
+        let Some(c_mut) = self.inner.colliders.get_mut(collider.0) else {
+            return false;
+        };
+        c_mut.set_collision_groups(InteractionGroups::new(
+            Group::from_bits_truncate(layer),
+            Group::from_bits_truncate(mask),
+            InteractionTestMode::And,
+        ));
+        self.queries_dirty = true;
+        true
+    }
+
+    /// Resets velocities, forces, torques, pose, and enabled state on a pooled rigid body in O(1)
+    /// without destroying or recreating broadphase entries.
+    pub fn reset_body_for_pool(
+        &mut self,
+        body: BodyHandle,
+        position: Vec3,
+        rotation: Quat,
+        enabled: bool,
+    ) -> bool {
+        let Some(rb) = self.inner.bodies.get_mut(body.0) else {
+            return false;
+        };
+        let rot = if rotation.length_squared() > 1e-12 {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        rb.set_linvel(Vector::ZERO, false);
+        rb.set_angvel(Vector::ZERO, false);
+        rb.reset_forces(false);
+        rb.reset_torques(false);
+        let pose = Pose::from_parts(to_rapier_vec(position), to_rapier_rot(rot));
+        if rb.is_kinematic() {
+            rb.set_next_kinematic_position(pose);
+        }
+        rb.set_position(pose, enabled);
+        self.queries_dirty = true;
+        self.set_body_enabled(body, enabled)
+    }
+
     pub fn set_body_pose(&mut self, node_id: u64, pos: [f32; 3], rot: [f32; 4]) -> bool {
         let Some(&body) = self.node_to_body.get(&node_id) else {
             return false;
@@ -1934,6 +2075,73 @@ impl PhysicsWorld {
             }
             true
         });
+    }
+}
+
+/// Zero-allocation O(1) rigid-body pool backed by `PhysicsWorld::set_body_enabled` and
+/// `reset_body_for_pool`. Pre-allocates bodies + colliders once so spawning/despawning thousands
+/// of projectiles, debris pieces, or props never stalls broadphase or heap allocation.
+#[derive(Debug, Default)]
+pub struct PhysicsBodyPool {
+    free: Vec<BodyHandle>,
+    total_allocated: usize,
+}
+
+impl PhysicsBodyPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates `count` disabled bodies with identical body/collider descriptors.
+    pub fn preallocate(
+        world: &mut PhysicsWorld,
+        count: usize,
+        body_desc: &RigidBodyDesc,
+        collider_desc: &ColliderDesc,
+    ) -> Self {
+        let mut free = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (bh, _) = world.add_body_with_collider(*body_desc, collider_desc.clone());
+            world.set_body_enabled(bh, false);
+            free.push(bh);
+        }
+        Self {
+            free,
+            total_allocated: count,
+        }
+    }
+
+    /// Acquires a pooled body in O(1), resetting velocity/forces and placing it at `(position, rotation)`.
+    pub fn acquire(
+        &mut self,
+        world: &mut PhysicsWorld,
+        position: Vec3,
+        rotation: Quat,
+    ) -> Option<BodyHandle> {
+        let bh = self.free.pop()?;
+        world.reset_body_for_pool(bh, position, rotation, true);
+        Some(bh)
+    }
+
+    /// Returns a body to the pool in O(1), zeroing velocities and disabling it from simulation & queries.
+    pub fn release(&mut self, world: &mut PhysicsWorld, body: BodyHandle) -> bool {
+        if !world.reset_body_for_pool(body, Vec3::ZERO, Quat::IDENTITY, false) {
+            return false;
+        }
+        self.free.push(body);
+        true
+    }
+
+    pub fn available(&self) -> usize {
+        self.free.len()
+    }
+
+    pub fn in_use(&self) -> usize {
+        self.total_allocated.saturating_sub(self.free.len())
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.total_allocated
     }
 }
 
@@ -3696,5 +3904,115 @@ mod tests {
             end_y > 1.05,
             "character should autostep onto dynamic prop (end_y={end_y})"
         );
+    }
+
+    #[test]
+    fn body_and_collider_enable_disable_toggles_simulation_raycasts_and_wakes_resting_stack() {
+        let mut world = PhysicsWorld::default();
+        let (floor, floor_col) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(5.0, 0.5, 5.0)),
+        );
+        let (crate_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 1.05, 0.0)),
+            ColliderDesc::cuboid(Vec3::splat(0.5)),
+        );
+        // Distant unrelated body that should fall asleep and stay asleep when `floor` is disabled.
+        let (_far_floor, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(100.0, 0.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(5.0, 0.5, 5.0)),
+        );
+        let (far_crate, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(100.0, 1.05, 0.0)),
+            ColliderDesc::cuboid(Vec3::splat(0.5)),
+        );
+
+        // Let both crates settle and go to sleep
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(world.raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 10.0, true).is_some());
+        let rested_y = world.body_transform(crate_body).unwrap().position.y;
+        assert!(world.is_body_sleeping(crate_body));
+        assert!(world.is_body_sleeping(far_crate));
+
+        // Disable floor: resting crate must wake & fall, distant crate must remain asleep!
+        assert!(world.set_body_enabled(floor, false));
+        assert_eq!(world.is_body_enabled(floor), Some(false));
+        assert_eq!(world.is_collider_enabled(floor_col), Some(false));
+        assert!(world.is_body_sleeping(far_crate));
+
+        for _ in 0..30 {
+            world.step(1.0 / 60.0);
+        }
+        let fallen_y = world.body_transform(crate_body).unwrap().position.y;
+        assert!(fallen_y < rested_y - 0.5, "crate should fall after floor disabled: {fallen_y} vs {rested_y}");
+        assert!(world.is_body_sleeping(far_crate));
+
+        // Disable crate itself: stops falling & raycast misses both disabled bodies
+        assert!(world.set_body_enabled(crate_body, false));
+        let frozen_y = world.body_transform(crate_body).unwrap().position.y;
+        for _ in 0..20 {
+            world.step(1.0 / 60.0);
+        }
+        assert!((world.body_transform(crate_body).unwrap().position.y - frozen_y).abs() < 1e-4);
+        assert!(world.raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 20.0, true).is_none());
+
+        // Re-enable floor: after query sync, raycast hits again immediately
+        assert!(world.set_body_enabled(floor, true));
+        world.sync_query_pipeline();
+        assert!(world.raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 10.0, true).is_some());
+    }
+
+    #[test]
+    fn physics_body_pool_reuses_bodies_in_o1_without_growing_world_count() {
+        let mut world = PhysicsWorld::default();
+        let mut pool = PhysicsBodyPool::preallocate(
+            &mut world,
+            16,
+            &RigidBodyDesc::dynamic(Vec3::ZERO),
+            &ColliderDesc::sphere(0.25),
+        );
+        assert_eq!(world.body_count(), 16);
+        assert_eq!(world.collider_count(), 16);
+        assert_eq!(pool.available(), 16);
+        assert_eq!(pool.in_use(), 0);
+
+        let b1 = pool.acquire(&mut world, Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY).unwrap();
+        assert_eq!(pool.available(), 15);
+        assert_eq!(pool.in_use(), 1);
+        world.apply_impulse(b1, Vec3::new(10.0, 0.0, 0.0));
+        for _ in 0..20 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(world.body_transform(b1).unwrap().position.x > 0.5);
+
+        // Release and re-acquire: velocities must be reset to zero and world counts unchanged
+        assert!(pool.release(&mut world, b1));
+        assert_eq!(pool.available(), 16);
+        let b2 = pool.acquire(&mut world, Vec3::new(0.0, 10.0, 0.0), Quat::IDENTITY).unwrap();
+        assert_eq!(b1, b2);
+        let vel = world.linear_velocity(b2).unwrap();
+        assert!(vel.length_squared() < 1e-6, "pooled body must have zero velocity on re-acquire");
+        assert_eq!(world.body_count(), 16);
+        assert_eq!(world.collider_count(), 16);
+    }
+
+    #[test]
+    fn set_collision_groups_updates_raycast_filtering_at_runtime() {
+        let mut world = PhysicsWorld::default();
+        let (_b, col) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 5.0)),
+            { let mut d = ColliderDesc::cuboid(Vec3::splat(0.5)); d.collision_layer = 1 << 0; d.collision_mask = u32::MAX; d },
+        );
+        world.sync_query_pipeline();
+        assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 0, 1 << 0, false).is_some());
+        assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 1, 1 << 1, false).is_none());
+
+        // Switch collider to layer 1 at runtime
+        assert!(world.set_collision_groups(col, 1 << 1, u32::MAX));
+        world.sync_query_pipeline();
+        assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 0, 1 << 0, false).is_none());
+        assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 1, 1 << 1, false).is_some());
     }
 }
