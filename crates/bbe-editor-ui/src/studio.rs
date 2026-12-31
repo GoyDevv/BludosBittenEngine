@@ -10188,95 +10188,65 @@ impl BbeStudioUi {
 }
 
 pub fn paint_bbe_logo(painter: &egui::Painter, rect: Rect) {
+    // Pure-monochrome "Bitten Monolith" logo matching Android launcher & splash screen.
     let map = |x: f32, y: f32| -> Pos2 {
-        let nx = (x - 24.0) / 60.0;
-        let ny = (y - 24.0) / 60.0;
-        pos2(rect.left() + nx * rect.width(), rect.top() + ny * rect.height())
+        pos2(
+            rect.left() + (x / 64.0) * rect.width(),
+            rect.top() + (y / 64.0) * rect.height(),
+        )
     };
-    let s = (rect.width().min(rect.height()) / 60.0).max(0.25);
+    let s = (rect.width().min(rect.height()) / 64.0).max(0.25);
 
+    // Obsidian rounded tile background + subtle machined rim
+    painter.rect(
+        rect,
+        CornerRadius::same((14.0 * s).round().clamp(3.0, 24.0) as u8),
+        Color32::from_rgb(0x11, 0x11, 0x14),
+        Stroke::new((1.5 * s).max(0.8), Color32::from_rgb(0x2D, 0x2D, 0x34)),
+        egui::StrokeKind::Inside,
+    );
+
+    // Architectural white-silver monolith "B" upper and lower halves with signature bite notch
+    let fg = Color32::from_rgb(0xF3, 0xF3, 0xF5);
+    let bg = Color32::from_rgb(0x11, 0x11, 0x14);
+    let shadow = Color32::from_rgb(0xC8, 0xC8, 0xD0);
+
+    // Left vertical spine
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(18.0, 14.0), map(31.0, 14.0), map(31.0, 50.0), map(18.0, 50.0)],
+        fg,
+        Stroke::NONE,
+    ));
+    // Upper lobe
     painter.add(egui::Shape::convex_polygon(
         vec![
-            map(54.0, 26.5),
-            map(77.8, 40.25),
-            map(77.8, 67.75),
-            map(54.0, 81.5),
-            map(30.2, 67.75),
-            map(30.2, 40.25),
+            map(29.0, 14.0),
+            map(41.0, 14.0),
+            map(46.0, 19.0),
+            map(46.0, 26.5),
+            map(35.0, 32.0),
+            map(29.0, 32.0),
         ],
-        Color32::from_rgba_unmultiplied(0x3B, 0x82, 0xF6, 0x18),
+        fg,
         Stroke::NONE,
     ));
-
+    // Lower lobe (slightly stepped silver for depth)
     painter.add(egui::Shape::convex_polygon(
-        vec![map(54.0, 29.0), map(75.65, 41.5), map(54.0, 54.0), map(32.35, 41.5)],
-        Color32::from_rgb(0xF8, 0xFA, 0xFC),
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        vec![map(32.35, 41.5), map(54.0, 54.0), map(54.0, 79.0), map(32.35, 66.5)],
-        Color32::from_rgb(0xCB, 0xD5, 0xE1),
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        vec![map(54.0, 54.0), map(75.65, 41.5), map(75.65, 66.5), map(54.0, 79.0)],
-        Color32::from_rgb(0x47, 0x55, 0x69),
-        Stroke::NONE,
-    ));
-
-    painter.add(egui::Shape::convex_polygon(
-        vec![map(54.0, 41.5), map(64.83, 47.75), map(54.0, 54.0), map(43.17, 47.75)],
-        Color32::from_rgb(0x0F, 0x13, 0x1C),
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        vec![map(43.17, 47.75), map(54.0, 54.0), map(54.0, 66.5), map(43.17, 60.25)],
-        Color32::from_rgb(0x1E, 0x29, 0x3B),
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        vec![map(54.0, 54.0), map(64.83, 47.75), map(64.83, 60.25), map(54.0, 66.5)],
-        Color32::from_rgb(0x0A, 0x0B, 0x0F),
-        Stroke::NONE,
-    ));
-
-    painter.add(egui::Shape::convex_polygon(
-        vec![map(54.0, 48.5), map(58.76, 51.25), map(54.0, 54.0), map(49.24, 51.25)],
-        Color32::from_rgb(0xE2, 0xE8, 0xF0),
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        vec![map(49.24, 51.25), map(54.0, 54.0), map(54.0, 59.5), map(49.24, 56.75)],
-        Color32::from_rgb(0x94, 0xA3, 0xB8),
-        Stroke::NONE,
-    ));
-    painter.add(egui::Shape::convex_polygon(
-        vec![map(54.0, 54.0), map(58.76, 51.25), map(58.76, 56.75), map(54.0, 59.5)],
-        Color32::from_rgb(0x33, 0x41, 0x55),
-        Stroke::NONE,
-    ));
-
-    painter.add(egui::Shape::closed_line(
         vec![
-            map(54.0, 29.0),
-            map(75.65, 41.5),
-            map(75.65, 66.5),
-            map(54.0, 79.0),
-            map(32.35, 66.5),
-            map(32.35, 41.5),
+            map(29.0, 32.0),
+            map(35.0, 32.0),
+            map(47.0, 38.0),
+            map(47.0, 45.5),
+            map(42.0, 50.0),
+            map(29.0, 50.0),
         ],
-        Stroke::new((1.1 * s).max(0.7), Color32::from_rgb(0xE2, 0xE8, 0xF0)),
+        shadow,
+        Stroke::NONE,
     ));
-
-    let blue_stroke = Stroke::new((1.4 * s).max(0.9), Color32::from_rgb(0x3B, 0x82, 0xF6));
-    painter.line_segment([map(54.0, 54.0), map(75.65, 41.5)], blue_stroke);
-    painter.line_segment([map(54.0, 54.0), map(54.0, 79.0)], blue_stroke);
-    painter.line_segment([map(54.0, 29.0), map(75.65, 41.5)], Stroke::new((1.2 * s).max(0.8), Color32::from_rgb(0x3B, 0x82, 0xF6)));
-    painter.line_segment([map(75.65, 41.5), map(75.65, 66.5)], Stroke::new((1.2 * s).max(0.8), Color32::from_rgb(0x3B, 0x82, 0xF6)));
-
+    // Crisp angular bite cutout on right flank
     painter.add(egui::Shape::convex_polygon(
-        vec![map(54.0, 52.2), map(55.8, 54.0), map(54.0, 55.8), map(52.2, 54.0)],
-        Color32::from_rgb(0x60, 0xA5, 0xFA),
+        vec![map(49.0, 24.0), map(35.0, 32.0), map(49.0, 40.0)],
+        bg,
         Stroke::NONE,
     ));
 }

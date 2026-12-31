@@ -1086,6 +1086,53 @@ fn dispatch_tool_sync(
 // Embedded Pure-Rust HTTP + SSE MCP Server & Optional Self-Hosted Relay Worker
 // ============================================================================
 
+struct ActiveRelayBridge {
+    shutdown: Arc<AtomicBool>,
+    identity: Arc<Mutex<McpDeviceIdentity>>,
+    relay_connected: Arc<AtomicBool>,
+    relay_quota_used: Arc<AtomicU64>,
+    relay_quota_limit: Arc<AtomicU64>,
+    bound_port: u16,
+}
+
+static ACTIVE_RELAY_BRIDGE: std::sync::OnceLock<Mutex<Option<ActiveRelayBridge>>> =
+    std::sync::OnceLock::new();
+
+/// Returns JSON config for native platform HTTPS relay workers (e.g. Android `McpRelayClient.kt`).
+pub fn active_relay_config_json() -> String {
+    let lock = ACTIVE_RELAY_BRIDGE.get_or_init(|| Mutex::new(None));
+    let guard = match lock.lock() {
+        Ok(g) => g,
+        Err(_) => return String::new(),
+    };
+    let Some(b) = guard.as_ref() else {
+        return String::new();
+    };
+    let id = b.identity.lock().map(|g| g.clone()).unwrap_or_default();
+    json!({
+        "running": !b.shutdown.load(Ordering::Relaxed),
+        "relay_base_url": id.effective_relay_base_url(),
+        "device_id": id.device_id,
+        "bearer_token": id.bearer_token,
+        "bound_port": b.bound_port,
+    })
+    .to_string()
+}
+
+/// Reports live relay connection & daily `[LIMITED]` quota headers from a native platform worker.
+pub fn report_external_relay_status(connected: bool, quota_used: u64, quota_limit: u64) {
+    let lock = ACTIVE_RELAY_BRIDGE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(b) = guard.as_ref() {
+            b.relay_connected.store(connected, Ordering::Relaxed);
+            if quota_limit > 0 {
+                b.relay_quota_used.store(quota_used, Ordering::Relaxed);
+                b.relay_quota_limit.store(quota_limit, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Handle to the live background MCP server thread(s).
 pub struct McpServerHandle {
     shutdown: Arc<AtomicBool>,
@@ -1198,6 +1245,17 @@ impl McpServerHandle {
                         &quota_limit_c,
                     );
                 });
+        }
+
+        if let Ok(mut slot) = ACTIVE_RELAY_BRIDGE.get_or_init(|| Mutex::new(None)).lock() {
+            *slot = Some(ActiveRelayBridge {
+                shutdown: Arc::clone(&shutdown),
+                identity: Arc::clone(&shared_id),
+                relay_connected: Arc::clone(&relay_connected),
+                relay_quota_used: Arc::clone(&relay_quota_used),
+                relay_quota_limit: Arc::clone(&relay_quota_limit),
+                bound_port,
+            });
         }
 
         Ok(Self {
@@ -1603,6 +1661,11 @@ fn run_self_hosted_relay_loop(
     while !shutdown.load(Ordering::Relaxed) {
         let id_snap = identity.lock().map(|g| g.clone()).unwrap_or_default();
         let base = id_snap.effective_relay_base_url();
+        if cfg!(target_os = "android") && base.starts_with("https://") {
+            // Handled natively on Android by McpRelayClient.kt (HttpsURLConnection, zero curl/Termux).
+            thread::sleep(Duration::from_secs(2));
+            continue;
+        }
         if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
             relay_connected.store(false, Ordering::Relaxed);
             relay_quota_used.store(0, Ordering::Relaxed);

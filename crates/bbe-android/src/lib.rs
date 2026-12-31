@@ -4377,6 +4377,40 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_takePendingClipboa
     })
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_mcpGetRelayConfigJson<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    crate::crash_guard::run_guarded("mcpGetRelayConfigJson", JString::default(), || {
+        let cfg = bbe_engine::mcp::active_relay_config_json();
+        if cfg.is_empty() {
+            JString::default()
+        } else {
+            unowned_env
+                .with_env(|env| env.new_string(cfg))
+                .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_mcpReportRelayStatus<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    connected: jboolean,
+    quota_used: jlong,
+    quota_limit: jlong,
+) {
+    crate::crash_guard::run_guarded("mcpReportRelayStatus", (), || {
+        bbe_engine::mcp::report_external_relay_status(
+            connected,
+            quota_used.max(0) as u64,
+            quota_limit.max(0) as u64,
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SharedEditorScene, active_backend_label, execute_bb_script};

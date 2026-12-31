@@ -145,6 +145,8 @@ object BbeNativeBridge {
     external fun setStandaloneGamePakPath(path: String)
     external fun takePendingKeyMirrorPath(): String?
     external fun takePendingClipboardText(): String?
+    external fun mcpGetRelayConfigJson(): String?
+    external fun mcpReportRelayStatus(connected: Boolean, quotaUsed: Long, quotaLimit: Long)
 }
 
 private sealed class ImportReadResult {
@@ -808,7 +810,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (pendingCrash.isNotEmpty()) {
                 renderResumed = false
                 stopRenderFrameOnThread()
-                BbeAudioPlayer.stopAll()
+                McpRelayClient.stop()
+        BbeAudioPlayer.stopAll()
                 val crashProject = BbeNativeBridge.studioGetActiveProjectName()
                 CrashHandler.handleRustCrash(this@MainActivity, pendingCrash, crashProject)
                 return@FrameCallback
@@ -938,6 +941,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        McpRelayClient.start()
         CrashHandler.install(this)
         BbeNativeBridge.studioSetPendingCrashDir(CrashHandler.pendingCrashesDir(this).absolutePath)
         BbeNativeBridge.setSigningKeyVaultDir(SigningKeyStore.resolveVaultDir(this))
