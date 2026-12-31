@@ -130,28 +130,6 @@ const CARDINAL_DIRS: [Vec3; 6] = [
     Vec3::NEG_Z,
 ];
 
-/// 18-neighborhood offsets (6 face neighbors + 12 edge neighbors) for isotropic multi-bounce propagation.
-const PROP_NEIGHBORS: [([i32; 3], f32); 18] = [
-    ([1, 0, 0], 1.0),
-    ([-1, 0, 0], 1.0),
-    ([0, 1, 0], 1.0),
-    ([0, -1, 0], 1.0),
-    ([0, 0, 1], 1.0),
-    ([0, 0, -1], 1.0),
-    ([1, 1, 0], 0.5),
-    ([-1, 1, 0], 0.5),
-    ([1, -1, 0], 0.5),
-    ([-1, -1, 0], 0.5),
-    ([1, 0, 1], 0.5),
-    ([-1, 0, 1], 0.5),
-    ([1, 0, -1], 0.5),
-    ([-1, 0, -1], 0.5),
-    ([0, 1, 1], 0.5),
-    ([0, -1, 1], 0.5),
-    ([0, 1, -1], 0.5),
-    ([0, -1, -1], 0.5),
-];
-
 /// Complete 3D Voxel GI grid with opacity, albedo, emissive, and multi-bounce radiance.
 #[derive(Clone, Debug)]
 pub struct VoxelGiGrid {
@@ -482,14 +460,29 @@ impl VoxelGiGrid {
                         if ndl <= 0.01 {
                             continue;
                         }
+                        let mut spot_factor = 1.0_f32;
+                        if light.cos_outer > -0.99 {
+                            let light_fwd = light.direction.normalize_or_zero();
+                            if light_fwd.length_squared() > 1e-4 {
+                                let spot_dot = (-l_dir).dot(light_fwd);
+                                if spot_dot <= light.cos_outer {
+                                    continue;
+                                }
+                                let denom = (light.cos_inner - light.cos_outer).max(1e-4);
+                                let t = ((spot_dot - light.cos_outer) / denom).clamp(0.0, 1.0);
+                                spot_factor = t * t * (3.0 - 2.0 * t);
+                            }
+                        }
                         let atten = (1.0 - (dist / range).powi(2)).max(0.0).powi(2)
                             / (1.0 + dist_sq * 0.5);
-                        if atten <= 1e-4 || light.intensity <= 1e-4 {
+                        if atten * spot_factor <= 1e-4 || light.intensity <= 1e-4 {
                             continue;
                         }
                         let vis = grid.trace_shadow_ray(air_pos, l_dir, dist);
                         if vis > 0.01 {
-                            direct_rad += alb * light.color * (light.intensity * atten * ndl * vis * 2.4);
+                            direct_rad += alb
+                                * light.color
+                                * (light.intensity * atten * spot_factor * ndl * vis * 2.4);
                         }
                     }
 
@@ -512,205 +505,298 @@ impl VoxelGiGrid {
             }
         }
 
-        // 3. Multi-Bounce 18-Neighborhood Radiosity Propagation (walls strictly block transmission)
-        let bounces = if gi.multi_bounce { 6 } else { 2 };
-        let bounce_gain = (gi.bounce_strength.clamp(0.0, 2.5) * gi.bounce_albedo.clamp(0.15, 1.5))
-            .clamp(0.0, 1.85);
-        let mut next_rad = vec![Vec3::ZERO; VOXEL_COUNT];
-        let mut air_rad = vec![Vec3::ZERO; VOXEL_COUNT];
+        // 3. True Energy-Conserving Long-Range 5-Cone Multi-Bounce Radiosity
+        // Solves the physical Jacobi radiosity equation:
+        //     L_{k+1}(x) = L_direct(x) + albedo(x) * bounce_rho * Gather5Cone(L_k, x, n)
+        // Each occupied surface voxel traces 5 hemisphere rays across the room through the
+        // voxel opacity grid, so light bounces across entire rooms (not just 1-voxel neighbors),
+        // solid walls strictly block transmission, and energy never compounds or explodes.
+        let direct_rad = grid.radiance.clone();
+        let bounces = if gi.multi_bounce { 3 } else { 1 };
+        // Strictly < 1.0 for physical energy conservation; `gi.bounce_strength` is applied
+        // linearly once in the fragment shader during final screen-space cone tracing.
+        let bounce_rho = gi.bounce_albedo.clamp(0.15, 0.90);
+        let bounce_max_dist = (max_diag * 0.72).clamp(4.0, 28.0);
+        let bounce_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.95).max(0.08);
+        let bounce_max_steps = ((bounce_max_dist / bounce_step).ceil() as usize).clamp(8, 32);
 
-        for _ in 0..bounces {
-            // Step A: Propagate light through empty air voxels from adjacent lit surfaces & air
-            for z in 0..VOXEL_DIM_Z {
-                for y in 0..VOXEL_DIM_Y {
-                    for x in 0..VOXEL_DIM_X {
-                        let i = Self::idx(x, y, z);
-                        if grid.opacity[i] >= 0.5 {
-                            air_rad[i] = Vec3::ZERO;
-                            continue;
-                        }
-                        let mut gather = Vec3::ZERO;
-                        let mut w_sum = 0.0_f32;
-                        for &([dx, dy, dz], w) in &PROP_NEIGHBORS {
-                            let nx = x as i32 + dx;
-                            let ny = y as i32 + dy;
-                            let nz = z as i32 + dz;
-                            if nx < 0
-                                || ny < 0
-                                || nz < 0
-                                || nx >= VOXEL_DIM_X as i32
-                                || ny >= VOXEL_DIM_Y as i32
-                                || nz >= VOXEL_DIM_Z as i32
-                            {
-                                continue;
-                            }
-                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                            // Prevent diagonal corner-pinching leaks across sealed wall joints
-                            if (dx != 0) as u8 + (dy != 0) as u8 + (dz != 0) as u8 > 1 {
-                                let ax = if dx != 0 { grid.opacity[Self::idx((x as i32 + dx) as usize, y, z)] < 0.5 } else { false };
-                                let ay = if dy != 0 { grid.opacity[Self::idx(x, (y as i32 + dy) as usize, z)] < 0.5 } else { false };
-                                let az = if dz != 0 { grid.opacity[Self::idx(x, y, (z as i32 + dz) as usize)] < 0.5 } else { false };
-                                if !(ax || ay || az) {
-                                    continue;
-                                }
-                            }
-                            if grid.opacity[ni] >= 0.5 {
-                                // Only gather from solid surface voxels whose outward normal faces this air voxel
-                                let to_air = Vec3::new(-dx as f32, -dy as f32, -dz as f32);
-                                if grid.normal[ni].dot(to_air) > 0.05 {
-                                    gather += grid.radiance[ni] * (w * 1.15);
-                                    w_sum += w;
-                                }
-                            } else {
-                                gather += grid.radiance[ni] * (w * 0.88);
-                                w_sum += w;
-                            }
-                        }
-                        air_rad[i] = if w_sum > 0.0 { gather / w_sum } else { Vec3::ZERO };
+        let mut surface_voxels: Vec<(usize, Vec3, Vec3)> = Vec::with_capacity(VOXEL_COUNT / 6);
+        for z in 0..VOXEL_DIM_Z {
+            for y in 0..VOXEL_DIM_Y {
+                for x in 0..VOXEL_DIM_X {
+                    let i = Self::idx(x, y, z);
+                    if grid.opacity[i] >= 0.5 {
+                        let pos = grid.voxel_center(x, y, z);
+                        let n = grid.normal[i];
+                        surface_voxels.push((i, pos, n));
                     }
                 }
             }
-
-            // Step B: Surface voxels absorb incoming bounce radiance from neighboring AIR voxels only
-            // (so solid walls strictly block light from leaking through to the other side!)
-            for z in 0..VOXEL_DIM_Z {
-                for y in 0..VOXEL_DIM_Y {
-                    for x in 0..VOXEL_DIM_X {
-                        let i = Self::idx(x, y, z);
-                        if grid.opacity[i] < 0.5 {
-                            next_rad[i] = air_rad[i];
-                            continue;
-                        }
-                        let mut incoming = Vec3::ZERO;
-                        let mut air_w = 0.0_f32;
-                        for &([dx, dy, dz], w) in &PROP_NEIGHBORS {
-                            let nx = x as i32 + dx;
-                            let ny = y as i32 + dy;
-                            let nz = z as i32 + dz;
-                            if nx < 0
-                                || ny < 0
-                                || nz < 0
-                                || nx >= VOXEL_DIM_X as i32
-                                || ny >= VOXEL_DIM_Y as i32
-                                || nz >= VOXEL_DIM_Z as i32
-                            {
-                                continue;
-                            }
-                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                            if grid.opacity[ni] < 0.5 {
-                                let to_air = Vec3::new(dx as f32, dy as f32, dz as f32);
-                                if grid.normal[i].dot(to_air) > 0.05 {
-                                    incoming += air_rad[ni] * w;
-                                    air_w += w;
-                                }
-                            }
-                        }
-                        let bounce_in = if air_w > 0.0 {
-                            (incoming / air_w) * grid.albedo[i] * (bounce_gain * 0.58)
-                        } else {
-                            Vec3::ZERO
-                        };
-                        next_rad[i] = (grid.radiance[i] + bounce_in).min(Vec3::splat(32.0));
-                    }
-                }
-            }
-            grid.radiance.copy_from_slice(&next_rad);
         }
 
-        // Clear air voxel radiance before 3D mipmap generation so only surface voxels
-        // emit radiance during GPU voxel cone tracing (prevents glowing empty fog).
-        for i in 0..VOXEL_COUNT {
-            if grid.opacity[i] < 0.5 {
-                grid.radiance[i] = Vec3::ZERO;
+        let mut next_rad = vec![Vec3::ZERO; VOXEL_COUNT];
+        for _ in 0..bounces {
+            for &(i, pos, n) in &surface_voxels {
+                let up_ref = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
+                let t_vec = up_ref.cross(n).normalize_or_zero();
+                let b_vec = n.cross(t_vec);
+                let dirs = [
+                    (n, 0.28_f32),
+                    ((n * 0.5 + t_vec * 0.8660254).normalize_or_zero(), 0.18_f32),
+                    ((n * 0.5 - t_vec * 0.8660254).normalize_or_zero(), 0.18_f32),
+                    ((n * 0.5 + b_vec * 0.8660254).normalize_or_zero(), 0.18_f32),
+                    ((n * 0.5 - b_vec * 0.8660254).normalize_or_zero(), 0.18_f32),
+                ];
+                let origin = pos + n * (voxel_size * 1.05);
+                let mut gathered = Vec3::ZERO;
+                for &(dir, weight) in &dirs {
+                    let mut t = bounce_step * 0.5;
+                    for _ in 0..bounce_max_steps {
+                        if t >= bounce_max_dist {
+                            break;
+                        }
+                        let p = origin + dir * t;
+                        let g = grid.world_to_grid(p);
+                        if g.x < 0.0
+                            || g.y < 0.0
+                            || g.z < 0.0
+                            || g.x >= VOXEL_DIM_X as f32
+                            || g.y >= VOXEL_DIM_Y as f32
+                            || g.z >= VOXEL_DIM_Z as f32
+                        {
+                            break;
+                        }
+                        let ix = (g.x as usize).min(VOXEL_DIM_X - 1);
+                        let iy = (g.y as usize).min(VOXEL_DIM_Y - 1);
+                        let iz = (g.z as usize).min(VOXEL_DIM_Z - 1);
+                        let hi = Self::idx(ix, iy, iz);
+                        if grid.opacity[hi] >= 0.5 {
+                            // Only accept radiance from faces oriented toward the incoming ray
+                            // so solid walls strictly block back-face light leaks.
+                            if grid.normal[hi].dot(-dir) > -0.15 {
+                                gathered += grid.radiance[hi] * weight;
+                            }
+                            break;
+                        }
+                        t += bounce_step;
+                    }
+                }
+                let bounce_in = grid.albedo[i] * gathered * bounce_rho;
+                next_rad[i] = (direct_rad[i] + bounce_in).min(Vec3::splat(32.0));
             }
+            std::mem::swap(&mut grid.radiance, &mut next_rad);
         }
 
         grid
     }
 
-    /// Builds a 4-level opacity-weighted 3D mipmap pyramid (`RGBA16F`) for direct upload
-    /// into a Vulkan `VK_IMAGE_TYPE_3D` `R16G16B16A16_SFLOAT` texture.
-    pub fn build_gpu_volume(&self) -> VoxelGiVolumeGpu {
-        let mut float_mips: Vec<(u32, u32, u32, Vec<[f32; 4]>)> =
-            Vec::with_capacity(VOXEL_MIP_LEVELS as usize);
-
-        // Mip 0: direct copy of 32×16×32 voxel radiance + opacity
-        let mut mip0 = Vec::with_capacity(VOXEL_COUNT);
-        for i in 0..VOXEL_COUNT {
-            let r = self.radiance[i];
-            let a = self.opacity[i].clamp(0.0, 1.0);
-            // Store premultiplied radiance (rgb * a, a) so hardware 3D trilinear filtering
-            // across all 4 mip levels is energy-conserving with zero air-bleed.
-            mip0.push([r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a]);
-        }
-        float_mips.push((VOXEL_DIM_X as u32, VOXEL_DIM_Y as u32, VOXEL_DIM_Z as u32, mip0));
-
-        // Mips 1..3: opacity-weighted 2×2×2 volumetric downsampling
-        for level in 1..VOXEL_MIP_LEVELS as usize {
-            let (pw, ph, pd, ref prev) = float_mips[level - 1];
-            let w = (pw / 2).max(1);
-            let h = (ph / 2).max(1);
-            let d = (pd / 2).max(1);
-            let mut cur = vec![[0.0_f32; 4]; (w * h * d) as usize];
-
-            for z in 0..d {
-                for y in 0..h {
-                    for x in 0..w {
-                        let mut rgb_sum = Vec3::ZERO;
-                        let mut a_sum = 0.0_f32;
-                        let mut a_max = 0.0_f32;
-                        for oz in 0..2 {
-                            let pz = (z * 2 + oz).min(pd - 1);
-                            for oy in 0..2 {
-                                let py = (y * 2 + oy).min(ph - 1);
-                                for ox in 0..2 {
-                                    let px = (x * 2 + ox).min(pw - 1);
-                                    let src = prev[((pz * ph + py) * pw + px) as usize];
-                                    let sa = src[3];
-                                    // `src` is already premultiplied (rad * sa), so accumulate directly.
-                                    rgb_sum += Vec3::new(src[0], src[1], src[2]);
-                                    a_sum += sa;
-                                    a_max = a_max.max(sa);
-                                }
-                            }
+    /// Seeds this grid's initial radiance from a previous frame's voxel grid so temporal
+    /// accumulation carries smoothly across light toggles and camera grid-block shifts.
+    pub fn seed_radiance_from_previous(&mut self, prev: &Self) {
+        let same_bounds = (self.grid_min - prev.grid_min).length_squared() < 1e-6
+            && (self.grid_max - prev.grid_max).length_squared() < 1e-6;
+        if same_bounds {
+            for i in 0..VOXEL_COUNT {
+                self.radiance[i] = if self.opacity[i] >= 0.5 {
+                    prev.radiance[i]
+                } else {
+                    Vec3::ZERO
+                };
+            }
+        } else {
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    for x in 0..VOXEL_DIM_X {
+                        let i = Self::idx(x, y, z);
+                        if self.opacity[i] < 0.5 {
+                            self.radiance[i] = Vec3::ZERO;
+                            continue;
                         }
-                        // Energy-conserving volumetric opacity: preserves wall solidity across mips
-                        // without over-darkening open air.
-                        let avg_a = a_sum * 0.125;
-                        let out_a = (avg_a * 1.45).min(a_max).clamp(0.0, 1.0);
-                        let out_rgb = if a_sum > 1e-4 {
-                            (rgb_sum / a_sum) * out_a
-                        } else {
-                            Vec3::ZERO
-                        };
-                        cur[((z * h + y) * w + x) as usize] = [out_rgb.x, out_rgb.y, out_rgb.z, out_a];
+                        let p = self.voxel_center(x, y, z);
+                        let (prev_rad, _) = prev.sample_trilinear(p);
+                        self.radiance[i] = prev_rad;
                     }
                 }
             }
-            float_mips.push((w, h, d, cur));
         }
+    }
 
-        let mips = float_mips
-            .into_iter()
-            .map(|(width, height, depth, data)| VoxelMipLevel {
-                width,
-                height,
-                depth,
-                rgba16f: data
-                    .into_iter()
-                    .map(|c| [f32_to_f16(c[0]), f32_to_f16(c[1]), f32_to_f16(c[2]), f32_to_f16(c[3])])
-                    .collect(),
-            })
-            .collect();
+    /// Advances live voxel radiance one frame toward `target` using frame-rate-independent
+    /// asymmetric exponential integration:
+    /// - Rising light (`target > cur`, lights turning ON): `tau_rise = 0.22s`
+    /// - Decaying light (`target < cur`, lights turning OFF): `tau_decay = 0.48s`
+    /// Returns the maximum remaining channel delta across occupied voxels.
+    pub fn step_temporal_radiance(&mut self, target: &[Vec3], dt: f32) -> f32 {
+        let dt_clamped = dt.clamp(1.0 / 240.0, 0.25);
+        const TAU_RISE: f32 = 0.22;
+        const TAU_DECAY: f32 = 0.48;
+        let alpha_rise = 1.0 - (-dt_clamped / TAU_RISE).exp();
+        let alpha_decay = 1.0 - (-dt_clamped / TAU_DECAY).exp();
 
+        let mut max_delta = 0.0_f32;
+        let n = self.radiance.len().min(target.len());
+        for i in 0..n {
+            if self.opacity[i] < 0.5 {
+                self.radiance[i] = Vec3::ZERO;
+                continue;
+            }
+            let cur = self.radiance[i];
+            let dst = target[i];
+            let bx = if dst.x >= cur.x { alpha_rise } else { alpha_decay };
+            let by = if dst.y >= cur.y { alpha_rise } else { alpha_decay };
+            let bz = if dst.z >= cur.z { alpha_rise } else { alpha_decay };
+            let nx = cur.x + (dst.x - cur.x) * bx;
+            let ny = cur.y + (dst.y - cur.y) * by;
+            let nz = cur.z + (dst.z - cur.z) * bz;
+            self.radiance[i] = Vec3::new(nx, ny, nz);
+            let rem = (dst.x - nx).abs().max((dst.y - ny).abs()).max((dst.z - nz).abs());
+            if rem > max_delta {
+                max_delta = rem;
+            }
+        }
+        max_delta
+    }
+
+    /// Re-packs the 4-level opacity-weighted `RGBA16F` 3D mipmap pyramid directly into an
+    /// existing `VoxelGiVolumeGpu` buffer with zero heap allocations after warm-up (reusing
+    /// `dst.mips[..].rgba16f` and thread-local float ping-pong scratch buffers).
+    pub fn write_gpu_volume_into(&self, dst: &mut VoxelGiVolumeGpu) {
         let grid_extent = (self.grid_max - self.grid_min).max(Vec3::splat(1.0));
         let avg_voxel = (self.voxel_size.x + self.voxel_size.y + self.voxel_size.z) / 3.0;
-        VoxelGiVolumeGpu {
-            grid_min: self.grid_min,
-            grid_extent,
-            voxel_size: avg_voxel.max(0.05),
-            mips,
+        dst.grid_min = self.grid_min;
+        dst.grid_extent = grid_extent;
+        dst.voxel_size = avg_voxel.max(0.05);
+
+        if dst.mips.len() != VOXEL_MIP_LEVELS as usize {
+            dst.mips.clear();
+            let mut w = VOXEL_DIM_X as u32;
+            let mut h = VOXEL_DIM_Y as u32;
+            let mut d = VOXEL_DIM_Z as u32;
+            for _ in 0..VOXEL_MIP_LEVELS {
+                dst.mips.push(VoxelMipLevel {
+                    width: w,
+                    height: h,
+                    depth: d,
+                    rgba16f: vec![[0u16; 4]; (w * h * d) as usize],
+                });
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+                d = (d / 2).max(1);
+            }
         }
+
+        std::thread_local! {
+            static MIP_SCRATCH: std::cell::RefCell<(Vec<[f32; 4]>, Vec<[f32; 4]>)> =
+                std::cell::RefCell::new((Vec::new(), Vec::new()));
+        }
+
+        MIP_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (ref mut prev, ref mut cur) = *scratch;
+
+            // Mip 0: direct premultiplied copy of 32×16×32 voxel radiance + opacity
+            prev.clear();
+            if prev.capacity() < VOXEL_COUNT {
+                prev.reserve(VOXEL_COUNT - prev.capacity());
+            }
+            let mip0 = &mut dst.mips[0];
+            mip0.width = VOXEL_DIM_X as u32;
+            mip0.height = VOXEL_DIM_Y as u32;
+            mip0.depth = VOXEL_DIM_Z as u32;
+            mip0.rgba16f.resize(VOXEL_COUNT, [0u16; 4]);
+            for i in 0..VOXEL_COUNT {
+                let r = self.radiance[i];
+                let a = self.opacity[i].clamp(0.0, 1.0);
+                // Store premultiplied radiance (rgb * a, a) so hardware 3D trilinear filtering
+                // across all 4 mip levels is energy-conserving with zero air-bleed.
+                let c = [r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a];
+                prev.push(c);
+                mip0.rgba16f[i] = [
+                    f32_to_f16(c[0]),
+                    f32_to_f16(c[1]),
+                    f32_to_f16(c[2]),
+                    f32_to_f16(c[3]),
+                ];
+            }
+
+            // Mips 1..3: opacity-weighted 2×2×2 volumetric downsampling using ping-pong scratch
+            let mut pw = VOXEL_DIM_X as u32;
+            let mut ph = VOXEL_DIM_Y as u32;
+            let mut pd = VOXEL_DIM_Z as u32;
+            for level in 1..VOXEL_MIP_LEVELS as usize {
+                let w = (pw / 2).max(1);
+                let h = (ph / 2).max(1);
+                let d = (pd / 2).max(1);
+                let count = (w * h * d) as usize;
+                cur.clear();
+                cur.resize(count, [0.0_f32; 4]);
+                let dst_mip = &mut dst.mips[level];
+                dst_mip.width = w;
+                dst_mip.height = h;
+                dst_mip.depth = d;
+                dst_mip.rgba16f.resize(count, [0u16; 4]);
+
+                for z in 0..d {
+                    for y in 0..h {
+                        for x in 0..w {
+                            let mut rgb_sum = Vec3::ZERO;
+                            let mut a_sum = 0.0_f32;
+                            let mut a_max = 0.0_f32;
+                            for oz in 0..2 {
+                                let pz = (z * 2 + oz).min(pd - 1);
+                                for oy in 0..2 {
+                                    let py = (y * 2 + oy).min(ph - 1);
+                                    for ox in 0..2 {
+                                        let px = (x * 2 + ox).min(pw - 1);
+                                        let src = prev[((pz * ph + py) * pw + px) as usize];
+                                        let sa = src[3];
+                                        // `src` is already premultiplied (rad * sa), so accumulate directly.
+                                        rgb_sum += Vec3::new(src[0], src[1], src[2]);
+                                        a_sum += sa;
+                                        a_max = a_max.max(sa);
+                                    }
+                                }
+                            }
+                            // Energy-conserving volumetric opacity: preserves wall solidity across mips
+                            // without over-darkening open air.
+                            let avg_a = a_sum * 0.125;
+                            let out_a = (avg_a * 1.45).min(a_max).clamp(0.0, 1.0);
+                            let out_rgb = if a_sum > 1e-4 {
+                                (rgb_sum / a_sum) * out_a
+                            } else {
+                                Vec3::ZERO
+                            };
+                            let out_c = [out_rgb.x, out_rgb.y, out_rgb.z, out_a];
+                            let idx = ((z * h + y) * w + x) as usize;
+                            cur[idx] = out_c;
+                            dst_mip.rgba16f[idx] = [
+                                f32_to_f16(out_c[0]),
+                                f32_to_f16(out_c[1]),
+                                f32_to_f16(out_c[2]),
+                                f32_to_f16(out_c[3]),
+                            ];
+                        }
+                    }
+                }
+                std::mem::swap(prev, cur);
+                pw = w;
+                ph = h;
+                pd = d;
+            }
+        });
+    }
+
+    /// Builds a 4-level opacity-weighted 3D mipmap pyramid (`RGBA16F`) for direct upload
+    /// into a Vulkan `VK_IMAGE_TYPE_3D` `R16G16B16A16_SFLOAT` texture.
+    pub fn build_gpu_volume(&self) -> VoxelGiVolumeGpu {
+        let mut out = VoxelGiVolumeGpu {
+            grid_min: self.grid_min,
+            grid_extent: (self.grid_max - self.grid_min).max(Vec3::splat(1.0)),
+            voxel_size: 0.25,
+            mips: Vec::with_capacity(VOXEL_MIP_LEVELS as usize),
+        };
+        self.write_gpu_volume_into(&mut out);
+        out
     }
 
     /// Projects the 3D voxel grid into the legacy L1 SH probe volume (kept for API/test parity).
@@ -971,5 +1057,203 @@ mod tests {
 
         let vol = grid.to_probe_volume(&gi, &sky);
         assert_eq!(vol.probes.len(), GI_GRID_X * GI_GRID_Y * GI_GRID_Z);
+    }
+
+    #[test]
+    fn voxel_gi_multi_bounce_reaches_across_room_without_compounding_explosion() {
+        let mut gi = default_gi();
+        gi.multi_bounce = true;
+        gi.bounce_albedo = 0.85;
+        let sky = ShL2::default();
+        // Open-sided corridor: red wall at x=-2.5, white floor at y=0, white opposite wall at x=+2.5
+        // Red emissive wall illuminates the opposite white wall 5m away in 1 bounce!
+        let surfaces = vec![
+            GiSurfaceSample {
+                position: Vec3::new(-2.5, 1.5, 0.0),
+                half_extents: Vec3::new(0.3, 2.0, 3.0),
+                albedo: Vec3::new(0.95, 0.05, 0.05),
+                emissive: Vec3::new(3.0, 0.0, 0.0),
+            },
+            GiSurfaceSample {
+                position: Vec3::new(2.5, 1.5, 0.0),
+                half_extents: Vec3::new(0.3, 2.0, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                half_extents: Vec3::new(3.0, 0.25, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+        ];
+        let grid = VoxelGiGrid::build_from_scene(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &surfaces,
+            &[],
+        );
+        // Trace from room center toward the opposite WHITE wall (+X): it must have absorbed red bounce light!
+        let (white_wall_rad, occ) = grid.trace_cone(Vec3::new(0.5, 1.5, 0.0), Vec3::X, 0.8, 5.0);
+        assert!(occ > 0.5, "should hit opposite white wall");
+        assert!(
+            white_wall_rad.x > 0.15 && white_wall_rad.x > white_wall_rad.y * 3.0,
+            "opposite white wall 5m away must receive real red bounce light, got {white_wall_rad:?}"
+        );
+        // Energy conservation check: no voxel should explode to the 32.0 clamp
+        let max_r = grid.radiance.iter().map(|v| v.x).fold(0.0_f32, f32::max);
+        assert!(max_r < 10.0, "multi-bounce radiosity must stay energy-conserving, got max_r={max_r}");
+    }
+
+    #[test]
+    fn voxel_gi_spot_light_bounces_only_inside_cone() {
+        let gi = default_gi();
+        let sky = ShL2::default();
+        let surfaces = vec![
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                half_extents: Vec3::new(3.0, 0.25, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 4.0, 0.0),
+                half_extents: Vec3::new(3.0, 0.25, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+        ];
+        // Spotlight pointing straight DOWN at the floor (narrow 30 deg half-angle)
+        let spot = GiLightSample::spot(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::NEG_Y,
+            Vec3::new(1.0, 0.9, 0.7),
+            12.0,
+            10.0,
+            20.0_f32.to_radians().cos(),
+            35.0_f32.to_radians().cos(),
+        );
+        let grid = VoxelGiGrid::build_from_scene(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &surfaces,
+            &[spot],
+        );
+        let (floor_rad, _) = grid.trace_cone(Vec3::new(0.0, 1.5, 0.0), Vec3::NEG_Y, 0.5, 4.0);
+        let (ceil_rad, _) = grid.trace_cone(Vec3::new(0.0, 2.5, 0.0), Vec3::Y, 0.5, 4.0);
+        assert!(floor_rad.length() > 0.3, "floor inside spotlight cone must be brightly lit: {floor_rad:?}");
+        assert!(
+            floor_rad.length() > ceil_rad.length() * 2.5,
+            "floor ({floor_rad:?}) must be much brighter than ceiling ({ceil_rad:?}) behind spotlight cone"
+        );
+    }
+
+    #[test]
+    fn voxel_gi_temporal_radiance_builds_up_on_light_on_and_slowly_fades_on_light_off() {
+        let gi = default_gi();
+        let sky = ShL2::default();
+        let surfaces = vec![
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                half_extents: Vec3::new(3.0, 0.25, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(-2.5, 1.5, 0.0),
+                half_extents: Vec3::new(0.25, 2.0, 3.0),
+                albedo: Vec3::new(0.9, 0.2, 0.1),
+                emissive: Vec3::ZERO,
+            },
+        ];
+        let lamp = GiLightSample::point(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(1.0, 0.9, 0.7),
+            10.0,
+            10.0,
+        );
+        let mut cache = crate::gi::GiVolumeCache::default();
+
+        // Frame 0: lamp ON -> initial steady state
+        let (_, rebuilt0) = cache.solve_or_reuse_voxel_temporal(
+            &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[lamp], 1.0 / 60.0,
+        );
+        assert!(rebuilt0);
+        assert!(cache.is_temporal_settled());
+        let peak_luma = cache
+            .current_voxel_grid()
+            .unwrap()
+            .radiance
+            .iter()
+            .map(|v| v.length())
+            .fold(0.0_f32, f32::max);
+        assert!(peak_luma > 0.5, "initial lit state must have strong radiance: {peak_luma}");
+
+        // Now turn the lamp OFF! Radiance must decay gradually over multiple frames, NOT snap to 0!
+        let mut decay_samples = Vec::new();
+        for _ in 0..10 {
+            let (_, updated) = cache.solve_or_reuse_voxel_temporal(
+                &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[], 0.05,
+            );
+            assert!(updated, "cache must keep updating while light bounces fade away");
+            let cur_max = cache
+                .current_voxel_grid()
+                .unwrap()
+                .radiance
+                .iter()
+                .map(|v| v.length())
+                .fold(0.0_f32, f32::max);
+            decay_samples.push(cur_max);
+        }
+        assert!(
+            decay_samples[0] > peak_luma * 0.5 && decay_samples[0] < peak_luma * 0.98,
+            "first decay frame must partially fade rather than snapping to 0: peak={peak_luma}, f0={}",
+            decay_samples[0]
+        );
+        for w in decay_samples.windows(2) {
+            assert!(w[1] < w[0], "radiance must decay monotonically: {decay_samples:?}");
+        }
+
+        // Advance until settled to zero
+        for _ in 0..120 {
+            cache.solve_or_reuse_voxel_temporal(
+                &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[], 0.1,
+            );
+        }
+        assert!(cache.is_temporal_settled(), "radiance must eventually settle to 0");
+        let settled_off = cache
+            .current_voxel_grid()
+            .unwrap()
+            .radiance
+            .iter()
+            .map(|v| v.length())
+            .fold(0.0_f32, f32::max);
+        assert!(settled_off < 1e-4, "settled off state must reach 0, got {settled_off}");
+
+        // Turn the lamp BACK ON -> must build up smoothly over multiple frames!
+        let mut rise_samples = Vec::new();
+        for _ in 0..6 {
+            cache.solve_or_reuse_voxel_temporal(
+                &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[lamp], 0.05,
+            );
+            let cur_max = cache
+                .current_voxel_grid()
+                .unwrap()
+                .radiance
+                .iter()
+                .map(|v| v.length())
+                .fold(0.0_f32, f32::max);
+            rise_samples.push(cur_max);
+        }
+        assert!(rise_samples[0] > 0.05 && rise_samples[0] < peak_luma * 0.6);
+        for w in rise_samples.windows(2) {
+            assert!(w[1] > w[0], "radiance must rise monotonically when lamp turns on: {rise_samples:?}");
+        }
     }
 }

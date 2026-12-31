@@ -2474,6 +2474,9 @@ pub struct VulkanLiveRenderer {
     dfg_img: ImageAlloc,
     sky_env_img: ImageAlloc,
     voxel_gi_img: ImageAlloc,
+    voxel_gi_staging_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    voxel_gi_stage_scratch: Vec<u8>,
+    voxel_gi_regions_scratch: Vec<vk::BufferImageCopy>,
     voxel_gi_uploaded_gen: u64,
     shadow_sampler: vk::Sampler,
     shadow_compare_sampler: vk::Sampler,
@@ -3490,6 +3493,23 @@ impl VulkanLiveRenderer {
             voxel_gi_img.image,
             &empty_voxel_gi,
         )?;
+        let voxel_gi_staging_zero = vec![0u8; 160 * 1024];
+        let voxel_gi_staging_bufs = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &voxel_gi_staging_zero,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &voxel_gi_staging_zero,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?,
+        ];
         let sky_env_sampler = create_sky_env_sampler(&device, quirks.use_nearest_sky_env_mips())?;
         let voxel_gi_sampler = create_voxel_gi_sampler(&device)?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
@@ -5489,6 +5509,9 @@ impl VulkanLiveRenderer {
             dfg_img,
             sky_env_img,
             voxel_gi_img,
+            voxel_gi_staging_bufs,
+            voxel_gi_stage_scratch: Vec::with_capacity(152 * 1024),
+            voxel_gi_regions_scratch: Vec::with_capacity(crate::voxel_gi::VOXEL_MIP_LEVELS as usize),
             voxel_gi_uploaded_gen: 0,
             shadow_sampler,
             shadow_compare_sampler,
@@ -7026,6 +7049,9 @@ impl VulkanLiveRenderer {
                 raw_shadow_focus
             }
         };
+        let ae_now = Instant::now();
+        let ae_dt = ae_now.saturating_duration_since(self.last_ae_instant).as_secs_f32().clamp(0.001, 0.1);
+        self.last_ae_instant = ae_now;
         let (mut scene_u, atmo_u, local_shadow_u, frustum_planes) =
             build_uniforms_with_local_shadows_into(
                 &self.params,
@@ -7042,6 +7068,8 @@ impl VulkanLiveRenderer {
                 &mut self.scratch_partitioned_lights,
                 Some(&mut self.gi_probes_scratch),
                 Some(&mut self.gi_cache),
+                ae_dt,
+                Some(&self.gpu_custom_meshes),
             );
         if !self.scratch_local_shadow_jobs.is_empty() && self.local_shadow_img.is_none() {
             self.ensure_local_shadow_atlas()?;
@@ -7049,9 +7077,6 @@ impl VulkanLiveRenderer {
         let hdr_w = self.hdr_extent.width.max(1) as f32;
         let hdr_h = self.hdr_extent.height.max(1) as f32;
         scene_u.screen_size = [hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h];
-        let ae_now = Instant::now();
-        let ae_dt = ae_now.saturating_duration_since(self.last_ae_instant).as_secs_f32().clamp(0.001, 0.1);
-        self.last_ae_instant = ae_now;
         if self.params.auto_exposure_reset_seq != self.last_ae_reset_seq {
             self.last_ae_reset_seq = self.params.auto_exposure_reset_seq;
             self.adapted_ev = 1.15;
@@ -7082,21 +7107,15 @@ impl VulkanLiveRenderer {
             std::slice::from_ref(&scene_u),
         )?;
         let gi_gen = self.gi_cache.generation();
+        let mut has_pending_voxel_gi_upload = false;
         if gi_gen != 0 && self.voxel_gi_uploaded_gen != gi_gen {
             if let Some(vgpu) = self.gi_cache.voxel_gpu() {
-                unsafe {
-                    self.device
-                        .wait_for_fences(&self.in_flight, true, u64::MAX)
-                        .map_err(RenderError::Vulkan)?;
-                }
-                upload_voxel_gi_3d_mips(
-                    &self.instance,
-                    self.physical_device,
+                has_pending_voxel_gi_upload = stage_voxel_gi_3d_mips(
                     &self.device,
-                    self.graphics_queue,
-                    self.command_pool,
-                    self.voxel_gi_img.image,
+                    &self.voxel_gi_staging_bufs[fi],
                     vgpu,
+                    &mut self.voxel_gi_stage_scratch,
+                    &mut self.voxel_gi_regions_scratch,
                 )?;
                 self.voxel_gi_uploaded_gen = gi_gen;
             }
@@ -7916,6 +7935,15 @@ impl VulkanLiveRenderer {
                 self.device.cmd_reset_query_pool(cmd, pool, ts_base, TIMESTAMP_QUERIES_PER_FRAME);
                 self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 14);
                 self.timestamp_pass_written[fi][7] = true;
+            }
+            if has_pending_voxel_gi_upload && !self.voxel_gi_regions_scratch.is_empty() {
+                record_voxel_gi_3d_upload(
+                    &self.device,
+                    cmd,
+                    self.voxel_gi_staging_bufs[fi].buffer,
+                    self.voxel_gi_img.image,
+                    &self.voxel_gi_regions_scratch,
+                );
             }
 
             if viewport_3d.is_some() {
@@ -11158,6 +11186,9 @@ impl Drop for VulkanLiveRenderer {
             for b in &self.bone_palette_bufs {
                 destroy_buffer(&self.device, b);
             }
+            for b in &self.voxel_gi_staging_bufs {
+                destroy_buffer(&self.device, b);
+            }
             for b in &self.gi_probe_bufs {
                 destroy_buffer(&self.device, b);
             }
@@ -12918,6 +12949,8 @@ fn build_uniforms_with_local_shadows(
         &mut partitioned,
         None,
         None,
+        0.0,
+        None,
     );
     (scene_u, atmo_u, local_shadow_u, local_shadow_jobs)
 }
@@ -12938,6 +12971,8 @@ fn build_uniforms_with_local_shadows_into(
     partitioned: &mut Vec<usize>,
     out_gi_probes: Option<&mut Vec<crate::gi::GiProbeL1>>,
     gi_cache: Option<&mut crate::gi::GiVolumeCache>,
+    dt_secs: f32,
+    custom_meshes: Option<&HashMap<String, GpuCachedCustomMesh>>,
 ) -> (
     SceneUniform,
     AtmosphereUniform,
@@ -12984,13 +13019,38 @@ fn build_uniforms_with_local_shadows_into(
         if params.env_gi.enabled && params.env_gi.intensity > 1e-4 {
             let mut gi_surfs = Vec::with_capacity(params.objects.len());
             for obj in &params.objects {
+                if obj.is_fully_transparent() {
+                    continue;
+                }
+                let world_mat = if let Some(wm) = obj.world_matrix {
+                    Mat4::from_cols_array_2d(&wm)
+                } else {
+                    let rx = obj.rotation_deg[0].to_radians();
+                    let ry = obj.rotation_deg[1].to_radians();
+                    let rz = obj.rotation_deg[2].to_radians();
+                    Mat4::from_translation(Vec3::from_array(obj.position))
+                        * Mat4::from_rotation_y(ry)
+                        * Mat4::from_rotation_x(rx)
+                        * Mat4::from_rotation_z(rz)
+                        * Mat4::from_scale(Vec3::from_array(obj.scale))
+                };
+                let (local_min, local_max) = obj
+                    .mesh_path
+                    .as_deref()
+                    .and_then(|p| custom_meshes.and_then(|m| m.get(p)))
+                    .map(|cm| (Vec3::from_array(cm.bounds_min), Vec3::from_array(cm.bounds_max)))
+                    .unwrap_or((Vec3::splat(-0.5), Vec3::splat(0.5)));
+                let local_center = (local_min + local_max) * 0.5;
+                let local_he = ((local_max - local_min) * 0.5).max(Vec3::splat(0.05));
+                let world_center = world_mat.transform_point3(local_center);
+                let col_x = world_mat.x_axis.truncate().abs();
+                let col_y = world_mat.y_axis.truncate().abs();
+                let col_z = world_mat.z_axis.truncate().abs();
+                let world_he = (col_x * local_he.x + col_y * local_he.y + col_z * local_he.z)
+                    .max(Vec3::splat(0.05));
                 gi_surfs.push(crate::gi::GiSurfaceSample {
-                    position: Vec3::from_array(obj.position),
-                    half_extents: Vec3::new(
-                        obj.scale[0].abs().max(0.1) * 0.5,
-                        obj.scale[1].abs().max(0.1) * 0.5,
-                        obj.scale[2].abs().max(0.1) * 0.5,
-                    ),
+                    position: world_center,
+                    half_extents: world_he,
                     albedo: Vec3::from_array(obj.base_color),
                     emissive: Vec3::from_array(obj.emissive),
                 });
@@ -12998,16 +13058,31 @@ fn build_uniforms_with_local_shadows_into(
             let mut gi_lights = Vec::with_capacity(params.lights.len());
             for l in &params.lights {
                 if l.intensity > 1e-4 && l.range > 1e-3 {
-                    gi_lights.push(crate::gi::GiLightSample {
-                        position: Vec3::from_array(l.position),
-                        color: Vec3::from_array(l.color),
-                        intensity: l.intensity,
-                        range: l.range,
-                    });
+                    let is_spot = l.spot_angle_deg > 0.5 && l.spot_angle_deg < 179.0;
+                    if is_spot {
+                        let cos_outer = (l.spot_angle_deg * 0.5).to_radians().cos();
+                        let cos_inner = l.inner_cone_cos.max(cos_outer);
+                        gi_lights.push(crate::gi::GiLightSample::spot(
+                            Vec3::from_array(l.position),
+                            Vec3::from_array(l.direction),
+                            Vec3::from_array(l.color),
+                            l.intensity,
+                            l.range,
+                            cos_inner,
+                            cos_outer,
+                        ));
+                    } else {
+                        gi_lights.push(crate::gi::GiLightSample::point(
+                            Vec3::from_array(l.position),
+                            Vec3::from_array(l.color),
+                            l.intensity,
+                            l.range,
+                        ));
+                    }
                 }
             }
             let (center_sh, grid_min, grid_extent, voxel_size) = if let Some(cache) = gi_cache {
-                let (vgpu, _rebuilt) = cache.solve_or_reuse_voxel(
+                let (vgpu, _rebuilt) = cache.solve_or_reuse_voxel_temporal(
                     &params.env_gi,
                     sky_sh,
                     focus_center,
@@ -13015,6 +13090,7 @@ fn build_uniforms_with_local_shadows_into(
                     cel.active_light_color,
                     &gi_surfs,
                     &gi_lights,
+                    dt_secs,
                 );
                 (*sky_sh, vgpu.grid_min, vgpu.grid_extent, vgpu.voxel_size)
             } else {
@@ -15975,6 +16051,112 @@ fn create_voxel_gi_sampler(device: &ash::Device) -> Result<vk::Sampler, RenderEr
 }
 
 #[allow(clippy::too_many_arguments)]
+fn stage_voxel_gi_3d_mips(
+    device: &ash::Device,
+    staging: &BufferAlloc,
+    volume: &crate::voxel_gi::VoxelGiVolumeGpu,
+    packed_bytes: &mut Vec<u8>,
+    regions: &mut Vec<vk::BufferImageCopy>,
+) -> Result<bool, RenderError> {
+    packed_bytes.clear();
+    regions.clear();
+    for (mip_level, mip) in volume.mips.iter().enumerate() {
+        while !packed_bytes.len().is_multiple_of(16) {
+            packed_bytes.push(0);
+        }
+        let offset = packed_bytes.len() as u64;
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(
+                mip.rgba16f.as_ptr() as *const u8,
+                mip.rgba16f.len() * std::mem::size_of::<[u16; 4]>(),
+            )
+        };
+        packed_bytes.extend_from_slice(byte_slice);
+        regions.push(
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: mip_level as u32,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: mip.width,
+                    height: mip.height,
+                    depth: mip.depth,
+                }),
+        );
+    }
+    if packed_bytes.is_empty() || regions.is_empty() || packed_bytes.len() > 160 * 1024 {
+        regions.clear();
+        return Ok(false);
+    }
+    write_buffer_data(device, staging, packed_bytes)?;
+    Ok(true)
+}
+
+unsafe fn record_voxel_gi_3d_upload(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    staging_buffer: vk::Buffer,
+    image: vk::Image,
+    regions: &[vk::BufferImageCopy],
+) {
+    let subresource = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: crate::voxel_gi::VOXEL_MIP_LEVELS,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_dst = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+    let to_read = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging_buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            regions,
+        );
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+    }
+}
+
 fn upload_voxel_gi_3d_mips(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -19984,6 +20166,8 @@ mod tests {
             &mut partitioned,
             None,
             None,
+            0.0,
+            None,
         );
         assert!(scene_low.sun_dir[3].abs() < 1e-6);
 
@@ -20001,6 +20185,8 @@ mod tests {
             &mut scored,
             &mut partitioned,
             None,
+            None,
+            0.0,
             None,
         );
         assert!((scene_low.camera_pos[3] / scene_high.camera_pos[3] - 2.0).abs() < 1e-4);
@@ -20076,6 +20262,8 @@ mod tests {
             &mut scored,
             &mut partitioned,
             None,
+            None,
+            0.0,
             None,
         );
         let vu = super::build_volumetric_uniform(
