@@ -279,9 +279,16 @@ pub fn select_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
 }
 
 pub fn select_present_mode_mobile(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
-    // Prefer MAILBOX (triple-buffered tear-free low latency) when supported by the Android driver
-    // to eliminate the 60->30fps FIFO VSync cliff without tearing or lowering any visual setting.
-    if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+    select_present_mode_for_preference(modes, true)
+}
+
+/// Selects a Vulkan swapchain present mode honoring the user's `vsync_mailbox` preference
+/// universally across desktop and mobile without platform-specific overrides.
+pub fn select_present_mode_for_preference(
+    modes: &[vk::PresentModeKHR],
+    prefer_mailbox: bool,
+) -> vk::PresentModeKHR {
+    if prefer_mailbox && modes.contains(&vk::PresentModeKHR::MAILBOX) {
         vk::PresentModeKHR::MAILBOX
     } else if modes.contains(&vk::PresentModeKHR::FIFO) {
         vk::PresentModeKHR::FIFO
@@ -820,6 +827,20 @@ mod tests {
         assert_eq!(
             super::select_present_mode_mobile(&[vk::PresentModeKHR::IMMEDIATE]),
             vk::PresentModeKHR::IMMEDIATE
+        );
+        assert_eq!(
+            super::select_present_mode_for_preference(
+                &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX],
+                false
+            ),
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(
+            super::select_present_mode_for_preference(
+                &[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX],
+                true
+            ),
+            vk::PresentModeKHR::MAILBOX
         );
     }
 

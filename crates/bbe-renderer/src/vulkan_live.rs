@@ -34,7 +34,7 @@ use crate::skybox::{
 use crate::vulkan::{
     load_pipeline_cache, pick_pre_transform_for_live, pre_transform_physical_extent,
     pre_transform_rect_px, pre_transform_viewport, pre_transform_wgsl_mat2, save_pipeline_cache,
-    select_depth_format, select_present_mode, select_present_mode_mobile,
+    select_depth_format, select_present_mode_for_preference,
 };
 use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
 use ash::vk;
@@ -67,9 +67,6 @@ const LIGHT_TILE_COLS: usize = 16;
 const LIGHT_TILE_ROWS: usize = 9;
 const LIGHT_TILE_COUNT: usize = LIGHT_TILE_COLS * LIGHT_TILE_ROWS;
 const LIGHT_TILE_PACKED: usize = LIGHT_TILE_COUNT / 2;
-#[cfg(target_os = "android")]
-const LOCAL_SHADOW_ATLAS_SIZE: u32 = 1024;
-#[cfg(not(target_os = "android"))]
 const LOCAL_SHADOW_ATLAS_SIZE: u32 = 2048;
 const MAX_LOCAL_SHADOW_TILES: usize = 24;
 const MAX_LOCAL_SHADOW_LIGHTS: usize = 4;
@@ -1367,13 +1364,7 @@ impl LiveSceneParams {
     }
 
     pub fn sky_cache_key_changed(&self, prev: &Self) -> bool {
-        (self.time_of_day_hours - prev.time_of_day_hours).abs() > 1e-3
-            || (self.turbidity - prev.turbidity).abs() > 1e-3
-            || (self.sun_angle_deg - prev.sun_angle_deg).abs() > 1e-2
-            || (self.atmosphere_density - prev.atmosphere_density).abs() > 1e-3
-            || (self.exposure * 1000.0).round() as i32 != (prev.exposure * 1000.0).round() as i32
-            || self.sky_mode != prev.sky_mode
-            || self.sun_enabled != prev.sun_enabled
+        SkyCacheKey::from_params(self).changed(&SkyCacheKey::from_params(prev))
     }
 
     pub fn orbit(&mut self, delta_yaw: f32, delta_pitch: f32, delta_zoom: f32) {
@@ -2257,6 +2248,41 @@ struct ImageAlloc {
     view: vk::ImageView,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SkyCacheKey {
+    time_of_day_hours: f32,
+    turbidity: f32,
+    sun_angle_deg: f32,
+    atmosphere_density: f32,
+    exposure_milli: i32,
+    sky_mode: u32,
+    sun_enabled: bool,
+}
+
+impl SkyCacheKey {
+    fn from_params(p: &LiveSceneParams) -> Self {
+        Self {
+            time_of_day_hours: p.time_of_day_hours,
+            turbidity: p.turbidity,
+            sun_angle_deg: p.sun_angle_deg,
+            atmosphere_density: p.atmosphere_density,
+            exposure_milli: (p.exposure * 1000.0).round() as i32,
+            sky_mode: p.sky_mode,
+            sun_enabled: p.sun_enabled,
+        }
+    }
+
+    fn changed(&self, prev: &Self) -> bool {
+        (self.time_of_day_hours - prev.time_of_day_hours).abs() > 1e-3
+            || (self.turbidity - prev.turbidity).abs() > 1e-3
+            || (self.sun_angle_deg - prev.sun_angle_deg).abs() > 1e-2
+            || (self.atmosphere_density - prev.atmosphere_density).abs() > 1e-3
+            || self.exposure_milli != prev.exposure_milli
+            || self.sky_mode != prev.sky_mode
+            || self.sun_enabled != prev.sun_enabled
+    }
+}
+
 pub struct VulkanLiveRenderer {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -2496,7 +2522,9 @@ pub struct VulkanLiveRenderer {
     prev_pitch: f32,
     smooth_vel: [f32; 2],
     params: LiveSceneParams,
-    baked_sky_params: LiveSceneParams,
+    baked_sky_key: SkyCacheKey,
+    swapchain_vsync_mailbox: bool,
+    material_state_rev: u64,
     baked_objects: Vec<LiveSceneObject>,
     baked_outline_objects: Vec<LiveSceneObject>,
     gpu_custom_meshes: HashMap<String, GpuCachedCustomMesh>,
@@ -2917,6 +2945,7 @@ impl VulkanLiveRenderer {
                 width.max(1),
                 height.max(1),
                 vk::SwapchainKHR::null(),
+                initial_params.vsync_mailbox,
             )?;
             (Some(sc), log_ext, phys_ext, pre_xform, views, fbs, rf, None, None)
         } else {
@@ -5545,7 +5574,9 @@ impl VulkanLiveRenderer {
             smoke_wake_holes: Vec::with_capacity(16),
             last_wake_drop_pos: HashMap::new(),
             scratch_skin_palette_data: Vec::with_capacity(BONE_PALETTE_VEC4_CAPACITY),
-            baked_sky_params: initial_params.clone(),
+            baked_sky_key: SkyCacheKey::from_params(&initial_params),
+            swapchain_vsync_mailbox: initial_params.vsync_mailbox,
+            material_state_rev: 1,
             baked_objects: init_prim_objects,
             baked_outline_objects: init_outline_objects,
             gpu_custom_meshes,
@@ -5751,7 +5782,7 @@ impl VulkanLiveRenderer {
     }
 
     pub fn set_params(&mut self, params: LiveSceneParams) {
-        if params.sky_cache_key_changed(&self.baked_sky_params) {
+        if SkyCacheKey::from_params(&params).changed(&self.baked_sky_key) {
             self.sky_sh_dirty = true;
         }
         let skip_scene_scan =
@@ -5782,6 +5813,13 @@ impl VulkanLiveRenderer {
         {
             self.outline_dirty = true;
         }
+        if self.params.object_materials != params.object_materials
+            || self.params.object_overlay_materials != params.object_overlay_materials
+            || self.params.custom_meshes_version != params.custom_meshes_version
+            || self.params.objects.len() != params.objects.len()
+        {
+            self.material_state_rev = self.material_state_rev.wrapping_add(1).max(1);
+        }
         self.params = params;
     }
 
@@ -5811,14 +5849,59 @@ impl VulkanLiveRenderer {
     }
 
     pub fn set_params_ref(&mut self, params: &LiveSceneParams) {
-        if params.sky_cache_key_changed(&self.baked_sky_params) {
+        if SkyCacheKey::from_params(params).changed(&self.baked_sky_key) {
             self.sky_sh_dirty = true;
         }
         let fast_reuse = params.scene_revision != 0
             && params.scene_revision == self.last_scene_revision
             && params.custom_meshes_version == self.params.custom_meshes_version
             && params.objects.len() == self.params.objects.len();
-        if fast_reuse {
+        let playtest_in_place = !fast_reuse
+            && params.scene_revision == 0
+            && params.custom_meshes_version == self.params.custom_meshes_version;
+        if fast_reuse || playtest_in_place {
+            if playtest_in_place {
+                let obj_len_changed = self.params.objects.len() != params.objects.len();
+                let prim_objects = primitive_objects_only(&params.objects, &params.custom_meshes);
+                if prim_objects != self.baked_objects {
+                    self.mesh_dirty = true;
+                }
+                let prim_outlines = selected_primitive_outline_objects(params);
+                if prim_outlines != self.baked_outline_objects {
+                    self.outline_dirty = true;
+                }
+                let custom_hash = custom_shadow_hash(&params.objects, &params.custom_meshes);
+                if custom_hash != self.baked_custom_shadow_hash {
+                    self.shadow_dirty = true;
+                    self.local_shadow_dirty = true;
+                }
+                let mut mesh_binding_changed = obj_len_changed;
+                if !mesh_binding_changed {
+                    for (a, b) in self.params.objects.iter().zip(params.objects.iter()) {
+                        if a.id != b.id || a.mesh_path != b.mesh_path {
+                            mesh_binding_changed = true;
+                            break;
+                        }
+                    }
+                }
+                self.params.objects.clone_from(&params.objects);
+                let mut mats_changed = mesh_binding_changed;
+                if self.params.object_materials != params.object_materials {
+                    self.params.object_materials.clone_from(&params.object_materials);
+                    mats_changed = true;
+                }
+                if self.params.object_overlay_materials != params.object_overlay_materials {
+                    self.params
+                        .object_overlay_materials
+                        .clone_from(&params.object_overlay_materials);
+                    mats_changed = true;
+                }
+                if mats_changed {
+                    self.material_state_rev = self.material_state_rev.wrapping_add(1).max(1);
+                }
+                self.params.scene_revision = 0;
+                self.last_scene_revision = 0;
+            }
             self.params.time_of_day_hours = params.time_of_day_hours;
             self.params.turbidity = params.turbidity;
             self.params.exposure = params.exposure;
@@ -6003,6 +6086,9 @@ impl VulkanLiveRenderer {
         if desired_shadow_size != self.shadow_size {
             let _ = self.recreate_shadow_target(desired_shadow_size);
         }
+        if self.swapchain.is_some() && self.params.vsync_mailbox != self.swapchain_vsync_mailbox {
+            let _ = self.recreate_swapchain(self.logical_extent.width, self.logical_extent.height);
+        }
         self.render_frame_internal(
             pixels_per_point,
             textures_delta,
@@ -6139,6 +6225,7 @@ impl VulkanLiveRenderer {
             width.max(1),
             height.max(1),
             vk::SwapchainKHR::null(),
+            self.params.vsync_mailbox,
         ) {
             Ok(bundle) => bundle,
             Err(e) => {
@@ -6150,6 +6237,7 @@ impl VulkanLiveRenderer {
         };
         self.surface = Some(surface);
         self.swapchain = Some(new_swapchain);
+        self.swapchain_vsync_mailbox = self.params.vsync_mailbox;
         self.logical_extent = new_logical_extent;
         self.physical_extent = new_physical_extent;
         self.pre_transform = new_pre_transform;
@@ -6210,6 +6298,7 @@ impl VulkanLiveRenderer {
             width,
             height,
             old_swapchain,
+            self.params.vsync_mailbox,
         )?;
 
         unsafe {
@@ -6226,6 +6315,7 @@ impl VulkanLiveRenderer {
         }
 
         self.swapchain = Some(new_swapchain);
+        self.swapchain_vsync_mailbox = self.params.vsync_mailbox;
         self.logical_extent = new_logical_extent;
         self.physical_extent = new_physical_extent;
         self.pre_transform = new_pre_transform;
@@ -6734,7 +6824,7 @@ impl VulkanLiveRenderer {
                 self.sky_env_format,
                 &atmo_params,
             )?;
-            self.baked_sky_params = self.params.clone();
+            self.baked_sky_key = SkyCacheKey::from_params(&self.params);
             self.sky_sh_dirty = false;
         }
 
@@ -7274,12 +7364,11 @@ impl VulkanLiveRenderer {
             || !self.params.object_overlay_materials.is_empty()
             || self.cached_draw_batches_need_per_batch;
         let slot_cache_key = (
-            self.params.scene_revision,
+            self.material_state_rev,
             self.params.custom_meshes_version,
             obj_count,
         );
-        let can_reuse_slots = self.params.scene_revision != 0
-            && self.material_slots_cached_rev[fi] == Some(slot_cache_key)
+        let can_reuse_slots = self.material_slots_cached_rev[fi] == Some(slot_cache_key)
             && (!needs_per_batch_draw
                 || self.cached_batch_slots[fi].len() == self.draw_batches.len());
         let mut custom_draw_indices = std::mem::take(&mut self.scratch_custom_draw_indices);
@@ -7340,11 +7429,7 @@ impl VulkanLiveRenderer {
             self.cached_custom_draw_indices[fi].extend_from_slice(&custom_draw_indices);
             self.cached_batch_slots[fi].clear();
             self.cached_batch_slots[fi].extend_from_slice(&batch_slots);
-            self.material_slots_cached_rev[fi] = if self.params.scene_revision != 0 {
-                Some(slot_cache_key)
-            } else {
-                None
-            };
+            self.material_slots_cached_rev[fi] = Some(slot_cache_key);
         }
 
         if self.params.scene_revision == 0
@@ -9377,9 +9462,7 @@ impl VulkanLiveRenderer {
                         .iter()
                         .filter(|&&(am, _, _, _, _, _)| am == 0)
                         .count();
-                    if !self.quirks.use_r11g11b10f_hdr
-                        && opaque_custom_count >= 8
-                        && !use_hw_wireframe
+                    if opaque_custom_count >= 8 && !use_hw_wireframe
                     {
                         let mut bound_dp: Option<vk::Pipeline> = None;
                         let mut bound_dp_mesh: Option<usize> = None;
@@ -13671,10 +13754,13 @@ fn volumetric_pass_active(params: &LiveSceneParams) -> bool {
 }
 
 fn volumetric_effective_preset(params: &LiveSceneParams) -> u32 {
-    if params.volumetric_fog.enabled && params.volumetric_fog.density > 0.0001 {
-        params.volumetric_fog.preset
-    } else {
-        1
+    let fog_on = params.volumetric_fog.enabled && params.volumetric_fog.density > 0.0001;
+    let clouds_on = params.volumetric_clouds.enabled && params.volumetric_clouds.density > 0.0001;
+    match (fog_on, clouds_on) {
+        (true, true) => params.volumetric_fog.preset.max(params.volumetric_clouds.preset),
+        (true, false) => params.volumetric_fog.preset,
+        (false, true) => params.volumetric_clouds.preset,
+        (false, false) => params.volumetric_fog.preset.max(params.volumetric_clouds.preset),
     }
 }
 
@@ -15115,6 +15201,7 @@ fn create_swapchain_bundle(
     width: u32,
     height: u32,
     old_swapchain: vk::SwapchainKHR,
+    prefer_mailbox: bool,
 ) -> Result<
     (
         vk::SwapchainKHR,
@@ -15162,11 +15249,7 @@ fn create_swapchain_bundle(
         surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
     }
     .unwrap_or_default();
-    let present_mode = if cfg!(target_os = "android") {
-        select_present_mode_mobile(&present_modes)
-    } else {
-        select_present_mode(&present_modes)
-    };
+    let present_mode = select_present_mode_for_preference(&present_modes, prefer_mailbox);
 
     let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
@@ -20090,6 +20173,23 @@ mod tests {
         assert!((super::effective_render_scale(1.0, &low) - 1.0).abs() < 1e-6);
         assert!((super::effective_render_scale(0.75, &low) - 0.75).abs() < 1e-6);
         assert!((super::effective_render_scale(1.0, &mid) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn local_shadow_atlas_is_universal_2048_and_volumetric_preset_honors_clouds_only() {
+        assert_eq!(super::LOCAL_SHADOW_ATLAS_SIZE, 2048);
+        let mut p = LiveSceneParams::default();
+        p.volumetric_fog.enabled = false;
+        p.volumetric_clouds.enabled = true;
+        p.volumetric_clouds.density = 1.0;
+        p.volumetric_clouds.preset = 2;
+        assert_eq!(super::volumetric_effective_preset(&p), 2);
+        p.volumetric_clouds.preset = 0;
+        assert_eq!(super::volumetric_effective_preset(&p), 0);
+        p.volumetric_fog.enabled = true;
+        p.volumetric_fog.density = 0.05;
+        p.volumetric_fog.preset = 2;
+        assert_eq!(super::volumetric_effective_preset(&p), 2);
     }
 
     #[test]
