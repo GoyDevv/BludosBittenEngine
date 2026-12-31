@@ -1165,6 +1165,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         super.onPause()
     }
 
+    override fun onStop() {
+        // Proactively release unused transient caches when backgrounded so Android LMK
+        // is far less likely to reclaim the process while switched away.
+        renderHandler.post {
+            BbeNativeBridge.studioOnTrimMemory(TRIM_MEMORY_UI_HIDDEN)
+        }
+        super.onStop()
+    }
+
     override fun onDestroy() {
         isActivityDestroyed = true
         pointerCaptureBridge?.detach()

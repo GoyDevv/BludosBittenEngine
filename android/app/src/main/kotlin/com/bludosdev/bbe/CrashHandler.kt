@@ -332,12 +332,18 @@ object CrashHandler {
             am.getHistoricalProcessExitReasons(appContext.packageName, 0, 5)
         }.getOrNull() ?: return
         val latest = reasons.firstOrNull { it.processName == appContext.packageName } ?: return
+        val wasForeground =
+            latest.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE
         val isCrashReason = when (latest.reason) {
             ApplicationExitInfo.REASON_CRASH,
             ApplicationExitInfo.REASON_CRASH_NATIVE,
-            ApplicationExitInfo.REASON_ANR,
-            ApplicationExitInfo.REASON_LOW_MEMORY,
-            ApplicationExitInfo.REASON_SIGNALED -> true
+            ApplicationExitInfo.REASON_ANR -> true
+            // Background LMK reclamation (IMPORTANCE_CACHED / IMPORTANCE_BACKGROUND) is normal
+            // Android OS lifecycle, not an app crash. Only report foreground OOM kills.
+            ApplicationExitInfo.REASON_LOW_MEMORY -> wasForeground
+            // OEM background killers send SIGKILL (status=9) to cached background apps; only
+            // report SIGKILL if foreground, while always reporting fatal crash signals.
+            ApplicationExitInfo.REASON_SIGNALED -> wasForeground || latest.status != 9
             else -> false
         }
         if (!isCrashReason) {
@@ -360,6 +366,7 @@ object CrashHandler {
         sb.appendLine("Project: ${lastProject.ifEmpty { "_no_project" }}")
         sb.appendLine("Process: ${latest.processName} (pid=${latest.pid})")
         sb.appendLine("Reason: $reasonName (${latest.reason})")
+        sb.appendLine("Importance: ${latest.importance} (foreground=$wasForeground)")
         sb.appendLine("Status: ${latest.status}")
         sb.appendLine("PSS: ${latest.pss} KB | RSS: ${latest.rss} KB")
         sb.appendLine("Description: ${latest.description ?: "none"}")
@@ -372,7 +379,7 @@ object CrashHandler {
         sb.appendLine(collectDeviceInfo(appContext))
         sb.appendLine()
         sb.appendLine("--- Recent Logcat ---")
-        sb.appendLine(collectLogcat(latest.pid))
+        sb.appendLine(collectLogcat(latest.pid, latest.timestamp))
         val savedFile = saveCrashReport(appContext, lastProject, sb.toString())
         launchCrashActivity(appContext, savedFile.absolutePath, lastProject, title)
     }
@@ -566,14 +573,21 @@ object CrashHandler {
         return sb.toString().trimEnd()
     }
 
-    private fun collectLogcat(pid: Int?): String {
+    private fun collectLogcat(pid: Int?, aroundTimestampMs: Long? = null): String {
         if (pid != null && pid > 0) {
             val pidLog = runLogcatCommand(arrayOf("logcat", "-d", "-v", "threadtime", "--pid=$pid"))
             if (pidLog.isNotBlank()) {
                 return pidLog
             }
         }
-        val allLog = runLogcatCommand(arrayOf("logcat", "-d", "-v", "threadtime"))
+        val fallbackCmd = if (aroundTimestampMs != null && aroundTimestampMs > 0L) {
+            val sinceMs = (aroundTimestampMs - 120_000L).coerceAtLeast(0L)
+            val sinceStr = SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date(sinceMs))
+            arrayOf("logcat", "-d", "-v", "threadtime", "-T", sinceStr)
+        } else {
+            arrayOf("logcat", "-d", "-v", "threadtime", "-t", "200")
+        }
+        val allLog = runLogcatCommand(fallbackCmd)
         if (allLog.isBlank()) {
             return "(logcat unavailable)"
         }
