@@ -1214,6 +1214,16 @@ impl McpServerHandle {
         }
     }
 
+    /// Lock-free atomic change token `(total_requests, relay_connected, running)` so the
+    /// render loop skips mutex locks & String clones on frames where MCP state did not change.
+    pub fn stats_snapshot_key(&self) -> (u64, bool, bool) {
+        (
+            self.req_counter.load(Ordering::Relaxed),
+            self.relay_connected.load(Ordering::Relaxed),
+            !self.shutdown.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn stats(&self) -> McpServerStats {
         McpServerStats {
             running: !self.shutdown.load(Ordering::Relaxed),

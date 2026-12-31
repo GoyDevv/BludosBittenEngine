@@ -98,16 +98,16 @@ pub fn apply_studio_theme(ctx: &egui::Context) {
     visuals.window_stroke = Stroke::new(1.0_f32, Palette::BORDER_BRIGHT);
     visuals.menu_corner_radius = CornerRadius::same(6);
     visuals.popup_shadow = egui::Shadow {
-        offset: [0, 6],
-        blur: 16,
-        spread: 0,
-        color: Color32::from_black_alpha(160),
+        offset: [0, 2],
+        blur: 0,
+        spread: 1,
+        color: Color32::from_black_alpha(120),
     };
     visuals.window_shadow = egui::Shadow {
-        offset: [0, 10],
-        blur: 22,
-        spread: 0,
-        color: Color32::from_black_alpha(180),
+        offset: [0, 4],
+        blur: 0,
+        spread: 1,
+        color: Color32::from_black_alpha(130),
     };
 
     visuals.widgets.noninteractive.bg_fill = Palette::BG_PANEL;

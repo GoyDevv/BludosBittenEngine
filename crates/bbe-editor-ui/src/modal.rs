@@ -89,13 +89,12 @@ pub fn show_draggable_modal(
         .show(ctx, |ui| {
             let (allocated_rect, _) = ui.allocate_exact_size(size, Sense::hover());
             let painter = ui.painter();
-            let shadow = egui::Shadow {
-                offset: [0, 10],
-                blur: 24,
-                spread: 0,
-                color: Color32::from_black_alpha(190),
-            };
-            painter.add(shadow.as_shape(allocated_rect, CornerRadius::same(10)));
+            // Crisp zero-blur drop frame avoids feathered alpha-blended shadow mesh overdraw on mobile GPUs.
+            painter.rect_filled(
+                allocated_rect.translate(vec2(0.0, 4.0)).expand(1.0),
+                CornerRadius::same(11),
+                Color32::from_black_alpha(115),
+            );
             painter.rect_filled(allocated_rect, CornerRadius::same(10), Palette::BG_PANEL);
             painter.rect_filled(
                 titlebar_rect,

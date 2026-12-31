@@ -8419,8 +8419,6 @@ impl BbeStudioUi {
                                     };
 
                                     let primary_url = id.primary_permanent_url(&lan_ip);
-                                    let local_url = id.permanent_local_url(&lan_ip);
-                                    let claude_json = id.claude_config_json(&lan_ip);
                                     let masked_url = {
                                         if let Some((base, _tok)) = primary_url.split_once("?token=") {
                                             format!("{base}?token=••••••••••••••••")
@@ -8672,7 +8670,7 @@ impl BbeStudioUi {
                                                             .add_sized(vec2(114.0, 28.0), copy_json_btn)
                                                             .clicked()
                                                         {
-                                                            ctx.copy_text(claude_json.clone());
+                                                            ctx.copy_text(id.claude_config_json(&lan_ip));
                                                             next_status_notice = Some(
                                                                 "Copied Claude JSON.".to_string(),
                                                             );
@@ -8712,7 +8710,7 @@ impl BbeStudioUi {
                                                                 .add_sized(vec2(44.0, 28.0), lan_btn)
                                                                 .clicked()
                                                             {
-                                                                ctx.copy_text(local_url.clone());
+                                                                ctx.copy_text(id.permanent_local_url(&lan_ip));
                                                                 next_status_notice = Some(
                                                                     "Copied LAN link.".to_string(),
                                                                 );
@@ -8802,52 +8800,39 @@ impl BbeStudioUi {
                                                 });
                                         }
                                         1 => {
-                                            // TAB 1: AI CLIENTS
-                                            let cursor_json = format!(
-                                                "{{\n  \"mcpServers\": {{\n    \"bludos-bitten-engine\": {{\n      \"url\": \"{primary_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
-                                                id.bearer_token
-                                            );
-                                            let gemini_json = format!(
-                                                "{{\n  \"mcpServers\": {{\n    \"bludos-bitten-engine\": {{\n      \"httpUrl\": \"{primary_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
-                                                id.bearer_token
-                                            );
-                                            let curl_cmd = format!(
-                                                "curl -sS -X POST \"{primary_url}\" -H \"Content-Type: application/json\" -H \"Authorization: Bearer {}\" -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}'",
-                                                id.bearer_token
-                                            );
-
-                                            let cards: [(&str, &str, &str, String, &str); 4] = [
+                                            // TAB 1: AI CLIENTS (payloads built lazily on click — zero per-frame allocations)
+                                            let cards: [(u8, &str, &str, &str, &str); 4] = [
                                                 (
+                                                    0,
                                                     "Claude Desktop / Web",
                                                     "claude_desktop_config.json or Connectors",
                                                     "Copy JSON",
-                                                    claude_json.clone(),
                                                     "Copied Claude JSON.",
                                                 ),
                                                 (
+                                                    1,
                                                     "Cursor / Windsurf",
                                                     "~/.cursor/mcp.json",
                                                     "Copy JSON",
-                                                    cursor_json,
                                                     "Copied Cursor JSON.",
                                                 ),
                                                 (
+                                                    2,
                                                     "Gemini CLI",
                                                     "~/.gemini/settings.json",
                                                     "Copy JSON",
-                                                    gemini_json,
                                                     "Copied Gemini CLI JSON.",
                                                 ),
                                                 (
+                                                    3,
                                                     "cURL Ping",
                                                     "JSON-RPC initialize test",
                                                     "Copy cURL",
-                                                    curl_cmd,
                                                     "Copied cURL command.",
                                                 ),
                                             ];
 
-                                            for (card_title, card_desc, btn_txt, payload, notice) in cards {
+                                            for (kind, card_title, card_desc, btn_txt, notice) in cards {
                                                 Frame::new()
                                                     .fill(Palette::BG_SURFACE)
                                                     .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -8891,6 +8876,21 @@ impl BbeStudioUi {
                                                                         .add_sized(vec2(92.0, 26.0), copy_btn)
                                                                         .clicked()
                                                                     {
+                                                                        let payload = match kind {
+                                                                            0 => id.claude_config_json(&lan_ip),
+                                                                            1 => format!(
+                                                                                "{{\n  \"mcpServers\": {{\n    \"bludos-bitten-engine\": {{\n      \"url\": \"{primary_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
+                                                                                id.bearer_token
+                                                                            ),
+                                                                            2 => format!(
+                                                                                "{{\n  \"mcpServers\": {{\n    \"bludos-bitten-engine\": {{\n      \"httpUrl\": \"{primary_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
+                                                                                id.bearer_token
+                                                                            ),
+                                                                            _ => format!(
+                                                                                "curl -sS -X POST \"{primary_url}\" -H \"Content-Type: application/json\" -H \"Authorization: Bearer {}\" -d '{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}'",
+                                                                                id.bearer_token
+                                                                            ),
+                                                                        };
                                                                         ctx.copy_text(payload);
                                                                         next_status_notice =
                                                                             Some(notice.to_string());

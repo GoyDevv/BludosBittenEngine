@@ -911,6 +911,7 @@ struct StudioHost {
     mcp_server: Option<bbe_engine::mcp::McpServerHandle>,
     mcp_identity: Option<bbe_engine::mcp::McpDeviceIdentity>,
     mcp_initialized: bool,
+    mcp_last_stats_key: (u64, bool, bool),
     standalone_booted: bool,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
@@ -1002,6 +1003,7 @@ impl StudioHost {
             mcp_server: None,
             mcp_identity: None,
             mcp_initialized: false,
+            mcp_last_stats_key: (u64::MAX, false, false),
             standalone_booted: false,
             #[cfg(target_os = "android")]
             renderer: None,
@@ -7671,16 +7673,37 @@ impl StudioHost {
     }
 
     fn drain_mcp_requests(&mut self, scene: &mut super::SharedEditorScene) {
+        const MAX_MCP_TOOLS_PER_FRAME: usize = 2;
+        const MAX_MCP_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+
         let mut pending = Vec::new();
         if let Some(srv) = &self.mcp_server {
-            while let Ok(req) = srv.rx.try_recv() {
-                pending.push(req);
+            while pending.len() < MAX_MCP_TOOLS_PER_FRAME {
+                match srv.rx.try_recv() {
+                    Ok(req) => pending.push(req),
+                    Err(_) => break,
+                }
             }
-            self.ui.mcp_stats = srv.stats();
+            let key = srv.stats_snapshot_key();
+            if !pending.is_empty() || key != self.mcp_last_stats_key || self.ui.mcp_modal_open {
+                self.ui.mcp_stats = srv.stats();
+                self.mcp_last_stats_key = key;
+            }
         }
-        for req in pending {
+        if pending.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        for (idx, req) in pending.into_iter().enumerate() {
             let result = self.execute_mcp_tool(scene, &req.tool_name, &req.arguments);
             let _ = req.reply_tx.send(result);
+            if idx + 1 < MAX_MCP_TOOLS_PER_FRAME && started.elapsed() >= MAX_MCP_BUDGET {
+                break;
+            }
+        }
+        if let Some(srv) = &self.mcp_server {
+            self.ui.mcp_stats = srv.stats();
+            self.mcp_last_stats_key = srv.stats_snapshot_key();
         }
     }
 
