@@ -587,7 +587,14 @@ impl VoxelGiGrid {
                     let pos = grid.voxel_center(x, y, z);
                     let n = grid.normal[i];
                     let alb = grid.albedo[i];
-                    let mut direct_rad = grid.emissive[i];
+                    let raw_em = grid.emissive[i];
+                    let em_lum = raw_em.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                    let em_scale = if em_lum > 1e-4 {
+                        0.38 / (1.0 + em_lum * 0.22)
+                    } else {
+                        0.0
+                    };
+                    let mut direct_rad = raw_em * em_scale;
                     // Offset strictly along the voxel's outward surface normal into adjacent air
                     // so interior sides of thin walls/ceilings NEVER punch through to exterior sky/sun.
                     let air_pos = pos + n * (voxel_size * 0.72);
@@ -598,7 +605,7 @@ impl VoxelGiGrid {
                         if ndl > 0.01 {
                             let vis = grid.trace_shadow_ray(air_pos, sun_dir_n, max_diag);
                             if vis > 0.01 {
-                                direct_rad += alb * sun_energy * (ndl * vis * 0.58);
+                                direct_rad += alb * sun_energy * (ndl * vis * 0.50);
                             }
                         }
                     }
@@ -639,7 +646,7 @@ impl VoxelGiGrid {
                         if vis > 0.01 {
                             direct_rad += alb
                                 * light.color
-                                * (light.intensity * atten * spot_factor * ndl * vis * 3.0);
+                                * (light.intensity * atten * spot_factor * ndl * vis * 0.64);
                         }
                     }
 
@@ -1610,7 +1617,7 @@ mod tests {
             .unwrap()
             .sample_trilinear(Vec3::new(1.9, 1.75, 0.0));
         assert!(
-            rad_on.y > 0.15 && rad_on.y > rad_on.x * 4.0,
+            rad_on.y > 0.08 && rad_on.y > rad_on.x * 4.0,
             "emissive green mesh should bounce green light onto opposite wall: {rad_on:?}"
         );
 

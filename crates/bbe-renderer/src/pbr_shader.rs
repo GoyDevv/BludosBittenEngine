@@ -966,7 +966,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             prefiltered = mix(spec_sky, vx_spec.rgb, vx_spec.a);
         } else {
             // Matte surfaces reflect soft local GI radiance rather than a sharp sky horizon stripe.
-            prefiltered = mix(vx_diff.rgb, prefiltered * vx_diff.a, 0.25);
+            prefiltered = mix(vx_diff.rgb * 0.31830989, prefiltered * vx_diff.a, 0.25);
         }
     } else {
         irradiance = eval_sh_irradiance(n) * 0.16;
@@ -1344,15 +1344,15 @@ fn trace_voxel_cone(
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
     var near_occ = 0.0;
-    var t = voxel_size * 0.85;
+    var t = voxel_size * 0.65;
 
-    // 8-step mip-marched cone trace (4x fewer 3D texture fetches on mobile GPUs).
-    for (var step: i32 = 0; step < 8; step = step + 1) {
-        if (t > max_dist || alpha >= 0.94) {
+    // 7-step smooth trilinear mip-marched cone trace (smooth gradients, zero banding).
+    for (var step: i32 = 0; step < 7; step = step + 1) {
+        if (t > max_dist || alpha >= 0.95) {
             break;
         }
         let diameter = max(voxel_size, 2.0 * aperture * t);
-        let mip = clamp(log2(diameter / voxel_size), 0.25, 3.0);
+        let mip = clamp(log2(diameter / voxel_size), 0.65, 3.0);
         let sample_pos = origin + dir * t;
         let uvw = (sample_pos - grid_min) * inv_extent;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
@@ -1368,7 +1368,7 @@ fn trace_voxel_cone(
             let falloff = 1.0 - t / ao_dist;
             near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_s * falloff);
         }
-        t = t + clamp(diameter * 0.72, voxel_size * 0.85, voxel_size * 2.85);
+        t = t + clamp(diameter * 0.58, voxel_size * 0.72, voxel_size * 2.4);
     }
 
     var out: VxgiConeResult;
@@ -1391,23 +1391,26 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
 
-    // 3 symmetric 120-deg hemisphere cones (24 3D fetches total vs 108 previously).
-    let d0 = normalize(normal * 0.72 + t_vec * 0.69397);
-    let d1 = normalize(normal * 0.72 - t_vec * 0.34699 + b_vec * 0.60100);
-    let d2 = normalize(normal * 0.72 - t_vec * 0.34699 - b_vec * 0.60100);
+    // 4 cosine-weighted hemisphere cones (1 center + 3 symmetric 120-deg side cones, 28 fetches total).
+    let d1 = normalize(normal * 0.62 + t_vec * 0.78460);
+    let d2 = normalize(normal * 0.62 - t_vec * 0.39230 + b_vec * 0.67948);
+    let d3 = normalize(normal * 0.62 - t_vec * 0.39230 - b_vec * 0.67948);
 
-    let c0 = trace_voxel_cone(start_pos, d0, 0.68, max_dist);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.68, max_dist);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.68, max_dist);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.62, max_dist);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.66, max_dist);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.66, max_dist);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.66, max_dist);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
-    let avg_vis = ((1.0 - c0.alpha) + (1.0 - c1.alpha) + (1.0 - c2.alpha)) * 0.33333334;
-    // Integrate hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
-    let avg_bounce = (c0.radiance + c1.radiance + c2.radiance) * (1.0471976 * bounce_strength);
+    let avg_vis = (1.0 - c0.alpha) * 0.34
+        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha)) * 0.22;
+    // Integrate cosine-weighted hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
+    let rad_avg = c0.radiance * 0.34 + (c1.radiance + c2.radiance + c3.radiance) * 0.22;
+    let avg_bounce = rad_avg * (3.14159265 * bounce_strength);
 
     let irr = (avg_bounce + sky_base * avg_vis) * intensity;
-    let occ = (c0.near_occ + c1.near_occ + c2.near_occ) * 0.33333334;
-    let vx_ao = clamp(1.0 - occ * 0.35, 0.45, 1.0);
+    let occ = c0.near_occ * 0.34 + (c1.near_occ + c2.near_occ + c3.near_occ) * 0.22;
+    let vx_ao = clamp(1.0 - occ * 0.40, 0.42, 1.0);
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
@@ -2146,7 +2149,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             prefiltered = mix(spec_sky, vx_spec.rgb, vx_spec.a);
         } else {
             // Matte surfaces reflect soft local GI radiance rather than a sharp sky horizon stripe.
-            prefiltered = mix(vx_diff.rgb, prefiltered * vx_diff.a, 0.25);
+            prefiltered = mix(vx_diff.rgb * 0.31830989, prefiltered * vx_diff.a, 0.25);
         }
     } else {
         irradiance = eval_sh_irradiance(n) * 0.16;
@@ -2946,15 +2949,15 @@ fn trace_voxel_cone(
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
     var near_occ = 0.0;
-    var t = voxel_size * 0.85;
+    var t = voxel_size * 0.65;
 
-    // 8-step mip-marched cone trace (4x fewer 3D texture fetches on mobile GPUs).
-    for (var step: i32 = 0; step < 8; step = step + 1) {
-        if (t > max_dist || alpha >= 0.94) {
+    // 7-step smooth trilinear mip-marched cone trace (smooth gradients, zero banding).
+    for (var step: i32 = 0; step < 7; step = step + 1) {
+        if (t > max_dist || alpha >= 0.95) {
             break;
         }
         let diameter = max(voxel_size, 2.0 * aperture * t);
-        let mip = clamp(log2(diameter / voxel_size), 0.25, 3.0);
+        let mip = clamp(log2(diameter / voxel_size), 0.65, 3.0);
         let sample_pos = origin + dir * t;
         let uvw = (sample_pos - grid_min) * inv_extent;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
@@ -2970,7 +2973,7 @@ fn trace_voxel_cone(
             let falloff = 1.0 - t / ao_dist;
             near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_s * falloff);
         }
-        t = t + clamp(diameter * 0.72, voxel_size * 0.85, voxel_size * 2.85);
+        t = t + clamp(diameter * 0.58, voxel_size * 0.72, voxel_size * 2.4);
     }
 
     var out: VxgiConeResult;
@@ -2993,23 +2996,26 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
 
-    // 3 symmetric 120-deg hemisphere cones (24 3D fetches total vs 108 previously).
-    let d0 = normalize(normal * 0.72 + t_vec * 0.69397);
-    let d1 = normalize(normal * 0.72 - t_vec * 0.34699 + b_vec * 0.60100);
-    let d2 = normalize(normal * 0.72 - t_vec * 0.34699 - b_vec * 0.60100);
+    // 4 cosine-weighted hemisphere cones (1 center + 3 symmetric 120-deg side cones, 28 fetches total).
+    let d1 = normalize(normal * 0.62 + t_vec * 0.78460);
+    let d2 = normalize(normal * 0.62 - t_vec * 0.39230 + b_vec * 0.67948);
+    let d3 = normalize(normal * 0.62 - t_vec * 0.39230 - b_vec * 0.67948);
 
-    let c0 = trace_voxel_cone(start_pos, d0, 0.68, max_dist);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.68, max_dist);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.68, max_dist);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.62, max_dist);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.66, max_dist);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.66, max_dist);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.66, max_dist);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
-    let avg_vis = ((1.0 - c0.alpha) + (1.0 - c1.alpha) + (1.0 - c2.alpha)) * 0.33333334;
-    // Integrate hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
-    let avg_bounce = (c0.radiance + c1.radiance + c2.radiance) * (1.0471976 * bounce_strength);
+    let avg_vis = (1.0 - c0.alpha) * 0.34
+        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha)) * 0.22;
+    // Integrate cosine-weighted hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
+    let rad_avg = c0.radiance * 0.34 + (c1.radiance + c2.radiance + c3.radiance) * 0.22;
+    let avg_bounce = rad_avg * (3.14159265 * bounce_strength);
 
     let irr = (avg_bounce + sky_base * avg_vis) * intensity;
-    let occ = (c0.near_occ + c1.near_occ + c2.near_occ) * 0.33333334;
-    let vx_ao = clamp(1.0 - occ * 0.35, 0.45, 1.0);
+    let occ = c0.near_occ * 0.34 + (c1.near_occ + c2.near_occ + c3.near_occ) * 0.22;
+    let vx_ao = clamp(1.0 - occ * 0.40, 0.42, 1.0);
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
@@ -3734,7 +3740,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             prefiltered = mix(spec_sky, vx_spec.rgb, vx_spec.a);
         } else {
             // Matte surfaces reflect soft local GI radiance rather than a sharp sky horizon stripe.
-            prefiltered = mix(vx_diff.rgb, prefiltered * vx_diff.a, 0.25);
+            prefiltered = mix(vx_diff.rgb * 0.31830989, prefiltered * vx_diff.a, 0.25);
         }
     } else {
         irradiance = eval_sh_irradiance(n) * 0.16;
