@@ -7488,13 +7488,38 @@ impl StudioHost {
                         }
                     }
                 }
+                StudioAction::McpSavePublicUrl(public_url) => {
+                    let vault_dir = scene
+                        .signing_key_vault_dir
+                        .clone()
+                        .unwrap_or_else(default_external_key_vault_dir);
+                    if let Some(mut id) = self.mcp_identity.clone() {
+                        let normalized = bbe_engine::mcp::normalize_public_base_url(&public_url);
+                        id.public_url = normalized.clone();
+                        if let Ok(path) = bbe_engine::mcp::save_device_identity(&vault_dir, &id) {
+                            id.vault_file_path = path.to_string_lossy().to_string();
+                            scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
+                        }
+                        if let Some(srv) = &self.mcp_server {
+                            srv.update_identity(id.clone());
+                        }
+                        self.ui.mcp_public_url_buf = normalized.clone();
+                        self.mcp_identity = Some(id.clone());
+                        self.ui.mcp_identity = Some(id);
+                        self.ui.mcp_status_notice = Some(if normalized.is_empty() {
+                            "Cleared public HTTPS link.".to_string()
+                        } else {
+                            format!("Attached {normalized}")
+                        });
+                    }
+                }
                 StudioAction::McpSaveRelayUrl(relay_url) => {
                     let vault_dir = scene
                         .signing_key_vault_dir
                         .clone()
                         .unwrap_or_else(default_external_key_vault_dir);
                     if let Some(mut id) = self.mcp_identity.clone() {
-                        id.relay_base_url = relay_url.trim().trim_end_matches('/').to_string();
+                        id.relay_base_url = bbe_engine::mcp::normalize_public_base_url(&relay_url);
                         if let Ok(path) = bbe_engine::mcp::save_device_identity(&vault_dir, &id) {
                             id.vault_file_path = path.to_string_lossy().to_string();
                             scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
@@ -7623,6 +7648,7 @@ impl StudioHost {
                 if !id.vault_file_path.is_empty() {
                     scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
                 }
+                self.ui.mcp_public_url_buf = id.public_url.clone();
                 self.ui.mcp_relay_url_buf = id.relay_base_url.clone();
                 self.ui.mcp_identity = Some(id.clone());
                 self.mcp_identity = Some(id.clone());

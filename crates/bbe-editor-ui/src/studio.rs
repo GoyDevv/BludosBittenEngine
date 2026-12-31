@@ -80,6 +80,7 @@ pub enum StudioAction {
         app_name: String,
     },
     McpSetEnabled(bool),
+    McpSavePublicUrl(String),
     McpSaveRelayUrl(String),
     McpRotateToken,
     TapPick3D(f32, f32),
@@ -545,6 +546,7 @@ pub struct BbeStudioUi {
     pub mcp_confirm_rotate: bool,
     pub mcp_identity: Option<bbe_engine::mcp::McpDeviceIdentity>,
     pub mcp_stats: bbe_engine::mcp::McpServerStats,
+    pub mcp_public_url_buf: String,
     pub mcp_relay_url_buf: String,
     pub mcp_status_notice: Option<String>,
     pub save_prefab_modal: bool,
@@ -759,6 +761,7 @@ impl BbeStudioUi {
             mcp_confirm_rotate: false,
             mcp_identity: None,
             mcp_stats: bbe_engine::mcp::McpServerStats::default(),
+            mcp_public_url_buf: String::new(),
             mcp_relay_url_buf: String::new(),
             mcp_status_notice: None,
             save_prefab_modal: false,
@@ -7347,6 +7350,7 @@ impl BbeStudioUi {
                                     self.mcp_modal_open = true;
                                     self.mcp_status_notice = None;
                                     if let Some(id) = &self.mcp_identity {
+                                        self.mcp_public_url_buf = id.public_url.clone();
                                         self.mcp_relay_url_buf = id.relay_base_url.clone();
                                     }
                                     close_menu = true;
@@ -8208,6 +8212,7 @@ impl BbeStudioUi {
         if self.mcp_modal_open {
             let mut close_mcp = false;
             let mut toggle_enabled: Option<bool> = None;
+            let mut save_public_url: Option<String> = None;
             let mut save_relay_url: Option<String> = None;
             let mut rotate_token = false;
             let prev_status_notice = self.mcp_status_notice.clone();
@@ -8432,6 +8437,11 @@ impl BbeStudioUi {
                                     match self.mcp_modal_tab {
                                         0 => {
                                             // TAB 0: CONNECT
+                                            let has_public_url = id.permanent_public_url().is_some();
+                                            let has_relay_url = id.permanent_relay_url().is_some();
+                                            let is_https = primary_url.starts_with("https://");
+
+                                            // Status header (compact, zero text overlap with Stop/Start button)
                                             Frame::new()
                                                 .fill(Palette::BG_SURFACE)
                                                 .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -8452,34 +8462,44 @@ impl BbeStudioUi {
                                                                 .strong()
                                                                 .color(Palette::TEXT_PRIMARY),
                                                             );
-                                                            let is_public_https = primary_url.starts_with("https://");
-                                                            ui.label(
-                                                                RichText::new(if is_public_https {
+                                                            let (status_txt, status_col) = if has_public_url {
+                                                                (
                                                                     format!(
-                                                                        "PUBLIC HTTPS · Relay {} · Port {}",
-                                                                        if relay_connected { "LIVE" } else { "CONNECTING" },
+                                                                        "{} · Custom Link · :{}",
+                                                                        if is_https { "HTTPS" } else { "HTTP" },
                                                                         id.port
-                                                                    )
-                                                                } else {
-                                                                    format!("LAN ONLY ({lan_ip}:{}) · PC / Same Wi-Fi Only", id.port)
-                                                                })
-                                                                .size(9.5)
-                                                                .monospace()
-                                                                .color(if is_public_https && relay_connected {
-                                                                    Palette::SUCCESS
-                                                                } else {
-                                                                    Palette::WARNING
-                                                                }),
+                                                                    ),
+                                                                    if is_https {
+                                                                        Palette::SUCCESS
+                                                                    } else {
+                                                                        Palette::WARNING
+                                                                    },
+                                                                )
+                                                            } else if has_relay_url {
+                                                                (
+                                                                    format!(
+                                                                        "HTTPS · Relay {} · :{}",
+                                                                        if relay_connected { "Live" } else { "Connecting" },
+                                                                        id.port
+                                                                    ),
+                                                                    if relay_connected {
+                                                                        Palette::SUCCESS
+                                                                    } else {
+                                                                        Palette::WARNING
+                                                                    },
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    format!("HTTP · LAN {lan_ip}:{}", id.port),
+                                                                    Palette::WARNING,
+                                                                )
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(status_txt)
+                                                                    .size(9.5)
+                                                                    .monospace()
+                                                                    .color(status_col),
                                                             );
-                                                            if !is_public_https {
-                                                                ui.label(
-                                                                    RichText::new(
-                                                                        "Gemini Web & Claude Mobile cannot reach 192.168.x.x. Add a public https:// Relay URL in Relay & Key.",
-                                                                    )
-                                                                    .size(9.0)
-                                                                    .color(Palette::TEXT_SECONDARY),
-                                                                );
-                                                            }
                                                         });
                                                         ui.with_layout(
                                                             Layout::right_to_left(Align::Center),
@@ -8530,6 +8550,7 @@ impl BbeStudioUi {
                                                     });
                                                 });
 
+                                            // Endpoint card
                                             Frame::new()
                                                 .fill(Palette::BG_SURFACE)
                                                 .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -8539,7 +8560,7 @@ impl BbeStudioUi {
                                                     ui.set_width(ui.available_width());
                                                     ui.horizontal(|ui| {
                                                         ui.label(
-                                                            RichText::new("Permanent Endpoint")
+                                                            RichText::new("Endpoint")
                                                                 .size(11.0)
                                                                 .strong()
                                                                 .color(Palette::TEXT_PRIMARY),
@@ -8616,7 +8637,7 @@ impl BbeStudioUi {
                                                         ui.spacing_mut().item_spacing.x = 6.0;
                                                         let copy_link_btn = Button::new(
                                                             RichText::new(format!(
-                                                                "{} Copy MCP Link",
+                                                                "{} Copy Link",
                                                                 icons::COPY
                                                             ))
                                                             .size(10.5)
@@ -8627,19 +8648,18 @@ impl BbeStudioUi {
                                                         .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
                                                         .corner_radius(CornerRadius::same(6));
                                                         if ui
-                                                            .add_sized(vec2(138.0, 30.0), copy_link_btn)
+                                                            .add_sized(vec2(108.0, 28.0), copy_link_btn)
                                                             .clicked()
                                                         {
                                                             ctx.copy_text(primary_url.clone());
                                                             next_status_notice = Some(
-                                                                "Copied permanent MCP link to clipboard."
-                                                                    .to_string(),
+                                                                "Copied MCP link.".to_string(),
                                                             );
                                                         }
 
                                                         let copy_json_btn = Button::new(
                                                             RichText::new(format!(
-                                                                "{} Copy Claude JSON",
+                                                                "{} Claude JSON",
                                                                 icons::CODE
                                                             ))
                                                             .size(10.5)
@@ -8649,13 +8669,12 @@ impl BbeStudioUi {
                                                         .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
                                                         .corner_radius(CornerRadius::same(6));
                                                         if ui
-                                                            .add_sized(vec2(142.0, 30.0), copy_json_btn)
+                                                            .add_sized(vec2(114.0, 28.0), copy_json_btn)
                                                             .clicked()
                                                         {
                                                             ctx.copy_text(claude_json.clone());
                                                             next_status_notice = Some(
-                                                                "Copied Claude MCP JSON to clipboard."
-                                                                    .to_string(),
+                                                                "Copied Claude JSON.".to_string(),
                                                             );
                                                         }
 
@@ -8671,73 +8690,119 @@ impl BbeStudioUi {
                                                         .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                                                         .corner_radius(CornerRadius::same(6));
                                                         if ui
-                                                            .add_sized(vec2(52.0, 30.0), copy_id_btn)
+                                                            .add_sized(vec2(48.0, 28.0), copy_id_btn)
                                                             .clicked()
                                                         {
                                                             ctx.copy_text(id.device_id.clone());
                                                             next_status_notice = Some(
-                                                                "Copied Device ID to clipboard."
-                                                                    .to_string(),
+                                                                "Copied Device ID.".to_string(),
                                                             );
                                                         }
+
+                                                        if has_public_url || has_relay_url {
+                                                            let lan_btn = Button::new(
+                                                                RichText::new("LAN")
+                                                                    .size(10.0)
+                                                                    .color(Palette::TEXT_SECONDARY),
+                                                            )
+                                                            .fill(Palette::BG_PANEL)
+                                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                            .corner_radius(CornerRadius::same(6));
+                                                            if ui
+                                                                .add_sized(vec2(44.0, 28.0), lan_btn)
+                                                                .clicked()
+                                                            {
+                                                                ctx.copy_text(local_url.clone());
+                                                                next_status_notice = Some(
+                                                                    "Copied LAN link.".to_string(),
+                                                                );
+                                                            }
+                                                        }
                                                     });
+                                                });
 
-                                                    if id.permanent_relay_url().is_some() {
-                                                        ui.add_space(4.0);
-                                                        ui.horizontal(|ui| {
-                                                            ui.label(
-                                                                RichText::new(format!(
-                                                                    "Direct LAN: http://{lan_ip}:{}/mcp/{}",
-                                                                    id.port, id.device_id
-                                                                ))
-                                                                .size(9.5)
-                                                                .monospace()
-                                                                .color(Palette::TEXT_MUTED),
+                                            // Attach Custom Public HTTPS Link card (ngrok / Cloudflare / Tailscale / custom domain)
+                                            Frame::new()
+                                                .fill(Palette::BG_SURFACE)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::same(10))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
+                                                            RichText::new("Public HTTPS Link")
+                                                                .size(11.0)
+                                                                .strong()
+                                                                .color(Palette::TEXT_PRIMARY),
+                                                        );
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new("ngrok · Cloudflare · Tailscale")
+                                                                        .size(9.0)
+                                                                        .color(Palette::TEXT_MUTED),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal(|ui| {
+                                                        let show_clear = !self.mcp_public_url_buf.trim().is_empty()
+                                                            || has_public_url;
+                                                        let btns_w = if show_clear { 128.0 } else { 70.0 };
+                                                        let input_w = (ui.available_width() - btns_w).max(120.0);
+                                                        let te_resp = ui.add_sized(
+                                                            vec2(input_w, 26.0),
+                                                            egui::TextEdit::singleline(
+                                                                &mut self.mcp_public_url_buf,
+                                                            )
+                                                            .hint_text("https://your-domain.ngrok-free.app")
+                                                            .font(FontId::monospace(10.0)),
+                                                        );
+                                                        if te_resp.lost_focus()
+                                                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                                        {
+                                                            save_public_url = Some(
+                                                                self.mcp_public_url_buf.trim().to_string(),
                                                             );
-                                                            ui.with_layout(
-                                                                Layout::right_to_left(Align::Center),
-                                                                |ui| {
-                                                                    let lan_btn = Button::new(
-                                                                        RichText::new("Copy LAN")
-                                                                            .size(9.5)
-                                                                            .color(Palette::TEXT_SECONDARY),
-                                                                    )
-                                                                    .fill(Palette::BG_PANEL)
-                                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                                                    .corner_radius(CornerRadius::same(4));
-                                                                    if ui.add_sized(vec2(66.0, 22.0), lan_btn).clicked() {
-                                                                        ctx.copy_text(local_url.clone());
-                                                                        next_status_notice = Some(
-                                                                            "Copied direct LAN MCP link to clipboard."
-                                                                                .to_string(),
-                                                                        );
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                    }
+                                                        }
 
-                                                    ui.add_space(2.0);
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} Saved outside app data (Documents/BludosBittenKeys) — survives uninstall.",
-                                                            icons::LOCK
-                                                        ))
-                                                        .size(9.5)
-                                                        .color(Palette::TEXT_MUTED),
-                                                    );
+                                                        let attach_btn = Button::new(
+                                                            RichText::new("Attach")
+                                                                .size(10.0)
+                                                                .strong()
+                                                                .color(Palette::BG_DEEP),
+                                                        )
+                                                        .fill(Palette::ACCENT)
+                                                        .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                                                        .corner_radius(CornerRadius::same(5));
+                                                        if ui.add_sized(vec2(60.0, 26.0), attach_btn).clicked() {
+                                                            save_public_url = Some(
+                                                                self.mcp_public_url_buf.trim().to_string(),
+                                                            );
+                                                        }
+
+                                                        if show_clear {
+                                                            let clear_btn = Button::new(
+                                                                RichText::new("Clear")
+                                                                    .size(10.0)
+                                                                    .color(Palette::TEXT_SECONDARY),
+                                                            )
+                                                            .fill(Palette::BG_PANEL)
+                                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                            .corner_radius(CornerRadius::same(5));
+                                                            if ui.add_sized(vec2(52.0, 26.0), clear_btn).clicked() {
+                                                                self.mcp_public_url_buf.clear();
+                                                                save_public_url = Some(String::new());
+                                                            }
+                                                        }
+                                                    });
                                                 });
                                         }
                                         1 => {
                                             // TAB 1: AI CLIENTS
-                                            ui.label(
-                                                RichText::new(
-                                                    "1-tap configs for AI tools. Full .bb scripting & 43-tool docs load automatically on connect.",
-                                                )
-                                                .size(10.0)
-                                                .color(Palette::TEXT_SECONDARY),
-                                            );
-
                                             let cursor_json = format!(
                                                 "{{\n  \"mcpServers\": {{\n    \"bludos-bitten-engine\": {{\n      \"url\": \"{primary_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer {}\"\n      }}\n    }}\n  }}\n}}",
                                                 id.bearer_token
@@ -8753,32 +8818,32 @@ impl BbeStudioUi {
 
                                             let cards: [(&str, &str, &str, String, &str); 4] = [
                                                 (
-                                                    "Claude Desktop / Claude.ai",
-                                                    "Paste into claude_desktop_config.json or add URL in Connectors.",
+                                                    "Claude Desktop / Web",
+                                                    "claude_desktop_config.json or Connectors",
                                                     "Copy JSON",
                                                     claude_json.clone(),
-                                                    "Copied Claude MCP JSON to clipboard.",
+                                                    "Copied Claude JSON.",
                                                 ),
                                                 (
                                                     "Cursor / Windsurf",
-                                                    "Paste into ~/.cursor/mcp.json (Streamable HTTP).",
+                                                    "~/.cursor/mcp.json",
                                                     "Copy JSON",
                                                     cursor_json,
-                                                    "Copied Cursor/Windsurf MCP JSON to clipboard.",
+                                                    "Copied Cursor JSON.",
                                                 ),
                                                 (
                                                     "Gemini CLI",
-                                                    "Paste into ~/.gemini/settings.json under mcpServers.",
+                                                    "~/.gemini/settings.json",
                                                     "Copy JSON",
                                                     gemini_json,
-                                                    "Copied Gemini CLI MCP JSON to clipboard.",
+                                                    "Copied Gemini CLI JSON.",
                                                 ),
                                                 (
-                                                    "Terminal Ping (cURL)",
-                                                    "Quick JSON-RPC initialize test from any PC on your Wi-Fi.",
+                                                    "cURL Ping",
+                                                    "JSON-RPC initialize test",
                                                     "Copy cURL",
                                                     curl_cmd,
-                                                    "Copied cURL test command to clipboard.",
+                                                    "Copied cURL command.",
                                                 ),
                                             ];
 
@@ -8847,7 +8912,7 @@ impl BbeStudioUi {
                                                     ui.set_width(ui.available_width());
                                                     ui.horizontal(|ui| {
                                                         ui.label(
-                                                            RichText::new("Self-Hosted Relay (Zero Cloudflare)")
+                                                            RichText::new("Self-Hosted Relay")
                                                                 .size(11.0)
                                                                 .strong()
                                                                 .color(Palette::TEXT_PRIMARY),
@@ -8860,7 +8925,7 @@ impl BbeStudioUi {
                                                                 } else if id.permanent_relay_url().is_some() {
                                                                     (Palette::WARNING, "CONNECTING")
                                                                 } else {
-                                                                    (Palette::TEXT_MUTED, "LAN ONLY")
+                                                                    (Palette::TEXT_MUTED, "OFF")
                                                                 };
                                                                 ui.label(
                                                                     RichText::new(badge_txt)
@@ -8872,18 +8937,16 @@ impl BbeStudioUi {
                                                         );
                                                     });
                                                     ui.label(
-                                                        RichText::new(
-                                                            "Optional: run bbe-mcp-relay on your own VPS/PC for a permanent public HTTPS URL without Cloudflare.",
-                                                        )
-                                                        .size(9.5)
-                                                        .color(Palette::TEXT_MUTED),
+                                                        RichText::new("Optional bbe-mcp-relay server URL.")
+                                                            .size(9.5)
+                                                            .color(Palette::TEXT_MUTED),
                                                     );
                                                     ui.add_space(4.0);
                                                     ui.add(
                                                         egui::TextEdit::singleline(
                                                             &mut self.mcp_relay_url_buf,
                                                         )
-                                                        .hint_text("https://mcp.yourdomain.com")
+                                                        .hint_text("https://relay.yourdomain.com")
                                                         .font(FontId::monospace(10.5))
                                                         .desired_width(f32::INFINITY),
                                                     );
@@ -8911,7 +8974,7 @@ impl BbeStudioUi {
                                                             || id.permanent_relay_url().is_some()
                                                         {
                                                             let clear_btn = Button::new(
-                                                                RichText::new("Clear Relay")
+                                                                RichText::new("Clear")
                                                                     .size(10.0)
                                                                     .color(Palette::TEXT_SECONDARY),
                                                             )
@@ -8919,7 +8982,7 @@ impl BbeStudioUi {
                                                             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                                                             .corner_radius(CornerRadius::same(5));
                                                             if ui
-                                                                .add_sized(vec2(86.0, 26.0), clear_btn)
+                                                                .add_sized(vec2(64.0, 26.0), clear_btn)
                                                                 .clicked()
                                                             {
                                                                 self.mcp_relay_url_buf.clear();
@@ -8937,24 +9000,17 @@ impl BbeStudioUi {
                                                 .show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
                                                     ui.label(
-                                                        RichText::new("Token Security & External Vault")
+                                                        RichText::new("Secret Token")
                                                             .size(11.0)
                                                             .strong()
                                                             .color(Palette::TEXT_PRIMARY),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(
-                                                            "Rotating generates a new 256-bit secret token while preserving your permanent Device ID.",
-                                                        )
-                                                        .size(9.5)
-                                                        .color(Palette::TEXT_MUTED),
                                                     );
                                                     ui.add_space(4.0);
                                                     ui.horizontal(|ui| {
                                                         if self.mcp_confirm_rotate {
                                                             let confirm_btn = Button::new(
                                                                 RichText::new(format!(
-                                                                    "{} Confirm Rotate Token",
+                                                                    "{} Confirm Rotate",
                                                                     icons::REFRESH_CW
                                                                 ))
                                                                 .size(10.5)
@@ -8965,7 +9021,7 @@ impl BbeStudioUi {
                                                             .stroke(Stroke::new(1.0_f32, Palette::WARNING))
                                                             .corner_radius(CornerRadius::same(5));
                                                             if ui
-                                                                .add_sized(vec2(162.0, 28.0), confirm_btn)
+                                                                .add_sized(vec2(138.0, 28.0), confirm_btn)
                                                                 .clicked()
                                                             {
                                                                 self.mcp_confirm_rotate = false;
@@ -8988,7 +9044,7 @@ impl BbeStudioUi {
                                                         } else {
                                                             let rot_btn = Button::new(
                                                                 RichText::new(format!(
-                                                                    "{} Rotate Secret Token",
+                                                                    "{} Rotate Token",
                                                                     icons::REFRESH_CW
                                                                 ))
                                                                 .size(10.5)
@@ -8998,7 +9054,7 @@ impl BbeStudioUi {
                                                             .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
                                                             .corner_radius(CornerRadius::same(5));
                                                             if ui
-                                                                .add_sized(vec2(154.0, 28.0), rot_btn)
+                                                                .add_sized(vec2(124.0, 28.0), rot_btn)
                                                                 .clicked()
                                                             {
                                                                 self.mcp_confirm_rotate = true;
@@ -9010,12 +9066,10 @@ impl BbeStudioUi {
                                                         ui.add_space(6.0);
                                                         ui.horizontal(|ui| {
                                                             ui.label(
-                                                                RichText::new(
-                                                                    "Vault: Documents/BludosBittenKeys/mcp_device_identity.json",
-                                                                )
-                                                                .size(9.5)
-                                                                .monospace()
-                                                                .color(Palette::TEXT_MUTED),
+                                                                RichText::new("Documents/BludosBittenKeys")
+                                                                    .size(9.5)
+                                                                    .monospace()
+                                                                    .color(Palette::TEXT_MUTED),
                                                             );
                                                             ui.with_layout(
                                                                 Layout::right_to_left(Align::Center),
@@ -9036,8 +9090,7 @@ impl BbeStudioUi {
                                                                             id.vault_file_path.clone(),
                                                                         );
                                                                         next_status_notice = Some(
-                                                                            "Copied vault path to clipboard."
-                                                                                .to_string(),
+                                                                            "Copied vault path.".to_string(),
                                                                         );
                                                                     }
                                                                 },
@@ -9080,10 +9133,11 @@ impl BbeStudioUi {
                                     .size(10.0)
                                     .color(Palette::SUCCESS),
                             );
-                        } else {
+                        } else if bound_port != 0 {
                             ui.label(
-                                RichText::new("Zero Cloudflare · Permanent per-device MCP endpoint")
-                                    .size(10.0)
+                                RichText::new(format!("Local :{bound_port}"))
+                                    .size(9.5)
+                                    .monospace()
                                     .color(Palette::TEXT_MUTED),
                             );
                         }
@@ -9100,6 +9154,9 @@ impl BbeStudioUi {
             }
             if let Some(en) = toggle_enabled {
                 actions.push(StudioAction::McpSetEnabled(en));
+            }
+            if let Some(url) = save_public_url {
+                actions.push(StudioAction::McpSavePublicUrl(url));
             }
             if let Some(url) = save_relay_url {
                 actions.push(StudioAction::McpSaveRelayUrl(url));

@@ -35,7 +35,10 @@ pub struct McpDeviceIdentity {
     pub bearer_token: String,
     /// Local HTTP bind port (default 7742).
     pub port: u16,
-    /// Optional self-hosted relay base URL (e.g. `https://mcp.yourdomain.com`), zero Cloudflare.
+    /// Optional user-attached public HTTPS URL (e.g. permanent ngrok free domain, Cloudflare Tunnel,
+    /// Tailscale Funnel, or reverse proxy forwarding to local `port`).
+    pub public_url: String,
+    /// Optional self-hosted relay base URL (e.g. `https://mcp.yourdomain.com`).
     pub relay_base_url: String,
     /// Whether the MCP server should auto-start when Studio launches.
     pub enabled: bool,
@@ -50,6 +53,7 @@ impl Default for McpDeviceIdentity {
             device_id: generate_device_id(),
             bearer_token: generate_hex_token(32),
             port: DEFAULT_MCP_PORT,
+            public_url: String::new(),
             relay_base_url: String::new(),
             enabled: true,
             vault_file_path: String::new(),
@@ -71,9 +75,10 @@ impl McpDeviceIdentity {
         )
     }
 
-    /// Permanent public MCP endpoint URL through a user's own self-hosted relay (if configured).
-    pub fn permanent_relay_url(&self) -> Option<String> {
-        let base = self.relay_base_url.trim().trim_end_matches('/');
+    /// Permanent public HTTPS MCP endpoint URL via a user-attached tunnel/domain
+    /// (ngrok static domain, Cloudflare Tunnel, Tailscale Funnel, or reverse proxy).
+    pub fn permanent_public_url(&self) -> Option<String> {
+        let base = normalize_public_base_url(&self.public_url);
         if base.is_empty() {
             return None;
         }
@@ -83,9 +88,22 @@ impl McpDeviceIdentity {
         ))
     }
 
-    /// Primary permanent MCP URL (prefers configured self-hosted relay, falls back to direct LAN URL).
+    /// Permanent public MCP endpoint URL through a user's own self-hosted relay (if configured).
+    pub fn permanent_relay_url(&self) -> Option<String> {
+        let base = normalize_public_base_url(&self.relay_base_url);
+        if base.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}/mcp/{}?token={}",
+            base, self.device_id, self.bearer_token
+        ))
+    }
+
+    /// Primary permanent MCP URL (prefers attached public HTTPS link, then self-hosted relay, then LAN).
     pub fn primary_permanent_url(&self, lan_ip: &str) -> String {
-        self.permanent_relay_url()
+        self.permanent_public_url()
+            .or_else(|| self.permanent_relay_url())
             .unwrap_or_else(|| self.permanent_local_url(lan_ip))
     }
 
@@ -105,6 +123,52 @@ impl McpDeviceIdentity {
         }))
         .unwrap_or_default()
     }
+}
+
+/// Normalizes a user-supplied public tunnel or relay base URL (ngrok free domain, Cloudflare
+/// Tunnel, Tailscale Funnel, custom reverse proxy, etc.).
+///
+/// - Trims whitespace and trailing slashes.
+/// - Strips accidental `/mcp/...` or `?query` suffixes so `/mcp/<device_id>` is never duplicated.
+/// - Automatically prepends `https://` when no scheme is provided, and upgrades `http://` to
+///   `https://` for non-local public hostnames.
+pub fn normalize_public_base_url(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    if s.is_empty() {
+        return String::new();
+    }
+    if let Some((before_q, _)) = s.split_once('?') {
+        s = before_q.trim().to_string();
+    }
+    let has_scheme = s.starts_with("https://") || s.starts_with("http://");
+    if !has_scheme {
+        s = format!("https://{s}");
+    } else if let Some(rest) = s.strip_prefix("http://") {
+        let host = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+        let host_no_port = host.split(':').next().unwrap_or("");
+        let is_local = host_no_port == "localhost"
+            || host_no_port == "127.0.0.1"
+            || host_no_port == "[::1]"
+            || host_no_port.starts_with("10.")
+            || host_no_port.starts_with("192.168.")
+            || host_no_port
+                .strip_prefix("172.")
+                .and_then(|r| r.split('.').next())
+                .and_then(|o| o.parse::<u8>().ok())
+                .is_some_and(|o| (16..=31).contains(&o));
+        if !is_local {
+            s = format!("https://{rest}");
+        }
+    }
+    if let Some(scheme_end) = s.find("://") {
+        let after_scheme = &s[scheme_end + 3..];
+        if let Some(mcp_pos) = after_scheme.find("/mcp/") {
+            s.truncate(scheme_end + 3 + mcp_pos);
+        } else if let Some(stripped) = s.strip_suffix("/mcp") {
+            s = stripped.to_string();
+        }
+    }
+    s.trim_end_matches('/').to_string()
 }
 
 /// Loads or creates the permanent per-device MCP identity inside `vault_dir` (outside app data).
@@ -1308,7 +1372,7 @@ fn handle_http_connection(
         let is_legacy = path == sse_path;
         let session_id = &id_snapshot.device_id;
         let mut hdr = format!(
-            "HTTP/1.1 200 OK\r\n             Content-Type: text/event-stream\r\n             Cache-Control: no-cache\r\n             Connection: keep-alive\r\n             Mcp-Session-Id: {session_id}\r\n             Access-Control-Allow-Origin: *\r\n             Access-Control-Expose-Headers: Mcp-Session-Id\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nMcp-Session-Id: {session_id}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\n\r\n"
         );
         if is_legacy {
             let msg_endpoint = format!("{expected_prefix}/messages?token={}", id_snapshot.bearer_token);
@@ -1476,7 +1540,7 @@ fn write_http_response_with_session(
         _ => String::new(),
     };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\n         Content-Type: {content_type}\r\n         Content-Length: {}\r\n         {session_hdr}         Access-Control-Allow-Origin: *\r\n         Access-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\n         Access-Control-Allow-Headers: Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\n         Access-Control-Expose-Headers: Mcp-Session-Id\r\n         Connection: close\r\n\r\n         {body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{session_hdr}Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, Accept, Mcp-Session-Id, MCP-Protocol-Version, ngrok-skip-browser-warning\r\nAccess-Control-Expose-Headers: Mcp-Session-Id\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(resp.as_bytes())?;
@@ -1772,5 +1836,36 @@ mod tests {
         // 3. DELETE session
         let (st_del, _) = http_plain_request(&addr, "DELETE", &path, &id.bearer_token, None, 5).unwrap();
         assert_eq!(st_del, 204);
+        // 4. Verify strict HTTP/1.1 framing (no obs-fold leading spaces before headers or JSON body)
+        assert!(!raw.contains("\r\n Content-Type:"), "obs-fold space in headers: {raw}");
+        let (_, resp_body) = raw.split_once("\r\n\r\n").expect("http header/body split");
+        assert!(resp_body.starts_with('{'), "unexpected leading whitespace before JSON body: {resp_body:?}");
+    }
+
+    #[test]
+    fn normalize_public_url_and_priority() {
+        assert_eq!(
+            normalize_public_base_url("my-app.ngrok-free.app/"),
+            "https://my-app.ngrok-free.app"
+        );
+        assert_eq!(
+            normalize_public_base_url("http://mcp.example.com/mcp/bbe-123?token=abc"),
+            "https://mcp.example.com"
+        );
+        assert_eq!(
+            normalize_public_base_url("https://foo.trycloudflare.com/mcp"),
+            "https://foo.trycloudflare.com"
+        );
+        assert_eq!(
+            normalize_public_base_url("http://192.168.1.50:7742/"),
+            "http://192.168.1.50:7742"
+        );
+
+        let mut id = McpDeviceIdentity::default();
+        assert!(id.primary_permanent_url("10.0.0.5").starts_with("http://10.0.0.5:"));
+        id.relay_base_url = "https://relay.example.com".to_string();
+        assert!(id.primary_permanent_url("10.0.0.5").starts_with("https://relay.example.com/mcp/"));
+        id.public_url = "my-static.ngrok-free.app".to_string();
+        assert!(id.primary_permanent_url("10.0.0.5").starts_with("https://my-static.ngrok-free.app/mcp/"));
     }
 }
