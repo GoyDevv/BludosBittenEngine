@@ -23,6 +23,10 @@ use std::thread;
 use std::time::Duration;
 
 pub const DEFAULT_MCP_PORT: u16 = 7742;
+/// Optional universal default Cloudflare Worker relay URL baked into builds
+/// (e.g. `"https://bbe-mcp-relay.<your-subdomain>.workers.dev"`). Leave empty
+/// until deployed; users can always override via `relay_base_url` in Studio.
+pub const DEFAULT_PUBLIC_RELAY_URL: &str = "";
 const IDENTITY_FILENAME: &str = "mcp_device_identity.json";
 
 /// Permanent per-device MCP identity persisted outside app-private data.
@@ -88,9 +92,19 @@ impl McpDeviceIdentity {
         ))
     }
 
-    /// Permanent public MCP endpoint URL through a user's own self-hosted relay (if configured).
+    /// Effective relay base URL: prefers user-configured `relay_base_url`,
+    /// falling back to `DEFAULT_PUBLIC_RELAY_URL` if baked into the build.
+    pub fn effective_relay_base_url(&self) -> String {
+        let user_base = normalize_public_base_url(&self.relay_base_url);
+        if !user_base.is_empty() {
+            return user_base;
+        }
+        normalize_public_base_url(DEFAULT_PUBLIC_RELAY_URL)
+    }
+
+    /// Permanent public MCP endpoint URL through the Cloudflare Worker or self-hosted relay.
     pub fn permanent_relay_url(&self) -> Option<String> {
-        let base = normalize_public_base_url(&self.relay_base_url);
+        let base = self.effective_relay_base_url();
         if base.is_empty() {
             return None;
         }
@@ -310,6 +324,8 @@ pub struct McpServerStats {
     pub last_tool: String,
     pub last_error: Option<String>,
     pub relay_connected: bool,
+    pub relay_quota_used: u64,
+    pub relay_quota_limit: u64,
 }
 
 /// Complete MCP tool catalog exposed to Claude / MCP clients.
@@ -1078,6 +1094,8 @@ pub struct McpServerHandle {
     last_tool: Arc<Mutex<String>>,
     last_error: Arc<Mutex<Option<String>>>,
     relay_connected: Arc<AtomicBool>,
+    relay_quota_used: Arc<AtomicU64>,
+    relay_quota_limit: Arc<AtomicU64>,
     bound_port: u16,
     lan_ip: String,
     pub rx: mpsc::Receiver<McpToolRequest>,
@@ -1111,6 +1129,8 @@ impl McpServerHandle {
         let last_tool = Arc::new(Mutex::new(String::new()));
         let last_error = Arc::new(Mutex::new(None));
         let relay_connected = Arc::new(AtomicBool::new(false));
+        let relay_quota_used = Arc::new(AtomicU64::new(0));
+        let relay_quota_limit = Arc::new(AtomicU64::new(0));
 
         // 1. Local / LAN HTTP + SSE server thread
         {
@@ -1162,6 +1182,8 @@ impl McpServerHandle {
             let counter_c = Arc::clone(&req_counter);
             let last_tool_c = Arc::clone(&last_tool);
             let relay_conn_c = Arc::clone(&relay_connected);
+            let quota_used_c = Arc::clone(&relay_quota_used);
+            let quota_limit_c = Arc::clone(&relay_quota_limit);
             let _ = thread::Builder::new()
                 .name("bbe-mcp-relay-client".to_string())
                 .spawn(move || {
@@ -1172,6 +1194,8 @@ impl McpServerHandle {
                         &last_tool_c,
                         &counter_c,
                         &relay_conn_c,
+                        &quota_used_c,
+                        &quota_limit_c,
                     );
                 });
         }
@@ -1183,6 +1207,8 @@ impl McpServerHandle {
             last_tool,
             last_error,
             relay_connected,
+            relay_quota_used,
+            relay_quota_limit,
             bound_port,
             lan_ip,
             rx,
@@ -1209,18 +1235,20 @@ impl McpServerHandle {
         let path = format!("/mcp/{}", id.device_id);
         let body = val.to_string();
         match http_plain_request(&addr, "POST", &path, &id.bearer_token, Some(&body), 20) {
-            Ok((200, resp)) if !resp.trim().is_empty() => Some(resp),
+            Ok((200, resp, _)) if !resp.trim().is_empty() => Some(resp),
             _ => None,
         }
     }
 
-    /// Lock-free atomic change token `(total_requests, relay_connected, running)` so the
-    /// render loop skips mutex locks & String clones on frames where MCP state did not change.
-    pub fn stats_snapshot_key(&self) -> (u64, bool, bool) {
+    /// Lock-free atomic change token `(total_requests, relay_connected, running, quota_used, quota_limit)`
+    /// so the render loop skips mutex locks & String clones on frames where MCP state did not change.
+    pub fn stats_snapshot_key(&self) -> (u64, bool, bool, u64, u64) {
         (
             self.req_counter.load(Ordering::Relaxed),
             self.relay_connected.load(Ordering::Relaxed),
             !self.shutdown.load(Ordering::Relaxed),
+            self.relay_quota_used.load(Ordering::Relaxed),
+            self.relay_quota_limit.load(Ordering::Relaxed),
         )
     }
 
@@ -1233,6 +1261,8 @@ impl McpServerHandle {
             last_tool: self.last_tool.lock().map(|s| s.clone()).unwrap_or_default(),
             last_error: self.last_error.lock().ok().and_then(|s| s.clone()),
             relay_connected: self.relay_connected.load(Ordering::Relaxed),
+            relay_quota_used: self.relay_quota_used.load(Ordering::Relaxed),
+            relay_quota_limit: self.relay_quota_limit.load(Ordering::Relaxed),
         }
     }
 
@@ -1557,8 +1587,9 @@ fn write_http_response_with_session(
     stream.flush()
 }
 
-/// Optional zero-Cloudflare self-hosted reverse-tunnel client.
-/// Connects over HTTP or HTTPS to a user-hosted `bbe-mcp-relay` instance when configured.
+/// Reverse-tunnel client for Cloudflare Worker (`workers/bbe-mcp-relay`) or self-hosted relay.
+/// Connects over HTTP or HTTPS when `relay_base_url` or `DEFAULT_PUBLIC_RELAY_URL` is configured,
+/// and tracks universal daily `[LIMITED]` quota headers (`X-BBE-Quota-Used` / `X-BBE-Quota-Limit`).
 fn run_self_hosted_relay_loop(
     shutdown: &Arc<AtomicBool>,
     identity: &Arc<Mutex<McpDeviceIdentity>>,
@@ -1566,20 +1597,28 @@ fn run_self_hosted_relay_loop(
     last_tool: &Arc<Mutex<String>>,
     req_counter: &Arc<AtomicU64>,
     relay_connected: &Arc<AtomicBool>,
+    relay_quota_used: &Arc<AtomicU64>,
+    relay_quota_limit: &Arc<AtomicU64>,
 ) {
     while !shutdown.load(Ordering::Relaxed) {
         let id_snap = identity.lock().map(|g| g.clone()).unwrap_or_default();
-        let base = id_snap.relay_base_url.trim().trim_end_matches('/').to_string();
+        let base = id_snap.effective_relay_base_url();
         if base.is_empty() || (!base.starts_with("http://") && !base.starts_with("https://")) {
             relay_connected.store(false, Ordering::Relaxed);
+            relay_quota_used.store(0, Ordering::Relaxed);
+            relay_quota_limit.store(0, Ordering::Relaxed);
             thread::sleep(Duration::from_secs(2));
             continue;
         }
         let poll_path = format!("/tunnel/poll/{}", id_snap.device_id);
         let poll_res = relay_http_request(&base, "GET", &poll_path, &id_snap.bearer_token, None, 25);
         match poll_res {
-            Ok((200, body)) if !body.trim().is_empty() => {
+            Ok((200, body, quota)) if !body.trim().is_empty() => {
                 relay_connected.store(true, Ordering::Relaxed);
+                if let Some((used, limit)) = quota {
+                    relay_quota_used.store(used, Ordering::Relaxed);
+                    relay_quota_limit.store(limit, Ordering::Relaxed);
+                }
                 if let Ok(envelope) = serde_json::from_str::<Value>(&body) {
                     let req_id = envelope
                         .get("request_id")
@@ -1591,19 +1630,34 @@ fn run_self_hosted_relay_loop(
                         .unwrap_or_else(|| json!({}));
                     if !req_id.is_empty() {
                         let reply_path = format!("/tunnel/reply/{req_id}");
-                        let _ = relay_http_request(
+                        if let Ok((_, _, Some((used, limit)))) = relay_http_request(
                             &base,
                             "POST",
                             &reply_path,
                             &id_snap.bearer_token,
                             Some(&reply.to_string()),
                             10,
-                        );
+                        ) {
+                            relay_quota_used.store(used, Ordering::Relaxed);
+                            relay_quota_limit.store(limit, Ordering::Relaxed);
+                        }
                     }
                 }
             }
-            Ok((204, _)) => {
+            Ok((204, _, quota)) => {
                 relay_connected.store(true, Ordering::Relaxed);
+                if let Some((used, limit)) = quota {
+                    relay_quota_used.store(used, Ordering::Relaxed);
+                    relay_quota_limit.store(limit, Ordering::Relaxed);
+                }
+            }
+            Ok((429, _, quota)) => {
+                relay_connected.store(false, Ordering::Relaxed);
+                if let Some((used, limit)) = quota {
+                    relay_quota_used.store(used, Ordering::Relaxed);
+                    relay_quota_limit.store(limit, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_secs(15));
             }
             _ => {
                 relay_connected.store(false, Ordering::Relaxed);
@@ -1614,6 +1668,36 @@ fn run_self_hosted_relay_loop(
     relay_connected.store(false, Ordering::Relaxed);
 }
 
+/// Parses `X-BBE-Quota-Used` and `X-BBE-Quota-Limit` from raw HTTP response headers.
+pub fn parse_quota_headers(head: &str) -> Option<(u64, u64)> {
+    let mut used: Option<u64> = None;
+    let mut limit: Option<u64> = None;
+    for line in head.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.eq_ignore_ascii_case("x-bbe-quota-used") {
+                used = v.trim().parse::<u64>().ok();
+            } else if key.eq_ignore_ascii_case("x-bbe-quota-limit") {
+                limit = v.trim().parse::<u64>().ok();
+            }
+        }
+    }
+    match (used, limit) {
+        (Some(u), Some(l)) if l > 0 => Some((u, l)),
+        _ => None,
+    }
+}
+
+fn split_http_head_body(raw: &str) -> (&str, &str) {
+    if let Some((h, b)) = raw.split_once("\r\n\r\n") {
+        (h, b)
+    } else if let Some((h, b)) = raw.split_once("\n\n") {
+        (h, b)
+    } else {
+        (raw, "")
+    }
+}
+
 fn relay_http_request(
     base_url: &str,
     method: &str,
@@ -1621,7 +1705,7 @@ fn relay_http_request(
     bearer_token: &str,
     body: Option<&str>,
     timeout_secs: u64,
-) -> std::io::Result<(u16, String)> {
+) -> std::io::Result<(u16, String, Option<(u64, u64)>)> {
     if let Some(rest) = base_url.strip_prefix("http://") {
         let host_port = rest.split('/').next().unwrap_or("");
         let base_path = rest.strip_prefix(host_port).unwrap_or("");
@@ -1637,6 +1721,7 @@ fn relay_http_request(
         let full_url = format!("{base_url}{path}");
         let mut cmd = std::process::Command::new("curl");
         cmd.arg("-sS")
+            .arg("-i")
             .arg("--max-time")
             .arg(timeout_secs.to_string())
             .arg("-X")
@@ -1659,9 +1744,19 @@ fn relay_http_request(
             ));
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        let (resp_body, code_str) = text.rsplit_once('\n').unwrap_or(("", text.trim()));
+        let (raw_http, code_str) = text.rsplit_once('\n').unwrap_or(("", text.trim()));
         let status = code_str.trim().parse::<u16>().unwrap_or(500);
-        return Ok((status, resp_body.to_string()));
+        // Handle optional `HTTP/1.1 100 Continue` prefix before final headers
+        let mut rest = raw_http;
+        let (mut head, mut resp_body) = split_http_head_body(rest);
+        while head.starts_with("HTTP/") && head.lines().next().unwrap_or("").contains(" 100 ") {
+            rest = resp_body;
+            let pair = split_http_head_body(rest);
+            head = pair.0;
+            resp_body = pair.1;
+        }
+        let quota = parse_quota_headers(head);
+        return Ok((status, resp_body.to_string(), quota));
     }
     Err(std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
@@ -1676,7 +1771,7 @@ fn http_plain_request(
     bearer_token: &str,
     body: Option<&str>,
     timeout_secs: u64,
-) -> std::io::Result<(u16, String)> {
+) -> std::io::Result<(u16, String, Option<(u64, u64)>)> {
     let mut stream = TcpStream::connect(addr)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout_secs)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
@@ -1696,14 +1791,15 @@ fn http_plain_request(
 
     let mut raw = String::new();
     stream.read_to_string(&mut raw)?;
-    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((raw.as_str(), ""));
+    let (head, resp_body) = split_http_head_body(&raw);
     let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(500);
-    Ok((status, resp_body.to_string()))
+    let quota = parse_quota_headers(head);
+    Ok((status, resp_body.to_string(), quota))
 }
 
 #[cfg(test)]
@@ -1750,7 +1846,7 @@ mod tests {
 
         let client_handle = thread::spawn(move || {
             // 1. Unauthorized request must be rejected with 401
-            let (st_unauth, _) = http_plain_request(
+            let (st_unauth, _, _) = http_plain_request(
                 &addr,
                 "POST",
                 &path,
@@ -1762,7 +1858,7 @@ mod tests {
             assert_eq!(st_unauth, 401);
 
             // 2. Initialize handshake
-            let (st_init, body_init) = http_plain_request(
+            let (st_init, body_init, _) = http_plain_request(
                 &addr,
                 "POST",
                 &path,
@@ -1776,7 +1872,7 @@ mod tests {
             assert_eq!(init_val["result"]["serverInfo"]["name"], "BludosBittenEngine");
 
             // 3. tools/list
-            let (st_list, body_list) = http_plain_request(
+            let (st_list, body_list, _) = http_plain_request(
                 &addr,
                 "POST",
                 &path,
@@ -1790,7 +1886,7 @@ mod tests {
             assert!(list_val["result"]["tools"].as_array().unwrap().len() >= 20);
 
             // 4. Real-time tools/call
-            let (st_call, body_call) = http_plain_request(
+            let (st_call, body_call, _) = http_plain_request(
                 &addr,
                 "POST",
                 &path,
@@ -1840,11 +1936,11 @@ mod tests {
         assert!(raw.contains(r#""id":7"#));
 
         // 2. HEAD probe
-        let (st_head, _) = http_plain_request(&addr, "HEAD", &path, "", None, 5).unwrap();
+        let (st_head, _, _) = http_plain_request(&addr, "HEAD", &path, "", None, 5).unwrap();
         assert_eq!(st_head, 200);
 
         // 3. DELETE session
-        let (st_del, _) = http_plain_request(&addr, "DELETE", &path, &id.bearer_token, None, 5).unwrap();
+        let (st_del, _, _) = http_plain_request(&addr, "DELETE", &path, &id.bearer_token, None, 5).unwrap();
         assert_eq!(st_del, 204);
         // 4. Verify strict HTTP/1.1 framing (no obs-fold leading spaces before headers or JSON body)
         assert!(!raw.contains("\r\n Content-Type:"), "obs-fold space in headers: {raw}");
@@ -1877,5 +1973,12 @@ mod tests {
         assert!(id.primary_permanent_url("10.0.0.5").starts_with("https://relay.example.com/mcp/"));
         id.public_url = "my-static.ngrok-free.app".to_string();
         assert!(id.primary_permanent_url("10.0.0.5").starts_with("https://my-static.ngrok-free.app/mcp/"));
+    }
+
+    #[test]
+    fn parses_cloudflare_daily_quota_headers() {
+        let head = "HTTP/2 204\r\ncontent-type: application/json\r\nX-BBE-Quota-Limited: true\r\nX-BBE-Quota-Used: 1420\r\nX-BBE-Quota-Limit: 100000\r\n";
+        assert_eq!(parse_quota_headers(head), Some((1420, 100_000)));
+        assert_eq!(parse_quota_headers("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n"), None);
     }
 }

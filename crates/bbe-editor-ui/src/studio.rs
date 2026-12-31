@@ -8225,6 +8225,8 @@ impl BbeStudioUi {
             let last_tool = self.mcp_stats.last_tool.clone();
             let last_error = self.mcp_stats.last_error.clone();
             let relay_connected = self.mcp_stats.relay_connected;
+            let relay_quota_used = self.mcp_stats.relay_quota_used;
+            let relay_quota_limit = self.mcp_stats.relay_quota_limit;
             let lan_ip = if self.mcp_stats.lan_ip.is_empty() {
                 "127.0.0.1".to_string()
             } else {
@@ -8474,13 +8476,25 @@ impl BbeStudioUi {
                                                                     },
                                                                 )
                                                             } else if has_relay_url {
+                                                                let capped = relay_quota_limit > 0 && relay_quota_used >= relay_quota_limit;
+                                                                let tag = if relay_quota_limit > 0 {
+                                                                    if capped {
+                                                                        "Public Tunnel [LIMITED] · Daily Cap Reached"
+                                                                    } else if relay_connected {
+                                                                        "Public Tunnel [LIMITED] · Live"
+                                                                    } else {
+                                                                        "Public Tunnel [LIMITED] · Connecting"
+                                                                    }
+                                                                } else if relay_connected {
+                                                                    "Relay Live"
+                                                                } else {
+                                                                    "Relay Connecting"
+                                                                };
                                                                 (
-                                                                    format!(
-                                                                        "HTTPS · Relay {} · :{}",
-                                                                        if relay_connected { "Live" } else { "Connecting" },
-                                                                        id.port
-                                                                    ),
-                                                                    if relay_connected {
+                                                                    format!("HTTPS · {tag} · :{}", id.port),
+                                                                    if capped {
+                                                                        Palette::DANGER
+                                                                    } else if relay_connected {
                                                                         Palette::SUCCESS
                                                                     } else {
                                                                         Palette::WARNING
@@ -8546,6 +8560,68 @@ impl BbeStudioUi {
                                                             },
                                                         );
                                                     });
+                                                    if !has_public_url && has_relay_url && relay_quota_limit > 0 {
+                                                        let remaining = relay_quota_limit.saturating_sub(relay_quota_used);
+                                                        let rem_frac = (remaining as f32 / relay_quota_limit as f32).clamp(0.0, 1.0);
+                                                        let fmt_k = |n: u64| -> String {
+                                                            if n >= 1000 {
+                                                                format!("{:.1}k", n as f64 / 1000.0)
+                                                            } else {
+                                                                n.to_string()
+                                                            }
+                                                        };
+                                                        let bar_col = if rem_frac <= 0.05 {
+                                                            Palette::DANGER
+                                                        } else if rem_frac <= 0.20 {
+                                                            Palette::WARNING
+                                                        } else {
+                                                            Palette::TEXT_PRIMARY
+                                                        };
+                                                        ui.add_space(6.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new("Daily Public Tunnel Usage [LIMITED]")
+                                                                    .size(9.0)
+                                                                    .color(Palette::TEXT_MUTED),
+                                                            );
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(Align::Center),
+                                                                |ui| {
+                                                                    ui.label(
+                                                                        RichText::new(format!(
+                                                                            "{} / {} left today",
+                                                                            fmt_k(remaining),
+                                                                            fmt_k(relay_quota_limit)
+                                                                        ))
+                                                                        .size(9.0)
+                                                                        .monospace()
+                                                                        .color(bar_col),
+                                                                    );
+                                                                },
+                                                            );
+                                                        });
+                                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                                            vec2(ui.available_width(), 4.0),
+                                                            Sense::hover(),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            bar_rect,
+                                                            CornerRadius::same(2),
+                                                            Palette::BG_ELEVATED,
+                                                        );
+                                                        let fill_w = (bar_rect.width() * rem_frac).max(0.0);
+                                                        if fill_w > 0.5 {
+                                                            let fill_rect = Rect::from_min_size(
+                                                                bar_rect.min,
+                                                                vec2(fill_w, bar_rect.height()),
+                                                            );
+                                                            ui.painter().rect_filled(
+                                                                fill_rect,
+                                                                CornerRadius::same(2),
+                                                                bar_col,
+                                                            );
+                                                        }
+                                                    }
                                                 });
 
                                             // Endpoint card
@@ -8937,7 +9013,7 @@ impl BbeStudioUi {
                                                         );
                                                     });
                                                     ui.label(
-                                                        RichText::new("Optional bbe-mcp-relay server URL.")
+                                                        RichText::new("Cloudflare Worker or self-hosted bbe-mcp-relay URL (free 100k/day [LIMITED]).")
                                                             .size(9.5)
                                                             .color(Palette::TEXT_MUTED),
                                                     );
@@ -8946,7 +9022,7 @@ impl BbeStudioUi {
                                                         egui::TextEdit::singleline(
                                                             &mut self.mcp_relay_url_buf,
                                                         )
-                                                        .hint_text("https://relay.yourdomain.com")
+                                                        .hint_text("https://bbe-mcp-relay.<subdomain>.workers.dev")
                                                         .font(FontId::monospace(10.5))
                                                         .desired_width(f32::INFINITY),
                                                     );

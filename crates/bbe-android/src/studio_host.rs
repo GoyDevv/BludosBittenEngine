@@ -911,7 +911,7 @@ struct StudioHost {
     mcp_server: Option<bbe_engine::mcp::McpServerHandle>,
     mcp_identity: Option<bbe_engine::mcp::McpDeviceIdentity>,
     mcp_initialized: bool,
-    mcp_last_stats_key: (u64, bool, bool),
+    mcp_last_stats_key: (u64, bool, bool, u64, u64),
     standalone_booted: bool,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
@@ -1003,7 +1003,7 @@ impl StudioHost {
             mcp_server: None,
             mcp_identity: None,
             mcp_initialized: false,
-            mcp_last_stats_key: (u64::MAX, false, false),
+            mcp_last_stats_key: (u64::MAX, false, false, 0, 0),
             standalone_booted: false,
             #[cfg(target_os = "android")]
             renderer: None,
