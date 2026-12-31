@@ -4236,6 +4236,8 @@ pub struct ProjectSettings {
     pub android_template_path: String,
     #[serde(default)]
     pub windows_template_path: String,
+    #[serde(default)]
+    pub custom_icon_path: String,
 }
 
 fn default_version_code() -> u32 {
@@ -4356,6 +4358,7 @@ impl Default for ProjectSettings {
             export_use_gradle: false,
             android_template_path: String::new(),
             windows_template_path: String::new(),
+            custom_icon_path: String::new(),
         }
     }
 }

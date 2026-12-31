@@ -396,6 +396,8 @@ pub struct ExportBuildSpec {
     pub renderer_preference: String,
     pub target_fps: u32,
     pub use_gradle: bool,
+    #[serde(default)]
+    pub custom_icon_path: Option<String>,
 }
 
 /// Outcome of an APK / Windows / Gradle export.
@@ -627,6 +629,7 @@ fn make_stored_zip_entry(name: &str, data: Vec<u8>) -> RawZipEntry {
 // ============================================================================
 
 const RES_STRING_POOL_TYPE: u16 = 0x0001;
+const RES_TABLE_TYPE: u16 = 0x0002;
 const RES_XML_TYPE: u16 = 0x0003;
 const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102;
 const RES_XML_RESOURCE_MAP_TYPE: u16 = 0x0180;
@@ -639,8 +642,49 @@ const ATTR_TYPE_INT_HEX: u8 = 0x11;
 const ANDROID_ATTR_LABEL: u32 = 0x0101_0001;
 const ANDROID_ATTR_NAME: u32 = 0x0101_0003;
 const ANDROID_ATTR_AUTHORITIES: u32 = 0x0101_0018;
+const ANDROID_ATTR_SCREEN_ORIENTATION: u32 = 0x0101_001e;
 const ANDROID_ATTR_VERSION_CODE: u32 = 0x0101_021b;
 const ANDROID_ATTR_VERSION_NAME: u32 = 0x0101_021c;
+
+/// Maps a user-facing orientation name to Android's `ActivityInfo.SCREEN_ORIENTATION_*` constant.
+pub fn android_screen_orientation_code(orientation: &str) -> Option<i32> {
+    let norm: String = orientation
+        .trim()
+        .chars()
+        .filter(|c| !matches!(c, '_' | '-' | ' '))
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    match norm.as_str() {
+        "landscape" | "sensorlandscape" => Some(6),      // SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        "landscapelocked" | "fixedlandscape" => Some(0), // SCREEN_ORIENTATION_LANDSCAPE
+        "portrait" | "sensorportrait" => Some(7),        // SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        "portraitlocked" | "fixedportrait" => Some(1),   // SCREEN_ORIENTATION_PORTRAIT
+        "auto" | "fullsensor" | "sensor" => Some(10),    // SCREEN_ORIENTATION_FULL_SENSOR
+        "unspecified" => Some(-1),                       // SCREEN_ORIENTATION_UNSPECIFIED
+        "user" => Some(2),                               // SCREEN_ORIENTATION_USER
+        "reverselandscape" => Some(8),                   // SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+        "reverseportrait" => Some(9),                    // SCREEN_ORIENTATION_REVERSE_PORTRAIT
+        "locked" => Some(14),                            // SCREEN_ORIENTATION_LOCKED
+        _ => None,
+    }
+}
+
+/// Maps a user-facing orientation name to the `android:screenOrientation` XML attribute value.
+pub fn android_screen_orientation_xml_name(orientation: &str) -> &'static str {
+    match android_screen_orientation_code(orientation) {
+        Some(0) => "landscape",
+        Some(1) => "portrait",
+        Some(2) => "user",
+        Some(6) => "sensorLandscape",
+        Some(7) => "sensorPortrait",
+        Some(8) => "reverseLandscape",
+        Some(9) => "reversePortrait",
+        Some(10) => "fullSensor",
+        Some(14) => "locked",
+        Some(-1) => "unspecified",
+        _ => "sensorLandscape",
+    }
+}
 
 fn axml_u16(b: &[u8], off: usize) -> Result<u16, String> {
     b.get(off..off + 2)
@@ -976,6 +1020,14 @@ pub fn patch_android_binary_manifest(
                             .copy_from_slice(&(new_idx as i32).to_le_bytes());
                         rest[aoff + 16..aoff + 20].copy_from_slice(&new_idx.to_le_bytes());
                     }
+                } else if elem_name == "activity"
+                    && (res_id == ANDROID_ATTR_SCREEN_ORIENTATION || aname == "screenOrientation")
+                    && (dtype == ATTR_TYPE_INT_DEC || dtype == ATTR_TYPE_INT_HEX)
+                {
+                    if let Some(code) = android_screen_orientation_code(&spec.orientation) {
+                        rest[aoff + 8..aoff + 12].copy_from_slice(&(-1i32).to_le_bytes());
+                        rest[aoff + 16..aoff + 20].copy_from_slice(&(code as u32).to_le_bytes());
+                    }
                 }
             }
         }
@@ -1079,6 +1131,274 @@ fn patch_manifest_zip_entry(entry: &mut RawZipEntry, spec: &ExportBuildSpec) -> 
     Ok(())
 }
 
+/// Validates raw PNG icon bytes (PNG magic, IHDR dimensions 1..=4096, <= 8 MiB).
+pub fn validate_png_icon_bytes(bytes: &[u8]) -> Result<(u32, u32), String> {
+    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    const MAX_ICON_BYTES: usize = 8 * 1024 * 1024;
+    if bytes.len() < 24 || &bytes[..8] != PNG_SIG {
+        return Err("custom app icon must be a valid PNG file".to_string());
+    }
+    if bytes.len() > MAX_ICON_BYTES {
+        return Err(format!(
+            "custom app icon is too large ({} bytes; max 8 MiB)",
+            bytes.len()
+        ));
+    }
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if ihdr_len < 13 || &bytes[12..16] != b"IHDR" {
+        return Err("custom app icon PNG is missing a valid IHDR chunk".to_string());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Err(format!(
+            "custom app icon PNG dimensions {width}x{height} out of supported range (1..=4096)"
+        ));
+    }
+    Ok((width, height))
+}
+
+/// Rewrites adaptive icon XML paths (`res/mipmap-anydpi*/ic_launcher*.xml`) inside Android's
+/// compiled `resources.arsc` global string pool to point at the replaced PNG launcher icons so
+/// Android 8+ / 11+ devices display the custom PNG icon instead of the template's vector adaptive icon.
+///
+/// String pool indices remain unchanged, so all `ResTable_package` entries remain valid.
+pub fn patch_resources_arsc_icon_paths(
+    arsc: &[u8],
+    fallback_icon_path: &str,
+    fallback_round_path: Option<&str>,
+) -> Result<(Vec<u8>, bool), String> {
+    if arsc.len() < 12 {
+        return Ok((arsc.to_vec(), false));
+    }
+    let root_type = axml_u16(arsc, 0)?;
+    let root_hdr_size = axml_u16(arsc, 2)? as usize;
+    if root_type != RES_TABLE_TYPE || root_hdr_size < 12 || root_hdr_size > arsc.len() {
+        return Ok((arsc.to_vec(), false));
+    }
+    let sp_offset = root_hdr_size;
+    if sp_offset + 28 > arsc.len() || axml_u16(arsc, sp_offset)? != RES_STRING_POOL_TYPE {
+        return Err("resources.arsc missing global string pool chunk".to_string());
+    }
+    let sp_hdr_size = axml_u16(arsc, sp_offset + 2)? as usize;
+    let sp_chunk_size = axml_u32(arsc, sp_offset + 4)? as usize;
+    if sp_hdr_size < 28 || sp_offset + sp_chunk_size > arsc.len() {
+        return Err("resources.arsc global string pool out of bounds".to_string());
+    }
+    let sp_chunk = &arsc[sp_offset..sp_offset + sp_chunk_size];
+    let string_count = axml_u32(sp_chunk, 8)? as usize;
+    let style_count = axml_u32(sp_chunk, 12)? as usize;
+    let sp_flags = axml_u32(sp_chunk, 16)?;
+    let strings_start = axml_u32(sp_chunk, 20)? as usize;
+    let styles_start = axml_u32(sp_chunk, 24)? as usize;
+    let is_utf8 = (sp_flags & AXML_UTF8_FLAG) != 0;
+
+    let strings_end = if style_count > 0 && styles_start >= strings_start {
+        styles_start.min(sp_chunk.len())
+    } else {
+        sp_chunk.len()
+    };
+    if strings_start > strings_end {
+        return Err("resources.arsc string pool strings_start invalid".to_string());
+    }
+    let strings_blob = &sp_chunk[strings_start..strings_end];
+    let mut strings = Vec::with_capacity(string_count);
+    let mut modified = false;
+    let round_target = fallback_round_path.unwrap_or(fallback_icon_path);
+    for i in 0..string_count {
+        let rel_off = axml_u32(sp_chunk, sp_hdr_size + i * 4)? as usize;
+        let mut s = decode_axml_string(strings_blob, rel_off, is_utf8)?;
+        if s.starts_with("res/mipmap-anydpi") && s.ends_with("/ic_launcher.xml") {
+            s = fallback_icon_path.to_string();
+            modified = true;
+        } else if s.starts_with("res/mipmap-anydpi") && s.ends_with("/ic_launcher_round.xml") {
+            s = round_target.to_string();
+            modified = true;
+        }
+        strings.push(s);
+    }
+    if !modified {
+        return Ok((arsc.to_vec(), false));
+    }
+
+    let style_offsets_start = sp_hdr_size + string_count * 4;
+    let style_offsets_end = style_offsets_start + style_count * 4;
+    let style_offsets_raw = if style_count > 0 && style_offsets_end <= sp_chunk.len() {
+        &sp_chunk[style_offsets_start..style_offsets_end]
+    } else {
+        &[]
+    };
+    let styles_raw = if style_count > 0 && styles_start > 0 && styles_start <= sp_chunk.len() {
+        &sp_chunk[styles_start..]
+    } else {
+        &[]
+    };
+
+    let mut new_offsets: Vec<u32> = Vec::with_capacity(strings.len());
+    let mut new_strings_blob: Vec<u8> = Vec::with_capacity(strings_blob.len() + 128);
+    for s in &strings {
+        new_offsets.push(new_strings_blob.len() as u32);
+        encode_axml_string(&mut new_strings_blob, s, is_utf8);
+    }
+    while (new_strings_blob.len() % 4) != 0 {
+        new_strings_blob.push(0);
+    }
+
+    let new_sp_hdr_size: u16 = 28;
+    let new_strings_start =
+        (new_sp_hdr_size as usize) + new_offsets.len() * 4 + style_offsets_raw.len();
+    let new_styles_start = if style_count > 0 && !styles_raw.is_empty() {
+        new_strings_start + new_strings_blob.len()
+    } else {
+        0
+    };
+    let new_sp_size =
+        (new_strings_start + new_strings_blob.len() + styles_raw.len()) as u32;
+    let new_sp_flags = sp_flags & !AXML_SORTED_FLAG;
+
+    let mut new_sp_chunk = Vec::with_capacity(new_sp_size as usize);
+    new_sp_chunk.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+    new_sp_chunk.extend_from_slice(&new_sp_hdr_size.to_le_bytes());
+    new_sp_chunk.extend_from_slice(&new_sp_size.to_le_bytes());
+    new_sp_chunk.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    new_sp_chunk.extend_from_slice(&(style_count as u32).to_le_bytes());
+    new_sp_chunk.extend_from_slice(&new_sp_flags.to_le_bytes());
+    new_sp_chunk.extend_from_slice(&(new_strings_start as u32).to_le_bytes());
+    new_sp_chunk.extend_from_slice(&(new_styles_start as u32).to_le_bytes());
+    for off in &new_offsets {
+        new_sp_chunk.extend_from_slice(&off.to_le_bytes());
+    }
+    new_sp_chunk.extend_from_slice(style_offsets_raw);
+    new_sp_chunk.extend_from_slice(&new_strings_blob);
+    new_sp_chunk.extend_from_slice(styles_raw);
+
+    let trailing = &arsc[sp_offset + sp_chunk_size..];
+    let total_size = (root_hdr_size + new_sp_chunk.len() + trailing.len()) as u32;
+    let mut out = Vec::with_capacity(total_size as usize);
+    out.extend_from_slice(&arsc[..root_hdr_size]);
+    out[4..8].copy_from_slice(&total_size.to_le_bytes());
+    out.extend_from_slice(&new_sp_chunk);
+    out.extend_from_slice(trailing);
+    Ok((out, true))
+}
+
+fn mipmap_density_rank(path: &str) -> u8 {
+    if path.contains("xxxhdpi") {
+        5
+    } else if path.contains("xxhdpi") {
+        4
+    } else if path.contains("xhdpi") {
+        3
+    } else if path.contains("hdpi") {
+        2
+    } else if path.contains("mdpi") {
+        1
+    } else {
+        0
+    }
+}
+
+fn is_launcher_icon_png(path: &str) -> bool {
+    (path.starts_with("res/mipmap") || path.starts_with("res/drawable"))
+        && (path.ends_with("/ic_launcher.png") || path.ends_with("/ic_launcher_round.png"))
+}
+
+fn apply_custom_apk_icon(entries: &mut Vec<RawZipEntry>, icon_png: &[u8]) -> Result<usize, String> {
+    let _ = validate_png_icon_bytes(icon_png)?;
+    let crc = zip_crc32(icon_png);
+    let len = icon_png.len() as u32;
+    let mut replaced = 0usize;
+    let mut best_icon: Option<(u8, String)> = None;
+    let mut best_round: Option<(u8, String)> = None;
+
+    for entry in entries.iter_mut() {
+        if is_launcher_icon_png(&entry.name) {
+            entry.method = 0; // STORED (standard for PNGs in APKs)
+            entry.flags &= !0x0008;
+            entry.crc32 = crc;
+            entry.comp_size = len;
+            entry.uncomp_size = len;
+            entry.data = icon_png.to_vec();
+            replaced += 1;
+
+            let rank = mipmap_density_rank(&entry.name);
+            if entry.name.ends_with("/ic_launcher_round.png") {
+                if best_round.as_ref().is_none_or(|(r, _)| rank >= *r) {
+                    best_round = Some((rank, entry.name.clone()));
+                }
+            } else if best_icon.as_ref().is_none_or(|(r, _)| rank >= *r) {
+                best_icon = Some((rank, entry.name.clone()));
+            }
+        }
+    }
+
+    if let Some((_, fallback_icon)) = best_icon {
+        let fallback_round = best_round.map(|(_, p)| p);
+        let mut arsc_redirected = false;
+        for entry in entries.iter_mut() {
+            if entry.name == "resources.arsc" {
+                use std::io::{Read, Write};
+                let raw_arsc = match entry.method {
+                    0 => entry.data.clone(),
+                    8 => {
+                        let mut dec = flate2::read::DeflateDecoder::new(entry.data.as_slice());
+                        let mut buf = Vec::with_capacity(entry.uncomp_size as usize);
+                        dec.read_to_end(&mut buf)
+                            .map_err(|e| format!("failed to inflate resources.arsc: {e}"))?;
+                        buf
+                    }
+                    other => {
+                        return Err(format!(
+                            "unsupported compression method {other} on template resources.arsc"
+                        ));
+                    }
+                };
+                let (patched, changed) = patch_resources_arsc_icon_paths(
+                    &raw_arsc,
+                    &fallback_icon,
+                    fallback_round.as_deref(),
+                )?;
+                if changed {
+                    let arsc_crc = zip_crc32(&patched);
+                    let uncomp_len = patched.len() as u32;
+                    if entry.method == 8 {
+                        let mut enc = flate2::write::DeflateEncoder::new(
+                            Vec::new(),
+                            flate2::Compression::default(),
+                        );
+                        enc.write_all(&patched)
+                            .map_err(|e| format!("failed to deflate resources.arsc: {e}"))?;
+                        let deflated = enc
+                            .finish()
+                            .map_err(|e| format!("failed to finish deflating resources.arsc: {e}"))?;
+                        entry.comp_size = deflated.len() as u32;
+                        entry.uncomp_size = uncomp_len;
+                        entry.crc32 = arsc_crc;
+                        entry.flags &= !0x0008;
+                        entry.data = deflated;
+                    } else {
+                        entry.comp_size = uncomp_len;
+                        entry.uncomp_size = uncomp_len;
+                        entry.crc32 = arsc_crc;
+                        entry.flags &= !0x0008;
+                        entry.data = patched;
+                    }
+                    arsc_redirected = true;
+                }
+                break;
+            }
+        }
+        if arsc_redirected {
+            entries.retain(|e| {
+                !(e.name.starts_with("res/mipmap-anydpi")
+                    && (e.name.ends_with("/ic_launcher.xml")
+                        || e.name.ends_with("/ic_launcher_round.xml")))
+            });
+        }
+    }
+    Ok(replaced)
+}
+
 /// Packs the unsigned Android APK in memory: patches `AndroidManifest.xml` (package ID, app name,
 /// versionCode, versionName, FileProvider authorities & app-scoped permissions), strips template
 /// signatures, injects `assets/game.bbpak` + `assets/bbe_export_meta.json`, and preserves
@@ -1113,6 +1433,18 @@ fn pack_android_apk_bytes(
             patch_manifest_zip_entry(entry, spec)?;
             break;
         }
+    }
+
+    // Replace launcher PNG icons & redirect adaptive icon XML paths when a custom PNG icon is set.
+    if let Some(icon_path) = spec
+        .custom_icon_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let icon_bytes = std::fs::read(icon_path)
+            .map_err(|e| format!("failed to read custom app icon '{icon_path}': {e}"))?;
+        let _ = apply_custom_apk_icon(&mut entries, &icon_bytes)?;
     }
 
     let meta_json = serde_json::to_vec_pretty(spec)
@@ -1228,19 +1560,41 @@ pub fn export_android_gradle_project(
             "    <uses-permission android:name=\"{perm}\" />\n"
         ));
     }
+    let mut icon_attr = String::new();
+    let mut extra_entries = 0usize;
+    if let Some(icon_path) = spec
+        .custom_icon_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        let icon_bytes = std::fs::read(icon_path)
+            .map_err(|e| format!("failed to read custom app icon '{icon_path}': {e}"))?;
+        let _ = validate_png_icon_bytes(&icon_bytes)?;
+        let mipmap_dir = output_dir.join("app/src/main/res/mipmap-xxxhdpi");
+        std::fs::create_dir_all(&mipmap_dir)
+            .map_err(|e| format!("failed to create Gradle mipmap dir: {e}"))?;
+        std::fs::write(mipmap_dir.join("ic_launcher.png"), &icon_bytes)
+            .map_err(|e| format!("failed to write Gradle ic_launcher.png: {e}"))?;
+        std::fs::write(mipmap_dir.join("ic_launcher_round.png"), &icon_bytes)
+            .map_err(|e| format!("failed to write Gradle ic_launcher_round.png: {e}"))?;
+        icon_attr = "\n        android:icon=\"@mipmap/ic_launcher\"\n        android:roundIcon=\"@mipmap/ic_launcher_round\"".to_string();
+        extra_entries = 2;
+    }
+    let orientation_xml = android_screen_orientation_xml_name(&spec.orientation);
     let manifest_xml = format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="{}">
 {}    <application
-        android:label="{}"
+        android:label="{}"{}
         android:appCategory="game"
         android:extractNativeLibs="false"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
         <activity
             android:name="com.bludosdev.bbe.MainActivity"
             android:exported="true"
-            android:screenOrientation="sensorLandscape">
+            android:screenOrientation="{}">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -1249,7 +1603,7 @@ pub fn export_android_gradle_project(
     </application>
 </manifest>
 "#,
-        spec.package_id, perms_xml, spec.app_name
+        spec.package_id, perms_xml, spec.app_name, icon_attr, orientation_xml
     );
     std::fs::write(output_dir.join("app/src/main/AndroidManifest.xml"), manifest_xml)
         .map_err(|e| format!("failed to write AndroidManifest.xml: {e}"))?;
@@ -1280,7 +1634,7 @@ android {{
         output_path: output_dir.to_path_buf(),
         pak_bytes: pak_bytes.len(),
         total_bytes: pak_bytes.len() as u64,
-        entries_written: 4,
+        entries_written: 4 + extra_entries,
         signing_fingerprint: None,
         signing_key_vault_path: None,
     })
@@ -1557,6 +1911,7 @@ mod tests {
             renderer_preference: "Vulkan".to_string(),
             target_fps: 60,
             use_gradle: false,
+            custom_icon_path: None,
         };
 
         let out_apk = root.join("exports/HotelHorror-v0.1.0-beta.apk");
@@ -1623,6 +1978,7 @@ mod tests {
             renderer_preference: "Vulkan".to_string(),
             target_fps: 60,
             use_gradle: false,
+            custom_icon_path: None,
         };
         let spec_b = ExportBuildSpec {
             app_name: "NeonDrift".to_string(),
@@ -1634,6 +1990,7 @@ mod tests {
             renderer_preference: "Vulkan".to_string(),
             target_fps: 60,
             use_gradle: false,
+            custom_icon_path: None,
         };
 
         let apk_a = root.join("exports/hotel.apk");
@@ -1705,7 +2062,8 @@ mod tests {
             "authorities",                                              // 2 -> 0x01010018
             "versionCode",                                              // 3 -> 0x0101021b
             "versionName",                                              // 4 -> 0x0101021c
-            "manifest",                                                 // 5
+            "screenOrientation",                                        // 5 -> 0x0101001e
+            "manifest",                                                 // 6
             "package",                                                  // 6
             "com.bludosdev.bbe",                                        // 7
             "1.0.0",                                                    // 8
@@ -1744,12 +2102,13 @@ mod tests {
         }
         sp.extend_from_slice(&blob);
 
-        let res_ids: [u32; 5] = [
+        let res_ids: [u32; 6] = [
             ANDROID_ATTR_LABEL,
             ANDROID_ATTR_NAME,
             ANDROID_ATTR_AUTHORITIES,
             ANDROID_ATTR_VERSION_CODE,
             ANDROID_ATTR_VERSION_NAME,
+            ANDROID_ATTR_SCREEN_ORIENTATION,
         ];
         let mut rmap = Vec::new();
         rmap.extend_from_slice(&RES_XML_RESOURCE_MAP_TYPE.to_le_bytes());
@@ -1790,17 +2149,23 @@ mod tests {
         let mut rest = Vec::new();
         rest.extend_from_slice(&rmap);
         rest.extend_from_slice(&make_elem(
-            5, // manifest
+            6, // manifest
             &[
-                (6, 7, ATTR_TYPE_STRING, 7),
+                (7, 8, ATTR_TYPE_STRING, 8),
                 (3, -1, ATTR_TYPE_INT_DEC, 1),
-                (4, 8, ATTR_TYPE_STRING, 8),
+                (4, 9, ATTR_TYPE_STRING, 9),
             ],
         ));
-        rest.extend_from_slice(&make_elem(9, &[(0, 10, ATTR_TYPE_STRING, 10)])); // application
-        rest.extend_from_slice(&make_elem(11, &[(1, 12, ATTR_TYPE_STRING, 12)])); // activity
-        rest.extend_from_slice(&make_elem(13, &[(2, 14, ATTR_TYPE_STRING, 14)])); // provider
-        rest.extend_from_slice(&make_elem(15, &[(1, 16, ATTR_TYPE_STRING, 16)])); // permission
+        rest.extend_from_slice(&make_elem(10, &[(0, 11, ATTR_TYPE_STRING, 11)])); // application
+        rest.extend_from_slice(&make_elem(
+            12, // activity
+            &[
+                (1, 13, ATTR_TYPE_STRING, 13),
+                (5, -1, ATTR_TYPE_INT_DEC, 6), // sensorLandscape
+            ],
+        ));
+        rest.extend_from_slice(&make_elem(14, &[(2, 15, ATTR_TYPE_STRING, 15)])); // provider
+        rest.extend_from_slice(&make_elem(16, &[(1, 17, ATTR_TYPE_STRING, 17)])); // permission
 
         let total_size = (8 + sp.len() + rest.len()) as u32;
         let mut out = Vec::with_capacity(total_size as usize);
@@ -1824,6 +2189,7 @@ mod tests {
             renderer_preference: "Vulkan".to_string(),
             target_fps: 60,
             use_gradle: false,
+            custom_icon_path: None,
         };
 
         for is_utf8 in [false, true] {
@@ -1884,5 +2250,229 @@ mod tests {
             assert!(saw_version_code);
             assert!(saw_activity_unchanged);
         }
+    }
+
+    fn build_synthetic_arsc(strings: &[&str], is_utf8: bool) -> Vec<u8> {
+        let mut offsets = Vec::new();
+        let mut blob = Vec::new();
+        for s in strings {
+            offsets.push(blob.len() as u32);
+            encode_axml_string(&mut blob, s, is_utf8);
+        }
+        while blob.len() % 4 != 0 {
+            blob.push(0);
+        }
+        let sp_hdr: u16 = 28;
+        let strings_start = sp_hdr as u32 + (offsets.len() * 4) as u32;
+        let sp_size = strings_start + blob.len() as u32;
+        let mut sp = Vec::new();
+        sp.extend_from_slice(&RES_STRING_POOL_TYPE.to_le_bytes());
+        sp.extend_from_slice(&sp_hdr.to_le_bytes());
+        sp.extend_from_slice(&sp_size.to_le_bytes());
+        sp.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        sp.extend_from_slice(&0u32.to_le_bytes());
+        sp.extend_from_slice(&(if is_utf8 { AXML_UTF8_FLAG } else { 0 }).to_le_bytes());
+        sp.extend_from_slice(&strings_start.to_le_bytes());
+        sp.extend_from_slice(&0u32.to_le_bytes());
+        for off in &offsets {
+            sp.extend_from_slice(&off.to_le_bytes());
+        }
+        sp.extend_from_slice(&blob);
+
+        let dummy_pkg = [0x00u8, 0x02, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00];
+        let total_size = (12 + sp.len() + dummy_pkg.len()) as u32;
+        let mut out = Vec::with_capacity(total_size as usize);
+        out.extend_from_slice(&RES_TABLE_TYPE.to_le_bytes());
+        out.extend_from_slice(&12u16.to_le_bytes());
+        out.extend_from_slice(&total_size.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes()); // packageCount
+        out.extend_from_slice(&sp);
+        out.extend_from_slice(&dummy_pkg);
+        out
+    }
+
+    fn minimal_valid_png_1x1() -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&64u32.to_be_bytes()); // width
+        png.extend_from_slice(&64u32.to_be_bytes()); // height
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);     // 8-bit RGBA
+        png.extend_from_slice(&0u32.to_be_bytes());  // dummy CRC for header check
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&0xAE42_6082u32.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn axml_manifest_patcher_updates_activity_screen_orientation() {
+        for (orientation_str, expected_code) in [
+            ("Portrait", 7i32),
+            ("Landscape", 6i32),
+            ("Auto", 10i32),
+            ("Unspecified", -1i32),
+        ] {
+            let spec = ExportBuildSpec {
+                app_name: "OrientGame".to_string(),
+                package_id: "com.goydevv.orientgame".to_string(),
+                version_code: 2,
+                version_name: "1.1.0".to_string(),
+                permissions: vec![],
+                orientation: orientation_str.to_string(),
+                renderer_preference: "Vulkan".to_string(),
+                target_fps: 60,
+                use_gradle: false,
+                custom_icon_path: None,
+            };
+            for is_utf8 in [false, true] {
+                let orig = build_synthetic_axml(is_utf8);
+                let patched = patch_android_binary_manifest(&orig, &spec).expect("patch AXML");
+                let sp_size = axml_u32(&patched, 12).unwrap() as usize;
+                let sp = &patched[8..8 + sp_size];
+                let scount = axml_u32(sp, 8).unwrap() as usize;
+                let sflags = axml_u32(sp, 16).unwrap();
+                let sstart = axml_u32(sp, 20).unwrap() as usize;
+                let utf8 = (sflags & AXML_UTF8_FLAG) != 0;
+                let decoded: Vec<String> = (0..scount)
+                    .map(|i| {
+                        let off = axml_u32(sp, 28 + i * 4).unwrap() as usize;
+                        decode_axml_string(&sp[sstart..], off, utf8).unwrap()
+                    })
+                    .collect();
+
+                let rest = &patched[8 + sp_size..];
+                let mut cursor = 0usize;
+                let mut saw_orient = false;
+                while cursor + 8 <= rest.len() {
+                    let ctype = axml_u16(rest, cursor).unwrap();
+                    let csize = axml_u32(rest, cursor + 4).unwrap() as usize;
+                    if ctype == RES_XML_START_ELEMENT_TYPE {
+                        let ename = &decoded[axml_i32(rest, cursor + 20).unwrap() as usize];
+                        let acount = axml_u16(rest, cursor + 28).unwrap() as usize;
+                        for a in 0..acount {
+                            let aoff = cursor + 36 + a * 20;
+                            let aname = &decoded[axml_i32(rest, aoff + 4).unwrap() as usize];
+                            if ename == "activity" && aname == "screenOrientation" {
+                                let dval = axml_i32(rest, aoff + 16).unwrap();
+                                assert_eq!(dval, expected_code, "orientation={orientation_str}");
+                                saw_orient = true;
+                            }
+                        }
+                    }
+                    cursor += csize;
+                }
+                assert!(saw_orient, "expected patched screenOrientation attribute");
+            }
+        }
+    }
+
+    #[test]
+    fn apk_export_patches_custom_png_icon_and_redirects_adaptive_arsc_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "bbe_custom_icon_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let vault_dir = root.join("keys");
+
+        let custom_png = minimal_valid_png_1x1();
+        let icon_file = root.join("my_icon.png");
+        std::fs::write(&icon_file, &custom_png).unwrap();
+
+        let arsc = build_synthetic_arsc(
+            &[
+                "res/mipmap-anydpi-v26/ic_launcher.xml",
+                "res/mipmap-anydpi-v26/ic_launcher_round.xml",
+                "res/mipmap-hdpi-v4/ic_launcher.png",
+                "res/mipmap-xxxhdpi-v4/ic_launcher.png",
+                "res/mipmap-xxxhdpi-v4/ic_launcher_round.png",
+            ],
+            true,
+        );
+        let tpl_entries = vec![
+            make_stored_zip_entry("AndroidManifest.xml", build_synthetic_axml(true)),
+            make_stored_zip_entry("resources.arsc", arsc),
+            make_stored_zip_entry("res/mipmap-anydpi-v26/ic_launcher.xml", b"ADAPTIVE_XML".to_vec()),
+            make_stored_zip_entry("res/mipmap-anydpi-v26/ic_launcher_round.xml", b"ADAPTIVE_ROUND".to_vec()),
+            make_stored_zip_entry("res/mipmap-hdpi-v4/ic_launcher.png", b"OLD_HDPI_PNG".to_vec()),
+            make_stored_zip_entry("res/mipmap-xxxhdpi-v4/ic_launcher.png", b"OLD_XXXHDPI_PNG".to_vec()),
+            make_stored_zip_entry("res/mipmap-xxxhdpi-v4/ic_launcher_round.png", b"OLD_ROUND_PNG".to_vec()),
+            make_stored_zip_entry("classes.dex", b"dex\n035\0".to_vec()),
+        ];
+        let tpl_apk = root.join("template.apk");
+        std::fs::write(&tpl_apk, write_aligned_zip(&tpl_entries)).unwrap();
+
+        let spec = ExportBuildSpec {
+            app_name: "IconGame".to_string(),
+            package_id: "com.goydevv.icongame".to_string(),
+            version_code: 5,
+            version_name: "1.2.0".to_string(),
+            permissions: vec!["android.permission.INTERNET".to_string()],
+            orientation: "Portrait".to_string(),
+            renderer_preference: "Vulkan".to_string(),
+            target_fps: 60,
+            use_gradle: false,
+            custom_icon_path: Some(icon_file.to_string_lossy().into_owned()),
+        };
+        let out_apk = root.join("exports/icongame.apk");
+        let rep = export_android_apk_from_template_signed(
+            &tpl_apk,
+            b"BBPK_ICON_TEST",
+            &spec,
+            &out_apk,
+            &vault_dir,
+            true,
+        )
+        .expect("signed APK with custom icon");
+        assert!(rep.signing_fingerprint.is_some());
+
+        let apk_bytes = std::fs::read(&out_apk).unwrap();
+        let _ = crate::signing::verify_apk_v2(&apk_bytes).expect("v2 sig valid after icon patch");
+        let parsed = parse_zip_entries(&apk_bytes).unwrap();
+
+        // Adaptive XML entries should be removed once resources.arsc redirects to the PNGs
+        assert!(!parsed.iter().any(|e| e.name == "res/mipmap-anydpi-v26/ic_launcher.xml"));
+        assert!(!parsed.iter().any(|e| e.name == "res/mipmap-anydpi-v26/ic_launcher_round.xml"));
+
+        // All mipmap PNG entries should now contain the custom PNG bytes
+        for name in [
+            "res/mipmap-hdpi-v4/ic_launcher.png",
+            "res/mipmap-xxxhdpi-v4/ic_launcher.png",
+            "res/mipmap-xxxhdpi-v4/ic_launcher_round.png",
+        ] {
+            let entry = parsed.iter().find(|e| e.name == name).expect("mipmap icon present");
+            assert_eq!(entry.data, custom_png, "entry {name} should match custom PNG");
+        }
+
+        // Verify resources.arsc global string pool was redirected cleanly
+        let arsc_entry = parsed.iter().find(|e| e.name == "resources.arsc").unwrap();
+        let sp_size = axml_u32(&arsc_entry.data, 16).unwrap() as usize;
+        let sp = &arsc_entry.data[12..12 + sp_size];
+        let scount = axml_u32(sp, 8).unwrap() as usize;
+        let sstart = axml_u32(sp, 20).unwrap() as usize;
+        let decoded: Vec<String> = (0..scount)
+            .map(|i| {
+                let off = axml_u32(sp, 28 + i * 4).unwrap() as usize;
+                decode_axml_string(&sp[sstart..], off, true).unwrap()
+            })
+            .collect();
+        assert_eq!(decoded[0], "res/mipmap-xxxhdpi-v4/ic_launcher.png");
+        assert_eq!(decoded[1], "res/mipmap-xxxhdpi-v4/ic_launcher_round.png");
+
+        // Invalid non-PNG icon must fail cleanly
+        let bad_icon = root.join("not_a_png.png");
+        std::fs::write(&bad_icon, b"NOT_PNG_DATA").unwrap();
+        let mut bad_spec = spec.clone();
+        bad_spec.custom_icon_path = Some(bad_icon.to_string_lossy().into_owned());
+        let err = export_android_apk_from_template(&tpl_apk, b"BBPK", &bad_spec, &root.join("bad.apk"))
+            .unwrap_err();
+        assert!(err.contains("PNG"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

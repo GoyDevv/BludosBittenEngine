@@ -7309,6 +7309,28 @@ impl StudioHost {
                     };
                     let _ = std::fs::remove_file(&pak_tmp_path);
 
+                    let resolved_custom_icon = {
+                        let proj_root = active_proj
+                            .as_deref()
+                            .map(|n| self.ui.storage.project_dir(n));
+                        let raw = self.ui.project_settings.custom_icon_path.trim();
+                        if !raw.is_empty() {
+                            let p = std::path::PathBuf::from(raw);
+                            let full = if p.is_absolute() {
+                                p
+                            } else if let Some(ref root) = proj_root {
+                                root.join(p)
+                            } else {
+                                p
+                            };
+                            Some(full.to_string_lossy().into_owned())
+                        } else {
+                            proj_root
+                                .map(|root| root.join("icon.png"))
+                                .filter(|p| p.is_file())
+                                .map(|p| p.to_string_lossy().into_owned())
+                        }
+                    };
                     let spec = ExportBuildSpec {
                         app_name: app_name.clone(),
                         package_id: package_id.clone(),
@@ -7319,6 +7341,7 @@ impl StudioHost {
                         renderer_preference: self.ui.project_settings.renderer_preference.clone(),
                         target_fps: self.ui.project_settings.target_fps,
                         use_gradle,
+                        custom_icon_path: resolved_custom_icon,
                     };
 
                     let vault_dir = scene

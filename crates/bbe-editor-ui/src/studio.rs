@@ -7938,6 +7938,19 @@ impl BbeStudioUi {
                                     {
                                         settings_changed = true;
                                     }
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(
+                                                &mut self.project_settings.custom_icon_path,
+                                            )
+                                            .desired_width(f32::INFINITY)
+                                            .hint_text("Optional custom app icon (.png) path (or place icon.png in project)..."),
+                                        )
+                                        .changed()
+                                    {
+                                        settings_changed = true;
+                                    }
 
                                     ui.add_space(8.0);
                                     let vault_dir = self
