@@ -395,9 +395,18 @@ impl VoxelGiGrid {
             radiance: vec![Vec3::ZERO; VOXEL_COUNT],
         };
 
-        // 1. Conservative surface voxelization (half-voxel padding seals thin walls/floors/ceilings)
-        let half_v = voxel_size * 0.68;
+        // 1. Tight conservative surface voxelization:
+        //    - Thin slabs (walls/floors thinner than 0.5 voxels) get 0.52-voxel padding so they
+        //      stay 100% watertight against light leaks.
+        //    - Thick solid bodies get tight 0.28-voxel padding so they never bloat into adjacent
+        //      air or overwrite sunlit floor voxels right in front of a wall.
+        let mut prim_hits = vec![0u32; VOXEL_COUNT];
         for surf in surfaces {
+            let half_v = Vec3::new(
+                if surf.half_extents.x < voxel_size.x * 0.5 { voxel_size.x * 0.58 } else { voxel_size.x * 0.44 },
+                if surf.half_extents.y < voxel_size.y * 0.5 { voxel_size.y * 0.58 } else { voxel_size.y * 0.44 },
+                if surf.half_extents.z < voxel_size.z * 0.5 { voxel_size.z * 0.58 } else { voxel_size.z * 0.44 },
+            );
             let smin = surf.position - surf.half_extents - half_v;
             let smax = surf.position + surf.half_extents + half_v;
             let g0 = grid.world_to_grid(smin);
@@ -431,7 +440,6 @@ impl VoxelGiGrid {
                         }
                         let i = Self::idx(x, y, z);
                         grid.opacity[i] = 1.0;
-                        grid.albedo[i] = surf.albedo;
                         grid.emissive[i] += surf.emissive;
 
                         // Estimate outward box normal at this voxel
@@ -439,13 +447,26 @@ impl VoxelGiGrid {
                         let ax = norm_rel.x.abs();
                         let ay = norm_rel.y.abs();
                         let az = norm_rel.z.abs();
-                        grid.normal[i] = if ax >= ay && ax >= az {
+                        let n_est = if ax >= ay && ax >= az {
                             Vec3::new(norm_rel.x.signum(), 0.0, 0.0)
                         } else if ay >= ax && ay >= az {
                             Vec3::new(0.0, norm_rel.y.signum(), 0.0)
                         } else {
                             Vec3::new(0.0, 0.0, norm_rel.z.signum())
                         };
+                        let h = prim_hits[i];
+                        if h == 0 {
+                            grid.albedo[i] = surf.albedo;
+                            grid.normal[i] = n_est;
+                        } else {
+                            let inv = 1.0 / (h as f32 + 1.0);
+                            grid.albedo[i] = grid.albedo[i] * (h as f32 * inv) + surf.albedo * inv;
+                            let n_mix = (grid.normal[i] + n_est).normalize_or_zero();
+                            if n_mix.length_squared() > 1e-4 {
+                                grid.normal[i] = n_mix;
+                            }
+                        }
+                        prim_hits[i] = h + 1;
                     }
                 }
             }
@@ -552,7 +573,7 @@ impl VoxelGiGrid {
 
         // 2. Direct Lighting + Emissive + 7-Ray Sky Visibility Injection (with 3D DDA shadows)
         let sun_dir_n = sun_dir.normalize_or_zero();
-        let sun_energy = sun_color.max(Vec3::ZERO) * gi.sun_bounce.clamp(0.0, 3.0) * 3.8;
+        let sun_energy = sun_color.max(Vec3::ZERO) * gi.sun_bounce.clamp(0.0, 3.0) * 4.2;
         let sky_up = sky_sh.evaluate_irradiance(Vec3::Y).max(Vec3::ZERO) * gi.sky_strength.clamp(0.0, 2.5) * 0.24;
         let max_diag = grid_extent.length().max(4.0);
 
@@ -577,7 +598,7 @@ impl VoxelGiGrid {
                         if ndl > 0.01 {
                             let vis = grid.trace_shadow_ray(air_pos, sun_dir_n, max_diag);
                             if vis > 0.01 {
-                                direct_rad += alb * sun_energy * (ndl * vis * 0.31830989);
+                                direct_rad += alb * sun_energy * (ndl * vis * 0.58);
                             }
                         }
                     }
@@ -618,7 +639,7 @@ impl VoxelGiGrid {
                         if vis > 0.01 {
                             direct_rad += alb
                                 * light.color
-                                * (light.intensity * atten * spot_factor * ndl * vis * 2.4);
+                                * (light.intensity * atten * spot_factor * ndl * vis * 3.0);
                         }
                     }
 

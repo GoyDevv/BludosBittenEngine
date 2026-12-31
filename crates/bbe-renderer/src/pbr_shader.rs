@@ -1385,15 +1385,16 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    let start_pos = world_pos + normal * (voxel_size * 0.85);
+    // Offset cleanly into open air along normal so cones never self-intersect the wall voxel.
+    let start_pos = world_pos + normal * (voxel_size * 1.05);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
 
     // 3 symmetric 120-deg hemisphere cones (24 3D fetches total vs 108 previously).
-    let d0 = normalize(normal * 0.67 + t_vec * 0.74236);
-    let d1 = normalize(normal * 0.67 - t_vec * 0.37118 + b_vec * 0.64290);
-    let d2 = normalize(normal * 0.67 - t_vec * 0.37118 - b_vec * 0.64290);
+    let d0 = normalize(normal * 0.72 + t_vec * 0.69397);
+    let d1 = normalize(normal * 0.72 - t_vec * 0.34699 + b_vec * 0.60100);
+    let d2 = normalize(normal * 0.72 - t_vec * 0.34699 - b_vec * 0.60100);
 
     let c0 = trace_voxel_cone(start_pos, d0, 0.68, max_dist);
     let c1 = trace_voxel_cone(start_pos, d1, 0.68, max_dist);
@@ -1401,11 +1402,12 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let avg_vis = ((1.0 - c0.alpha) + (1.0 - c1.alpha) + (1.0 - c2.alpha)) * 0.33333334;
-    let avg_bounce = (c0.radiance + c1.radiance + c2.radiance) * (0.33333334 * bounce_strength);
+    // Integrate hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
+    let avg_bounce = (c0.radiance + c1.radiance + c2.radiance) * (1.0471976 * bounce_strength);
 
     let irr = (avg_bounce + sky_base * avg_vis) * intensity;
     let occ = (c0.near_occ + c1.near_occ + c2.near_occ) * 0.33333334;
-    let vx_ao = clamp(1.0 - occ * 0.42, 0.38, 1.0);
+    let vx_ao = clamp(1.0 - occ * 0.35, 0.45, 1.0);
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
@@ -2985,15 +2987,16 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    let start_pos = world_pos + normal * (voxel_size * 0.85);
+    // Offset cleanly into open air along normal so cones never self-intersect the wall voxel.
+    let start_pos = world_pos + normal * (voxel_size * 1.05);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
 
     // 3 symmetric 120-deg hemisphere cones (24 3D fetches total vs 108 previously).
-    let d0 = normalize(normal * 0.67 + t_vec * 0.74236);
-    let d1 = normalize(normal * 0.67 - t_vec * 0.37118 + b_vec * 0.64290);
-    let d2 = normalize(normal * 0.67 - t_vec * 0.37118 - b_vec * 0.64290);
+    let d0 = normalize(normal * 0.72 + t_vec * 0.69397);
+    let d1 = normalize(normal * 0.72 - t_vec * 0.34699 + b_vec * 0.60100);
+    let d2 = normalize(normal * 0.72 - t_vec * 0.34699 - b_vec * 0.60100);
 
     let c0 = trace_voxel_cone(start_pos, d0, 0.68, max_dist);
     let c1 = trace_voxel_cone(start_pos, d1, 0.68, max_dist);
@@ -3001,11 +3004,12 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let avg_vis = ((1.0 - c0.alpha) + (1.0 - c1.alpha) + (1.0 - c2.alpha)) * 0.33333334;
-    let avg_bounce = (c0.radiance + c1.radiance + c2.radiance) * (0.33333334 * bounce_strength);
+    // Integrate hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
+    let avg_bounce = (c0.radiance + c1.radiance + c2.radiance) * (1.0471976 * bounce_strength);
 
     let irr = (avg_bounce + sky_base * avg_vis) * intensity;
     let occ = (c0.near_occ + c1.near_occ + c2.near_occ) * 0.33333334;
-    let vx_ao = clamp(1.0 - occ * 0.42, 0.38, 1.0);
+    let vx_ao = clamp(1.0 - occ * 0.35, 0.45, 1.0);
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
