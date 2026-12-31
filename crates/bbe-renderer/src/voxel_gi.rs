@@ -24,7 +24,8 @@
 use bbe_core::Vec3;
 
 use crate::gi::{
-    GiLightSample, GiProbeL1, GiProbeVolume, GiSurfaceSample, LiveGlobalIlluminationParams, ShL2,
+    GiLightSample, GiMeshInstance, GiProbeL1, GiProbeVolume, GiSurfaceSample,
+    LiveGlobalIlluminationParams, ShL2,
 };
 
 const GI_GRID_X: usize = 8;
@@ -301,6 +302,31 @@ impl VoxelGiGrid {
         surfaces: &[GiSurfaceSample],
         lights: &[GiLightSample],
     ) -> Self {
+        Self::build_from_scene_with_meshes(
+            gi,
+            sky_sh,
+            focus_center,
+            sun_dir,
+            sun_color,
+            surfaces,
+            &[],
+            lights,
+        )
+    }
+
+    /// Builds a complete scene-fitted `32×16×32` 3D Voxel GI grid from both primitive
+    /// AABB surfaces and triangle-accurate custom mesh instances (preserving hollow rooms).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_from_scene_with_meshes(
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        meshes: &[GiMeshInstance],
+        lights: &[GiLightSample],
+    ) -> Self {
         let max_range = gi.probe_range.clamp(6.0, 64.0);
         let mut scene_min = Vec3::splat(f32::INFINITY);
         let mut scene_max = Vec3::splat(f32::NEG_INFINITY);
@@ -312,6 +338,17 @@ impl VoxelGiGrid {
                     .max(focus_center - Vec3::splat(max_range));
                 let smax = (surf.position + surf.half_extents)
                     .min(focus_center + Vec3::splat(max_range));
+                scene_min = scene_min.min(smin);
+                scene_max = scene_max.max(smax);
+                any_in_range = true;
+            }
+        }
+        for inst in meshes {
+            let center = (inst.aabb_min + inst.aabb_max) * 0.5;
+            let he = (inst.aabb_max - inst.aabb_min) * 0.5;
+            if (center - focus_center).length() <= max_range + he.length() {
+                let smin = inst.aabb_min.max(focus_center - Vec3::splat(max_range));
+                let smax = inst.aabb_max.min(focus_center + Vec3::splat(max_range));
                 scene_min = scene_min.min(smin);
                 scene_max = scene_max.max(smax);
                 any_in_range = true;
@@ -409,6 +446,105 @@ impl VoxelGiGrid {
                         } else {
                             Vec3::new(0.0, 0.0, norm_rel.z.signum())
                         };
+                    }
+                }
+            }
+        }
+
+        // 1b. Triangle-accurate thin-shell voxelization for custom meshes so hollow rooms,
+        // doorways, windows, and furniture preserve open interior air instead of solid AABBs.
+        if !meshes.is_empty() {
+            let mut tri_hits = vec![0u32; VOXEL_COUNT];
+            let mut tri_norm_sum = vec![Vec3::ZERO; VOXEL_COUNT];
+            let mut tri_alb_sum = vec![Vec3::ZERO; VOXEL_COUNT];
+            let mut tri_em_sum = vec![Vec3::ZERO; VOXEL_COUNT];
+            let shell_pad = voxel_size * 0.58;
+            let inv_shell_pad = Vec3::new(
+                1.0 / shell_pad.x.max(1e-4),
+                1.0 / shell_pad.y.max(1e-4),
+                1.0 / shell_pad.z.max(1e-4),
+            );
+
+            for inst in meshes {
+                if inst.aabb_max.x < grid_min.x
+                    || inst.aabb_max.y < grid_min.y
+                    || inst.aabb_max.z < grid_min.z
+                    || inst.aabb_min.x > grid_max.x
+                    || inst.aabb_min.y > grid_max.y
+                    || inst.aabb_min.z > grid_max.z
+                {
+                    continue;
+                }
+                let positions = &inst.mesh.positions;
+                for tri in inst.mesh.indices.chunks_exact(3) {
+                    let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+                        continue;
+                    }
+                    let v0 = inst.world_matrix.transform_point3(Vec3::from_array(positions[i0]));
+                    let v1 = inst.world_matrix.transform_point3(Vec3::from_array(positions[i1]));
+                    let v2 = inst.world_matrix.transform_point3(Vec3::from_array(positions[i2]));
+                    let fnorm = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+                    if fnorm.length_squared() < 1e-6 {
+                        continue;
+                    }
+                    let tmin = v0.min(v1).min(v2) - shell_pad;
+                    let tmax = v0.max(v1).max(v2) + shell_pad;
+                    let g0 = grid.world_to_grid(tmin);
+                    let g1 = grid.world_to_grid(tmax);
+                    if g1.x < 0.0
+                        || g1.y < 0.0
+                        || g1.z < 0.0
+                        || g0.x >= VOXEL_DIM_X as f32
+                        || g0.y >= VOXEL_DIM_Y as f32
+                        || g0.z >= VOXEL_DIM_Z as f32
+                    {
+                        continue;
+                    }
+                    let ix0 = (g0.x.floor() as i32).clamp(0, VOXEL_DIM_X as i32 - 1) as usize;
+                    let iy0 = (g0.y.floor() as i32).clamp(0, VOXEL_DIM_Y as i32 - 1) as usize;
+                    let iz0 = (g0.z.floor() as i32).clamp(0, VOXEL_DIM_Z as i32 - 1) as usize;
+                    let ix1 = (g1.x.floor() as i32).clamp(0, VOXEL_DIM_X as i32 - 1) as usize;
+                    let iy1 = (g1.y.floor() as i32).clamp(0, VOXEL_DIM_Y as i32 - 1) as usize;
+                    let iz1 = (g1.z.floor() as i32).clamp(0, VOXEL_DIM_Z as i32 - 1) as usize;
+
+                    if ix0 == ix1 && iy0 == iy1 && iz0 == iz1 {
+                        let vi = Self::idx(ix0, iy0, iz0);
+                        tri_hits[vi] += 1;
+                        tri_norm_sum[vi] += fnorm;
+                        tri_alb_sum[vi] += inst.albedo;
+                        tri_em_sum[vi] += inst.emissive;
+                        continue;
+                    }
+
+                    for z in iz0..=iz1 {
+                        for y in iy0..=iy1 {
+                            for x in ix0..=ix1 {
+                                let p = grid.voxel_center(x, y, z);
+                                let cp = closest_point_on_triangle(p, v0, v1, v2);
+                                let d = (p - cp) * inv_shell_pad;
+                                if d.length_squared() <= 1.0 {
+                                    let vi = Self::idx(x, y, z);
+                                    tri_hits[vi] += 1;
+                                    tri_norm_sum[vi] += fnorm;
+                                    tri_alb_sum[vi] += inst.albedo;
+                                    tri_em_sum[vi] += inst.emissive;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for i in 0..VOXEL_COUNT {
+                if tri_hits[i] > 0 {
+                    let inv_c = 1.0 / tri_hits[i] as f32;
+                    grid.opacity[i] = 1.0;
+                    grid.albedo[i] = tri_alb_sum[i] * inv_c;
+                    grid.emissive[i] += tri_em_sum[i] * inv_c;
+                    let n = tri_norm_sum[i].normalize_or_zero();
+                    if n.length_squared() > 1e-6 {
+                        grid.normal[i] = n;
                     }
                 }
             }
@@ -884,6 +1020,50 @@ impl VoxelGiGrid {
     }
 }
 
+/// Exact closest point on triangle `(a, b, c)` to query point `p` (Ericson, RTCD).
+#[inline]
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc).max(1e-8);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
+}
+
 pub fn solve_voxel_gi_with_gpu(
     gi: &LiveGlobalIlluminationParams,
     sky_sh: &ShL2,
@@ -1255,5 +1435,185 @@ mod tests {
         for w in rise_samples.windows(2) {
             assert!(w[1] > w[0], "radiance must rise monotonically when lamp turns on: {rise_samples:?}");
         }
+    }
+
+    #[test]
+    fn voxel_gi_hollow_custom_mesh_room_stays_open_inside_and_bounces_light() {
+        use std::sync::Arc;
+        let gi = LiveGlobalIlluminationParams {
+            enabled: true,
+            intensity: 1.5,
+            bounce_strength: 1.0,
+            multi_bounce: true,
+            sky_strength: 0.0,
+            sun_bounce: 0.0,
+            probe_range: 14.0,
+            ..LiveGlobalIlluminationParams::default()
+        };
+        let sky = ShL2::zero();
+
+        // Build a single hollow 6m×4m×6m room CpuMesh with inward-facing walls, floor, ceiling
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        let mut push_quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
+            let base = positions.len() as u32;
+            positions.extend_from_slice(&[a, b, c, d]);
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+        // Floor (y=0, inward normal +Y)
+        push_quad([-3.0, 0.0, -3.0], [-3.0, 0.0, 3.0], [3.0, 0.0, 3.0], [3.0, 0.0, -3.0]);
+        // Ceiling (y=4, inward normal -Y)
+        push_quad([-3.0, 4.0, -3.0], [3.0, 4.0, -3.0], [3.0, 4.0, 3.0], [-3.0, 4.0, 3.0]);
+        // Left wall (x=-3, inward normal +X)
+        push_quad([-3.0, 0.0, -3.0], [-3.0, 4.0, -3.0], [-3.0, 4.0, 3.0], [-3.0, 0.0, 3.0]);
+        // Right wall (x=+3, inward normal -X)
+        push_quad([3.0, 0.0, 3.0], [3.0, 4.0, 3.0], [3.0, 4.0, -3.0], [3.0, 0.0, -3.0]);
+        // Back wall (z=-3, inward normal +Z)
+        push_quad([-3.0, 0.0, -3.0], [3.0, 0.0, -3.0], [3.0, 4.0, -3.0], [-3.0, 4.0, -3.0]);
+        // Front wall (z=+3, inward normal -Z)
+        push_quad([3.0, 0.0, 3.0], [-3.0, 0.0, 3.0], [-3.0, 4.0, 3.0], [3.0, 4.0, 3.0]);
+
+        let mesh = Arc::new(crate::mesh::CpuMesh {
+            positions,
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            indices,
+            skin_joints: Vec::new(),
+            skin_weights: Vec::new(),
+            bind_positions: Vec::new(),
+            bind_normals: Vec::new(),
+        });
+        let inst = GiMeshInstance {
+            mesh,
+            world_matrix: bbe_core::Mat4::IDENTITY,
+            aabb_min: Vec3::new(-3.0, 0.0, -3.0),
+            aabb_max: Vec3::new(3.0, 4.0, 3.0),
+            albedo: Vec3::splat(0.82),
+            emissive: Vec3::ZERO,
+        };
+        let lights = vec![GiLightSample::point(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(1.0, 0.85, 0.6),
+            8.0,
+            10.0,
+        )];
+        let grid = VoxelGiGrid::build_from_scene_with_meshes(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &[],
+            &[inst],
+            &lights,
+        );
+
+        let (_, center_op) = grid.sample_trilinear(Vec3::new(0.0, 2.0, 0.0));
+        assert!(
+            center_op < 0.05,
+            "hollow custom mesh room interior must remain open air, got opacity={center_op}"
+        );
+        let (wall_rad, wall_op) = grid.sample_trilinear(Vec3::new(2.9, 2.0, 0.0));
+        assert!(wall_op > 0.5, "hollow room wall must be solid, got opacity={wall_op}");
+        assert!(
+            wall_rad.x > 0.1,
+            "interior light must illuminate hollow room walls, got rad={wall_rad:?}"
+        );
+    }
+
+    #[test]
+    fn voxel_gi_emissive_custom_mesh_bounces_green_light_and_fades_on_toggle() {
+        use std::sync::Arc;
+        let gi = LiveGlobalIlluminationParams {
+            enabled: true,
+            intensity: 1.5,
+            bounce_strength: 1.0,
+            multi_bounce: true,
+            sky_strength: 0.0,
+            sun_bounce: 0.0,
+            probe_range: 14.0,
+            ..LiveGlobalIlluminationParams::default()
+        };
+        let sky = ShL2::zero();
+        let screen_mesh = Arc::new(crate::mesh::CpuMesh {
+            positions: vec![
+                [-2.0, 0.5, -1.5],
+                [-2.0, 3.0, -1.5],
+                [-2.0, 3.0, 1.5],
+                [-2.0, 0.5, 1.5],
+            ],
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            skin_joints: Vec::new(),
+            skin_weights: Vec::new(),
+            bind_positions: Vec::new(),
+            bind_normals: Vec::new(),
+        });
+        let target_wall = GiSurfaceSample {
+            position: Vec3::new(2.0, 1.75, 0.0),
+            half_extents: Vec3::new(0.25, 1.75, 2.5),
+            albedo: Vec3::splat(0.85),
+            emissive: Vec3::ZERO,
+        };
+        let inst_on = GiMeshInstance {
+            mesh: screen_mesh.clone(),
+            world_matrix: bbe_core::Mat4::IDENTITY,
+            aabb_min: Vec3::new(-2.0, 0.5, -1.5),
+            aabb_max: Vec3::new(-2.0, 3.0, 1.5),
+            albedo: Vec3::splat(0.1),
+            emissive: Vec3::new(0.0, 6.0, 0.0),
+        };
+        let inst_off = GiMeshInstance {
+            emissive: Vec3::ZERO,
+            ..inst_on.clone()
+        };
+
+        let mut cache = crate::gi::GiVolumeCache::default();
+        let _ = cache.solve_or_reuse_voxel_temporal_with_meshes(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.75, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            std::slice::from_ref(&target_wall),
+            &[inst_on],
+            1,
+            &[],
+            0.0,
+        );
+        let (rad_on, _) = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sample_trilinear(Vec3::new(1.9, 1.75, 0.0));
+        assert!(
+            rad_on.y > 0.15 && rad_on.y > rad_on.x * 4.0,
+            "emissive green mesh should bounce green light onto opposite wall: {rad_on:?}"
+        );
+
+        let _ = cache.solve_or_reuse_voxel_temporal_with_meshes(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.75, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            std::slice::from_ref(&target_wall),
+            &[inst_off],
+            1,
+            &[],
+            1.0 / 60.0,
+        );
+        let (rad_decay1, _) = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sample_trilinear(Vec3::new(1.9, 1.75, 0.0));
+        assert!(
+            rad_decay1.y > rad_on.y * 0.7 && rad_decay1.y < rad_on.y,
+            "emissive bounce should fade smoothly on toggle off: on={} decay1={}",
+            rad_on.y,
+            rad_decay1.y
+        );
     }
 }

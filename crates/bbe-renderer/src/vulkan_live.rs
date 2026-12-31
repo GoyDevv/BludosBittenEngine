@@ -13101,9 +13101,16 @@ fn build_uniforms_with_local_shadows_into(
     let (mut scaled_sh, gi_grid_origin_inv_x, gi_grid_cell_size_enabled, gi_grid_dims_intensity) =
         if params.env_gi.enabled && params.env_gi.intensity > 1e-4 {
             let mut gi_surfs = Vec::with_capacity(params.objects.len());
+            let mut gi_meshes = Vec::new();
             for obj in &params.objects {
                 if obj.is_fully_transparent() {
                     continue;
+                }
+                let mat_opt = params.object_materials.get(&obj.id);
+                if let Some(m) = mat_opt {
+                    if m.opacity <= 0.01 {
+                        continue;
+                    }
                 }
                 let world_mat = if let Some(wm) = obj.world_matrix {
                     Mat4::from_cols_array_2d(&wm)
@@ -13131,61 +13138,131 @@ fn build_uniforms_with_local_shadows_into(
                 let col_z = world_mat.z_axis.truncate().abs();
                 let world_he = (col_x * local_he.x + col_y * local_he.y + col_z * local_he.z)
                     .max(Vec3::splat(0.05));
-                gi_surfs.push(crate::gi::GiSurfaceSample {
-                    position: world_center,
-                    half_extents: world_he,
-                    albedo: Vec3::from_array(obj.base_color),
-                    emissive: Vec3::from_array(obj.emissive),
-                });
+
+                let mut emissive = Vec3::from_array(srgb_to_linear_rgb(obj.emissive));
+                if let Some(m) = mat_opt {
+                    if m.emission_strength > 1e-4 {
+                        let mat_em = Vec3::from_array(srgb_to_linear_rgb(m.emission_color))
+                            * m.emission_strength;
+                        emissive += mat_em;
+                    }
+                }
+                let albedo = Vec3::from_array(obj.base_color);
+
+                if let Some(cpu_mesh) = obj
+                    .mesh_path
+                    .as_deref()
+                    .and_then(|p| params.custom_meshes.get(p))
+                    .filter(|cm| !cm.indices.is_empty() && !cm.positions.is_empty())
+                {
+                    gi_meshes.push(crate::gi::GiMeshInstance {
+                        mesh: std::sync::Arc::clone(cpu_mesh),
+                        world_matrix: world_mat,
+                        aabb_min: world_center - world_he,
+                        aabb_max: world_center + world_he,
+                        albedo,
+                        emissive,
+                    });
+                } else {
+                    gi_surfs.push(crate::gi::GiSurfaceSample {
+                        position: world_center,
+                        half_extents: world_he,
+                        albedo,
+                        emissive,
+                    });
+                }
             }
             let mut gi_lights = Vec::with_capacity(params.lights.len());
             for l in &params.lights {
                 if l.intensity > 1e-4 && l.range > 1e-3 {
-                    let is_spot = l.spot_angle_deg > 0.5 && l.spot_angle_deg < 179.0;
-                    if is_spot {
-                        let cos_outer = (l.spot_angle_deg * 0.5).to_radians().cos();
-                        let cos_inner = l.inner_cone_cos.max(cos_outer);
-                        gi_lights.push(crate::gi::GiLightSample::spot(
-                            Vec3::from_array(l.position),
-                            Vec3::from_array(l.direction),
-                            Vec3::from_array(l.color),
-                            l.intensity,
-                            l.range,
-                            cos_inner,
-                            cos_outer,
-                        ));
+                    if l.area_shape != 0 {
+                        // Stratified 4-tap area light injection preserving total energy
+                        let pos = Vec3::from_array(l.position);
+                        let dir = Vec3::from_array(l.direction).normalize_or_zero();
+                        let dir = if dir.length_squared() > 1e-6 { dir } else { -Vec3::Y };
+                        let mut right = Vec3::from_array(l.area_right).normalize_or_zero();
+                        if right.length_squared() < 1e-6 || right.dot(dir).abs() > 0.99 {
+                            let ref_up = if dir.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
+                            right = ref_up.cross(dir).normalize_or_zero();
+                        }
+                        let up = dir.cross(right).normalize_or_zero();
+                        let hw = (l.area_width * 0.25).clamp(0.02, 4.0);
+                        let hh = (l.area_height * 0.25).clamp(0.02, 4.0);
+                        let col = Vec3::from_array(l.color);
+                        let tap_intensity = l.intensity * 0.25;
+                        for &(sx, sy) in &[(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                            let tap_pos = pos + right * (sx * hw) + up * (sy * hh);
+                            if l.area_two_sided {
+                                gi_lights.push(crate::gi::GiLightSample::point(
+                                    tap_pos,
+                                    col,
+                                    tap_intensity,
+                                    l.range,
+                                ));
+                            } else {
+                                gi_lights.push(crate::gi::GiLightSample::spot(
+                                    tap_pos,
+                                    dir,
+                                    col,
+                                    tap_intensity,
+                                    l.range,
+                                    0.35,
+                                    0.0,
+                                ));
+                            }
+                        }
                     } else {
-                        gi_lights.push(crate::gi::GiLightSample::point(
-                            Vec3::from_array(l.position),
-                            Vec3::from_array(l.color),
-                            l.intensity,
-                            l.range,
-                        ));
+                        let is_spot = l.spot_angle_deg > 0.5 && l.spot_angle_deg < 179.0;
+                        if is_spot {
+                            let cos_outer = (l.spot_angle_deg * 0.5).to_radians().cos();
+                            let cos_inner = l.inner_cone_cos.max(cos_outer);
+                            gi_lights.push(crate::gi::GiLightSample::spot(
+                                Vec3::from_array(l.position),
+                                Vec3::from_array(l.direction),
+                                Vec3::from_array(l.color),
+                                l.intensity,
+                                l.range,
+                                cos_inner,
+                                cos_outer,
+                            ));
+                        } else {
+                            gi_lights.push(crate::gi::GiLightSample::point(
+                                Vec3::from_array(l.position),
+                                Vec3::from_array(l.color),
+                                l.intensity,
+                                l.range,
+                            ));
+                        }
                     }
                 }
             }
             let (center_sh, grid_min, grid_extent, voxel_size) = if let Some(cache) = gi_cache {
-                let (vgpu, _rebuilt) = cache.solve_or_reuse_voxel_temporal(
+                let (vgpu, _rebuilt) = cache.solve_or_reuse_voxel_temporal_with_meshes(
                     &params.env_gi,
                     sky_sh,
                     focus_center,
                     light_dir,
                     cel.active_light_color,
                     &gi_surfs,
+                    &gi_meshes,
+                    params.custom_meshes_version,
                     &gi_lights,
                     dt_secs,
                 );
                 (*sky_sh, vgpu.grid_min, vgpu.grid_extent, vgpu.voxel_size)
             } else {
-                let (vol, vgpu) = crate::voxel_gi::solve_voxel_gi_with_gpu(
+                let grid = crate::voxel_gi::VoxelGiGrid::build_from_scene_with_meshes(
                     &params.env_gi,
                     sky_sh,
                     focus_center,
                     light_dir,
                     cel.active_light_color,
                     &gi_surfs,
+                    &gi_meshes,
                     &gi_lights,
                 );
+                let vol = grid.to_probe_volume(&params.env_gi, sky_sh);
+                let vgpu = grid.build_gpu_volume();
                 if let Some(dst) = out_gi_probes {
                     dst.clear();
                     dst.extend_from_slice(&vol.probes);

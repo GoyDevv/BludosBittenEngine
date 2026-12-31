@@ -516,6 +516,18 @@ pub struct GiSurfaceSample {
     pub emissive: Vec3,
 }
 
+/// World-space custom triangle mesh instance for triangle-accurate thin-shell Voxel GI
+/// voxelization (preserves hollow room interiors instead of filling the entire AABB solid).
+#[derive(Clone, Debug)]
+pub struct GiMeshInstance {
+    pub mesh: std::sync::Arc<crate::mesh::CpuMesh>,
+    pub world_matrix: bbe_core::Mat4,
+    pub aabb_min: Vec3,
+    pub aabb_max: Vec3,
+    pub albedo: Vec3,
+    pub emissive: Vec3,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct GiLightSample {
     pub position: Vec3,
@@ -1260,6 +1272,46 @@ impl GiVolumeCache {
         h
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_hash_with_meshes(
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        meshes: &[GiMeshInstance],
+        custom_meshes_version: u64,
+        lights: &[GiLightSample],
+    ) -> u64 {
+        let mut h = Self::compute_hash(gi, sky_sh, focus_center, sun_dir, sun_color, surfaces, lights);
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        let mix_f = |h: &mut u64, f: f32| {
+            mix(h, (f * 1000.0).round() as i64 as u64);
+        };
+        mix(&mut h, custom_meshes_version);
+        mix(&mut h, meshes.len() as u64);
+        for m in meshes {
+            mix(&mut h, m.mesh.indices.len() as u64);
+            mix_f(&mut h, m.aabb_min.x);
+            mix_f(&mut h, m.aabb_min.y);
+            mix_f(&mut h, m.aabb_min.z);
+            mix_f(&mut h, m.aabb_max.x);
+            mix_f(&mut h, m.aabb_max.y);
+            mix_f(&mut h, m.aabb_max.z);
+            mix_f(&mut h, m.albedo.x);
+            mix_f(&mut h, m.albedo.y);
+            mix_f(&mut h, m.albedo.z);
+            mix_f(&mut h, m.emissive.x);
+            mix_f(&mut h, m.emissive.y);
+            mix_f(&mut h, m.emissive.z);
+        }
+        h
+    }
+
     pub fn voxel_gpu(&self) -> Option<&crate::voxel_gi::VoxelGiVolumeGpu> {
         self.cached_voxel_gpu.as_ref()
     }
@@ -1285,20 +1337,59 @@ impl GiVolumeCache {
         lights: &[GiLightSample],
         dt: f32,
     ) -> (&crate::voxel_gi::VoxelGiVolumeGpu, bool) {
-        let hash = Self::compute_hash(gi, sky_sh, focus_center, sun_dir, sun_color, surfaces, lights);
+        self.solve_or_reuse_voxel_temporal_with_meshes(
+            gi,
+            sky_sh,
+            focus_center,
+            sun_dir,
+            sun_color,
+            surfaces,
+            &[],
+            0,
+            lights,
+            dt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_or_reuse_voxel_temporal_with_meshes(
+        &mut self,
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        meshes: &[GiMeshInstance],
+        custom_meshes_version: u64,
+        lights: &[GiLightSample],
+        dt: f32,
+    ) -> (&crate::voxel_gi::VoxelGiVolumeGpu, bool) {
+        let hash = Self::compute_hash_with_meshes(
+            gi,
+            sky_sh,
+            focus_center,
+            sun_dir,
+            sun_color,
+            surfaces,
+            meshes,
+            custom_meshes_version,
+            lights,
+        );
         let scene_dirty = self.current_grid.is_none() || self.last_hash != hash;
         if !scene_dirty && self.temporal_settled && self.cached_voxel_gpu.is_some() {
             return (self.cached_voxel_gpu.as_ref().unwrap(), false);
         }
 
         if scene_dirty {
-            let mut next_grid = crate::voxel_gi::VoxelGiGrid::build_from_scene(
+            let mut next_grid = crate::voxel_gi::VoxelGiGrid::build_from_scene_with_meshes(
                 gi,
                 sky_sh,
                 focus_center,
                 sun_dir,
                 sun_color,
                 surfaces,
+                meshes,
                 lights,
             );
             let target_rad = next_grid.radiance.clone();
