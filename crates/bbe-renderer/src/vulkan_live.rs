@@ -5546,7 +5546,11 @@ impl VulkanLiveRenderer {
             bone_palette_bufs,
             gi_probe_bufs,
             gi_probes_scratch: Vec::with_capacity(crate::gi::MAX_GI_PROBES),
-            gi_cache: crate::gi::GiVolumeCache::default(),
+            gi_cache: {
+                let mut cache = crate::gi::GiVolumeCache::default();
+                cache.enable_async_updates();
+                cache
+            },
             gi_probe_buf_gen: [0; FRAMES_IN_FLIGHT],
             dynamic_res_scaler: crate::dynamic_res::DynamicResolutionScaler::new(
                 initial_params.dynamic_resolution_target_fps.max(24),

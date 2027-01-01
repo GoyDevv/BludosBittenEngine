@@ -112,7 +112,7 @@ pub fn f32_to_f16(v: f32) -> u16 {
         return m as u16;
     }
     if exp >= 31 {
-        return 0x7BFF; // max finite half-float (65504.0)
+        return 0x7BFF;
     }
     (((exp as u32) << 10) | (mant >> 13)) as u16
 }
@@ -169,6 +169,10 @@ pub struct VoxelGiGrid {
     pub sh_l1_r: Vec<[f32; 4]>,
     pub sh_l1_g: Vec<[f32; 4]>,
     pub sh_l1_b: Vec<[f32; 4]>,
+    /// Mean sky visibility in `[0, 1]`. Enclosed voxels keep bounce light longer when lamps turn off.
+    pub voxel_sky_vis: Vec<f32>,
+    pub face_sky_vis_cache: Vec<[f32; 6]>,
+    pub sky_vis_cached: bool,
     /// Monotonic live relight counter used for golden-angle rotating-sphere Fibonacci probing.
     pub probe_frame_index: u32,
     /// Persistent 6-face radiosity surface cache for UE5 Lumen-style infinite-bounce feedback.
@@ -441,6 +445,9 @@ impl VoxelGiGrid {
             sh_l1_r: vec![[0.0; 4]; VOXEL_COUNT],
             sh_l1_g: vec![[0.0; 4]; VOXEL_COUNT],
             sh_l1_b: vec![[0.0; 4]; VOXEL_COUNT],
+            voxel_sky_vis: vec![1.0; VOXEL_COUNT],
+            face_sky_vis_cache: vec![[0.0; 6]; VOXEL_COUNT],
+            sky_vis_cached: false,
             probe_frame_index: 0,
             persistent_face_rad: vec![[Vec3::ZERO; 6]; VOXEL_COUNT],
         };
@@ -721,7 +728,18 @@ impl VoxelGiGrid {
         // cancelling opposing normals to +Y and leaking exterior sky or cross-wall light.
         let mut surface_voxels: Vec<(usize, Vec3, u8)> = Vec::with_capacity(VOXEL_COUNT / 6);
         let mut direct_face_rad: Vec<[Vec3; 6]> = vec![[Vec3::ZERO; 6]; VOXEL_COUNT];
-        let mut face_sky_vis: Vec<[f32; 6]> = vec![[0.0; 6]; VOXEL_COUNT];
+        if grid.face_sky_vis_cache.len() != VOXEL_COUNT {
+            grid.face_sky_vis_cache = vec![[0.0; 6]; VOXEL_COUNT];
+        }
+        if grid.voxel_sky_vis.len() != VOXEL_COUNT {
+            grid.voxel_sky_vis = vec![1.0; VOXEL_COUNT];
+        }
+        let reuse_sky_vis = grid.sky_vis_cached;
+        let mut face_sky_vis: Vec<[f32; 6]> = if reuse_sky_vis {
+            grid.face_sky_vis_cache.clone()
+        } else {
+            vec![[0.0; 6]; VOXEL_COUNT]
+        };
 
         for z in 0..VOXEL_DIM_Z {
             for y in 0..VOXEL_DIM_Y {
@@ -838,16 +856,20 @@ impl VoxelGiGrid {
                             }
                         }
 
-                        if sky_up.length_squared() > 1e-6 {
-                            let mut sky_vis = 0.0_f32;
-                            for &sdir in &SKY_VIS_DIRS {
-                                if n.dot(sdir) > 0.05 {
-                                    sky_vis += grid.trace_shadow_ray(air_pos, sdir, max_diag);
+                        if sky_up.length_squared() > 1e-6 || !reuse_sky_vis {
+                            let sky_vis = if reuse_sky_vis {
+                                face_sky_vis[i][f]
+                            } else {
+                                let mut vis = 0.0_f32;
+                                for &sdir in &SKY_VIS_DIRS {
+                                    if n.dot(sdir) > 0.05 {
+                                        vis += grid.trace_shadow_ray(air_pos, sdir, max_diag);
+                                    }
                                 }
-                            }
-                            sky_vis /= SKY_VIS_DIRS.len() as f32;
+                                vis / SKY_VIS_DIRS.len() as f32
+                            };
                             face_sky_vis[i][f] = sky_vis;
-                            if sky_vis > 0.001 {
+                            if sky_vis > 0.001 && sky_up.length_squared() > 1e-6 {
                                 direct_rad += alb * sky_up * sky_vis;
                             }
                         }
@@ -859,9 +881,20 @@ impl VoxelGiGrid {
                         }
                         direct_face_rad[i][f] = direct_rad;
                     }
+                    let mut sky_acc = 0.0_f32;
+                    let mut sky_n = 0.0_f32;
+                    for f in 0..6 {
+                        if (active_mask & (1u8 << f)) != 0 {
+                            sky_acc += face_sky_vis[i][f];
+                            sky_n += 1.0;
+                        }
+                    }
+                    grid.voxel_sky_vis[i] = if sky_n > 0.0 { sky_acc / sky_n } else { 0.0 };
                 }
             }
         }
+        grid.face_sky_vis_cache.copy_from_slice(&face_sky_vis);
+        grid.sky_vis_cached = true;
 
         // 3. UE5 Lumen-Style Infinite-Bounce 6-Face Cosine-Weighted Radiosity Surface Cache
         //    Solves the discrete rendering equation Neumann series:
@@ -1758,31 +1791,93 @@ impl VoxelGiGrid {
     /// - Decaying light (`target < cur`, lights turning OFF): `tau_decay = 0.48s`
     /// Returns the maximum remaining channel delta across occupied voxels.
     pub fn step_temporal_radiance(&mut self, target: &[Vec3], dt: f32) -> f32 {
+        self.step_temporal_radiance_and_sh(target, None, None, None, dt)
+    }
+
+    pub fn step_temporal_sh(
+        &mut self,
+        target_r: &[[f32; 4]],
+        target_g: &[[f32; 4]],
+        target_b: &[[f32; 4]],
+        dt: f32,
+    ) -> f32 {
+        self.step_temporal_radiance_and_sh(&[], Some(target_r), Some(target_g), Some(target_b), dt)
+    }
+
+    pub fn step_temporal_radiance_and_sh(
+        &mut self,
+        target: &[Vec3],
+        target_r: Option<&[[f32; 4]]>,
+        target_g: Option<&[[f32; 4]]>,
+        target_b: Option<&[[f32; 4]]>,
+        dt: f32,
+    ) -> f32 {
         let dt_clamped = dt.clamp(1.0 / 240.0, 0.25);
         const TAU_RISE: f32 = 0.16;
-        const TAU_DECAY: f32 = 0.38;
         let alpha_rise = 1.0 - (-dt_clamped / TAU_RISE).exp();
-        let alpha_decay = 1.0 - (-dt_clamped / TAU_DECAY).exp();
 
         let mut max_delta = 0.0_f32;
-        let n = self.radiance.len().min(target.len());
+        let n = self.radiance.len();
+        let fade_rad = !target.is_empty();
+        let fade_sh = target_r.is_some() && target_g.is_some() && target_b.is_some();
         for i in 0..n {
-            if self.opacity[i] < 0.5 {
-                self.radiance[i] = Vec3::ZERO;
-                continue;
+            let sky = if i < self.voxel_sky_vis.len() {
+                self.voxel_sky_vis[i].clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let enclosed = 1.0 - sky;
+            let tau_decay = 0.26 + enclosed * 0.42;
+            let alpha_decay = 1.0 - (-dt_clamped / tau_decay).exp();
+
+            if fade_rad {
+                if i >= target.len() {
+                    break;
+                }
+                if self.opacity[i] < 0.5 {
+                    self.radiance[i] = Vec3::ZERO;
+                } else {
+                    let cur = self.radiance[i];
+                    let dst = target[i];
+                    let bx = if dst.x >= cur.x { alpha_rise } else { alpha_decay };
+                    let by = if dst.y >= cur.y { alpha_rise } else { alpha_decay };
+                    let bz = if dst.z >= cur.z { alpha_rise } else { alpha_decay };
+                    let nx = cur.x + (dst.x - cur.x) * bx;
+                    let ny = cur.y + (dst.y - cur.y) * by;
+                    let nz = cur.z + (dst.z - cur.z) * bz;
+                    self.radiance[i] = Vec3::new(nx, ny, nz);
+                    let rem = (dst.x - nx).abs().max((dst.y - ny).abs()).max((dst.z - nz).abs());
+                    if rem > max_delta {
+                        max_delta = rem;
+                    }
+                }
             }
-            let cur = self.radiance[i];
-            let dst = target[i];
-            let bx = if dst.x >= cur.x { alpha_rise } else { alpha_decay };
-            let by = if dst.y >= cur.y { alpha_rise } else { alpha_decay };
-            let bz = if dst.z >= cur.z { alpha_rise } else { alpha_decay };
-            let nx = cur.x + (dst.x - cur.x) * bx;
-            let ny = cur.y + (dst.y - cur.y) * by;
-            let nz = cur.z + (dst.z - cur.z) * bz;
-            self.radiance[i] = Vec3::new(nx, ny, nz);
-            let rem = (dst.x - nx).abs().max((dst.y - ny).abs()).max((dst.z - nz).abs());
-            if rem > max_delta {
-                max_delta = rem;
+
+            if fade_sh {
+                let tr = target_r.unwrap();
+                let tg = target_g.unwrap();
+                let tb = target_b.unwrap();
+                if i < tr.len() && i < self.sh_l1_r.len() {
+                    for c in 0..4 {
+                        let fade_ch = |cur: f32, dst: f32| {
+                            let a = if dst >= cur { alpha_rise } else { alpha_decay };
+                            cur + (dst - cur) * a
+                        };
+                        let nr = fade_ch(self.sh_l1_r[i][c], tr[i][c]);
+                        let ng = fade_ch(self.sh_l1_g[i][c], tg[i][c]);
+                        let nb = fade_ch(self.sh_l1_b[i][c], tb[i][c]);
+                        let rem = (tr[i][c] - nr)
+                            .abs()
+                            .max((tg[i][c] - ng).abs())
+                            .max((tb[i][c] - nb).abs());
+                        self.sh_l1_r[i][c] = nr;
+                        self.sh_l1_g[i][c] = ng;
+                        self.sh_l1_b[i][c] = nb;
+                        if rem > max_delta {
+                            max_delta = rem;
+                        }
+                    }
+                }
             }
         }
         max_delta
@@ -1828,61 +1923,103 @@ impl VoxelGiGrid {
 
             // Mip 0: direct premultiplied copy of 64×32×64 voxel radiance + opacity
             prev.clear();
-            if prev.capacity() < VOXEL_COUNT {
-                prev.reserve(VOXEL_COUNT - prev.capacity());
-            }
+            prev.resize(VOXEL_COUNT, [0.0; 4]);
             let mip0 = &mut dst.mips[0];
             mip0.width = VOXEL_DIM_X as u32;
             mip0.height = VOXEL_DIM_Y as u32;
             mip0.depth = VOXEL_DIM_Z as u32;
             mip0.rgba16f.resize(VOXEL_COUNT, [0u16; 4]);
-            for i in 0..VOXEL_COUNT {
-                let r = self.radiance[i];
-                let a = self.opacity[i].clamp(0.0, 1.0);
-                // Store premultiplied radiance (rgb * a, a) so hardware 3D trilinear filtering
-                // across all 5 mip levels is energy-conserving with zero air-bleed.
-                let c = [r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a];
-                prev.push(c);
-                mip0.rgba16f[i] = [
-                    f32_to_f16(c[0]),
-                    f32_to_f16(c[1]),
-                    f32_to_f16(c[2]),
-                    f32_to_f16(c[3]),
-                ];
+            let pack_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 4);
+            {
+                let radiance = &self.radiance;
+                let opacity = &self.opacity;
+                let chunk = (VOXEL_COUNT + pack_threads - 1) / pack_threads;
+                std::thread::scope(|scope| {
+                    for ((prev_chunk, mip_chunk), i0) in prev
+                        .chunks_mut(chunk)
+                        .zip(mip0.rgba16f.chunks_mut(chunk))
+                        .zip((0..pack_threads).map(|t| t * chunk))
+                    {
+                        scope.spawn(move || {
+                            for (k, slot) in prev_chunk.iter_mut().enumerate() {
+                                let i = i0 + k;
+                                if i >= VOXEL_COUNT {
+                                    break;
+                                }
+                                let r = radiance[i];
+                                let a = opacity[i].clamp(0.0, 1.0);
+                                let c = [r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a];
+                                *slot = c;
+                                mip_chunk[k] = [
+                                    f32_to_f16(c[0]),
+                                    f32_to_f16(c[1]),
+                                    f32_to_f16(c[2]),
+                                    f32_to_f16(c[3]),
+                                ];
+                            }
+                        });
+                    }
+                });
             }
 
-            // Pack signed L1 SH (R, G, B) into 64x96x64 3-band Y-atlas for 4-fetch GPU diffuse GI.
             dst.sh_atlas_rgba16f.resize(VOXEL_SH_ATLAS_COUNT, [0u16; 4]);
-            for z in 0..VOXEL_DIM_Z {
-                for y in 0..VOXEL_DIM_Y {
-                    for x in 0..VOXEL_DIM_X {
-                        let i = Self::idx(x, y, z);
-                        let sr = self.sh_l1_r[i];
-                        let sg = self.sh_l1_g[i];
-                        let sb = self.sh_l1_b[i];
-                        let idx_r = (z * VOXEL_SH_ATLAS_HEIGHT + y) * VOXEL_DIM_X + x;
-                        let idx_g = (z * VOXEL_SH_ATLAS_HEIGHT + (y + VOXEL_DIM_Y)) * VOXEL_DIM_X + x;
-                        let idx_b = (z * VOXEL_SH_ATLAS_HEIGHT + (y + VOXEL_DIM_Y * 2)) * VOXEL_DIM_X + x;
-                        dst.sh_atlas_rgba16f[idx_r] = [
-                            f32_to_f16_signed(sr[0]),
-                            f32_to_f16_signed(sr[1]),
-                            f32_to_f16_signed(sr[2]),
-                            f32_to_f16_signed(sr[3]),
-                        ];
-                        dst.sh_atlas_rgba16f[idx_g] = [
-                            f32_to_f16_signed(sg[0]),
-                            f32_to_f16_signed(sg[1]),
-                            f32_to_f16_signed(sg[2]),
-                            f32_to_f16_signed(sg[3]),
-                        ];
-                        dst.sh_atlas_rgba16f[idx_b] = [
-                            f32_to_f16_signed(sb[0]),
-                            f32_to_f16_signed(sb[1]),
-                            f32_to_f16_signed(sb[2]),
-                            f32_to_f16_signed(sb[3]),
-                        ];
+            {
+                let sh_r = &self.sh_l1_r;
+                let sh_g = &self.sh_l1_g;
+                let sh_b = &self.sh_l1_b;
+                let atlas = &mut dst.sh_atlas_rgba16f;
+                let z_chunk = (VOXEL_DIM_Z + pack_threads - 1) / pack_threads;
+                std::thread::scope(|scope| {
+                    for (tz, atlas_chunk) in atlas
+                        .chunks_mut(z_chunk * VOXEL_SH_ATLAS_HEIGHT * VOXEL_DIM_X)
+                        .enumerate()
+                    {
+                        let z0 = tz * z_chunk;
+                        scope.spawn(move || {
+                            let z1 = (z0 + z_chunk).min(VOXEL_DIM_Z);
+                            for z in z0..z1 {
+                                for y in 0..VOXEL_DIM_Y {
+                                    for x in 0..VOXEL_DIM_X {
+                                        let i = VoxelGiGrid::idx(x, y, z);
+                                        let sr = sh_r[i];
+                                        let sg = sh_g[i];
+                                        let sb = sh_b[i];
+                                        let local_z = z - z0;
+                                        let idx_r = (local_z * VOXEL_SH_ATLAS_HEIGHT + y) * VOXEL_DIM_X + x;
+                                        let idx_g = (local_z * VOXEL_SH_ATLAS_HEIGHT + (y + VOXEL_DIM_Y))
+                                            * VOXEL_DIM_X
+                                            + x;
+                                        let idx_b = (local_z * VOXEL_SH_ATLAS_HEIGHT
+                                            + (y + VOXEL_DIM_Y * 2))
+                                            * VOXEL_DIM_X
+                                            + x;
+                                        atlas_chunk[idx_r] = [
+                                            f32_to_f16_signed(sr[0]),
+                                            f32_to_f16_signed(sr[1]),
+                                            f32_to_f16_signed(sr[2]),
+                                            f32_to_f16_signed(sr[3]),
+                                        ];
+                                        atlas_chunk[idx_g] = [
+                                            f32_to_f16_signed(sg[0]),
+                                            f32_to_f16_signed(sg[1]),
+                                            f32_to_f16_signed(sg[2]),
+                                            f32_to_f16_signed(sg[3]),
+                                        ];
+                                        atlas_chunk[idx_b] = [
+                                            f32_to_f16_signed(sb[0]),
+                                            f32_to_f16_signed(sb[1]),
+                                            f32_to_f16_signed(sb[2]),
+                                            f32_to_f16_signed(sb[3]),
+                                        ];
+                                    }
+                                }
+                            }
+                        });
                     }
-                }
+                });
             }
 
             // Mips 1..4: separable 4-tap [1, 3, 3, 1]/8 cubic B-spline / Gaussian 3D downsampling.

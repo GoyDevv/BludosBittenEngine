@@ -1,6 +1,16 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
+## Current Status: Voxel GI hitch removal + Linux export templates (`TESTED` host)
+
+- `TESTED`: Camera-walk GI CPU cost dropped from ~2.0 s hitches to ~0.03 ms p50 after decoupling camera focus from the voxel hash and moving live rebuild/relight onto a worker thread.
+- `TESTED`: Light-off now fades SH + radiance; enclosed voxels decay slower than open ones.
+- `TESTED`: Performance preset keeps Indoor lighting parameters and tags `preset_id` so detection stays unique.
+- `TESTED`: Linux export bundles `bbe-linux-template` + `game.bbpak`; export-templates workflow builds Android/Windows/Linux templates on pushes and PRs.
+- `TESTED`: `cargo test --workspace` green; `cargo check -p bbe-android` green for `aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`.
+- `UNVERIFIED`: Physical Mali-G52 / desktop GPU timings. Sandbox numbers are Lavapipe + llvmpipe.
+- Next: on-device GI walk/light-toggle check, and windowed Linux/Windows player playback (current `bbe-player` loads the pak).
+
+## Previous Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).
