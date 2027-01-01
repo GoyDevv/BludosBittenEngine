@@ -953,24 +953,11 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     // Smoothly transition rough dielectrics from the sharp skybox horizon band to SH ambient
     // so vertical walls never show a ghost sky horizon line through opaque geometry.
     let smooth_sky_sh = eval_sh_irradiance(r_dir) * 0.16;
-    let rough_horizon_fade = smoothstep(0.28, 0.78, rough) * (1.0 - metal * 0.55);
+    let rough_horizon_fade = smoothstep(0.10, 0.52, rough) * (1.0 - metal * 0.70);
     var prefiltered = mix(raw_sky_spec, smooth_sky_sh, rough_horizon_fade);
-    var irradiance: vec3<f32>;
-    if (scene.gi_grid_cell_size_enabled.w > 0.5) {
-        let vx_diff = eval_vxgi_diffuse(in.world_pos, n);
-        irradiance = vx_diff.rgb;
-        mat_ao = mat_ao * vx_diff.a;
-        if (rough < 0.45 || metal > 0.25) {
-            let vx_spec = eval_vxgi_specular(in.world_pos, n, r_dir, rough);
-            let spec_sky = prefiltered * clamp(scene.gi_grid_dims_intensity.x, 0.0, 1.5);
-            prefiltered = mix(spec_sky, vx_spec.rgb, vx_spec.a);
-        } else {
-            // Matte surfaces reflect soft local GI radiance rather than a sharp sky horizon stripe.
-            prefiltered = mix(vx_diff.rgb * 0.31830989, prefiltered * vx_diff.a, 0.25);
-        }
-    } else {
-        irradiance = eval_sh_irradiance(n) * 0.16;
-    }
+    // Fast opaque path runs exclusively when GI is disabled, avoiding all 3D texture
+    // cone-trace register pressure on mobile GPUs for maximum FPS.
+    let irradiance = eval_sh_irradiance(n) * 0.16;
     let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
     let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
     let gf_x2 = gf_x * gf_x;
@@ -2136,20 +2123,21 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     // Smoothly transition rough dielectrics from the sharp skybox horizon band to SH ambient
     // so vertical walls never show a ghost sky horizon line through opaque geometry.
     let smooth_sky_sh = eval_sh_irradiance(r_dir) * 0.16;
-    let rough_horizon_fade = smoothstep(0.28, 0.78, rough) * (1.0 - metal * 0.55);
+    let rough_horizon_fade = smoothstep(0.10, 0.52, rough) * (1.0 - metal * 0.70);
     var prefiltered = mix(raw_sky_spec, smooth_sky_sh, rough_horizon_fade);
     var irradiance: vec3<f32>;
     if (scene.gi_grid_cell_size_enabled.w > 0.5) {
         let vx_diff = eval_vxgi_diffuse(in.world_pos, n);
         irradiance = vx_diff.rgb;
         mat_ao = mat_ao * vx_diff.a;
-        if (rough < 0.45 || metal > 0.25) {
+        let local_gi_rad = vx_diff.rgb * 0.31830989;
+        if (rough < 0.30 || metal > 0.35) {
             let vx_spec = eval_vxgi_specular(in.world_pos, n, r_dir, rough);
-            let spec_sky = prefiltered * clamp(scene.gi_grid_dims_intensity.x, 0.0, 1.5);
-            prefiltered = mix(spec_sky, vx_spec.rgb, vx_spec.a);
+            let sky_fallback = mix(prefiltered * clamp(scene.gi_grid_dims_intensity.x, 0.0, 1.5), local_gi_rad, smoothstep(0.12, 0.42, rough) * (1.0 - metal * 0.65));
+            prefiltered = mix(sky_fallback, vx_spec.rgb, vx_spec.a);
         } else {
-            // Matte surfaces reflect soft local GI radiance rather than a sharp sky horizon stripe.
-            prefiltered = mix(vx_diff.rgb * 0.31830989, prefiltered * vx_diff.a, 0.25);
+            // Semi-glossy and matte surfaces reflect soft local GI radiance rather than a sharp sky horizon stripe.
+            prefiltered = mix(local_gi_rad, prefiltered * vx_diff.a, 0.20 * (1.0 - smoothstep(0.28, 0.65, rough)));
         }
     } else {
         irradiance = eval_sh_irradiance(n) * 0.16;
@@ -3727,7 +3715,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     // Smoothly transition rough dielectrics from the sharp skybox horizon band to SH ambient
     // so vertical walls never show a ghost sky horizon line through opaque geometry.
     let smooth_sky_sh = eval_sh_irradiance(r_dir) * 0.16;
-    let rough_horizon_fade = smoothstep(0.28, 0.78, rough) * (1.0 - metal * 0.55);
+    let rough_horizon_fade = smoothstep(0.10, 0.52, rough) * (1.0 - metal * 0.70);
     var prefiltered = mix(raw_sky_spec, smooth_sky_sh, rough_horizon_fade);
     var irradiance: vec3<f32>;
     if (scene.gi_grid_cell_size_enabled.w > 0.5) {

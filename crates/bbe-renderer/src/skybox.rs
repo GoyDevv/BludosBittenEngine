@@ -101,13 +101,13 @@ pub fn evaluate_sky_radiance(dir: Vec3, params: &AtmosphereParams) -> Vec3 {
     let view_dir = dir.normalize_or_zero();
     if params.sky_mode == 2 {
         let y = view_dir.y.clamp(-1.0, 1.0);
-        let zenith = Vec3::new(0.22, 0.25, 0.30);
-        let horizon = Vec3::new(0.42, 0.45, 0.50);
-        let floor_col = Vec3::new(0.14, 0.15, 0.18);
-        let upper = horizon.lerp(zenith, y.clamp(0.0, 1.0).powf(0.65));
-        let lower = (horizon * 0.72).lerp(floor_col, (-y).clamp(0.0, 1.0).powf(0.55));
-        let studio = lower.lerp(upper, smoothstep_f32(-0.08, 0.08, y));
-        let scale = (params.exposure * 3.2).max(0.35);
+        let zenith = Vec3::new(0.26, 0.29, 0.34);
+        let horizon = Vec3::new(0.34, 0.36, 0.40);
+        let floor_col = Vec3::new(0.22, 0.24, 0.27);
+        let upper = horizon.lerp(zenith, y.clamp(0.0, 1.0).powf(0.75));
+        let lower = horizon.lerp(floor_col, (-y).clamp(0.0, 1.0).powf(0.75));
+        let studio = lower.lerp(upper, smoothstep_f32(-0.35, 0.35, y));
+        let scale = (params.exposure * 2.8).max(0.35);
         return (studio * scale).max(Vec3::ZERO);
     }
 
@@ -386,6 +386,30 @@ fn bake_sky_octahedral_f32_mips(params: &SkyParams) -> Vec<Vec<Vec3>> {
                 }
                 dst.push(clamp_sky_radiance(acc / w_sum));
             }
+        }
+        // Extra 3x3 octahedral prefilter blur pass so rough=0.25..0.55 reflections stay soft
+        // without projecting a sharp skybox horizon line onto vertical walls.
+        if dst_size >= 4 {
+            let mut blurred = vec![Vec3::ZERO; dst_size * dst_size];
+            let di = dst_size as i32;
+            for py in 0..dst_size {
+                for px in 0..dst_size {
+                    let mut sum = Vec3::ZERO;
+                    let mut wtot = 0.0_f32;
+                    for oy in -1..=1 {
+                        let wy = if oy == 0 { 2.0 } else { 1.0 };
+                        for ox in -1..=1 {
+                            let wx = if ox == 0 { 2.0 } else { 1.0 };
+                            let (cx, cy) = wrap_oct_coord(px as i32 + ox, py as i32 + oy, di);
+                            let w = wx * wy;
+                            sum += dst[cy * dst_size + cx] * w;
+                            wtot += w;
+                        }
+                    }
+                    blurred[py * dst_size + px] = clamp_sky_radiance(sum / wtot);
+                }
+            }
+            dst = blurred;
         }
         mips.push(dst);
         src_size = dst_size;

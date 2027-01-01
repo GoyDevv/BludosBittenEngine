@@ -13124,12 +13124,17 @@ fn build_uniforms_with_local_shadows_into(
                         * Mat4::from_rotation_z(rz)
                         * Mat4::from_scale(Vec3::from_array(obj.scale))
                 };
+                let default_bounds = if obj.shape == PrimitiveShape::Plane {
+                    (Vec3::new(-0.5, -0.02, -0.5), Vec3::new(0.5, 0.02, 0.5))
+                } else {
+                    (Vec3::splat(-0.5), Vec3::splat(0.5))
+                };
                 let (local_min, local_max) = obj
                     .mesh_path
                     .as_deref()
                     .and_then(|p| custom_meshes.and_then(|m| m.get(p)))
                     .map(|cm| (Vec3::from_array(cm.bounds_min), Vec3::from_array(cm.bounds_max)))
-                    .unwrap_or((Vec3::splat(-0.5), Vec3::splat(0.5)));
+                    .unwrap_or(default_bounds);
                 let local_center = (local_min + local_max) * 0.5;
                 let local_he = ((local_max - local_min) * 0.5).max(Vec3::splat(0.05));
                 let world_center = world_mat.transform_point3(local_center);
@@ -13798,6 +13803,7 @@ fn build_uniforms_with_local_shadows_into(
 
 fn scene_supports_fast_pbr(params: &LiveSceneParams) -> bool {
     params.shading_mode == 0
+        && !params.env_gi.enabled
         && params.lights.is_empty()
         && params.reflection_probes.is_empty()
         && params.fog_volumes.is_empty()
