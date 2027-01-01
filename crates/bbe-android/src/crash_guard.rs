@@ -171,11 +171,13 @@ pub fn set_pending_crash_dir(dir: &str) {
     let _ = write_pending_crash_dir_inner(dir, true);
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct StackWriter<'a> {
     buf: &'a mut [u8],
     pos: usize,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl<'a> StackWriter<'a> {
     fn new(buf: &'a mut [u8]) -> Self {
         Self { buf, pos: 0 }

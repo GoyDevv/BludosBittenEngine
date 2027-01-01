@@ -40,6 +40,7 @@ use std::path::PathBuf;
 pub enum ExportGameTarget {
     AndroidApk,
     WindowsExe,
+    LinuxTarGz,
     BbpakArchive,
 }
 
@@ -535,6 +536,8 @@ pub struct BbeStudioUi {
     pub export_selected_target: ExportGameTarget,
     pub export_last_status: Option<Result<String, String>>,
     pub export_last_apk_path: Option<PathBuf>,
+    pub export_output_path: String,
+    pub export_in_progress: bool,
     pub signing_key_vault_dir: Option<PathBuf>,
     pub android_template_apk_path: Option<PathBuf>,
     pub standalone_game_mode: bool,
@@ -750,6 +753,8 @@ impl BbeStudioUi {
             export_selected_target: ExportGameTarget::AndroidApk,
             export_last_status: None,
             export_last_apk_path: None,
+            export_output_path: String::new(),
+            export_in_progress: false,
             signing_key_vault_dir: None,
             android_template_apk_path: None,
             standalone_game_mode: false,
@@ -7647,8 +7652,10 @@ impl BbeStudioUi {
             let mut settings_changed = false;
 
             let templates_dir = self.storage.templates_dir();
+            let _ = bbe_engine::game_export::install_bundled_templates(&templates_dir);
             let default_android_tpl = templates_dir.join("bbe-android-template.apk");
             let default_windows_tpl = templates_dir.join("bbe-windows-template.exe");
+            let default_linux_tpl = templates_dir.join("bbe-linux-template");
 
             let resolved_android_tpl = if !self.project_settings.android_template_path.trim().is_empty() {
                 PathBuf::from(self.project_settings.android_template_path.trim())
@@ -7663,6 +7670,11 @@ impl BbeStudioUi {
                 default_windows_tpl.clone()
             } else {
                 PathBuf::from(self.project_settings.windows_template_path.trim())
+            };
+            let resolved_linux_tpl = if self.project_settings.linux_template_path.trim().is_empty() {
+                default_linux_tpl.clone()
+            } else {
+                PathBuf::from(self.project_settings.linux_template_path.trim())
             };
 
             let active_proj = self
@@ -7681,7 +7693,7 @@ impl BbeStudioUi {
             let ver_tag = self.project_settings.version_name.trim().to_string();
             let ver_tag = if ver_tag.is_empty() { "1.0.0" } else { &ver_tag };
 
-            let out_path = match self.export_selected_target {
+            let default_out_path = match self.export_selected_target {
                 ExportGameTarget::AndroidApk => {
                     if self.project_settings.export_use_gradle {
                         exports_dir.join(format!("{safe_app}-android-gradle"))
@@ -7689,9 +7701,14 @@ impl BbeStudioUi {
                         exports_dir.join(format!("{safe_app}-v{ver_tag}.apk"))
                     }
                 }
-                ExportGameTarget::WindowsExe => exports_dir.join(format!("{safe_app}-win64")),
+                ExportGameTarget::WindowsExe => exports_dir.join(format!("{safe_app}-win64.zip")),
+                ExportGameTarget::LinuxTarGz => exports_dir.join(format!("{safe_app}-linux-x86_64.tar.gz")),
                 ExportGameTarget::BbpakArchive => exports_dir.join(format!("{safe_app}-v{ver_tag}.bbpak")),
             };
+            if self.export_output_path.trim().is_empty() {
+                self.export_output_path = default_out_path.display().to_string();
+            }
+            let out_path = PathBuf::from(self.export_output_path.trim());
 
             let pkg_valid = {
                 let pkg = self.project_settings.package_id.trim();
@@ -7710,7 +7727,7 @@ impl BbeStudioUi {
                 ctx,
                 "bbe_export_game_modal",
                 "Export Game",
-                vec2(490.0, 460.0),
+                vec2(540.0, 540.0),
                 true,
                 |ui| {
                     apply_input_visuals(ui);
@@ -7718,7 +7735,8 @@ impl BbeStudioUi {
                     ui.horizontal(|ui| {
                         for (tgt, label) in [
                             (ExportGameTarget::AndroidApk, "Android (.apk)"),
-                            (ExportGameTarget::WindowsExe, "Windows (.exe)"),
+                            (ExportGameTarget::WindowsExe, "Windows (.zip)"),
+                            (ExportGameTarget::LinuxTarGz, "Linux (.tar.gz)"),
                             (ExportGameTarget::BbpakArchive, "BBE Pak (.bbpak)"),
                         ] {
                             let sel = self.export_selected_target == tgt;
@@ -7741,11 +7759,12 @@ impl BbeStudioUi {
                                     })
                                     .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                                     .corner_radius(CornerRadius::same(5))
-                                    .min_size(vec2(110.0, 24.0)),
+                                    .min_size(vec2(118.0, 24.0)),
                                 )
                                 .clicked()
                             {
                                 self.export_selected_target = tgt;
+                                self.export_output_path.clear();
                             }
                         }
                     });
@@ -7912,6 +7931,62 @@ impl BbeStudioUi {
                                 }
 
                                 if !self.project_settings.export_use_gradle {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new("APK signing")
+                                            .size(10.0)
+                                            .color(Palette::TEXT_SECONDARY),
+                                    );
+                                    egui::ComboBox::from_id_salt("bbe_export_signing")
+                                        .selected_text(self.project_settings.export_signing.clone())
+                                        .show_ui(ui, |ui| {
+                                            for mode in ["debug", "project", "keystore"] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.project_settings.export_signing == mode,
+                                                        mode,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.project_settings.export_signing =
+                                                        mode.to_string();
+                                                    settings_changed = true;
+                                                }
+                                            }
+                                        });
+                                    if self.project_settings.export_signing == "keystore" {
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.project_settings.keystore_path,
+                                                )
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("User keystore path (.jks / .keystore)"),
+                                            )
+                                            .changed()
+                                        {
+                                            settings_changed = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.project_settings.keystore_alias,
+                                                )
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("Key alias"),
+                                            )
+                                            .changed()
+                                        {
+                                            settings_changed = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(
+                                                "Set BBE_EXPORT_KEYSTORE_PASSWORD before exporting with a user keystore.",
+                                            )
+                                            .size(9.0)
+                                            .color(Palette::TEXT_MUTED),
+                                        );
+                                    }
                                     ui.add_space(4.0);
                                     let exists = resolved_android_tpl.is_file();
                                     ui.label(
@@ -8073,14 +8148,72 @@ impl BbeStudioUi {
                                 {
                                     settings_changed = true;
                                 }
+                            } else if self.export_selected_target == ExportGameTarget::LinuxTarGz {
+                                ui.add_space(8.0);
+                                let exists = resolved_linux_tpl.is_file();
+                                ui.label(
+                                    RichText::new(if exists {
+                                        format!("Template ready: {}", resolved_linux_tpl.display())
+                                    } else {
+                                        format!(
+                                            "Template missing: place bbe-linux-template at {}",
+                                            resolved_linux_tpl.display()
+                                        )
+                                    })
+                                    .size(9.5)
+                                    .color(if exists {
+                                        Palette::SUCCESS
+                                    } else {
+                                        Palette::WARNING
+                                    }),
+                                );
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.project_settings.linux_template_path,
+                                        )
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text("Optional custom bbe-linux-template path..."),
+                                    )
+                                    .changed()
+                                {
+                                    settings_changed = true;
+                                }
                             }
 
                             ui.add_space(8.0);
                             ui.label(
-                                RichText::new(format!("Output: {}", out_path.display()))
-                                    .size(9.5)
-                                    .color(Palette::TEXT_MUTED),
+                                RichText::new("Output path")
+                                    .size(10.0)
+                                    .color(Palette::TEXT_SECONDARY),
                             );
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.export_output_path)
+                                        .desired_width(f32::INFINITY)
+                                        .hint_text(default_out_path.display().to_string()),
+                                )
+                                .changed()
+                            {
+                                settings_changed = false;
+                            }
+                            ui.label(
+                                RichText::new(format!(
+                                    "Orientation {} · {} FPS · {}",
+                                    self.project_settings.orientation,
+                                    self.project_settings.target_fps,
+                                    self.project_settings.renderer_preference
+                                ))
+                                .size(9.5)
+                                .color(Palette::TEXT_MUTED),
+                            );
+                            if self.export_in_progress {
+                                ui.label(
+                                    RichText::new("Export in progress...")
+                                        .size(10.0)
+                                        .color(Palette::ACCENT),
+                                );
+                            }
 
                             if let Some(status) = &self.export_last_status {
                                 ui.add_space(6.0);
@@ -8181,8 +8314,10 @@ impl BbeStudioUi {
                 let tpl_path = match self.export_selected_target {
                     ExportGameTarget::AndroidApk => resolved_android_tpl,
                     ExportGameTarget::WindowsExe => resolved_windows_tpl,
+                    ExportGameTarget::LinuxTarGz => resolved_linux_tpl,
                     ExportGameTarget::BbpakArchive => PathBuf::new(),
                 };
+                self.export_in_progress = true;
                 actions.push(StudioAction::ExportGame {
                     target: self.export_selected_target,
                     app_name: self.project_settings.app_name.trim().to_string(),

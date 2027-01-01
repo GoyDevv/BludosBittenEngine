@@ -6,6 +6,7 @@ pub mod coop_bridge;
 pub mod csg;
 pub mod desktop;
 pub mod export;
+pub mod game_export;
 pub mod mcp;
 pub mod mcp_docs;
 pub mod signing;
@@ -31,6 +32,9 @@ pub use coop_bridge::{CoopHotelClient, CoopHotelHost};
 pub use csg::{CsgMesh, CsgOperation, CsgPlane, CsgPolygon, CsgVertex};
 pub use desktop::{DesktopEvent, DesktopRunSummary, DesktopRunner, DesktopRunnerConfig, PlatformHost};
 pub use export::{ExportConfig, ExportError, ExportReport, export_project_bbpak};
+pub use game_export::{
+    GameExportPlatform, GameExportRequest, GameExportResult, export_game, run_cli_export,
+};
 pub use gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
     pick_gizmo_axis, pick_scene_node,

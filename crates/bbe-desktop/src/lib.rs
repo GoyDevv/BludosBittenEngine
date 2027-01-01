@@ -20,19 +20,24 @@ pub struct DesktopPaths {
 }
 
 pub fn resolve_desktop_paths() -> DesktopPaths {
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     let data = env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
+        .or_else(|| env::var_os("APPDATA").map(PathBuf::from))
         .or_else(|| home.as_ref().map(|h| h.join(".local/share")))
         .unwrap_or_else(std::env::temp_dir)
         .join("BludosBittenEngine");
     let config = env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .or_else(|| env::var_os("APPDATA").map(PathBuf::from))
         .or_else(|| home.as_ref().map(|h| h.join(".config")))
         .unwrap_or_else(std::env::temp_dir)
         .join("BludosBittenEngine");
     let cache = env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
+        .or_else(|| env::var_os("LOCALAPPDATA").map(PathBuf::from))
         .or_else(|| home.as_ref().map(|h| h.join(".cache")))
         .unwrap_or_else(std::env::temp_dir)
         .join("BludosBittenEngine");
@@ -704,6 +709,8 @@ impl ApplicationHandler for DesktopApp {
             return;
         }
         self.boot_engine();
+        let templates = resolve_desktop_paths().storage_root.join("templates");
+        let _ = bbe_engine::game_export::install_bundled_templates(&templates);
         let mut attrs = Window::default_attributes()
             .with_title(self.opts.title.clone())
             .with_visible(false)

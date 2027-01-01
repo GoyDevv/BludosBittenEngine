@@ -88,6 +88,17 @@ Optional flags: `--width`, `--height`, `--frames N`, `--project NAME`, `--fullsc
 cargo run --release -p bbe-desktop --bin bbe-game -- --export-sample examples/physics_demo.bbpak
 ```
 
+### Game Export
+Export uses prebuilt player templates. No Rust toolchain is required on the machine that exports a game. CI builds Android, Windows, and Linux templates on every run, bundles them into the editor APK and Linux tarball, and attaches them to GitHub Releases on version tags.
+
+```bash
+./target/release/bbe-studio --export android --project path/to/MyGame --out path/to/MyGame.apk
+./target/release/bbe-studio --export windows --project path/to/MyGame --out path/to/MyGame-win64.zip
+./target/release/bbe-studio --export linux --project path/to/MyGame --out path/to/MyGame-linux-x86_64.tar.gz
+```
+
+In the editor, open **Export Game**, pick Android / Windows / Linux, set the output path, and export. Android APKs are signed with the BBE debug key by default. Use signing mode `project` for a unique per-game key, or `keystore` with a user keystore and `BBE_EXPORT_KEYSTORE_PASSWORD`.
+
 Projects, settings, and crash logs live under XDG directories (`~/.local/share/BludosBittenEngine`, `~/.config/BludosBittenEngine`, `~/.cache/BludosBittenEngine`).
 
 ### Android Native Libraries & Signed Release APK
@@ -95,7 +106,7 @@ Projects, settings, and crash logs live under XDG directories (`~/.local/share/B
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 \
   -o android/app/src/main/jniLibs build --release -p bbe-android
 
-cd android && gradle assembleRelease --no-daemon
+cd android && gradle assembleEditorRelease --no-daemon
 ```
 
 ## Documentation
