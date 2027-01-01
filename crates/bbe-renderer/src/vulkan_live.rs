@@ -3522,7 +3522,7 @@ impl VulkanLiveRenderer {
             voxel_gi_img.image,
             &empty_voxel_gi,
         )?;
-        let voxel_gi_staging_zero = vec![0u8; 160 * 1024];
+        let voxel_gi_staging_zero = vec![0u8; 1280 * 1024];
         let voxel_gi_staging_bufs = [
             create_buffer_with_data(
                 &instance,
@@ -5539,7 +5539,7 @@ impl VulkanLiveRenderer {
             sky_env_img,
             voxel_gi_img,
             voxel_gi_staging_bufs,
-            voxel_gi_stage_scratch: Vec::with_capacity(152 * 1024),
+            voxel_gi_stage_scratch: Vec::with_capacity(1240 * 1024),
             voxel_gi_regions_scratch: Vec::with_capacity(crate::voxel_gi::VOXEL_MIP_LEVELS as usize),
             voxel_gi_uploaded_gen: 0,
             shadow_sampler,
@@ -16254,7 +16254,7 @@ fn stage_voxel_gi_3d_mips(
                 }),
         );
     }
-    if packed_bytes.is_empty() || regions.is_empty() || packed_bytes.len() > 160 * 1024 {
+    if packed_bytes.is_empty() || regions.is_empty() || packed_bytes.len() > 1280 * 1024 {
         regions.clear();
         return Ok(false);
     }

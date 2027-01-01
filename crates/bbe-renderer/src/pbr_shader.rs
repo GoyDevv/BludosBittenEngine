@@ -1326,22 +1326,21 @@ fn trace_voxel_cone(
         scene.gi_grid_cell_size_enabled.y,
     );
     let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
-    let ao_dist = voxel_size * 2.8;
+    let ao_dist = voxel_size * 4.5;
 
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
     var near_occ = 0.0;
-    var t = voxel_size * 0.65;
+    var t = voxel_size * 0.85;
 
-    // 9 overlapping trilinear mip-marched cone steps with step-ratio opacity correction
-    // so thin floors/walls never pop between discrete march steps (zero horizontal banding).
-    for (var step: i32 = 0; step < 9; step = step + 1) {
+    // 8 overlapping trilinear mip-marched cone steps across 5 mip levels (64x32x64 -> 4x2x4).
+    for (var step: i32 = 0; step < 8; step = step + 1) {
         if (t > max_dist || alpha >= 0.96) {
             break;
         }
         let diameter = max(voxel_size, 2.0 * aperture * t);
-        let step_len = clamp(diameter * 0.36, voxel_size * 0.45, voxel_size * 1.65);
-        let mip = clamp(log2(diameter / voxel_size), 0.75, 2.75);
+        let step_len = clamp(diameter * 0.42, voxel_size * 0.55, voxel_size * 2.4);
+        let mip = clamp(log2(diameter / voxel_size), 0.5, 4.0);
         let sample_pos = origin + dir * t;
         let uvw = (sample_pos - grid_min) * inv_extent;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
@@ -1349,17 +1348,15 @@ fn trace_voxel_cone(
         }
         let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
         let a_raw = clamp(s.a, 0.0, 1.0);
-        // Scale sample opacity by overlap ratio (step_len / diameter) so overlapping taps integrate smoothly.
-        let overlap = clamp(step_len / max(diameter, voxel_size), 0.25, 1.0);
-        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.45);
+        let overlap = clamp(step_len / max(diameter, voxel_size), 0.28, 1.0);
+        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.40);
         let rad_scale = select(0.0, a_s / max(a_raw, 1e-4), a_raw > 1e-4);
         let weight = 1.0 - alpha;
-        // Texture stores premultiplied radiance (rgb * a_raw, a_raw); rescale to match a_s.
         radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
         alpha = alpha + weight * a_s;
         if (t < ao_dist) {
             let falloff = 1.0 - t / ao_dist;
-            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.4);
+            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.25);
         }
         t = t + step_len;
     }
@@ -1378,33 +1375,38 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // Offset along normal so cones sample cleanly outside the surface voxel while still catching corner AO.
-    let start_pos = world_pos + normal * (voxel_size * 0.95);
+    // Offset cleanly outside surface voxel (64x32x64 voxels are ~15cm, so 1.15x is tight and leak-free).
+    let start_pos = world_pos + normal * (voxel_size * 1.15);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
 
-    // 4 cosine-weighted hemisphere cones (1 center + 3 symmetric 120-deg side cones, 36 overlapping fetches).
-    let d1 = normalize(normal * 0.65 + b_vec * 0.75993);
-    let d2 = normalize(normal * 0.65 + t_vec * 0.65812 - b_vec * 0.37997);
-    let d3 = normalize(normal * 0.65 - t_vec * 0.65812 - b_vec * 0.37997);
+    // True 6-cone cosine-weighted Lambertian hemisphere (Crassin VXGI):
+    // 1 center cone (w=0.25) + 5 symmetric 72-deg ring cones at 60-deg elevation (w=0.15 each).
+    let d1 = normalize(normal * 0.50 + b_vec * 0.866025);
+    let d2 = normalize(normal * 0.50 + t_vec * 0.823639 + b_vec * 0.267617);
+    let d3 = normalize(normal * 0.50 + t_vec * 0.509037 - b_vec * 0.700629);
+    let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
+    let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.66, max_dist);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.70, max_dist);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.70, max_dist);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.70, max_dist);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist);
+    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
-    let avg_vis = (1.0 - c0.alpha) * 0.34
-        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha)) * 0.22;
-    // Integrate cosine-weighted hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
-    let rad_avg = c0.radiance * 0.34 + (c1.radiance + c2.radiance + c3.radiance) * 0.22;
+    let avg_vis = (1.0 - c0.alpha) * 0.25
+        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha) + (1.0 - c4.alpha) + (1.0 - c5.alpha)) * 0.15;
+    let rad_avg = c0.radiance * 0.25
+        + (c1.radiance + c2.radiance + c3.radiance + c4.radiance + c5.radiance) * 0.15;
     let avg_bounce = rad_avg * (3.14159265 * bounce_strength);
 
-    let occ = c0.near_occ * 0.34 + (c1.near_occ + c2.near_occ + c3.near_occ) * 0.22;
-    let vx_ao = clamp(1.0 - occ * 0.58, 0.32, 1.0);
-    // Apply soft corner contact occlusion to indirect bounce so wall-floor creases stay grounded instead of glowing.
-    let irr = (avg_bounce * mix(0.55, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
+    let occ = c0.near_occ * 0.25
+        + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ + c5.near_occ) * 0.15;
+    let vx_ao = clamp(1.0 - occ * 0.55, 0.35, 1.0);
+    let irr = (avg_bounce * mix(0.60, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
@@ -2939,22 +2941,21 @@ fn trace_voxel_cone(
         scene.gi_grid_cell_size_enabled.y,
     );
     let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
-    let ao_dist = voxel_size * 2.8;
+    let ao_dist = voxel_size * 4.5;
 
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
     var near_occ = 0.0;
-    var t = voxel_size * 0.65;
+    var t = voxel_size * 0.85;
 
-    // 9 overlapping trilinear mip-marched cone steps with step-ratio opacity correction
-    // so thin floors/walls never pop between discrete march steps (zero horizontal banding).
-    for (var step: i32 = 0; step < 9; step = step + 1) {
+    // 8 overlapping trilinear mip-marched cone steps across 5 mip levels (64x32x64 -> 4x2x4).
+    for (var step: i32 = 0; step < 8; step = step + 1) {
         if (t > max_dist || alpha >= 0.96) {
             break;
         }
         let diameter = max(voxel_size, 2.0 * aperture * t);
-        let step_len = clamp(diameter * 0.36, voxel_size * 0.45, voxel_size * 1.65);
-        let mip = clamp(log2(diameter / voxel_size), 0.75, 2.75);
+        let step_len = clamp(diameter * 0.42, voxel_size * 0.55, voxel_size * 2.4);
+        let mip = clamp(log2(diameter / voxel_size), 0.5, 4.0);
         let sample_pos = origin + dir * t;
         let uvw = (sample_pos - grid_min) * inv_extent;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
@@ -2962,17 +2963,15 @@ fn trace_voxel_cone(
         }
         let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
         let a_raw = clamp(s.a, 0.0, 1.0);
-        // Scale sample opacity by overlap ratio (step_len / diameter) so overlapping taps integrate smoothly.
-        let overlap = clamp(step_len / max(diameter, voxel_size), 0.25, 1.0);
-        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.45);
+        let overlap = clamp(step_len / max(diameter, voxel_size), 0.28, 1.0);
+        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.40);
         let rad_scale = select(0.0, a_s / max(a_raw, 1e-4), a_raw > 1e-4);
         let weight = 1.0 - alpha;
-        // Texture stores premultiplied radiance (rgb * a_raw, a_raw); rescale to match a_s.
         radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
         alpha = alpha + weight * a_s;
         if (t < ao_dist) {
             let falloff = 1.0 - t / ao_dist;
-            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.4);
+            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.25);
         }
         t = t + step_len;
     }
@@ -2991,33 +2990,38 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // Offset along normal so cones sample cleanly outside the surface voxel while still catching corner AO.
-    let start_pos = world_pos + normal * (voxel_size * 0.95);
+    // Offset cleanly outside surface voxel (64x32x64 voxels are ~15cm, so 1.15x is tight and leak-free).
+    let start_pos = world_pos + normal * (voxel_size * 1.15);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
 
-    // 4 cosine-weighted hemisphere cones (1 center + 3 symmetric 120-deg side cones, 36 overlapping fetches).
-    let d1 = normalize(normal * 0.65 + b_vec * 0.75993);
-    let d2 = normalize(normal * 0.65 + t_vec * 0.65812 - b_vec * 0.37997);
-    let d3 = normalize(normal * 0.65 - t_vec * 0.65812 - b_vec * 0.37997);
+    // True 6-cone cosine-weighted Lambertian hemisphere (Crassin VXGI):
+    // 1 center cone (w=0.25) + 5 symmetric 72-deg ring cones at 60-deg elevation (w=0.15 each).
+    let d1 = normalize(normal * 0.50 + b_vec * 0.866025);
+    let d2 = normalize(normal * 0.50 + t_vec * 0.823639 + b_vec * 0.267617);
+    let d3 = normalize(normal * 0.50 + t_vec * 0.509037 - b_vec * 0.700629);
+    let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
+    let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.66, max_dist);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.70, max_dist);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.70, max_dist);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.70, max_dist);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist);
+    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
-    let avg_vis = (1.0 - c0.alpha) * 0.34
-        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha)) * 0.22;
-    // Integrate cosine-weighted hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
-    let rad_avg = c0.radiance * 0.34 + (c1.radiance + c2.radiance + c3.radiance) * 0.22;
+    let avg_vis = (1.0 - c0.alpha) * 0.25
+        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha) + (1.0 - c4.alpha) + (1.0 - c5.alpha)) * 0.15;
+    let rad_avg = c0.radiance * 0.25
+        + (c1.radiance + c2.radiance + c3.radiance + c4.radiance + c5.radiance) * 0.15;
     let avg_bounce = rad_avg * (3.14159265 * bounce_strength);
 
-    let occ = c0.near_occ * 0.34 + (c1.near_occ + c2.near_occ + c3.near_occ) * 0.22;
-    let vx_ao = clamp(1.0 - occ * 0.58, 0.32, 1.0);
-    // Apply soft corner contact occlusion to indirect bounce so wall-floor creases stay grounded instead of glowing.
-    let irr = (avg_bounce * mix(0.55, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
+    let occ = c0.near_occ * 0.25
+        + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ + c5.near_occ) * 0.15;
+    let vx_ao = clamp(1.0 - occ * 0.55, 0.35, 1.0);
+    let irr = (avg_bounce * mix(0.60, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 

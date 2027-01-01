@@ -32,11 +32,11 @@ const GI_GRID_X: usize = 8;
 const GI_GRID_Y: usize = 4;
 const GI_GRID_Z: usize = 8;
 
-pub const VOXEL_DIM_X: usize = 32;
-pub const VOXEL_DIM_Y: usize = 16;
-pub const VOXEL_DIM_Z: usize = 32;
+pub const VOXEL_DIM_X: usize = 64;
+pub const VOXEL_DIM_Y: usize = 32;
+pub const VOXEL_DIM_Z: usize = 64;
 pub const VOXEL_COUNT: usize = VOXEL_DIM_X * VOXEL_DIM_Y * VOXEL_DIM_Z;
-pub const VOXEL_MIP_LEVELS: u32 = 4;
+pub const VOXEL_MIP_LEVELS: u32 = 5;
 
 #[derive(Clone, Debug)]
 pub struct VoxelMipLevel {
@@ -225,7 +225,7 @@ impl VoxelGiGrid {
             .max(0.05)
             * 0.65;
         let start_t = step_len * 0.35;
-        let max_steps = ((max_dist / step_len).ceil() as usize).clamp(1, 64);
+        let max_steps = ((max_dist / step_len).ceil() as usize).clamp(1, 112);
         let mut transmittance = 1.0_f32;
         for s in 0..max_steps {
             let t = start_t + (s as f32) * step_len;
@@ -275,7 +275,7 @@ impl VoxelGiGrid {
         let mut accum_alpha = 0.0_f32;
 
         let step_inc = (base_step * 0.82).max(0.05);
-        let max_steps = ((max_dist / step_inc).ceil() as usize).clamp(16, 48);
+        let max_steps = ((max_dist / step_inc).ceil() as usize).clamp(16, 96);
         let _ = tan_half;
         for _ in 0..max_steps {
             if t >= max_dist || accum_alpha >= 0.96 {
@@ -360,9 +360,9 @@ impl VoxelGiGrid {
             let extent = (scene_max - scene_min).max(Vec3::new(4.0, 2.5, 4.0));
             // 1.5-voxel air padding on each side so rays leaving the scene exit cleanly into sky
             let pad = Vec3::new(
-                (extent.x / (VOXEL_DIM_X as f32 - 3.0)).clamp(0.18, 1.5),
-                (extent.y / (VOXEL_DIM_Y as f32 - 3.0)).clamp(0.18, 1.5),
-                (extent.z / (VOXEL_DIM_Z as f32 - 3.0)).clamp(0.18, 1.5),
+                (extent.x / (VOXEL_DIM_X as f32 - 3.0)).clamp(0.09, 1.0),
+                (extent.y / (VOXEL_DIM_Y as f32 - 3.0)).clamp(0.09, 1.0),
+                (extent.z / (VOXEL_DIM_Z as f32 - 3.0)).clamp(0.09, 1.0),
             );
             let half_ext = extent * 0.5 + pad * 1.5;
             (center - half_ext, center + half_ext)
@@ -682,7 +682,7 @@ impl VoxelGiGrid {
         let bounce_rho = gi.bounce_albedo.clamp(0.15, 0.90);
         let bounce_max_dist = (max_diag * 0.72).clamp(4.0, 28.0);
         let bounce_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.95).max(0.08);
-        let bounce_max_steps = ((bounce_max_dist / bounce_step).ceil() as usize).clamp(8, 32);
+        let bounce_max_steps = ((bounce_max_dist / bounce_step).ceil() as usize).clamp(8, 64);
 
         let mut surface_voxels: Vec<(usize, Vec3, Vec3)> = Vec::with_capacity(VOXEL_COUNT / 6);
         for z in 0..VOXEL_DIM_Z {
@@ -1256,12 +1256,13 @@ mod tests {
         );
         let gpu = grid.build_gpu_volume();
         assert_eq!(gpu.mips.len(), VOXEL_MIP_LEVELS as usize);
-        assert_eq!((gpu.mips[0].width, gpu.mips[0].height, gpu.mips[0].depth), (32, 16, 32));
-        assert_eq!((gpu.mips[1].width, gpu.mips[1].height, gpu.mips[1].depth), (16, 8, 16));
-        assert_eq!((gpu.mips[2].width, gpu.mips[2].height, gpu.mips[2].depth), (8, 4, 8));
-        assert_eq!((gpu.mips[3].width, gpu.mips[3].height, gpu.mips[3].depth), (4, 2, 4));
+        assert_eq!((gpu.mips[0].width, gpu.mips[0].height, gpu.mips[0].depth), (64, 32, 64));
+        assert_eq!((gpu.mips[1].width, gpu.mips[1].height, gpu.mips[1].depth), (32, 16, 32));
+        assert_eq!((gpu.mips[2].width, gpu.mips[2].height, gpu.mips[2].depth), (16, 8, 16));
+        assert_eq!((gpu.mips[3].width, gpu.mips[3].height, gpu.mips[3].depth), (8, 4, 8));
+        assert_eq!((gpu.mips[4].width, gpu.mips[4].height, gpu.mips[4].depth), (4, 2, 4));
         assert!(gpu.mips[0].rgba16f.iter().any(|p| p[3] > 0 && p[0] > 0));
-        assert!(gpu.mips[3].rgba16f.iter().any(|p| p[3] > 0 && p[0] > 0));
+        assert!(gpu.mips[4].rgba16f.iter().any(|p| p[3] > 0 && p[0] > 0));
 
         let vol = grid.to_probe_volume(&gi, &sky);
         assert_eq!(vol.probes.len(), GI_GRID_X * GI_GRID_Y * GI_GRID_Z);
@@ -1542,7 +1543,7 @@ mod tests {
             center_op < 0.05,
             "hollow custom mesh room interior must remain open air, got opacity={center_op}"
         );
-        let (wall_rad, wall_op) = grid.sample_trilinear(Vec3::new(2.9, 2.0, 0.0));
+        let (wall_rad, wall_op) = grid.sample_trilinear(Vec3::new(3.0, 2.0, 0.0));
         assert!(wall_op > 0.5, "hollow room wall must be solid, got opacity={wall_op}");
         assert!(
             wall_rad.x > 0.1,
@@ -1615,7 +1616,7 @@ mod tests {
         let (rad_on, _) = cache
             .current_voxel_grid()
             .unwrap()
-            .sample_trilinear(Vec3::new(1.9, 1.75, 0.0));
+            .sample_trilinear(Vec3::new(1.78, 1.75, 0.0));
         assert!(
             rad_on.y > 0.08 && rad_on.y > rad_on.x * 4.0,
             "emissive green mesh should bounce green light onto opposite wall: {rad_on:?}"
@@ -1636,7 +1637,7 @@ mod tests {
         let (rad_decay1, _) = cache
             .current_voxel_grid()
             .unwrap()
-            .sample_trilinear(Vec3::new(1.9, 1.75, 0.0));
+            .sample_trilinear(Vec3::new(1.78, 1.75, 0.0));
         assert!(
             rad_decay1.y > rad_on.y * 0.7 && rad_decay1.y < rad_on.y,
             "emissive bounce should fade smoothly on toggle off: on={} decay1={}",
