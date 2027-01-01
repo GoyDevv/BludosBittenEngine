@@ -15,11 +15,13 @@ members = [
     "crates/bbe-engine",
     "crates/bbe-editor-ui",
     "crates/bbe-android",
+    "crates/bbe-desktop",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.90"
 license = "LicenseRef-Proprietary"
 authors = ["GoyDevv"]
 
@@ -45,6 +47,7 @@ bbe-input = { path = "crates/bbe-input" }
 bbe-net = { path = "crates/bbe-net" }
 bbe-engine = { path = "crates/bbe-engine" }
 bbe-editor-ui = { path = "crates/bbe-editor-ui" }
+bbe-android = { path = "crates/bbe-android" }
 
 [profile.release]
 opt-level = 3

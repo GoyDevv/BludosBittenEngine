@@ -35,6 +35,11 @@ Policy: Strictly permissive licenses only (`MIT`, `Apache-2.0`, `BSD-2-Clause`, 
 | `ktx2` | `0.4` | `Apache-2.0` | `bbe-assets` | Planned (M4) |
 | `rkyv` | `0.8` | `MIT` | `bbe-assets` | Planned (M4) |
 | `memmap2` | `0.9` | `MIT OR Apache-2.0` | `bbe-assets` | Planned (M4) |
+| `ash-window` | `0.13.0` | `MIT OR Apache-2.0` | `bbe-renderer` (desktop Vulkan surfaces) | Active |
+| `raw-window-handle` | `0.6` | `MIT OR Apache-2.0 OR Zlib` | `bbe-renderer` / `bbe-desktop` | Active |
+| `winit` | `0.30.12` | `Apache-2.0` | `bbe-desktop` windowing | Active |
+| `cpal` | `0.15.3` | `Apache-2.0` | `bbe-desktop` audio output | Active |
+| `gilrs` | `0.11.0` | `MIT OR Apache-2.0` | `bbe-desktop` gamepads | Active |
 
 ## Embedded Fonts & Icon Assets
 

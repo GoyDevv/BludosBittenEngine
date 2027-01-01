@@ -4,7 +4,7 @@
 
 # BludosBittenEngine (BBE)
 
-**A mobile-first 3D/2D/UI game engine and on-device editor written in pure Rust for Android.**
+**A 3D/2D/UI game engine and editor written in pure Rust for Android, Linux, and desktop hosts.**
 
 [![Platform](https://img.shields.io/badge/Android-11%20to%2017%20(API%2030–37)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com)
 [![Core](https://img.shields.io/badge/Core-Pure%20Rust-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
@@ -60,13 +60,35 @@ See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCH
 ## Building from Source
 
 ### Prerequisites
-- Rust stable + `cargo-ndk 4.1.2` (`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`)
+- Rust 1.90 or newer (`rust-version` in `Cargo.toml`, pinned by `rust-toolchain.toml`) + `cargo-ndk 4.1.2` (`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`)
 - JDK 17, Gradle 9.9.4, Android SDK `platforms;android-37.2`, Build-Tools `36.0.0`, NDK `28.2.13676358`
 
 ### Host Tests
 ```bash
 cargo test --workspace
 ```
+
+### Linux Desktop
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  libvulkan1 mesa-vulkan-drivers libvulkan-dev \
+  libx11-dev libxkbcommon-dev libwayland-dev \
+  libasound2-dev libudev-dev pkg-config
+
+cargo build --release -p bbe-desktop --bins
+./target/release/bbe-studio
+./target/release/bbe-game examples/physics_demo.bbpak
+```
+
+Optional flags: `--width`, `--height`, `--frames N`, `--project NAME`, `--fullscreen`. `F11` or `Alt+Enter` toggles borderless fullscreen. If the default audio device cannot open, the player tries the other output devices and stays silent when none work.
+
+`examples/physics_demo.bbpak` is the built-in 3D physics template (ground, falling crate, and bouncing sphere). To regenerate it from that template:
+
+```bash
+cargo run --release -p bbe-desktop --bin bbe-game -- --export-sample examples/physics_demo.bbpak
+```
+
+Projects, settings, and crash logs live under XDG directories (`~/.local/share/BludosBittenEngine`, `~/.config/BludosBittenEngine`, `~/.cache/BludosBittenEngine`).
 
 ### Android Native Libraries & Signed Release APK
 ```bash

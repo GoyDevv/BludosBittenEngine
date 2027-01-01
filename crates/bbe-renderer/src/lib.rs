@@ -67,6 +67,8 @@ pub use vulkan_live::{
     CUSTOM_POSTFX_API_DOCS, CUSTOM_POSTFX_PASSTHROUGH_STUB, build_selection_outline_mesh,
     format_material_diag_line, validate_custom_postfx_wgsl, wrap_custom_postfx_wgsl,
 };
+#[cfg(not(target_os = "android"))]
+pub use raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BackendKind {

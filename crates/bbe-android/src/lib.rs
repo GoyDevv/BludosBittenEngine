@@ -8,6 +8,8 @@ pub mod engine_bridge;
 pub mod net_bridge;
 mod studio_host;
 pub use studio_host::*;
+#[cfg(not(target_os = "android"))]
+pub mod desktop_api;
 
 use bbe_bb::HostCommand;
 
@@ -104,17 +106,19 @@ enum RenderCmd {
     Destroy,
 }
 
-#[cfg(target_os = "android")]
 enum LiveBackend {
     Vulkan(Box<bbe_renderer::VulkanLiveRenderer>),
+    #[cfg(target_os = "android")]
     Gles(Box<bbe_renderer::gles::GlesFallbackRenderer>),
 }
 
-#[cfg(target_os = "android")]
 impl LiveBackend {
+    #[allow(dead_code)]
     fn set_params(&mut self, params: LiveSceneParams) {
-        if let Self::Vulkan(v) = self {
-            v.set_params(params);
+        match self {
+            Self::Vulkan(v) => v.set_params(params),
+            #[cfg(target_os = "android")]
+            Self::Gles(_) => {}
         }
     }
 
@@ -124,24 +128,28 @@ impl LiveBackend {
             Self::Vulkan(v) => {
                 let _ = v.resize(width, height);
             }
+            #[cfg(target_os = "android")]
             Self::Gles(g) => {
                 let _ = g.resize(width, height);
             }
         }
     }
 
+    #[allow(dead_code)]
     fn render_frame(&mut self) {
         use bbe_renderer::RenderBackend;
         match self {
             Self::Vulkan(v) => {
                 let _ = v.render_frame();
             }
+            #[cfg(target_os = "android")]
             Self::Gles(g) => {
                 let _ = g.render_frame();
             }
         }
     }
 
+    #[allow(dead_code)]
     fn render_frame_with_egui_layered(
         &mut self,
         params: &LiveSceneParams,
@@ -149,20 +157,19 @@ impl LiveBackend {
         textures_delta: &egui::TexturesDelta,
         primitives: &[egui::ClippedPrimitive],
         foreground_egui_start: Option<usize>,
-    ) {
-        use bbe_renderer::RenderBackend;
+    ) -> Result<(), String> {
         match self {
-            Self::Vulkan(v) => {
-                let _ = v.render_frame_with_egui_layered(
-                    params,
-                    pixels_per_point,
-                    textures_delta,
-                    primitives,
-                    foreground_egui_start,
-                );
-            }
+            Self::Vulkan(v) => v.render_frame_with_egui_layered(
+                params,
+                pixels_per_point,
+                textures_delta,
+                primitives,
+                foreground_egui_start,
+            ),
+            #[cfg(target_os = "android")]
             Self::Gles(g) => {
-                let _ = g.render_frame();
+                use bbe_renderer::RenderBackend;
+                g.render_frame().map_err(|err| format!("{err:?}"))
             }
         }
     }
@@ -2736,7 +2743,7 @@ struct RenderThreadHost {
 static HOST: OnceLock<Mutex<RenderThreadHost>> = OnceLock::new();
 static SCENE: OnceLock<Mutex<SharedEditorScene>> = OnceLock::new();
 
-fn scene_state() -> &'static Mutex<SharedEditorScene> {
+pub(crate) fn scene_state() -> &'static Mutex<SharedEditorScene> {
     SCENE.get_or_init(|| Mutex::new(SharedEditorScene::default()))
 }
 
