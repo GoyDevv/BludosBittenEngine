@@ -1331,15 +1331,15 @@ fn trace_voxel_cone(
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
     var near_occ = 0.0;
-    var t = voxel_size * 0.65;
+    var t = voxel_size * 1.25;
 
-    // 7-step smooth trilinear mip-marched cone trace (smooth gradients, zero banding).
-    for (var step: i32 = 0; step < 7; step = step + 1) {
+    // 6-step smooth trilinear mip-marched cone trace (buttery gradients, zero voxel seams).
+    for (var step: i32 = 0; step < 6; step = step + 1) {
         if (t > max_dist || alpha >= 0.95) {
             break;
         }
         let diameter = max(voxel_size, 2.0 * aperture * t);
-        let mip = clamp(log2(diameter / voxel_size), 0.65, 3.0);
+        let mip = clamp(log2(diameter / voxel_size), 1.0, 3.0);
         let sample_pos = origin + dir * t;
         let uvw = (sample_pos - grid_min) * inv_extent;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
@@ -1355,7 +1355,7 @@ fn trace_voxel_cone(
             let falloff = 1.0 - t / ao_dist;
             near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_s * falloff);
         }
-        t = t + clamp(diameter * 0.58, voxel_size * 0.72, voxel_size * 2.4);
+        t = t + clamp(diameter * 0.62, voxel_size * 0.85, voxel_size * 2.6);
     }
 
     var out: VxgiConeResult;
@@ -1372,32 +1372,37 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // Offset cleanly into open air along normal so cones never self-intersect the wall voxel.
-    let start_pos = world_pos + normal * (voxel_size * 1.05);
+    // Offset cleanly into open air along normal so cones never self-intersect wall edges.
+    let start_pos = world_pos + normal * (voxel_size * 1.35);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
 
-    // 4 cosine-weighted hemisphere cones (1 center + 3 symmetric 120-deg side cones, 28 fetches total).
-    let d1 = normalize(normal * 0.62 + t_vec * 0.78460);
-    let d2 = normalize(normal * 0.62 - t_vec * 0.39230 + b_vec * 0.67948);
-    let d3 = normalize(normal * 0.62 - t_vec * 0.39230 - b_vec * 0.67948);
+    // 5 symmetric cosine-weighted hemisphere cones (1 center + 4 diagonal cones, 30 fetches total).
+    let diag = 0.55480; // 0.78460 * 0.70711
+    let d1 = normalize(normal * 0.62 + t_vec * diag + b_vec * diag);
+    let d2 = normalize(normal * 0.62 - t_vec * diag + b_vec * diag);
+    let d3 = normalize(normal * 0.62 - t_vec * diag - b_vec * diag);
+    let d4 = normalize(normal * 0.62 + t_vec * diag - b_vec * diag);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.62, max_dist);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.66, max_dist);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.66, max_dist);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.66, max_dist);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.64, max_dist);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.68, max_dist);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.68, max_dist);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.68, max_dist);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.68, max_dist);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
-    let avg_vis = (1.0 - c0.alpha) * 0.34
-        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha)) * 0.22;
+    let avg_vis = (1.0 - c0.alpha) * 0.28
+        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha) + (1.0 - c4.alpha)) * 0.18;
     // Integrate cosine-weighted hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
-    let rad_avg = c0.radiance * 0.34 + (c1.radiance + c2.radiance + c3.radiance) * 0.22;
+    let rad_avg = c0.radiance * 0.28
+        + (c1.radiance + c2.radiance + c3.radiance + c4.radiance) * 0.18;
     let avg_bounce = rad_avg * (3.14159265 * bounce_strength);
 
     let irr = (avg_bounce + sky_base * avg_vis) * intensity;
-    let occ = c0.near_occ * 0.34 + (c1.near_occ + c2.near_occ + c3.near_occ) * 0.22;
-    let vx_ao = clamp(1.0 - occ * 0.40, 0.42, 1.0);
+    let occ = c0.near_occ * 0.28
+        + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ) * 0.18;
+    let vx_ao = clamp(1.0 - occ * 0.48, 0.38, 1.0);
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
@@ -2937,15 +2942,15 @@ fn trace_voxel_cone(
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
     var near_occ = 0.0;
-    var t = voxel_size * 0.65;
+    var t = voxel_size * 1.25;
 
-    // 7-step smooth trilinear mip-marched cone trace (smooth gradients, zero banding).
-    for (var step: i32 = 0; step < 7; step = step + 1) {
+    // 6-step smooth trilinear mip-marched cone trace (buttery gradients, zero voxel seams).
+    for (var step: i32 = 0; step < 6; step = step + 1) {
         if (t > max_dist || alpha >= 0.95) {
             break;
         }
         let diameter = max(voxel_size, 2.0 * aperture * t);
-        let mip = clamp(log2(diameter / voxel_size), 0.65, 3.0);
+        let mip = clamp(log2(diameter / voxel_size), 1.0, 3.0);
         let sample_pos = origin + dir * t;
         let uvw = (sample_pos - grid_min) * inv_extent;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
@@ -2961,7 +2966,7 @@ fn trace_voxel_cone(
             let falloff = 1.0 - t / ao_dist;
             near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_s * falloff);
         }
-        t = t + clamp(diameter * 0.58, voxel_size * 0.72, voxel_size * 2.4);
+        t = t + clamp(diameter * 0.62, voxel_size * 0.85, voxel_size * 2.6);
     }
 
     var out: VxgiConeResult;
@@ -2978,32 +2983,37 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // Offset cleanly into open air along normal so cones never self-intersect the wall voxel.
-    let start_pos = world_pos + normal * (voxel_size * 1.05);
+    // Offset cleanly into open air along normal so cones never self-intersect wall edges.
+    let start_pos = world_pos + normal * (voxel_size * 1.35);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
 
-    // 4 cosine-weighted hemisphere cones (1 center + 3 symmetric 120-deg side cones, 28 fetches total).
-    let d1 = normalize(normal * 0.62 + t_vec * 0.78460);
-    let d2 = normalize(normal * 0.62 - t_vec * 0.39230 + b_vec * 0.67948);
-    let d3 = normalize(normal * 0.62 - t_vec * 0.39230 - b_vec * 0.67948);
+    // 5 symmetric cosine-weighted hemisphere cones (1 center + 4 diagonal cones, 30 fetches total).
+    let diag = 0.55480; // 0.78460 * 0.70711
+    let d1 = normalize(normal * 0.62 + t_vec * diag + b_vec * diag);
+    let d2 = normalize(normal * 0.62 - t_vec * diag + b_vec * diag);
+    let d3 = normalize(normal * 0.62 - t_vec * diag - b_vec * diag);
+    let d4 = normalize(normal * 0.62 + t_vec * diag - b_vec * diag);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.62, max_dist);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.66, max_dist);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.66, max_dist);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.66, max_dist);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.64, max_dist);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.68, max_dist);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.68, max_dist);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.68, max_dist);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.68, max_dist);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
-    let avg_vis = (1.0 - c0.alpha) * 0.34
-        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha)) * 0.22;
+    let avg_vis = (1.0 - c0.alpha) * 0.28
+        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha) + (1.0 - c4.alpha)) * 0.18;
     // Integrate cosine-weighted hemisphere radiance -> irradiance (* PI) so diff_ibl's (albedo / PI) cancels cleanly.
-    let rad_avg = c0.radiance * 0.34 + (c1.radiance + c2.radiance + c3.radiance) * 0.22;
+    let rad_avg = c0.radiance * 0.28
+        + (c1.radiance + c2.radiance + c3.radiance + c4.radiance) * 0.18;
     let avg_bounce = rad_avg * (3.14159265 * bounce_strength);
 
     let irr = (avg_bounce + sky_base * avg_vis) * intensity;
-    let occ = c0.near_occ * 0.34 + (c1.near_occ + c2.near_occ + c3.near_occ) * 0.22;
-    let vx_ao = clamp(1.0 - occ * 0.40, 0.42, 1.0);
+    let occ = c0.near_occ * 0.28
+        + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ) * 0.18;
+    let vx_ao = clamp(1.0 - occ * 0.48, 0.38, 1.0);
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 

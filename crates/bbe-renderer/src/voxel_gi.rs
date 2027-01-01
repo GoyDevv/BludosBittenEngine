@@ -605,7 +605,7 @@ impl VoxelGiGrid {
                         if ndl > 0.01 {
                             let vis = grid.trace_shadow_ray(air_pos, sun_dir_n, max_diag);
                             if vis > 0.01 {
-                                direct_rad += alb * sun_energy * (ndl * vis * 0.50);
+                                direct_rad += alb * sun_energy * (ndl * vis * 0.20);
                             }
                         }
                     }
@@ -924,7 +924,7 @@ impl VoxelGiGrid {
                             // Energy-conserving volumetric opacity: preserves wall solidity across mips
                             // without over-darkening open air.
                             let avg_a = a_sum * 0.125;
-                            let out_a = (avg_a * 1.45).min(a_max).clamp(0.0, 1.0);
+                            let out_a = (avg_a * 1.90).min(a_max).clamp(0.0, 1.0);
                             let out_rgb = if a_sum > 1e-4 {
                                 (rgb_sum / a_sum) * out_a
                             } else {
