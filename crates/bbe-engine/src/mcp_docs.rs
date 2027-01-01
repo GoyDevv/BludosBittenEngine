@@ -130,6 +130,7 @@ pub const DOC_BB_SCRIPT_REFERENCE: &str = r#"# BludosBittenEngine `.bb` Script L
 - `set_emissive(id: i32, r: f64, g: f64, b: f64, strength: f64)`
 - `set_light_enabled(id: i32, enabled: i32)`, `set_light_intensity(id: i32, intensity: f64)`, `set_light_color(id: i32, r, g, b)`, `set_light_range(id: i32, range: f64)`
 - `set_fog(enabled: i32, r: f64, g: f64, b: f64, density: f64)`, `set_sky_exposure(ev: f64)`, `set_postfx_param(param_id: i32, val: f64)`
+- Live Global Illumination: `set_gi_enabled(0|1)`, `get_gi_enabled() -> i32`, `set_gi_preset("studio"|"outdoor"|"indoor"|"torchlight"|"cinematic"|"performance"|"off")`, `set_gi_intensity(f64)`/`get_gi_intensity()`, `set_gi_bounce(f64)`/`get_gi_bounce()`, `set_gi_multi_bounce(0|1)`/`get_gi_multi_bounce()`, `set_gi_sky(f64)`/`get_gi_sky()`, `set_gi_sun_bounce(f64)`/`get_gi_sun_bounce()`, `set_gi_ground(f64)`/`get_gi_ground()`, `set_gi_albedo(f64)`/`get_gi_albedo()`, `set_gi_ambient(f64)`/`get_gi_ambient()`, `set_gi_range(f64)`/`get_gi_range()`
 - `emit_particles(id: i32, count: i32)`
 
 ### Input, Audio, AI, NavMesh, Persistence, Timers & Signals

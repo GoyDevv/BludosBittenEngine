@@ -911,6 +911,8 @@ struct StudioHost {
     mcp_server: Option<bbe_engine::mcp::McpServerHandle>,
     mcp_identity: Option<bbe_engine::mcp::McpDeviceIdentity>,
     mcp_initialized: bool,
+    mcp_last_stats_key: (u64, bool, bool, u64, u64),
+    standalone_booted: bool,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -1001,6 +1003,8 @@ impl StudioHost {
             mcp_server: None,
             mcp_identity: None,
             mcp_initialized: false,
+            mcp_last_stats_key: (u64::MAX, false, false, 0, 0),
+            standalone_booted: false,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -4777,7 +4781,7 @@ impl StudioHost {
             params.cast_shadows =
                 self.ui.settings.shadow_enabled && self.ui.project_settings.shadows_enabled;
             params.shadow_bias = self.ui.project_settings.shadow_bias.clamp(0.0001, 0.02);
-            params.shadow_distance = self.ui.project_settings.shadow_distance.clamp(12.0, 120.0);
+            params.shadow_distance = self.ui.project_settings.shadow_distance.clamp(4.0, 500.0);
         }
         params.shadow_resolution = self.ui.project_settings.shadow_resolution.clamp(256, 4096);
         params.soft_shadows = self.ui.project_settings.soft_shadows;
@@ -7307,6 +7311,28 @@ impl StudioHost {
                     };
                     let _ = std::fs::remove_file(&pak_tmp_path);
 
+                    let resolved_custom_icon = {
+                        let proj_root = active_proj
+                            .as_deref()
+                            .map(|n| self.ui.storage.project_dir(n));
+                        let raw = self.ui.project_settings.custom_icon_path.trim();
+                        if !raw.is_empty() {
+                            let p = std::path::PathBuf::from(raw);
+                            let full = if p.is_absolute() {
+                                p
+                            } else if let Some(ref root) = proj_root {
+                                root.join(p)
+                            } else {
+                                p
+                            };
+                            Some(full.to_string_lossy().into_owned())
+                        } else {
+                            proj_root
+                                .map(|root| root.join("icon.png"))
+                                .filter(|p| p.is_file())
+                                .map(|p| p.to_string_lossy().into_owned())
+                        }
+                    };
                     let spec = ExportBuildSpec {
                         app_name: app_name.clone(),
                         package_id: package_id.clone(),
@@ -7317,6 +7343,7 @@ impl StudioHost {
                         renderer_preference: self.ui.project_settings.renderer_preference.clone(),
                         target_fps: self.ui.project_settings.target_fps,
                         use_gradle,
+                        custom_icon_path: resolved_custom_icon,
                     };
 
                     let vault_dir = scene
@@ -7330,8 +7357,15 @@ impl StudioHost {
                             if use_gradle {
                                 export_android_gradle_project(&pak_bytes, &spec, &out_path)
                             } else {
+                                let effective_tpl = if template_path.is_file() {
+                                    template_path.clone()
+                                } else if let Some(self_apk) = &scene.android_template_apk_path {
+                                    self_apk.clone()
+                                } else {
+                                    template_path.clone()
+                                };
                                 export_android_apk_from_template_signed(
-                                    &template_path,
+                                    &effective_tpl,
                                     &pak_bytes,
                                     &spec,
                                     &out_path,
@@ -7456,13 +7490,38 @@ impl StudioHost {
                         }
                     }
                 }
+                StudioAction::McpSavePublicUrl(public_url) => {
+                    let vault_dir = scene
+                        .signing_key_vault_dir
+                        .clone()
+                        .unwrap_or_else(default_external_key_vault_dir);
+                    if let Some(mut id) = self.mcp_identity.clone() {
+                        let normalized = bbe_engine::mcp::normalize_public_base_url(&public_url);
+                        id.public_url = normalized.clone();
+                        if let Ok(path) = bbe_engine::mcp::save_device_identity(&vault_dir, &id) {
+                            id.vault_file_path = path.to_string_lossy().to_string();
+                            scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
+                        }
+                        if let Some(srv) = &self.mcp_server {
+                            srv.update_identity(id.clone());
+                        }
+                        self.ui.mcp_public_url_buf = normalized.clone();
+                        self.mcp_identity = Some(id.clone());
+                        self.ui.mcp_identity = Some(id);
+                        self.ui.mcp_status_notice = Some(if normalized.is_empty() {
+                            "Cleared public HTTPS link.".to_string()
+                        } else {
+                            format!("Attached {normalized}")
+                        });
+                    }
+                }
                 StudioAction::McpSaveRelayUrl(relay_url) => {
                     let vault_dir = scene
                         .signing_key_vault_dir
                         .clone()
                         .unwrap_or_else(default_external_key_vault_dir);
                     if let Some(mut id) = self.mcp_identity.clone() {
-                        id.relay_base_url = relay_url.trim().trim_end_matches('/').to_string();
+                        id.relay_base_url = bbe_engine::mcp::normalize_public_base_url(&relay_url);
                         if let Ok(path) = bbe_engine::mcp::save_device_identity(&vault_dir, &id) {
                             id.vault_file_path = path.to_string_lossy().to_string();
                             scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
@@ -7509,6 +7568,71 @@ impl StudioHost {
         }
     }
 
+    fn boot_standalone_game_from_bbpak(
+        &mut self,
+        scene: &mut super::SharedEditorScene,
+        pak_path: &std::path::Path,
+    ) -> Result<(), String> {
+        let bytes = std::fs::read(pak_path)
+            .map_err(|e| format!("Failed to read standalone game.bbpak: {e}"))?;
+        let archive = bbe_assets::BbpakArchive::from_bytes(&bytes)
+            .map_err(|e| format!("Invalid game.bbpak archive: {e}"))?;
+
+        let runtime_proj_name = "_StandaloneGame";
+        let proj_dir = self.ui.storage.project_dir(runtime_proj_name);
+        std::fs::create_dir_all(&proj_dir)
+            .map_err(|e| format!("Failed to create standalone runtime dir: {e}"))?;
+
+        let mut scene_json_opt: Option<String> = None;
+        let mut main_script_opt: Option<String> = None;
+        for entry in archive.entries() {
+            let clean = entry.name.trim_start_matches('/');
+            if clean.is_empty() || clean.contains("..") {
+                continue;
+            }
+            let dest = proj_dir.join(clean);
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(&dest, entry.data);
+            if clean == "scenes/main.bbscene" {
+                scene_json_opt = std::str::from_utf8(entry.data).ok().map(|s| s.to_string());
+            } else if clean == "scripts/main.bb" {
+                main_script_opt = std::str::from_utf8(entry.data).ok().map(|s| s.to_string());
+            }
+        }
+
+        let scene_json = scene_json_opt
+            .ok_or_else(|| "game.bbpak missing scenes/main.bbscene".to_string())?;
+        let mut doc: bbe_editor_ui::SceneDocument = serde_json::from_str(&scene_json)
+            .map_err(|e| format!("Failed to parse scenes/main.bbscene: {e}"))?;
+        if let Some(script) = main_script_opt {
+            if !script.trim().is_empty() {
+                doc.main_script = script;
+            }
+        }
+
+        if doc.active_camera_3d().is_none() {
+            let cam_id = doc.add_node(NodeKind::Camera, None);
+            if let Some(cam) = doc.node_by_id_mut(cam_id) {
+                cam.transform.position = [0.0, 2.5, 7.0];
+                cam.camera.is_active = true;
+            }
+        }
+        self.ui.active_project = Some(runtime_proj_name.to_string());
+        self.ui.active_scene_name = doc.name.clone();
+        self.ui.scene = doc;
+        self.ui.standalone_game_mode = true;
+        self.ui.workspace_mode = WorkspaceMode::Mode3D;
+        self.ui.game_mode_active = true;
+        self.ui.playtest_window_mode = bbe_editor_ui::PlaytestWindowMode::Fullscreen;
+        self.ui.playtest_running = true;
+        self.ui.playtest_paused = false;
+        self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+        self.apply_studio_actions(scene, vec![StudioAction::StartPlaytest]);
+        Ok(())
+    }
+
     fn ensure_mcp_initialized(&mut self, scene: &mut super::SharedEditorScene) {
         if self.mcp_initialized {
             if let Some(srv) = &self.mcp_server {
@@ -7526,6 +7650,7 @@ impl StudioHost {
                 if !id.vault_file_path.is_empty() {
                     scene.pending_key_mirror_path = Some(id.vault_file_path.clone());
                 }
+                self.ui.mcp_public_url_buf = id.public_url.clone();
                 self.ui.mcp_relay_url_buf = id.relay_base_url.clone();
                 self.ui.mcp_identity = Some(id.clone());
                 self.mcp_identity = Some(id.clone());
@@ -7548,16 +7673,37 @@ impl StudioHost {
     }
 
     fn drain_mcp_requests(&mut self, scene: &mut super::SharedEditorScene) {
+        const MAX_MCP_TOOLS_PER_FRAME: usize = 2;
+        const MAX_MCP_BUDGET: std::time::Duration = std::time::Duration::from_millis(6);
+
         let mut pending = Vec::new();
         if let Some(srv) = &self.mcp_server {
-            while let Ok(req) = srv.rx.try_recv() {
-                pending.push(req);
+            while pending.len() < MAX_MCP_TOOLS_PER_FRAME {
+                match srv.rx.try_recv() {
+                    Ok(req) => pending.push(req),
+                    Err(_) => break,
+                }
             }
-            self.ui.mcp_stats = srv.stats();
+            let key = srv.stats_snapshot_key();
+            if !pending.is_empty() || key != self.mcp_last_stats_key || self.ui.mcp_modal_open {
+                self.ui.mcp_stats = srv.stats();
+                self.mcp_last_stats_key = key;
+            }
         }
-        for req in pending {
+        if pending.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        for (idx, req) in pending.into_iter().enumerate() {
             let result = self.execute_mcp_tool(scene, &req.tool_name, &req.arguments);
             let _ = req.reply_tx.send(result);
+            if idx + 1 < MAX_MCP_TOOLS_PER_FRAME && started.elapsed() >= MAX_MCP_BUDGET {
+                break;
+            }
+        }
+        if let Some(srv) = &self.mcp_server {
+            self.ui.mcp_stats = srv.stats();
+            self.mcp_last_stats_key = srv.stats_snapshot_key();
         }
     }
 
@@ -8945,6 +9091,178 @@ impl StudioHost {
                 self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
                 Ok(json!({ "node_id": node_id, "light": out }))
             }
+            "set_environment_world" => {
+                if let Some(env_patch) = args.get("environment_patch") {
+                    let mut cur = serde_json::to_value(&self.ui.scene.environment)
+                        .map_err(|e| format!("Failed to serialize environment: {e}"))?;
+                    bbe_engine::mcp::deep_merge_json(&mut cur, env_patch);
+                    self.ui.scene.environment = serde_json::from_value(cur)
+                        .map_err(|e| format!("Invalid environment_patch: {e}"))?;
+                    self.ui.dirty = true;
+                    self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                }
+                if let Some(pp_patch) = args.get("post_process_patch") {
+                    let mut cur = serde_json::to_value(&self.ui.scene.post_process)
+                        .map_err(|e| format!("Failed to serialize post_process: {e}"))?;
+                    bbe_engine::mcp::deep_merge_json(&mut cur, pp_patch);
+                    self.ui.scene.post_process = serde_json::from_value(cur)
+                        .map_err(|e| format!("Invalid post_process_patch: {e}"))?;
+                    self.ui.dirty = true;
+                    self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                }
+                Ok(json!({
+                    "environment": serde_json::to_value(&self.ui.scene.environment).unwrap_or_else(|_| json!({})),
+                    "post_process": serde_json::to_value(&self.ui.scene.post_process).unwrap_or_else(|_| json!({})),
+                }))
+            }
+            "set_physics_and_collider" => {
+                let node_id = args
+                    .get("node_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| "Missing required integer `node_id`".to_string())?
+                    as u32;
+                let node = self
+                    .ui
+                    .scene
+                    .node_by_id_mut(node_id)
+                    .ok_or_else(|| format!("Node {node_id} not found"))?;
+                if let Some(phys_patch) = args.get("physics_patch") {
+                    let mut cur = serde_json::to_value(&node.physics)
+                        .map_err(|e| format!("Serialize physics failed: {e}"))?;
+                    bbe_engine::mcp::deep_merge_json(&mut cur, phys_patch);
+                    node.physics = serde_json::from_value(cur)
+                        .map_err(|e| format!("Invalid physics_patch: {e}"))?;
+                }
+                if let Some(col_patch) = args.get("collider_patch") {
+                    let mut cur = serde_json::to_value(&node.collider)
+                        .map_err(|e| format!("Serialize collider failed: {e}"))?;
+                    bbe_engine::mcp::deep_merge_json(&mut cur, col_patch);
+                    node.collider = serde_json::from_value(cur)
+                        .map_err(|e| format!("Invalid collider_patch: {e}"))?;
+                }
+                if let Some(has_cb) = args.get("has_character_body").and_then(|v| v.as_bool()) {
+                    node.has_character_body = has_cb;
+                }
+                if let Some(cb_patch) = args.get("character_body_patch") {
+                    node.has_character_body = true;
+                    let mut cur = serde_json::to_value(&node.character_body)
+                        .map_err(|e| format!("Serialize character_body failed: {e}"))?;
+                    bbe_engine::mcp::deep_merge_json(&mut cur, cb_patch);
+                    node.character_body = serde_json::from_value(cur)
+                        .map_err(|e| format!("Invalid character_body_patch: {e}"))?;
+                }
+                let out = json!({
+                    "node_id": node_id,
+                    "physics": serde_json::to_value(&node.physics).unwrap_or_else(|_| json!({})),
+                    "collider": serde_json::to_value(&node.collider).unwrap_or_else(|_| json!({})),
+                    "has_character_body": node.has_character_body,
+                    "character_body": serde_json::to_value(&node.character_body).unwrap_or_else(|_| json!({})),
+                });
+                self.ui.dirty = true;
+                self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                Ok(out)
+            }
+            "shader_code" => {
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `action` (`read` or `write`)".to_string())?;
+                let rel = args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing required string `path`".to_string())?;
+                let full = self.safe_project_file_path(rel)?;
+                match action {
+                    "read" => {
+                        let source = std::fs::read_to_string(&full)
+                            .map_err(|e| format!("Failed to read shader `{rel}`: {e}"))?;
+                        Ok(json!({ "path": rel, "source": source }))
+                    }
+                    "write" => {
+                        let source = args
+                            .get("source")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| "Missing required string `source`".to_string())?;
+                        if let Some(parent) = full.parent() {
+                            std::fs::create_dir_all(parent)
+                                .map_err(|e| format!("Failed to create shader dir: {e}"))?;
+                        }
+                        std::fs::write(&full, source.as_bytes())
+                            .map_err(|e| format!("Failed to write shader `{rel}`: {e}"))?;
+                        self.ui.scene_revision = self.ui.scene_revision.wrapping_add(1);
+                        Ok(json!({ "written": true, "path": rel, "bytes": source.len() }))
+                    }
+                    other => Err(format!("Unsupported shader_code action `{other}`")),
+                }
+            }
+            "export_project_apk" => {
+                let fmt = args
+                    .get("format")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("bbpak")
+                    .to_ascii_lowercase();
+                let proj = self
+                    .ui
+                    .active_project
+                    .clone()
+                    .ok_or_else(|| "No active project open".to_string())?;
+                let exports_dir = self.ui.storage.exports_dir(&proj);
+                let _ = std::fs::create_dir_all(&exports_dir);
+                let app_name = self.ui.project_settings.app_name.clone();
+                let pkg = self.ui.project_settings.package_id.clone();
+                if fmt == "bbpak" {
+                    let out_path = exports_dir.join(format!("{proj}.bbpak"));
+                    self.apply_studio_actions(
+                        scene,
+                        vec![StudioAction::ExportBbpak {
+                            app_name,
+                            package_id: pkg,
+                            out_path: out_path.clone(),
+                        }],
+                    );
+                    let status = self.ui.export_last_status.clone();
+                    match status {
+                        Some(Ok(msg)) => Ok(json!({
+                            "exported": true,
+                            "format": "bbpak",
+                            "output_path": out_path.to_string_lossy(),
+                            "message": msg,
+                        })),
+                        Some(Err(err)) => Err(err),
+                        None => Ok(json!({ "exported": true, "output_path": out_path.to_string_lossy() })),
+                    }
+                } else if fmt == "android_apk" {
+                    let out_path = exports_dir.join(format!("{proj}.apk"));
+                    let tpl_path = self.ui.storage.templates_dir().join("bbe-android-template.apk");
+                    self.apply_studio_actions(
+                        scene,
+                        vec![StudioAction::ExportGame {
+                            target: bbe_editor_ui::ExportGameTarget::AndroidApk,
+                            app_name,
+                            package_id: pkg,
+                            version_code: self.ui.project_settings.version_code,
+                            version_name: self.ui.project_settings.version_name.clone(),
+                            permissions: Vec::new(),
+                            use_gradle: false,
+                            template_path: tpl_path,
+                            out_path: out_path.clone(),
+                        }],
+                    );
+                    match self.ui.export_last_status.clone() {
+                        Some(Ok(msg)) => Ok(json!({
+                            "exported": true,
+                            "format": "android_apk",
+                            "output_path": out_path.to_string_lossy(),
+                            "signing_key": self.ui.signing_key_info,
+                            "message": msg,
+                        })),
+                        Some(Err(err)) => Err(err),
+                        None => Ok(json!({ "exported": true, "output_path": out_path.to_string_lossy() })),
+                    }
+                } else {
+                    Err(format!("Unsupported export format `{fmt}` (expected `bbpak` or `android_apk`)"))
+                }
+            }
             other => Err(format!("Unknown MCP tool `{other}`")),
         }
     }
@@ -10297,6 +10615,9 @@ impl StudioHost {
             if self.ui.signing_key_vault_dir.is_none() {
                 self.ui.signing_key_vault_dir = scene.signing_key_vault_dir.clone();
             }
+            if self.ui.android_template_apk_path.is_none() {
+                self.ui.android_template_apk_path = scene.android_template_apk_path.clone();
+            }
             (
                 scene.params.camera_yaw,
                 scene.params.camera_pitch,
@@ -10365,6 +10686,21 @@ impl StudioHost {
 
         let mut has_audio_cues = false;
         if let Ok(mut scene) = super::scene_state().lock() {
+            for cmd in &full_output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = cmd {
+                    if !text.is_empty() {
+                        scene.pending_clipboard_text = Some(text.clone());
+                    }
+                }
+            }
+            if !self.standalone_booted {
+                if let Some(pak_path) = scene.standalone_game_pak_path.clone() {
+                    self.standalone_booted = true;
+                    if let Err(err) = self.boot_standalone_game_from_bbpak(&mut scene, &pak_path) {
+                        self.ui.log_error(format!("Standalone game boot failed: {err}"));
+                    }
+                }
+            }
             self.ensure_mcp_initialized(&mut scene);
             self.drain_mcp_requests(&mut scene);
             if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
@@ -10780,9 +11116,7 @@ impl StudioHost {
 
         let joy_allowed = !self.ui.playtest_running
             && self.ui.workspace_mode == WorkspaceMode::Mode3D
-            && !self.ui.settings_modal
-            && !self.ui.project_settings_open
-            && !self.ui.save_prefab_modal
+            && !self.ui.any_modal_open()
             && self.ui.active_project.is_some();
         let post_insets = crate::input_queue::atomic_insets();
         post_insets.set_viewport_rect_with_ppp(
@@ -14845,6 +15179,121 @@ f 5 7 8
             .execute_mcp_tool(&mut scene, "observe_live_scene", &serde_json::json!({}))
             .expect("observe_live_scene");
         assert!(obs["nodes"].as_array().unwrap().iter().any(|n| n["name"] == "AnimCube"));
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn standalone_game_apk_boots_directly_from_bbpak_in_fullscreen() {
+        let mut host = StudioHost::new();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "bbe_standalone_boot_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        host.ui = bbe_editor_ui::BbeStudioUi::new(tmp_root.clone());
+        let _ = host.ui.storage.create_project("ShipGame", "3d").expect("create project");
+        host.ui.active_project = Some("ShipGame".to_string());
+        let mut scene = crate::SharedEditorScene::default();
+
+        // Export project to .bbpak via MCP tool
+        let exp = host
+            .execute_mcp_tool(
+                &mut scene,
+                "export_project_apk",
+                &serde_json::json!({ "format": "bbpak" }),
+            )
+            .expect("export bbpak");
+        let pak_path = std::path::PathBuf::from(exp["output_path"].as_str().unwrap());
+        assert!(pak_path.is_file(), "exported .bbpak must exist");
+
+        // Boot a brand-new host directly in standalone game mode from the exported .bbpak
+        let mut player_host = StudioHost::new();
+        player_host.ui = bbe_editor_ui::BbeStudioUi::new(tmp_root.join("player_runtime"));
+        let mut player_scene = crate::SharedEditorScene::default();
+        player_host
+            .boot_standalone_game_from_bbpak(&mut player_scene, &pak_path)
+            .expect("standalone boot");
+        assert!(player_host.ui.standalone_game_mode);
+        assert!(player_host.ui.playtest_running);
+        assert_eq!(
+            player_host.ui.playtest_window_mode,
+            bbe_editor_ui::PlaytestWindowMode::Fullscreen
+        );
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[test]
+    fn mcp_environment_physics_and_shader_tools_update_live_scene() {
+        let mut host = StudioHost::new();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "bbe_mcp_env_phys_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        host.ui = bbe_editor_ui::BbeStudioUi::new(tmp_root.clone());
+        let _ = host.ui.storage.create_project("EnvPhysGame", "3d").expect("create project");
+        host.ui.active_project = Some("EnvPhysGame".to_string());
+        let mut scene = crate::SharedEditorScene::default();
+
+        // Environment + PostProcess
+        let env_res = host
+            .execute_mcp_tool(
+                &mut scene,
+                "set_environment_world",
+                &serde_json::json!({
+                    "post_process_patch": { "bloom_intensity": 0.85 }
+                }),
+            )
+            .expect("set_environment_world");
+        assert!((env_res["post_process"]["bloom_intensity"].as_f64().unwrap() - 0.85).abs() < 0.01);
+
+        // Physics + Collider + CharacterBody
+        let cube = host
+            .execute_mcp_tool(
+                &mut scene,
+                "create_node",
+                &serde_json::json!({ "kind": "Cube", "name": "PlayerBox" }),
+            )
+            .expect("create cube");
+        let cid = cube["node_id"].as_u64().unwrap() as u32;
+        let phys = host
+            .execute_mcp_tool(
+                &mut scene,
+                "set_physics_and_collider",
+                &serde_json::json!({
+                    "node_id": cid,
+                    "physics_patch": { "enabled": true, "mass": 4.5 },
+                    "collider_patch": { "enabled": true, "is_trigger": true },
+                    "has_character_body": true,
+                    "character_body_patch": { "move_speed": 9.5 }
+                }),
+            )
+            .expect("set_physics_and_collider");
+        assert_eq!(phys["physics"]["enabled"], true);
+        assert_eq!(phys["collider"]["is_trigger"], true);
+        assert_eq!(phys["has_character_body"], true);
+        assert!((phys["character_body"]["move_speed"].as_f64().unwrap() - 9.5).abs() < 0.01);
+
+        // Shader write & read
+        host.execute_mcp_tool(
+            &mut scene,
+            "shader_code",
+            &serde_json::json!({ "action": "write", "path": "shaders/glow.wgsl", "source": "// glow shader" }),
+        )
+        .expect("write shader");
+        let sh = host
+            .execute_mcp_tool(
+                &mut scene,
+                "shader_code",
+                &serde_json::json!({ "action": "read", "path": "shaders/glow.wgsl" }),
+            )
+            .expect("read shader");
+        assert_eq!(sh["source"], "// glow shader");
 
         let _ = std::fs::remove_dir_all(&tmp_root);
     }

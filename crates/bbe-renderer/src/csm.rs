@@ -148,7 +148,7 @@ pub fn compute_camera_following_shadow_matrix(
     let light_basis = Mat4::look_at_rh(Vec3::ZERO, -sun_dir, up);
     let inv_light_basis = light_basis.inverse();
     let resolution = shadow_map_resolution.max(1) as f32;
-    let clamped_dist = shadow_distance.abs().clamp(12.0, 120.0);
+    let clamped_dist = shadow_distance.abs().clamp(4.0, 500.0);
     let radius = ((clamped_dist * 0.5) * 4.0).ceil() / 4.0;
     let texel_world_size = (2.0 * radius) / resolution;
 
@@ -638,11 +638,11 @@ mod tests {
     fn camera_following_shadow_matrix_honors_and_clamps_shadow_distance() {
         let sun_dir = Vec3::new(0.45, 0.78, 0.42).normalize();
         let focus = Vec3::ZERO;
-        let mat_tight = compute_camera_following_shadow_matrix(focus, sun_dir, 12.0, 1024);
-        let mat_below = compute_camera_following_shadow_matrix(focus, sun_dir, 4.0, 1024);
+        let mat_tight = compute_camera_following_shadow_matrix(focus, sun_dir, 4.0, 1024);
+        let mat_below = compute_camera_following_shadow_matrix(focus, sun_dir, 1.0, 1024);
         let mat_default = compute_camera_following_shadow_matrix(focus, sun_dir, 36.0, 1024);
-        let mat_wide = compute_camera_following_shadow_matrix(focus, sun_dir, 120.0, 1024);
-        let mat_above = compute_camera_following_shadow_matrix(focus, sun_dir, 240.0, 1024);
+        let mat_wide = compute_camera_following_shadow_matrix(focus, sun_dir, 500.0, 1024);
+        let mat_above = compute_camera_following_shadow_matrix(focus, sun_dir, 900.0, 1024);
 
         assert_eq!(mat_tight, mat_below);
         assert_eq!(mat_wide, mat_above);

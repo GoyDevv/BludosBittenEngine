@@ -1858,6 +1858,27 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "set_fog"
             | "set_postfx_param"
             | "set_sky_exposure"
+            | "set_gi_enabled"
+            | "get_gi_enabled"
+            | "set_gi_preset"
+            | "set_gi_intensity"
+            | "get_gi_intensity"
+            | "set_gi_bounce"
+            | "get_gi_bounce"
+            | "set_gi_multi_bounce"
+            | "get_gi_multi_bounce"
+            | "set_gi_sky"
+            | "get_gi_sky"
+            | "set_gi_sun_bounce"
+            | "get_gi_sun_bounce"
+            | "set_gi_ground"
+            | "get_gi_ground"
+            | "set_gi_albedo"
+            | "get_gi_albedo"
+            | "set_gi_ambient"
+            | "get_gi_ambient"
+            | "set_gi_range"
+            | "get_gi_range"
             | "to_str"
             | "str_contains"
             | "rand_range"
@@ -2426,6 +2447,27 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         ("set_fog(enabled, density, r, g, b)", "set_fog(", "Toggle and configure atmospheric distance fog at runtime"),
         ("set_postfx_param(slot, value)", "set_postfx_param(", "Set post-processing parameter slot (0=exp,1=contrast,2=sat,3=vig,4=bloom,5=grain,6=chroma,7=sharp)"),
         ("set_sky_exposure(exposure)", "set_sky_exposure(", "Set sky/environment exposure at runtime"),
+        ("set_gi_enabled(enabled)", "set_gi_enabled(", "Enable (1) or disable (0) live Voxel Global Illumination"),
+        ("get_gi_enabled()", "get_gi_enabled()", "Read whether Global Illumination is currently enabled (1 or 0)"),
+        ("set_gi_preset(preset)", "set_gi_preset(", "Apply GI preset: studio, outdoor, indoor, torchlight, cinematic, performance, off"),
+        ("set_gi_intensity(val)", "set_gi_intensity(", "Set Global Illumination intensity (0.0..3.0)"),
+        ("get_gi_intensity()", "get_gi_intensity()", "Read current Global Illumination intensity"),
+        ("set_gi_bounce(val)", "set_gi_bounce(", "Set Global Illumination bounce strength (0.0..2.0)"),
+        ("get_gi_bounce()", "get_gi_bounce()", "Read current Global Illumination bounce strength"),
+        ("set_gi_multi_bounce(enabled)", "set_gi_multi_bounce(", "Enable (1) or disable (0) multi-bounce radiosity"),
+        ("get_gi_multi_bounce()", "get_gi_multi_bounce()", "Read whether multi-bounce GI is enabled (1 or 0)"),
+        ("set_gi_sky(val)", "set_gi_sky(", "Set GI sky ambient strength (0.0..2.5)"),
+        ("get_gi_sky()", "get_gi_sky()", "Read current GI sky strength"),
+        ("set_gi_sun_bounce(val)", "set_gi_sun_bounce(", "Set GI sun bounce strength (0.0..2.5)"),
+        ("get_gi_sun_bounce()", "get_gi_sun_bounce()", "Read current GI sun bounce strength"),
+        ("set_gi_ground(val)", "set_gi_ground(", "Set GI ground factor (0.0..1.5)"),
+        ("get_gi_ground()", "get_gi_ground()", "Read current GI ground factor"),
+        ("set_gi_albedo(val)", "set_gi_albedo(", "Set GI bounce albedo reflectivity (0.0..1.0)"),
+        ("get_gi_albedo()", "get_gi_albedo()", "Read current GI bounce albedo"),
+        ("set_gi_ambient(val)", "set_gi_ambient(", "Set GI ambient fill (0.0..1.5)"),
+        ("get_gi_ambient()", "get_gi_ambient()", "Read current GI ambient fill"),
+        ("set_gi_range(meters)", "set_gi_range(", "Set GI voxel volume probe range in meters (6.0..64.0)"),
+        ("get_gi_range()", "get_gi_range()", "Read current GI voxel volume probe range"),
         ("to_str(val)", "to_str(", "Convert a number to a string"),
         ("str_contains(haystack, needle)", "str_contains(", "1.0 if haystack contains needle substring"),
         ("rand_range(min, max)", "rand_range(", "Random f64 uniformly distributed in [min, max)"),

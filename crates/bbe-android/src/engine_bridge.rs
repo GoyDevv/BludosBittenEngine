@@ -6,7 +6,7 @@ use jni::EnvUnowned;
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jint, jstring};
 
-static ACTIVE_QUALITY_PRESET: AtomicU8 = AtomicU8::new(1); // BalancedMobile default
+static ACTIVE_QUALITY_PRESET: AtomicU8 = AtomicU8::new(2); // Native full-res default (no silent downgrade)
 
 pub fn set_quality_preset(preset_id: u8) -> String {
     let preset = MobileQualityPreset::from_u8(preset_id);

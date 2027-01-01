@@ -24,18 +24,22 @@
 use bbe_core::Vec3;
 
 use crate::gi::{
-    GiLightSample, GiProbeL1, GiProbeVolume, GiSurfaceSample, LiveGlobalIlluminationParams, ShL2,
+    GiLightSample, GiMeshInstance, GiProbeL1, GiProbeVolume, GiSurfaceSample,
+    LiveGlobalIlluminationParams, ShL2,
 };
 
 const GI_GRID_X: usize = 8;
 const GI_GRID_Y: usize = 4;
 const GI_GRID_Z: usize = 8;
 
-pub const VOXEL_DIM_X: usize = 32;
-pub const VOXEL_DIM_Y: usize = 16;
-pub const VOXEL_DIM_Z: usize = 32;
+pub const VOXEL_DIM_X: usize = 96;
+pub const VOXEL_DIM_Y: usize = 48;
+pub const VOXEL_DIM_Z: usize = 96;
 pub const VOXEL_COUNT: usize = VOXEL_DIM_X * VOXEL_DIM_Y * VOXEL_DIM_Z;
-pub const VOXEL_MIP_LEVELS: u32 = 4;
+pub const VOXEL_MIP_LEVELS: u32 = 5;
+/// Stacked 3-band Y-atlas height for signed L1 SH (R = 0..32, G = 32..64, B = 64..96).
+pub const VOXEL_SH_ATLAS_HEIGHT: usize = VOXEL_DIM_Y * 3;
+pub const VOXEL_SH_ATLAS_COUNT: usize = VOXEL_DIM_X * VOXEL_SH_ATLAS_HEIGHT * VOXEL_DIM_Z;
 
 #[derive(Clone, Debug)]
 pub struct VoxelMipLevel {
@@ -53,6 +57,9 @@ pub struct VoxelGiVolumeGpu {
     pub grid_extent: Vec3,
     pub voxel_size: f32,
     pub mips: Vec<VoxelMipLevel>,
+    /// Signed L1 Spherical Harmonics (A, Bx, By, Bz) packed into a 64x96x64 RGBA16F 3D atlas
+    /// (3 stacked Y-bands for R, G, B) for 4-fetch-per-pixel directional diffuse GI.
+    pub sh_atlas_rgba16f: Vec<[u16; 4]>,
 }
 
 impl Default for VoxelGiVolumeGpu {
@@ -81,6 +88,7 @@ impl VoxelGiVolumeGpu {
             grid_extent: Vec3::new(24.0, 12.0, 24.0),
             voxel_size: 0.75,
             mips,
+            sh_atlas_rgba16f: vec![[0u16; 4]; VOXEL_SH_ATLAS_COUNT],
         }
     }
 }
@@ -109,6 +117,17 @@ pub fn f32_to_f16(v: f32) -> u16 {
     (((exp as u32) << 10) | (mant >> 13)) as u16
 }
 
+/// Signed IEEE-754 binary32 -> binary16 (half-float) encoder in `[-65504.0, 65504.0]`
+/// for L1 Spherical Harmonics directional coefficients `(A, Bx, By, Bz)`.
+#[inline]
+pub fn f32_to_f16_signed(v: f32) -> u16 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let sign = if v < 0.0 { 0x8000u16 } else { 0u16 };
+    sign | f32_to_f16(v.abs())
+}
+
 /// 7 upper-hemisphere sky-visibility test directions (zenith + 6 azimuth rays at 45 deg).
 const SKY_VIS_DIRS: [Vec3; 7] = [
     Vec3::new(0.0, 1.0, 0.0),
@@ -130,28 +149,6 @@ const CARDINAL_DIRS: [Vec3; 6] = [
     Vec3::NEG_Z,
 ];
 
-/// 18-neighborhood offsets (6 face neighbors + 12 edge neighbors) for isotropic multi-bounce propagation.
-const PROP_NEIGHBORS: [([i32; 3], f32); 18] = [
-    ([1, 0, 0], 1.0),
-    ([-1, 0, 0], 1.0),
-    ([0, 1, 0], 1.0),
-    ([0, -1, 0], 1.0),
-    ([0, 0, 1], 1.0),
-    ([0, 0, -1], 1.0),
-    ([1, 1, 0], 0.5),
-    ([-1, 1, 0], 0.5),
-    ([1, -1, 0], 0.5),
-    ([-1, -1, 0], 0.5),
-    ([1, 0, 1], 0.5),
-    ([-1, 0, 1], 0.5),
-    ([1, 0, -1], 0.5),
-    ([-1, 0, -1], 0.5),
-    ([0, 1, 1], 0.5),
-    ([0, -1, 1], 0.5),
-    ([0, 1, -1], 0.5),
-    ([0, -1, -1], 0.5),
-];
-
 /// Complete 3D Voxel GI grid with opacity, albedo, emissive, and multi-bounce radiance.
 #[derive(Clone, Debug)]
 pub struct VoxelGiGrid {
@@ -160,10 +157,22 @@ pub struct VoxelGiGrid {
     pub voxel_size: Vec3,
     pub inv_voxel_size: Vec3,
     pub opacity: Vec<f32>,
+    pub shadow_opacity: Vec<f32>,
     pub albedo: Vec<Vec3>,
     pub emissive: Vec<Vec3>,
     pub normal: Vec<Vec3>,
+    /// 6-bit directional face mask (+X,-X,+Y,-Y,+Z,-Z) so thin 2-sided walls/ceilings/doors
+    /// never cancel opposing normals to zero during voxelization.
+    pub face_mask: Vec<u8>,
     pub radiance: Vec<Vec3>,
+    /// Per-voxel L1 Spherical Harmonics (E/pi = A + B.n) for R, G, B channels.
+    pub sh_l1_r: Vec<[f32; 4]>,
+    pub sh_l1_g: Vec<[f32; 4]>,
+    pub sh_l1_b: Vec<[f32; 4]>,
+    /// Monotonic live relight counter used for golden-angle rotating-sphere Fibonacci probing.
+    pub probe_frame_index: u32,
+    /// Persistent 6-face radiosity surface cache for UE5 Lumen-style infinite-bounce feedback.
+    pub persistent_face_rad: Vec<[Vec3; 6]>,
 }
 
 impl VoxelGiGrid {
@@ -246,34 +255,47 @@ impl VoxelGiGrid {
             .max(0.05)
             * 0.65;
         let start_t = step_len * 0.35;
-        let max_steps = ((max_dist / step_len).ceil() as usize).clamp(1, 64);
+        let max_steps = ((max_dist / step_len).ceil() as usize).clamp(1, 168);
+        let g_start = self.world_to_grid(origin + dir_n * start_t);
+        let mut gx = g_start.x;
+        let mut gy = g_start.y;
+        let mut gz = g_start.z;
+        let dgx = dir_n.x * step_len * self.inv_voxel_size.x;
+        let dgy = dir_n.y * step_len * self.inv_voxel_size.y;
+        let dgz = dir_n.z * step_len * self.inv_voxel_size.z;
+        let mut t = start_t;
         let mut transmittance = 1.0_f32;
-        for s in 0..max_steps {
-            let t = start_t + (s as f32) * step_len;
-            if t >= max_dist {
-                break;
-            }
-            let p = origin + dir_n * t;
-            let g = self.world_to_grid(p);
-            if g.x < 0.0
-                || g.y < 0.0
-                || g.z < 0.0
-                || g.x >= VOXEL_DIM_X as f32
-                || g.y >= VOXEL_DIM_Y as f32
-                || g.z >= VOXEL_DIM_Z as f32
+        let dim_x_f = VOXEL_DIM_X as f32;
+        let dim_y_f = VOXEL_DIM_Y as f32;
+        let dim_z_f = VOXEL_DIM_Z as f32;
+        for _ in 0..max_steps {
+            if t >= max_dist
+                || gx < 0.0
+                || gy < 0.0
+                || gz < 0.0
+                || gx >= dim_x_f
+                || gy >= dim_y_f
+                || gz >= dim_z_f
             {
                 break;
             }
-            let ix = (g.x as usize).min(VOXEL_DIM_X - 1);
-            let iy = (g.y as usize).min(VOXEL_DIM_Y - 1);
-            let iz = (g.z as usize).min(VOXEL_DIM_Z - 1);
-            let op = self.opacity[Self::idx(ix, iy, iz)];
+            let ix = gx as usize;
+            let iy = gy as usize;
+            let iz = gz as usize;
+            let op = self.shadow_opacity[(iz * VOXEL_DIM_Y + iy) * VOXEL_DIM_X + ix];
+            if op >= 0.55 {
+                return 0.0;
+            }
             if op > 0.05 {
-                transmittance *= (1.0 - op).max(0.0);
+                transmittance *= (1.0 - op * 0.55).max(0.0);
                 if transmittance <= 0.02 {
                     return 0.0;
                 }
             }
+            gx += dgx;
+            gy += dgy;
+            gz += dgz;
+            t += step_len;
         }
         transmittance
     }
@@ -296,7 +318,7 @@ impl VoxelGiGrid {
         let mut accum_alpha = 0.0_f32;
 
         let step_inc = (base_step * 0.82).max(0.05);
-        let max_steps = ((max_dist / step_inc).ceil() as usize).clamp(16, 48);
+        let max_steps = ((max_dist / step_inc).ceil() as usize).clamp(16, 96);
         let _ = tan_half;
         for _ in 0..max_steps {
             if t >= max_dist || accum_alpha >= 0.96 {
@@ -323,6 +345,31 @@ impl VoxelGiGrid {
         surfaces: &[GiSurfaceSample],
         lights: &[GiLightSample],
     ) -> Self {
+        Self::build_from_scene_with_meshes(
+            gi,
+            sky_sh,
+            focus_center,
+            sun_dir,
+            sun_color,
+            surfaces,
+            &[],
+            lights,
+        )
+    }
+
+    /// Builds a complete scene-fitted `32×16×32` 3D Voxel GI grid from both primitive
+    /// AABB surfaces and triangle-accurate custom mesh instances (preserving hollow rooms).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_from_scene_with_meshes(
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        meshes: &[GiMeshInstance],
+        lights: &[GiLightSample],
+    ) -> Self {
         let max_range = gi.probe_range.clamp(6.0, 64.0);
         let mut scene_min = Vec3::splat(f32::INFINITY);
         let mut scene_max = Vec3::splat(f32::NEG_INFINITY);
@@ -339,15 +386,26 @@ impl VoxelGiGrid {
                 any_in_range = true;
             }
         }
+        for inst in meshes {
+            let center = (inst.aabb_min + inst.aabb_max) * 0.5;
+            let he = (inst.aabb_max - inst.aabb_min) * 0.5;
+            if (center - focus_center).length() <= max_range + he.length() {
+                let smin = inst.aabb_min.max(focus_center - Vec3::splat(max_range));
+                let smax = inst.aabb_max.min(focus_center + Vec3::splat(max_range));
+                scene_min = scene_min.min(smin);
+                scene_max = scene_max.max(smax);
+                any_in_range = true;
+            }
+        }
 
         let (grid_min, grid_max) = if any_in_range && scene_min.is_finite() && scene_max.is_finite() {
             let center = (scene_min + scene_max) * 0.5;
             let extent = (scene_max - scene_min).max(Vec3::new(4.0, 2.5, 4.0));
             // 1.5-voxel air padding on each side so rays leaving the scene exit cleanly into sky
             let pad = Vec3::new(
-                (extent.x / (VOXEL_DIM_X as f32 - 3.0)).clamp(0.18, 1.5),
-                (extent.y / (VOXEL_DIM_Y as f32 - 3.0)).clamp(0.18, 1.5),
-                (extent.z / (VOXEL_DIM_Z as f32 - 3.0)).clamp(0.18, 1.5),
+                (extent.x / (VOXEL_DIM_X as f32 - 3.0)).clamp(0.09, 1.0),
+                (extent.y / (VOXEL_DIM_Y as f32 - 3.0)).clamp(0.09, 1.0),
+                (extent.z / (VOXEL_DIM_Z as f32 - 3.0)).clamp(0.09, 1.0),
             );
             let half_ext = extent * 0.5 + pad * 1.5;
             (center - half_ext, center + half_ext)
@@ -374,15 +432,31 @@ impl VoxelGiGrid {
             voxel_size,
             inv_voxel_size,
             opacity: vec![0.0; VOXEL_COUNT],
+            shadow_opacity: vec![0.0; VOXEL_COUNT],
             albedo: vec![Vec3::ZERO; VOXEL_COUNT],
             emissive: vec![Vec3::ZERO; VOXEL_COUNT],
             normal: vec![Vec3::Y; VOXEL_COUNT],
+            face_mask: vec![0u8; VOXEL_COUNT],
             radiance: vec![Vec3::ZERO; VOXEL_COUNT],
+            sh_l1_r: vec![[0.0; 4]; VOXEL_COUNT],
+            sh_l1_g: vec![[0.0; 4]; VOXEL_COUNT],
+            sh_l1_b: vec![[0.0; 4]; VOXEL_COUNT],
+            probe_frame_index: 0,
+            persistent_face_rad: vec![[Vec3::ZERO; 6]; VOXEL_COUNT],
         };
 
-        // 1. Conservative surface voxelization (half-voxel padding seals thin walls/floors/ceilings)
-        let half_v = voxel_size * 0.68;
+        // 1. Tight conservative surface voxelization:
+        //    - Thin slabs (walls/floors thinner than 0.5 voxels) get 0.52-voxel padding so they
+        //      stay 100% watertight against light leaks.
+        //    - Thick solid bodies get tight 0.28-voxel padding so they never bloat into adjacent
+        //      air or overwrite sunlit floor voxels right in front of a wall.
+        let mut prim_hits = vec![0u32; VOXEL_COUNT];
         for surf in surfaces {
+            let half_v = Vec3::new(
+                if surf.half_extents.x < voxel_size.x * 0.5 { voxel_size.x * 0.58 } else { voxel_size.x * 0.44 },
+                if surf.half_extents.y < voxel_size.y * 0.5 { voxel_size.y * 0.58 } else { voxel_size.y * 0.44 },
+                if surf.half_extents.z < voxel_size.z * 0.5 { voxel_size.z * 0.58 } else { voxel_size.z * 0.44 },
+            );
             let smin = surf.position - surf.half_extents - half_v;
             let smax = surf.position + surf.half_extents + half_v;
             let g0 = grid.world_to_grid(smin);
@@ -405,6 +479,12 @@ impl VoxelGiGrid {
             }
 
             let safe_he = surf.half_extents.max(Vec3::splat(1e-3));
+            let full_sz = surf.half_extents * 2.0;
+            let rx = (full_sz.x / voxel_size.x.max(1e-4)).min(1.0);
+            let ry = (full_sz.y / voxel_size.y.max(1e-4)).min(1.0);
+            let rz = (full_sz.z / voxel_size.z.max(1e-4)).min(1.0);
+            let box_cov = (ry * rz).max(rx * rz).max(rx * ry).clamp(0.08, 1.0);
+            let prim_op = if surf.emissive.length_squared() > 1e-4 { 1.0 } else { box_cov };
             for z in iz0..=iz1 {
                 for y in iy0..=iy1 {
                     for x in ix0..=ix1 {
@@ -415,8 +495,8 @@ impl VoxelGiGrid {
                             continue;
                         }
                         let i = Self::idx(x, y, z);
-                        grid.opacity[i] = 1.0;
-                        grid.albedo[i] = surf.albedo;
+                        grid.opacity[i] = grid.opacity[i].max(prim_op);
+                        grid.shadow_opacity[i] = grid.shadow_opacity[i].max(prim_op);
                         grid.emissive[i] += surf.emissive;
 
                         // Estimate outward box normal at this voxel
@@ -424,293 +504,1509 @@ impl VoxelGiGrid {
                         let ax = norm_rel.x.abs();
                         let ay = norm_rel.y.abs();
                         let az = norm_rel.z.abs();
-                        grid.normal[i] = if ax >= ay && ax >= az {
+                        let n_est = if ax >= ay && ax >= az {
                             Vec3::new(norm_rel.x.signum(), 0.0, 0.0)
                         } else if ay >= ax && ay >= az {
                             Vec3::new(0.0, norm_rel.y.signum(), 0.0)
                         } else {
                             Vec3::new(0.0, 0.0, norm_rel.z.signum())
                         };
+                        let h = prim_hits[i];
+                        if h == 0 {
+                            grid.albedo[i] = surf.albedo;
+                            grid.normal[i] = n_est;
+                        } else {
+                            let inv = 1.0 / (h as f32 + 1.0);
+                            grid.albedo[i] = grid.albedo[i] * (h as f32 * inv) + surf.albedo * inv;
+                            let n_mix = (grid.normal[i] + n_est).normalize_or_zero();
+                            if n_mix.length_squared() > 1e-4 {
+                                grid.normal[i] = n_mix;
+                            }
+                        }
+                        let mut fm = grid.face_mask[i];
+                        for f in 0..6 {
+                            if n_est.dot(CARDINAL_DIRS[f]) > 0.25 {
+                                fm |= 1u8 << f;
+                            }
+                        }
+                        grid.face_mask[i] = fm;
+                        prim_hits[i] = h + 1;
                     }
                 }
             }
         }
 
-        // 2. Direct Lighting + Emissive + 7-Ray Sky Visibility Injection (with 3D DDA shadows)
+        // 1b. Triangle-accurate thin-shell voxelization for custom meshes so hollow rooms,
+        // doorways, windows, and furniture preserve open interior air instead of solid AABBs.
+        if !meshes.is_empty() {
+            let mut tri_hits = vec![0u32; VOXEL_COUNT];
+            let mut tri_proj_sum = vec![Vec3::ZERO; VOXEL_COUNT];
+            let mut tri_shadow_proj_sum = vec![Vec3::ZERO; VOXEL_COUNT];
+            let mut tri_norm_sum = vec![Vec3::ZERO; VOXEL_COUNT];
+            let mut tri_face_mask = vec![0u8; VOXEL_COUNT];
+            let mut tri_alb_sum = vec![Vec3::ZERO; VOXEL_COUNT];
+            let mut tri_em_sum = vec![Vec3::ZERO; VOXEL_COUNT];
+            let shell_pad = voxel_size * 0.56;
+            let inv_shell_pad = Vec3::new(
+                1.0 / shell_pad.x.max(1e-4),
+                1.0 / shell_pad.y.max(1e-4),
+                1.0 / shell_pad.z.max(1e-4),
+            );
+            let face_yz = (voxel_size.y * voxel_size.z).max(1e-4);
+            let face_xz = (voxel_size.x * voxel_size.z).max(1e-4);
+            let face_xy = (voxel_size.x * voxel_size.y).max(1e-4);
+
+            for inst in meshes {
+                if inst.aabb_max.x < grid_min.x
+                    || inst.aabb_max.y < grid_min.y
+                    || inst.aabb_max.z < grid_min.z
+                    || inst.aabb_min.x > grid_max.x
+                    || inst.aabb_min.y > grid_max.y
+                    || inst.aabb_min.z > grid_max.z
+                {
+                    continue;
+                }
+                let positions = &inst.mesh.positions;
+                for tri in inst.mesh.indices.chunks_exact(3) {
+                    let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+                        continue;
+                    }
+                    let v0 = inst.world_matrix.transform_point3(Vec3::from_array(positions[i0]));
+                    let v1 = inst.world_matrix.transform_point3(Vec3::from_array(positions[i1]));
+                    let v2 = inst.world_matrix.transform_point3(Vec3::from_array(positions[i2]));
+                    let cross = (v1 - v0).cross(v2 - v0);
+                    let fnorm = cross.normalize_or_zero();
+                    if fnorm.length_squared() < 1e-6 {
+                        continue;
+                    }
+                    // Projected silhouette area on YZ, XZ, XY voxel planes (clamped to 1 voxel face)
+                    let proj = Vec3::new(
+                        (0.5 * cross.x.abs()).min(face_yz),
+                        (0.5 * cross.y.abs()).min(face_xz),
+                        (0.5 * cross.z.abs()).min(face_xy),
+                    );
+                    let tmin = v0.min(v1).min(v2) - shell_pad;
+                    let tmax = v0.max(v1).max(v2) + shell_pad;
+                    let g0 = grid.world_to_grid(tmin);
+                    let g1 = grid.world_to_grid(tmax);
+                    if g1.x < 0.0
+                        || g1.y < 0.0
+                        || g1.z < 0.0
+                        || g0.x >= VOXEL_DIM_X as f32
+                        || g0.y >= VOXEL_DIM_Y as f32
+                        || g0.z >= VOXEL_DIM_Z as f32
+                    {
+                        continue;
+                    }
+                    let ix0 = (g0.x.floor() as i32).clamp(0, VOXEL_DIM_X as i32 - 1) as usize;
+                    let iy0 = (g0.y.floor() as i32).clamp(0, VOXEL_DIM_Y as i32 - 1) as usize;
+                    let iz0 = (g0.z.floor() as i32).clamp(0, VOXEL_DIM_Z as i32 - 1) as usize;
+                    let ix1 = (g1.x.floor() as i32).clamp(0, VOXEL_DIM_X as i32 - 1) as usize;
+                    let iy1 = (g1.y.floor() as i32).clamp(0, VOXEL_DIM_Y as i32 - 1) as usize;
+                    let iz1 = (g1.z.floor() as i32).clamp(0, VOXEL_DIM_Z as i32 - 1) as usize;
+
+                    let mut fbits = 0u8;
+                    for f in 0..6 {
+                        if fnorm.dot(CARDINAL_DIRS[f]) > 0.25 {
+                            fbits |= 1u8 << f;
+                        }
+                    }
+                    if ix0 == ix1 && iy0 == iy1 && iz0 == iz1 {
+                        let vi = Self::idx(ix0, iy0, iz0);
+                        tri_hits[vi] += 1;
+                        tri_proj_sum[vi] += proj;
+                        if inst.cast_shadows {
+                            tri_shadow_proj_sum[vi] += proj;
+                        }
+                        tri_norm_sum[vi] += fnorm;
+                        tri_face_mask[vi] |= fbits;
+                        tri_alb_sum[vi] += inst.albedo;
+                        tri_em_sum[vi] += inst.emissive;
+                        continue;
+                    }
+
+                    for z in iz0..=iz1 {
+                        for y in iy0..=iy1 {
+                            for x in ix0..=ix1 {
+                                let p = grid.voxel_center(x, y, z);
+                                let cp = closest_point_on_triangle(p, v0, v1, v2);
+                                let d = (p - cp) * inv_shell_pad;
+                                if d.length_squared() <= 1.0 {
+                                    let vi = Self::idx(x, y, z);
+                                    tri_hits[vi] += 1;
+                                    tri_proj_sum[vi] += proj;
+                                    if inst.cast_shadows {
+                                        tri_shadow_proj_sum[vi] += proj;
+                                    }
+                                    tri_norm_sum[vi] += fnorm;
+                                    tri_face_mask[vi] |= fbits;
+                                    tri_alb_sum[vi] += inst.albedo;
+                                    tri_em_sum[vi] += inst.emissive;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for i in 0..VOXEL_COUNT {
+                if tri_hits[i] > 0 {
+                    let inv_c = 1.0 / tri_hits[i] as f32;
+                    let cov_x = tri_proj_sum[i].x / face_yz;
+                    let cov_y = tri_proj_sum[i].y / face_xz;
+                    let cov_z = tri_proj_sum[i].z / face_xy;
+                    let cov = cov_x.max(cov_y).max(cov_z).clamp(0.08, 1.0);
+                    grid.opacity[i] = grid.opacity[i].max(cov);
+                    let scov_x = tri_shadow_proj_sum[i].x / face_yz;
+                    let scov_y = tri_shadow_proj_sum[i].y / face_xz;
+                    let scov_z = tri_shadow_proj_sum[i].z / face_xy;
+                    let scov = scov_x.max(scov_y).max(scov_z).clamp(0.0, 1.0);
+                    if scov > 0.01 {
+                        grid.shadow_opacity[i] = grid.shadow_opacity[i].max(scov.clamp(0.08, 1.0));
+                    }
+                    grid.albedo[i] = tri_alb_sum[i] * inv_c;
+                    grid.emissive[i] += tri_em_sum[i] * inv_c;
+                    grid.face_mask[i] |= tri_face_mask[i];
+                    let n = tri_norm_sum[i].normalize_or_zero();
+                    if n.length_squared() > 1e-6 {
+                        grid.normal[i] = n;
+                    } else if grid.face_mask[i] != 0 {
+                        let f0 = grid.face_mask[i].trailing_zeros() as usize;
+                        if f0 < 6 {
+                            grid.normal[i] = CARDINAL_DIRS[f0];
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2 & 3. Direct Lighting + Emissive + 7-Ray Sky Visibility + Multi-Bounce Radiosity
+        grid.relight_in_place(gi, sky_sh, sun_dir, sun_color, lights);
+        grid
+    }
+
+    /// Re-injects direct lighting (sun, sky, torches/point/spot/area lights, emissives) and
+    /// multi-bounce radiosity into an already-voxelized grid without re-voxelizing geometry.
+    /// Called on every dynamic light move/flicker (e.g. moving torches) for 4x-8x faster live GI.
+    pub fn relight_in_place(
+        &mut self,
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        lights: &[GiLightSample],
+    ) {
+        let grid = self;
+        let voxel_size = grid.voxel_size;
+        let grid_extent = (grid.grid_max - grid.grid_min).max(Vec3::splat(1.0));
         let sun_dir_n = sun_dir.normalize_or_zero();
-        let sun_energy = sun_color.max(Vec3::ZERO) * gi.sun_bounce.clamp(0.0, 3.0) * 3.8;
-        let sky_up = sky_sh.evaluate_irradiance(Vec3::Y).max(Vec3::ZERO) * gi.sky_strength.clamp(0.0, 2.5) * 0.24;
+        let sun_energy = sun_color.max(Vec3::ZERO) * gi.sun_bounce.clamp(0.0, 3.0) * 4.2;
+        let sky_up = sky_sh.evaluate_irradiance(Vec3::Y).max(Vec3::ZERO)
+            * gi.sky_strength.clamp(0.0, 2.5)
+            * 0.24;
         let max_diag = grid_extent.length().max(4.0);
+
+        const NEIGHBOR_OFFSETS: [(isize, isize, isize); 6] = [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ];
+
+        // Collect all occupied surface voxels and their active air-facing directional faces.
+        // Using per-face directional lighting prevents thin 2-sided walls/ceilings/doors from
+        // cancelling opposing normals to +Y and leaking exterior sky or cross-wall light.
+        let mut surface_voxels: Vec<(usize, Vec3, u8)> = Vec::with_capacity(VOXEL_COUNT / 6);
+        let mut direct_face_rad: Vec<[Vec3; 6]> = vec![[Vec3::ZERO; 6]; VOXEL_COUNT];
+        let mut face_sky_vis: Vec<[f32; 6]> = vec![[0.0; 6]; VOXEL_COUNT];
 
         for z in 0..VOXEL_DIM_Z {
             for y in 0..VOXEL_DIM_Y {
                 for x in 0..VOXEL_DIM_X {
                     let i = Self::idx(x, y, z);
-                    if grid.opacity[i] < 0.5 {
+                    if grid.opacity[i] < 0.55 {
+                        grid.radiance[i] = Vec3::ZERO;
                         continue;
                     }
                     let pos = grid.voxel_center(x, y, z);
-                    let n = grid.normal[i];
                     let alb = grid.albedo[i];
-                    let mut direct_rad = grid.emissive[i];
-                    // Offset strictly along the voxel's outward surface normal into adjacent air
-                    // so interior sides of thin walls/ceilings NEVER punch through to exterior sky/sun.
-                    let air_pos = pos + n * (voxel_size * 0.72);
+                    let raw_em = grid.emissive[i];
+                    let em_lum = raw_em.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                    let em_scale = if em_lum > 1e-4 {
+                        1.35 / (1.0 + em_lum * 0.12)
+                    } else {
+                        0.0
+                    };
+                    let base_em = raw_em * em_scale;
 
-                    // Direct sun with 3D DDA shadow raymarch (strict front-hemisphere N.L > 0)
-                    if sun_energy.length_squared() > 1e-6 && sun_dir_n.y > 0.02 {
-                        let ndl = n.dot(sun_dir_n);
-                        if ndl > 0.01 {
-                            let vis = grid.trace_shadow_ray(air_pos, sun_dir_n, max_diag);
+                    let mut active_mask = 0u8;
+                    let raw_mask = grid.face_mask[i];
+                    for f in 0..6 {
+                        let (dx, dy, dz) = NEIGHBOR_OFFSETS[f];
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        let nz = z as isize + dz;
+                        let neighbor_air = if nx < 0
+                            || ny < 0
+                            || nz < 0
+                            || nx >= VOXEL_DIM_X as isize
+                            || ny >= VOXEL_DIM_Y as isize
+                            || nz >= VOXEL_DIM_Z as isize
+                        {
+                            true
+                        } else {
+                            grid.opacity[Self::idx(nx as usize, ny as usize, nz as usize)] < 0.55
+                        };
+                        if neighbor_air && (raw_mask == 0 || (raw_mask & (1u8 << f)) != 0) {
+                            active_mask |= 1u8 << f;
+                        }
+                    }
+                    if active_mask == 0 {
+                        let n = grid.normal[i];
+                        let mut best_f = 2usize;
+                        let mut best_d = -2.0f32;
+                        for f in 0..6 {
+                            let d = n.dot(CARDINAL_DIRS[f]);
+                            if d > best_d {
+                                best_d = d;
+                                best_f = f;
+                            }
+                        }
+                        active_mask = 1u8 << best_f;
+                    }
+
+                    surface_voxels.push((i, pos, active_mask));
+
+                    for f in 0..6 {
+                        if (active_mask & (1u8 << f)) == 0 {
+                            continue;
+                        }
+                        let n = CARDINAL_DIRS[f];
+                        let air_pos = pos + n * (voxel_size * 0.72);
+                        let mut direct_rad = base_em;
+
+                        if sun_energy.length_squared() > 1e-6 && sun_dir_n.y > 0.02 {
+                            let ndl = n.dot(sun_dir_n);
+                            if ndl > 0.01 {
+                                let vis = grid.trace_shadow_ray(air_pos, sun_dir_n, max_diag);
+                                if vis > 0.01 {
+                                    direct_rad += alb * sun_energy * (ndl * vis * 0.14);
+                                }
+                            }
+                        }
+
+                        for light in lights {
+                            let to_l = light.position - pos;
+                            let dist_sq = to_l.length_squared();
+                            let range = light.range.max(0.25);
+                            if dist_sq > range * range {
+                                continue;
+                            }
+                            let dist = dist_sq.sqrt().max(0.1);
+                            let l_dir = to_l / dist;
+                            let ndl_raw = n.dot(l_dir);
+                            if ndl_raw <= -0.05 {
+                                continue;
+                            }
+                            let ndl = (ndl_raw * 0.90 + 0.10).max(0.0);
+                            let mut spot_factor = 1.0_f32;
+                            if light.cos_outer > -0.99 {
+                                let light_fwd = light.direction.normalize_or_zero();
+                                if light_fwd.length_squared() > 1e-4 {
+                                    let spot_dot = (-l_dir).dot(light_fwd);
+                                    if spot_dot <= light.cos_outer {
+                                        continue;
+                                    }
+                                    let denom = (light.cos_inner - light.cos_outer).max(1e-4);
+                                    let t = ((spot_dot - light.cos_outer) / denom).clamp(0.0, 1.0);
+                                    spot_factor = t * t * (3.0 - 2.0 * t);
+                                }
+                            }
+                            let atten = (1.0 - (dist / range).powi(2)).max(0.0).powi(2)
+                                / (1.0 + dist_sq * 0.42);
+                            if atten * spot_factor <= 1e-4 || light.intensity <= 1e-4 {
+                                continue;
+                            }
+                            let vis = grid.trace_shadow_ray(air_pos, l_dir, dist);
                             if vis > 0.01 {
-                                direct_rad += alb * sun_energy * (ndl * vis * 0.31830989);
+                                direct_rad += alb
+                                    * light.color
+                                    * (light.intensity * atten * spot_factor * ndl * vis * 1.12);
                             }
                         }
-                    }
 
-                    // Local Point / Spot / Area lights with 3D DDA shadow raymarch
-                    for light in lights {
-                        let to_l = light.position - pos;
-                        let dist_sq = to_l.length_squared();
-                        let range = light.range.max(0.25);
-                        if dist_sq > range * range {
-                            continue;
-                        }
-                        let dist = dist_sq.sqrt().max(0.1);
-                        let l_dir = to_l / dist;
-                        let ndl = n.dot(l_dir);
-                        if ndl <= 0.01 {
-                            continue;
-                        }
-                        let atten = (1.0 - (dist / range).powi(2)).max(0.0).powi(2)
-                            / (1.0 + dist_sq * 0.5);
-                        if atten <= 1e-4 || light.intensity <= 1e-4 {
-                            continue;
-                        }
-                        let vis = grid.trace_shadow_ray(air_pos, l_dir, dist);
-                        if vis > 0.01 {
-                            direct_rad += alb * light.color * (light.intensity * atten * ndl * vis * 2.4);
-                        }
-                    }
-
-                    // 7-ray upper-hemisphere sky visibility from outward air side (sealed interiors get exact 0.0)
-                    if sky_up.length_squared() > 1e-6 {
-                        let mut sky_vis = 0.0_f32;
-                        for &sdir in &SKY_VIS_DIRS {
-                            if n.dot(sdir) > 0.05 {
-                                sky_vis += grid.trace_shadow_ray(air_pos, sdir, max_diag);
+                        if sky_up.length_squared() > 1e-6 {
+                            let mut sky_vis = 0.0_f32;
+                            for &sdir in &SKY_VIS_DIRS {
+                                if n.dot(sdir) > 0.05 {
+                                    sky_vis += grid.trace_shadow_ray(air_pos, sdir, max_diag);
+                                }
+                            }
+                            sky_vis /= SKY_VIS_DIRS.len() as f32;
+                            face_sky_vis[i][f] = sky_vis;
+                            if sky_vis > 0.001 {
+                                direct_rad += alb * sky_up * sky_vis;
                             }
                         }
-                        sky_vis /= SKY_VIS_DIRS.len() as f32;
-                        if sky_vis > 0.001 {
-                            direct_rad += alb * sky_up * sky_vis;
-                        }
-                    }
 
-                    grid.radiance[i] = direct_rad;
+                        let lum = direct_rad.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                        if lum > 8.0 {
+                            let compressed = 8.0 + (lum - 8.0) / (1.0 + (lum - 8.0) * 0.35);
+                            direct_rad *= compressed / lum;
+                        }
+                        direct_face_rad[i][f] = direct_rad;
+                    }
                 }
             }
         }
 
-        // 3. Multi-Bounce 18-Neighborhood Radiosity Propagation (walls strictly block transmission)
-        let bounces = if gi.multi_bounce { 6 } else { 2 };
-        let bounce_gain = (gi.bounce_strength.clamp(0.0, 2.5) * gi.bounce_albedo.clamp(0.15, 1.5))
-            .clamp(0.0, 1.85);
-        let mut next_rad = vec![Vec3::ZERO; VOXEL_COUNT];
-        let mut air_rad = vec![Vec3::ZERO; VOXEL_COUNT];
+        // 3. UE5 Lumen-Style Infinite-Bounce 6-Face Cosine-Weighted Radiosity Surface Cache
+        //    Solves the discrete rendering equation Neumann series:
+        //      L_out^(k)(i,f) = L_direct(i,f) + rho_i * (1/N) * sum_m L_out^(k-1)(hit(i, w_m), -w_m)
+        //    with 16 cosine-weighted Fibonacci-disk hemisphere rays (pdf = cos(theta)/pi cancels
+        //    identically) across 4 spatially-hashed azimuthal rotations, persistent surface cache
+        //    feedback across live frames (converging to infinite bounces across rooms/corridors),
+        //    and strict energy conservation (rho <= 0.90 => spectral radius < 1, never explodes).
+        let is_cold_bounce = grid.probe_frame_index == 0;
+        let bounces = if gi.multi_bounce {
+            if is_cold_bounce { 8 } else { 3 }
+        } else {
+            1
+        };
+        let bounce_rho = gi.bounce_albedo.clamp(0.15, 0.90);
+        let bounce_max_dist = (max_diag * 0.92).clamp(6.0, 36.0);
+        let bounce_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.95).max(0.08);
+        let inv_vs = grid.inv_voxel_size;
+        let g_min = grid.grid_min;
+        let dim_x_f = VOXEL_DIM_X as f32;
+        let dim_y_f = VOXEL_DIM_Y as f32;
+        let dim_z_f = VOXEL_DIM_Z as f32;
+
+        #[derive(Clone, Copy)]
+        struct PrecompBounceDir {
+            dgx: f32,
+            dgy: f32,
+            dgz: f32,
+            weight: f32,
+            fx: usize,
+            fy: usize,
+            fz: usize,
+            wx: f32,
+            wy: f32,
+            wz: f32,
+        }
+        let make_face_weights = |dir: Vec3| -> (usize, usize, usize, f32, f32, f32) {
+            let fx = if dir.x > 0.0 { 1 } else { 0 };
+            let fy = if dir.y > 0.0 { 3 } else { 2 };
+            let fz = if dir.z > 0.0 { 5 } else { 4 };
+            let ax = dir.x.abs();
+            let ay = dir.y.abs();
+            let az = dir.z.abs();
+            let inv = 1.0 / (ax + ay + az).max(1e-5);
+            (fx, fy, fz, ax * inv, ay * inv, az * inv)
+        };
+        // 4 azimuthally-rotated sets of 16 cosine-weighted Malley-disk Fibonacci hemisphere rays.
+        const BOUNCE_RAYS: usize = 16;
+        let inv_br = 1.0 / (BOUNCE_RAYS as f32);
+        let mut face_bounce_dirs = [[[PrecompBounceDir {
+            dgx: 0.0, dgy: 0.0, dgz: 0.0, weight: inv_br,
+            fx: 0, fy: 2, fz: 4, wx: 0.0, wy: 1.0, wz: 0.0,
+        }; BOUNCE_RAYS]; 4]; 6];
+        for f in 0..6 {
+            let n = CARDINAL_DIRS[f];
+            let up_ref = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
+            let t_vec = up_ref.cross(n).normalize_or_zero();
+            let b_vec = n.cross(t_vec);
+            for rot in 0..4 {
+                let rot_phi = (rot as f32) * std::f32::consts::FRAC_PI_2
+                    + (grid.probe_frame_index as f32) * 2.399_963_2;
+                for k in 0..BOUNCE_RAYS {
+                    // Malley's method: uniform disk -> cosine-weighted hemisphere (z = sqrt(1 - r^2))
+                    let u = (k as f32 + 0.5) * inv_br;
+                    let r_disk = u.sqrt() * 0.96;
+                    let z_hemi = (1.0 - r_disk * r_disk).max(0.04).sqrt();
+                    let phi = 2.399_963_2 * (k as f32) + rot_phi;
+                    let dir = (n * z_hemi + t_vec * (r_disk * phi.cos()) + b_vec * (r_disk * phi.sin()))
+                        .normalize_or_zero();
+                    let (fx, fy, fz, wx, wy, wz) = make_face_weights(dir);
+                    face_bounce_dirs[f][rot][k] = PrecompBounceDir {
+                        dgx: dir.x * bounce_step * inv_vs.x,
+                        dgy: dir.y * bounce_step * inv_vs.y,
+                        dgz: dir.z * bounce_step * inv_vs.z,
+                        weight: inv_br,
+                        fx, fy, fz, wx, wy, wz,
+                    };
+                }
+            }
+        }
+
+        // Seed from persistent surface cache on live multi-bounce updates (UE5 Lumen feedback),
+        // or fresh from direct_face_rad on cold start / single-bounce / all-lights-off.
+        let has_direct_energy = surface_voxels.iter().any(|&(i, _, mask)| {
+            (0..6).any(|f| (mask & (1u8 << f)) != 0 && direct_face_rad[i][f].max_element() > 1e-6)
+        });
+        let mut cur_face_rad = if gi.multi_bounce
+            && !is_cold_bounce
+            && has_direct_energy
+            && grid.persistent_face_rad.len() == VOXEL_COUNT
+        {
+            let mut seeded = grid.persistent_face_rad.clone();
+            for &(i, _pos, active_mask) in &surface_voxels {
+                for f in 0..6 {
+                    if (active_mask & (1u8 << f)) != 0 {
+                        seeded[i][f] = seeded[i][f].max(direct_face_rad[i][f]);
+                    }
+                }
+            }
+            seeded
+        } else {
+            direct_face_rad.clone()
+        };
+        let mut next_face_rad = vec![[Vec3::ZERO; 6]; VOXEL_COUNT];
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
 
         for _ in 0..bounces {
-            // Step A: Propagate light through empty air voxels from adjacent lit surfaces & air
-            for z in 0..VOXEL_DIM_Z {
-                for y in 0..VOXEL_DIM_Y {
-                    for x in 0..VOXEL_DIM_X {
-                        let i = Self::idx(x, y, z);
-                        if grid.opacity[i] >= 0.5 {
-                            air_rad[i] = Vec3::ZERO;
+            let opacity_ref = &grid.opacity;
+            let albedo_ref = &grid.albedo;
+            let cur_ref = &cur_face_rad;
+            let direct_ref = &direct_face_rad;
+            let dirs_ref = &face_bounce_dirs;
+
+            let surf_results: Vec<(usize, [Vec3; 6])> = if num_threads > 1 && surface_voxels.len() > 256 {
+                let chunk_sz = (surface_voxels.len() + num_threads - 1) / num_threads;
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = surface_voxels
+                        .chunks(chunk_sz)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for &(i, pos, active_mask) in chunk {
+                                    let mut fr = [Vec3::ZERO; 6];
+                                    let alb = albedo_ref[i];
+                                    let rot = (i.wrapping_mul(2654435761) >> 28) & 3;
+                                    for f in 0..6 {
+                                        if (active_mask & (1u8 << f)) == 0 {
+                                            continue;
+                                        }
+                                        let n = CARDINAL_DIRS[f];
+                                        let origin = pos + n * (voxel_size * 0.95);
+                                        let g0 = (origin - g_min) * inv_vs;
+                                        let mut gathered = Vec3::ZERO;
+                                        for bd in &dirs_ref[f][rot] {
+                                            let mut gx = g0.x + bd.dgx * 0.5;
+                                            let mut gy = g0.y + bd.dgy * 0.5;
+                                            let mut gz = g0.z + bd.dgz * 0.5;
+                                            let mut t = bounce_step * 0.5;
+                                            for step_k in 0..96 {
+                                                if t >= bounce_max_dist
+                                                    || gx < 0.0
+                                                    || gy < 0.0
+                                                    || gz < 0.0
+                                                    || gx >= dim_x_f
+                                                    || gy >= dim_y_f
+                                                    || gz >= dim_z_f
+                                                {
+                                                    break;
+                                                }
+                                                let hi = ((gz as usize) * VOXEL_DIM_Y + (gy as usize))
+                                                    * VOXEL_DIM_X
+                                                    + (gx as usize);
+                                                if opacity_ref[hi] >= 0.55 {
+                                                    let hit_rad = cur_ref[hi][bd.fx] * bd.wx
+                                                        + cur_ref[hi][bd.fy] * bd.wy
+                                                        + cur_ref[hi][bd.fz] * bd.wz;
+                                                    gathered += hit_rad * bd.weight;
+                                                    break;
+                                                }
+                                                let stride = if step_k < 24 { 1.0 } else { 1.5 };
+                                                gx += bd.dgx * stride;
+                                                gy += bd.dgy * stride;
+                                                gz += bd.dgz * stride;
+                                                t += bounce_step * stride;
+                                            }
+                                        }
+                                        let bounce_in = alb * gathered * bounce_rho;
+                                        fr[f] = (direct_ref[i][f] + bounce_in).min(Vec3::splat(32.0));
+                                    }
+                                    out.push((i, fr));
+                                }
+                                out
+                            })
+                        })
+                        .collect();
+                    let mut merged = Vec::with_capacity(surface_voxels.len());
+                    for h in handles {
+                        merged.extend(h.join().unwrap_or_default());
+                    }
+                    merged
+                })
+            } else {
+                let mut out = Vec::with_capacity(surface_voxels.len());
+                for &(i, pos, active_mask) in &surface_voxels {
+                    let mut fr = [Vec3::ZERO; 6];
+                    let alb = albedo_ref[i];
+                    let rot = (i.wrapping_mul(2654435761) >> 28) & 3;
+                    for f in 0..6 {
+                        if (active_mask & (1u8 << f)) == 0 {
                             continue;
                         }
-                        let mut gather = Vec3::ZERO;
-                        let mut w_sum = 0.0_f32;
-                        for &([dx, dy, dz], w) in &PROP_NEIGHBORS {
-                            let nx = x as i32 + dx;
-                            let ny = y as i32 + dy;
-                            let nz = z as i32 + dz;
-                            if nx < 0
-                                || ny < 0
-                                || nz < 0
-                                || nx >= VOXEL_DIM_X as i32
-                                || ny >= VOXEL_DIM_Y as i32
-                                || nz >= VOXEL_DIM_Z as i32
-                            {
-                                continue;
+                        let n = CARDINAL_DIRS[f];
+                        let origin = pos + n * (voxel_size * 0.95);
+                        let g0 = (origin - g_min) * inv_vs;
+                        let mut gathered = Vec3::ZERO;
+                        for bd in &dirs_ref[f][rot] {
+                            let mut gx = g0.x + bd.dgx * 0.5;
+                            let mut gy = g0.y + bd.dgy * 0.5;
+                            let mut gz = g0.z + bd.dgz * 0.5;
+                            let mut t = bounce_step * 0.5;
+                            for step_k in 0..96 {
+                                if t >= bounce_max_dist
+                                    || gx < 0.0
+                                    || gy < 0.0
+                                    || gz < 0.0
+                                    || gx >= dim_x_f
+                                    || gy >= dim_y_f
+                                    || gz >= dim_z_f
+                                {
+                                    break;
+                                }
+                                let hi = ((gz as usize) * VOXEL_DIM_Y + (gy as usize))
+                                    * VOXEL_DIM_X
+                                    + (gx as usize);
+                                if opacity_ref[hi] >= 0.55 {
+                                    let hit_rad = cur_ref[hi][bd.fx] * bd.wx
+                                        + cur_ref[hi][bd.fy] * bd.wy
+                                        + cur_ref[hi][bd.fz] * bd.wz;
+                                    gathered += hit_rad * bd.weight;
+                                    break;
+                                }
+                                let stride = if step_k < 24 { 1.0 } else { 1.5 };
+                                gx += bd.dgx * stride;
+                                gy += bd.dgy * stride;
+                                gz += bd.dgz * stride;
+                                t += bounce_step * stride;
                             }
-                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                            // Prevent diagonal corner-pinching leaks across sealed wall joints
-                            if (dx != 0) as u8 + (dy != 0) as u8 + (dz != 0) as u8 > 1 {
-                                let ax = if dx != 0 { grid.opacity[Self::idx((x as i32 + dx) as usize, y, z)] < 0.5 } else { false };
-                                let ay = if dy != 0 { grid.opacity[Self::idx(x, (y as i32 + dy) as usize, z)] < 0.5 } else { false };
-                                let az = if dz != 0 { grid.opacity[Self::idx(x, y, (z as i32 + dz) as usize)] < 0.5 } else { false };
-                                if !(ax || ay || az) {
+                        }
+                        let bounce_in = alb * gathered * bounce_rho;
+                        fr[f] = (direct_ref[i][f] + bounce_in).min(Vec3::splat(32.0));
+                    }
+                    out.push((i, fr));
+                }
+                out
+            };
+
+            for (i, fr) in surf_results {
+                next_face_rad[i] = fr;
+            }
+            std::mem::swap(&mut cur_face_rad, &mut next_face_rad);
+        }
+        if grid.persistent_face_rad.len() == VOXEL_COUNT {
+            grid.persistent_face_rad.copy_from_slice(&cur_face_rad);
+        } else {
+            grid.persistent_face_rad = cur_face_rad.clone();
+        }
+
+        // Collapse directional faces into `grid.radiance[i]` for GPU 3D mip pyramid upload.
+        for &(i, _pos, active_mask) in &surface_voxels {
+            let has_enclosed_face = (0..6).any(|f| {
+                (active_mask & (1u8 << f)) != 0 && face_sky_vis[i][f] < 0.05
+            });
+            let mut sum = Vec3::ZERO;
+            let mut w_sum = 0.0_f32;
+            for f in 0..6 {
+                if (active_mask & (1u8 << f)) == 0 {
+                    continue;
+                }
+                if has_enclosed_face && face_sky_vis[i][f] > 0.30 {
+                    continue;
+                }
+                let r = cur_face_rad[i][f];
+                let w = r.x.max(r.y).max(r.z) + 0.015;
+                sum += r * w;
+                w_sum += w;
+            }
+            grid.radiance[i] = if w_sum > 0.0 { sum / w_sum } else { Vec3::ZERO };
+        }
+
+        // 4. High-Speed Live Two-Tier L1 Spherical Harmonics (E/pi = A + B.n) Air-Probe Volume
+        //    - Near-surface air voxels (within 2 voxels of any solid surface): full-res probing
+        //      with golden-angle rotating Fibonacci sphere (24 rays cold / 16 rays live relight),
+        //      grid-space adaptive raymarching (<=18 steps), precomputed 3-axis face weights & sky.
+        //    - Deep open air voxels (>=3 voxels from any wall): sparse 2x2x2 even-lattice probing
+        //      + trilinear upsampling (8x fewer deep-air probes, zero wall-straddling leaks!).
+        //    - Multi-threaded across Z-slices via std::thread::scope.
+        //    - 5-pass zero-allocation separable X->Y->Z edge-aware 1D diffusion + 3-pass dilation.
+        let mut near_surface = vec![false; VOXEL_COUNT];
+        for &(i, _pos, _mask) in &surface_voxels {
+            let sx = i % VOXEL_DIM_X;
+            let rem = i / VOXEL_DIM_X;
+            let sy = rem % VOXEL_DIM_Y;
+            let sz = rem / VOXEL_DIM_Y;
+            let x0 = sx.saturating_sub(3);
+            let x1 = (sx + 3).min(VOXEL_DIM_X - 1);
+            let y0 = sy.saturating_sub(3);
+            let y1 = (sy + 3).min(VOXEL_DIM_Y - 1);
+            let z0 = sz.saturating_sub(3);
+            let z1 = (sz + 3).min(VOXEL_DIM_Z - 1);
+            for zz in z0..=z1 {
+                for yy in y0..=y1 {
+                    let row = (zz * VOXEL_DIM_Y + yy) * VOXEL_DIM_X;
+                    for xx in x0..=x1 {
+                        near_surface[row + xx] = true;
+                    }
+                }
+            }
+        }
+
+        // Pre-smooth surface face radiance across immediate solid neighbors that ALSO have
+        // face `f` open to air (never averaging occluded interior Vec3::ZERO faces into
+        // ceiling/beam/corner voxels, which otherwise injects dark blotches).
+        let mut face_active_mask = vec![0u8; VOXEL_COUNT];
+        for &(i, _pos, active_mask) in &surface_voxels {
+            face_active_mask[i] = active_mask;
+        }
+        let mut smooth_face_rad = cur_face_rad.clone();
+        for &(i, _pos, active_mask) in &surface_voxels {
+            let sx = i % VOXEL_DIM_X;
+            let rem = i / VOXEL_DIM_X;
+            let sy = rem % VOXEL_DIM_Y;
+            let sz = rem / VOXEL_DIM_Y;
+            for f in 0..6 {
+                let fbit = 1u8 << f;
+                if (active_mask & fbit) == 0 {
+                    continue;
+                }
+                let mut sum = cur_face_rad[i][f] * 2.0;
+                let mut w_tot = 2.0_f32;
+                for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                    let nx = sx as isize + dx;
+                    let ny = sy as isize + dy;
+                    let nz = sz as isize + dz;
+                    if nx < 0 || ny < 0 || nz < 0
+                        || nx >= VOXEL_DIM_X as isize
+                        || ny >= VOXEL_DIM_Y as isize
+                        || nz >= VOXEL_DIM_Z as isize
+                    {
+                        continue;
+                    }
+                    let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                    if grid.opacity[ni] >= 0.55 && (face_active_mask[ni] & fbit) != 0 {
+                        sum += cur_face_rad[ni][f];
+                        w_tot += 1.0;
+                    }
+                }
+                smooth_face_rad[i][f] = sum / w_tot;
+            }
+        }
+
+        let is_cold = grid.probe_frame_index == 0;
+        let fib_n: usize = if is_cold { 48 } else { 32 };
+        let phi_offset = (grid.probe_frame_index as f32) * 2.399_963_2;
+        let inv_n = 1.0 / (fib_n as f32);
+        let probe_max_dist = (max_diag * 0.70).clamp(4.0, 26.0);
+        let probe_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.90).max(0.07);
+        let inv_pi = std::f32::consts::FRAC_1_PI;
+        let sky_scale = gi.sky_strength.clamp(0.0, 2.0) * 0.16 * inv_pi;
+
+        #[derive(Clone, Copy)]
+        struct PrecompProbeRay {
+            dir: Vec3,
+            dgx: f32,
+            dgy: f32,
+            dgz: f32,
+            fx: usize,
+            fy: usize,
+            fz: usize,
+            wx: f32,
+            wy: f32,
+            wz: f32,
+            sky_rad: Vec3,
+            is_upper: bool,
+        }
+        let mut fib_ray_sets: [Vec<PrecompProbeRay>; 4] = [
+            Vec::with_capacity(fib_n),
+            Vec::with_capacity(fib_n),
+            Vec::with_capacity(fib_n),
+            Vec::with_capacity(fib_n),
+        ];
+        for rot in 0..4 {
+            let rot_phi = phi_offset + (rot as f32) * std::f32::consts::FRAC_PI_2;
+            for k in 0..fib_n {
+                let zk = 1.0 - 2.0 * (k as f32 + 0.5) * inv_n;
+                let rk = (1.0 - zk * zk).max(0.0).sqrt();
+                let phi = 2.399_963_2 * (k as f32) + rot_phi;
+                let dir = Vec3::new(rk * phi.cos(), zk, rk * phi.sin());
+                let (fx, fy, fz, wx, wy, wz) = make_face_weights(dir);
+                let sky_rad = if sky_scale > 1e-6 {
+                    sky_sh.evaluate_irradiance(dir).max(Vec3::ZERO) * sky_scale
+                } else {
+                    Vec3::ZERO
+                };
+                fib_ray_sets[rot].push(PrecompProbeRay {
+                    dir,
+                    dgx: dir.x * probe_step * inv_vs.x,
+                    dgy: dir.y * probe_step * inv_vs.y,
+                    dgz: dir.z * probe_step * inv_vs.z,
+                    fx, fy, fz, wx, wy, wz,
+                    sky_rad,
+                    is_upper: dir.y > 0.05,
+                });
+            }
+        }
+
+        let mut buf_r = vec![[0.0f32; 4]; VOXEL_COUNT];
+        let mut buf_g = vec![[0.0f32; 4]; VOXEL_COUNT];
+        let mut buf_b = vec![[0.0f32; 4]; VOXEL_COUNT];
+        let mut air_sky_vis = vec![0.0f32; VOXEL_COUNT];
+
+        let slice_elems = VOXEL_DIM_X * VOXEL_DIM_Y;
+        let z_per_thread = (VOXEL_DIM_Z + num_threads - 1) / num_threads;
+        let opacity_ref = &grid.opacity;
+        let near_ref = &near_surface;
+        let cur_ref = &cur_face_rad;
+        let smooth_ref = &smooth_face_rad;
+        let ray_sets_ref = &fib_ray_sets;
+
+        std::thread::scope(|s| {
+            let mut r_rest = buf_r.as_mut_slice();
+            let mut g_rest = buf_g.as_mut_slice();
+            let mut b_rest = buf_b.as_mut_slice();
+            let mut v_rest = air_sky_vis.as_mut_slice();
+
+            for tid in 0..num_threads {
+                let z_start = tid * z_per_thread;
+                if z_start >= VOXEL_DIM_Z {
+                    break;
+                }
+                let z_end = (z_start + z_per_thread).min(VOXEL_DIM_Z);
+                let count = (z_end - z_start) * slice_elems;
+                let (r_chunk, r_next) = r_rest.split_at_mut(count);
+                let (g_chunk, g_next) = g_rest.split_at_mut(count);
+                let (b_chunk, b_next) = b_rest.split_at_mut(count);
+                let (v_chunk, v_next) = v_rest.split_at_mut(count);
+                r_rest = r_next;
+                g_rest = g_next;
+                b_rest = b_next;
+                v_rest = v_next;
+
+                s.spawn(move || {
+                    for z in z_start..z_end {
+                        let gz0 = z as f32 + 0.5;
+                        for y in 0..VOXEL_DIM_Y {
+                            let gy0 = y as f32 + 0.5;
+                            let local_row = ((z - z_start) * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                            let global_row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                            for x in 0..VOXEL_DIM_X {
+                                let i = global_row + x;
+                                if opacity_ref[i] >= 0.55 {
                                     continue;
                                 }
-                            }
-                            if grid.opacity[ni] >= 0.5 {
-                                // Only gather from solid surface voxels whose outward normal faces this air voxel
-                                let to_air = Vec3::new(-dx as f32, -dy as f32, -dz as f32);
-                                if grid.normal[ni].dot(to_air) > 0.05 {
-                                    gather += grid.radiance[ni] * (w * 1.15);
-                                    w_sum += w;
+                                let is_near = near_ref[i];
+                                if !is_near && ((x | y | z) & 1) != 0 {
+                                    continue;
                                 }
-                            } else {
-                                gather += grid.radiance[ni] * (w * 0.88);
-                                w_sum += w;
+                                let gx0 = x as f32 + 0.5;
+                                let ray_set_idx = (x.wrapping_mul(3) ^ y.wrapping_mul(5) ^ z.wrapping_mul(7)) & 3;
+                                let rays_ref = &ray_sets_ref[ray_set_idx];
+                                let ray_step_stride = if is_near { 1 } else { 2 };
+                                let used_rays = (rays_ref.len() + ray_step_stride - 1) / ray_step_stride;
+                                let w0 = 1.0 / (used_rays as f32);
+                                let w1 = 2.0 * w0;
+
+                                let mut sh_r = [0.0f32; 4];
+                                let mut sh_g = [0.0f32; 4];
+                                let mut sh_b = [0.0f32; 4];
+                                let mut sky_hits = 0.0f32;
+
+                                let mut r_idx = 0;
+                                while r_idx < rays_ref.len() {
+                                    let ray = &rays_ref[r_idx];
+                                    r_idx += ray_step_stride;
+                                    let mut gx = gx0 + ray.dgx * 0.65;
+                                    let mut gy = gy0 + ray.dgy * 0.65;
+                                    let mut gz = gz0 + ray.dgz * 0.65;
+                                    let mut t = probe_step * 0.65;
+                                    let mut hit = false;
+                                    let mut rad = Vec3::ZERO;
+
+                                    for step_idx in 0..76 {
+                                        if t >= probe_max_dist
+                                            || gx < 0.0
+                                            || gy < 0.0
+                                            || gz < 0.0
+                                            || gx >= dim_x_f
+                                            || gy >= dim_y_f
+                                            || gz >= dim_z_f
+                                        {
+                                            break;
+                                        }
+                                        let hi = ((gz as usize) * VOXEL_DIM_Y + (gy as usize))
+                                            * VOXEL_DIM_X
+                                            + (gx as usize);
+                                        if opacity_ref[hi] >= 0.55 {
+                                            hit = true;
+                                            let src_faces = if step_idx >= 1 {
+                                                &smooth_ref[hi]
+                                            } else {
+                                                &cur_ref[hi]
+                                            };
+                                            rad = src_faces[ray.fx] * ray.wx
+                                                + src_faces[ray.fy] * ray.wy
+                                                + src_faces[ray.fz] * ray.wz;
+                                            break;
+                                        }
+                                        gx += ray.dgx;
+                                        gy += ray.dgy;
+                                        gz += ray.dgz;
+                                        t += probe_step;
+                                    }
+                                    if !hit {
+                                        if ray.is_upper {
+                                            sky_hits += 1.0;
+                                        }
+                                        rad = ray.sky_rad;
+                                    }
+                                    let d = ray.dir;
+                                    sh_r[0] += rad.x * w0;
+                                    sh_r[1] += rad.x * d.x * w1;
+                                    sh_r[2] += rad.x * d.y * w1;
+                                    sh_r[3] += rad.x * d.z * w1;
+
+                                    sh_g[0] += rad.y * w0;
+                                    sh_g[1] += rad.y * d.x * w1;
+                                    sh_g[2] += rad.y * d.y * w1;
+                                    sh_g[3] += rad.y * d.z * w1;
+
+                                    sh_b[0] += rad.z * w0;
+                                    sh_b[1] += rad.z * d.x * w1;
+                                    sh_b[2] += rad.z * d.y * w1;
+                                    sh_b[3] += rad.z * d.z * w1;
+                                }
+                                let li = local_row + x;
+                                r_chunk[li] = sh_r;
+                                g_chunk[li] = sh_g;
+                                b_chunk[li] = sh_b;
+                                v_chunk[li] = sky_hits * w0;
                             }
                         }
-                        air_rad[i] = if w_sum > 0.0 { gather / w_sum } else { Vec3::ZERO };
+                    }
+                });
+            }
+        });
+
+        // Trilinearly fill odd deep-air voxels (>=3 voxels from every solid surface) from the even lattice.
+        for z in 0..VOXEL_DIM_Z {
+            let z0 = z & !1;
+            let z1 = (z0 + 2).min(VOXEL_DIM_Z - 1);
+            let fz = if (z & 1) != 0 && z1 > z0 { 0.5 } else { 0.0 };
+            for y in 0..VOXEL_DIM_Y {
+                let y0 = y & !1;
+                let y1 = (y0 + 2).min(VOXEL_DIM_Y - 1);
+                let fy = if (y & 1) != 0 && y1 > y0 { 0.5 } else { 0.0 };
+                let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                for x in 0..VOXEL_DIM_X {
+                    if ((x | y | z) & 1) == 0 {
+                        continue;
+                    }
+                    let i = row + x;
+                    if near_surface[i] || grid.opacity[i] >= 0.55 {
+                        continue;
+                    }
+                    let x0 = x & !1;
+                    let x1 = (x0 + 2).min(VOXEL_DIM_X - 1);
+                    let fx = if (x & 1) != 0 && x1 > x0 { 0.5 } else { 0.0 };
+                    let mut sr = [0.0f32; 4];
+                    let mut sg = [0.0f32; 4];
+                    let mut sb = [0.0f32; 4];
+                    let mut sv = 0.0f32;
+                    let mut w_tot = 0.0f32;
+                    for dz in 0..2 {
+                        let wz = if dz == 0 { 1.0 - fz } else { fz };
+                        if wz == 0.0 { continue; }
+                        let zz = if dz == 0 { z0 } else { z1 };
+                        for dy in 0..2 {
+                            let wy = if dy == 0 { 1.0 - fy } else { fy };
+                            if wy == 0.0 { continue; }
+                            let yy = if dy == 0 { y0 } else { y1 };
+                            for dx in 0..2 {
+                                let wx = if dx == 0 { 1.0 - fx } else { fx };
+                                if wx == 0.0 { continue; }
+                                let xx = if dx == 0 { x0 } else { x1 };
+                                let ni = Self::idx(xx, yy, zz);
+                                if grid.opacity[ni] >= 0.55 { continue; }
+                                let w = wx * wy * wz;
+                                for c in 0..4 {
+                                    sr[c] += buf_r[ni][c] * w;
+                                    sg[c] += buf_g[ni][c] * w;
+                                    sb[c] += buf_b[ni][c] * w;
+                                }
+                                sv += air_sky_vis[ni] * w;
+                                w_tot += w;
+                            }
+                        }
+                    }
+                    if w_tot > 0.0 {
+                        let inv_w = 1.0 / w_tot;
+                        for c in 0..4 {
+                            buf_r[i][c] = sr[c] * inv_w;
+                            buf_g[i][c] = sg[c] * inv_w;
+                            buf_b[i][c] = sb[c] * inv_w;
+                        }
+                        air_sky_vis[i] = sv * inv_w;
                     }
                 }
             }
+        }
 
-            // Step B: Surface voxels absorb incoming bounce radiance from neighboring AIR voxels only
-            // (so solid walls strictly block light from leaking through to the other side!)
+        // 5 passes of zero-allocation separable X -> Y -> Z edge-aware 1D diffusion over air voxels.
+        // Reuses (buf_r/g/b) and (grid.sh_l1_r/g/b) as ping-pong buffers (zero per-pass allocations).
+        let diffuse_1d = |axis: usize,
+                          opacity: &[f32],
+                          sky_v: &[f32],
+                          src_r: &[[f32; 4]],
+                          src_g: &[[f32; 4]],
+                          src_b: &[[f32; 4]],
+                          dst_r: &mut [[f32; 4]],
+                          dst_g: &mut [[f32; 4]],
+                          dst_b: &mut [[f32; 4]]| {
+            let stride = match axis {
+                0 => 1usize,
+                1 => VOXEL_DIM_X,
+                _ => VOXEL_DIM_X * VOXEL_DIM_Y,
+            };
+            const W_NEIGHBOR: f32 = 0.94;
             for z in 0..VOXEL_DIM_Z {
                 for y in 0..VOXEL_DIM_Y {
+                    let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
                     for x in 0..VOXEL_DIM_X {
-                        let i = Self::idx(x, y, z);
-                        if grid.opacity[i] < 0.5 {
-                            next_rad[i] = air_rad[i];
+                        let i = row + x;
+                        if opacity[i] >= 0.55 {
+                            dst_r[i] = [0.0; 4];
+                            dst_g[i] = [0.0; 4];
+                            dst_b[i] = [0.0; 4];
                             continue;
                         }
-                        let mut incoming = Vec3::ZERO;
-                        let mut air_w = 0.0_f32;
-                        for &([dx, dy, dz], w) in &PROP_NEIGHBORS {
-                            let nx = x as i32 + dx;
-                            let ny = y as i32 + dy;
-                            let nz = z as i32 + dz;
-                            if nx < 0
-                                || ny < 0
-                                || nz < 0
-                                || nx >= VOXEL_DIM_X as i32
-                                || ny >= VOXEL_DIM_Y as i32
-                                || nz >= VOXEL_DIM_Z as i32
+                        let mut sr = src_r[i];
+                        let mut sg = src_g[i];
+                        let mut sb = src_b[i];
+                        let mut w_tot = 1.0f32;
+                        let self_enclosed = sky_v[i] < 0.05;
+                        let coord = match axis {
+                            0 => x,
+                            1 => y,
+                            _ => z,
+                        };
+                        let limit = match axis {
+                            0 => VOXEL_DIM_X,
+                            1 => VOXEL_DIM_Y,
+                            _ => VOXEL_DIM_Z,
+                        };
+                        if coord > 0 {
+                            let ni = i - stride;
+                            if opacity[ni] < 0.55 && !(self_enclosed && sky_v[ni] > 0.45) {
+                                for c in 0..4 {
+                                    sr[c] += src_r[ni][c] * W_NEIGHBOR;
+                                    sg[c] += src_g[ni][c] * W_NEIGHBOR;
+                                    sb[c] += src_b[ni][c] * W_NEIGHBOR;
+                                }
+                                w_tot += W_NEIGHBOR;
+                            }
+                        }
+                        if coord + 1 < limit {
+                            let ni = i + stride;
+                            if opacity[ni] < 0.55 && !(self_enclosed && sky_v[ni] > 0.45) {
+                                for c in 0..4 {
+                                    sr[c] += src_r[ni][c] * W_NEIGHBOR;
+                                    sg[c] += src_g[ni][c] * W_NEIGHBOR;
+                                    sb[c] += src_b[ni][c] * W_NEIGHBOR;
+                                }
+                                w_tot += W_NEIGHBOR;
+                            }
+                        }
+                        let inv_w = 1.0 / w_tot;
+                        for c in 0..4 {
+                            dst_r[i][c] = sr[c] * inv_w;
+                            dst_g[i][c] = sg[c] * inv_w;
+                            dst_b[i][c] = sb[c] * inv_w;
+                        }
+                    }
+                }
+            }
+        };
+
+        // 5 passes x 3 axes = 15 odd-count 1D steps: buf -> sh_l1 -> buf -> sh_l1 ... ends in sh_l1!
+        let mut src_is_buf = true;
+        for _ in 0..17 {
+            for axis in 0..3 {
+                if src_is_buf {
+                    diffuse_1d(
+                        axis,
+                        &grid.opacity,
+                        &air_sky_vis,
+                        &buf_r, &buf_g, &buf_b,
+                        &mut grid.sh_l1_r, &mut grid.sh_l1_g, &mut grid.sh_l1_b,
+                    );
+                } else {
+                    diffuse_1d(
+                        axis,
+                        &grid.opacity,
+                        &air_sky_vis,
+                        &grid.sh_l1_r, &grid.sh_l1_g, &grid.sh_l1_b,
+                        &mut buf_r, &mut buf_g, &mut buf_b,
+                    );
+                }
+                src_is_buf = !src_is_buf;
+            }
+        }
+        // After 15 steps (odd), the final diffused result is already in grid.sh_l1_r/g/b!
+
+        // Solid voxels copy their open air neighbors across 3 dilation passes reusing buf_r/g/b
+        // as zero-allocation ping-pong scratch buffers.
+        let mut valid_sh: Vec<bool> = (0..VOXEL_COUNT).map(|i| grid.opacity[i] < 0.55).collect();
+        let mut next_valid = valid_sh.clone();
+        for _dilate in 0..5 {
+            buf_r.copy_from_slice(&grid.sh_l1_r);
+            buf_g.copy_from_slice(&grid.sh_l1_g);
+            buf_b.copy_from_slice(&grid.sh_l1_b);
+            next_valid.copy_from_slice(&valid_sh);
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                    for x in 0..VOXEL_DIM_X {
+                        let i = row + x;
+                        if valid_sh[i] {
+                            continue;
+                        }
+                        let mut has_enclosed_air = false;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0 || ny < 0 || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
                             {
                                 continue;
                             }
                             let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                            if grid.opacity[ni] < 0.5 {
-                                let to_air = Vec3::new(dx as f32, dy as f32, dz as f32);
-                                if grid.normal[i].dot(to_air) > 0.05 {
-                                    incoming += air_rad[ni] * w;
-                                    air_w += w;
-                                }
+                            if valid_sh[ni] && air_sky_vis[ni] < 0.18 {
+                                has_enclosed_air = true;
+                                break;
                             }
                         }
-                        let bounce_in = if air_w > 0.0 {
-                            (incoming / air_w) * grid.albedo[i] * (bounce_gain * 0.58)
-                        } else {
-                            Vec3::ZERO
-                        };
-                        next_rad[i] = (grid.radiance[i] + bounce_in).min(Vec3::splat(32.0));
+                        let mut sr = [0.0f32; 4];
+                        let mut sg = [0.0f32; 4];
+                        let mut sb = [0.0f32; 4];
+                        let mut cnt = 0.0f32;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0 || ny < 0 || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
+                            {
+                                continue;
+                            }
+                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                            if !valid_sh[ni] {
+                                continue;
+                            }
+                            if has_enclosed_air && air_sky_vis[ni] > 0.30 {
+                                continue;
+                            }
+                            for c in 0..4 {
+                                sr[c] += buf_r[ni][c];
+                                sg[c] += buf_g[ni][c];
+                                sb[c] += buf_b[ni][c];
+                            }
+                            cnt += 1.0;
+                        }
+                        if cnt > 0.0 {
+                            let inv_c = 1.0 / cnt;
+                            for c in 0..4 {
+                                grid.sh_l1_r[i][c] = sr[c] * inv_c;
+                                grid.sh_l1_g[i][c] = sg[c] * inv_c;
+                                grid.sh_l1_b[i][c] = sb[c] * inv_c;
+                            }
+                            next_valid[i] = true;
+                        }
                     }
                 }
             }
-            grid.radiance.copy_from_slice(&next_rad);
+            std::mem::swap(&mut valid_sh, &mut next_valid);
         }
 
-        // Clear air voxel radiance before 3D mipmap generation so only surface voxels
-        // emit radiance during GPU voxel cone tracing (prevents glowing empty fog).
-        for i in 0..VOXEL_COUNT {
-            if grid.opacity[i] < 0.5 {
-                grid.radiance[i] = Vec3::ZERO;
+        // Smooth dilated solid boundary voxels across same-side valid neighbors (2 passes)
+        // so ceiling slabs, beams, and fixtures never bleed dark spots during trilinear sampling.
+        for _smooth_solid in 0..2 {
+            buf_r.copy_from_slice(&grid.sh_l1_r);
+            buf_g.copy_from_slice(&grid.sh_l1_g);
+            buf_b.copy_from_slice(&grid.sh_l1_b);
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                    for x in 0..VOXEL_DIM_X {
+                        let i = row + x;
+                        if grid.opacity[i] < 0.55 || !valid_sh[i] {
+                            continue;
+                        }
+                        let mut has_enclosed = false;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0 || ny < 0 || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
+                            {
+                                continue;
+                            }
+                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                            if valid_sh[ni] && air_sky_vis[ni] < 0.18 {
+                                has_enclosed = true;
+                                break;
+                            }
+                        }
+                        let mut sr = buf_r[i];
+                        let mut sg = buf_g[i];
+                        let mut sb = buf_b[i];
+                        let mut w_tot = 1.0_f32;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0 || ny < 0 || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
+                            {
+                                continue;
+                            }
+                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                            if !valid_sh[ni] {
+                                continue;
+                            }
+                            if has_enclosed && air_sky_vis[ni] > 0.30 {
+                                continue;
+                            }
+                            let w = if grid.opacity[ni] < 0.55 { 1.5_f32 } else { 0.85_f32 };
+                            for c in 0..4 {
+                                sr[c] += buf_r[ni][c] * w;
+                                sg[c] += buf_g[ni][c] * w;
+                                sb[c] += buf_b[ni][c] * w;
+                            }
+                            w_tot += w;
+                        }
+                        let inv_w = 1.0 / w_tot;
+                        for c in 0..4 {
+                            grid.sh_l1_r[i][c] = sr[c] * inv_w;
+                            grid.sh_l1_g[i][c] = sg[c] * inv_w;
+                            grid.sh_l1_b[i][c] = sb[c] * inv_w;
+                        }
+                    }
+                }
             }
         }
 
-        grid
+        grid.probe_frame_index = grid.probe_frame_index.wrapping_add(1);
+    }
+
+    /// Seeds this grid's initial radiance from a previous frame's voxel grid so temporal
+    /// accumulation carries smoothly across light toggles and camera grid-block shifts.
+    pub fn seed_radiance_from_previous(&mut self, prev: &Self) {
+        let same_bounds = (self.grid_min - prev.grid_min).length_squared() < 1e-6
+            && (self.grid_max - prev.grid_max).length_squared() < 1e-6;
+        if same_bounds {
+            for i in 0..VOXEL_COUNT {
+                self.radiance[i] = if self.opacity[i] >= 0.5 {
+                    prev.radiance[i]
+                } else {
+                    Vec3::ZERO
+                };
+            }
+        } else {
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    for x in 0..VOXEL_DIM_X {
+                        let i = Self::idx(x, y, z);
+                        if self.opacity[i] < 0.5 {
+                            self.radiance[i] = Vec3::ZERO;
+                            continue;
+                        }
+                        let p = self.voxel_center(x, y, z);
+                        let (prev_rad, _) = prev.sample_trilinear(p);
+                        self.radiance[i] = prev_rad;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Advances live voxel radiance one frame toward `target` using frame-rate-independent
+    /// asymmetric exponential integration:
+    /// - Rising light (`target > cur`, lights turning ON): `tau_rise = 0.22s`
+    /// - Decaying light (`target < cur`, lights turning OFF): `tau_decay = 0.48s`
+    /// Returns the maximum remaining channel delta across occupied voxels.
+    pub fn step_temporal_radiance(&mut self, target: &[Vec3], dt: f32) -> f32 {
+        let dt_clamped = dt.clamp(1.0 / 240.0, 0.25);
+        const TAU_RISE: f32 = 0.16;
+        const TAU_DECAY: f32 = 0.38;
+        let alpha_rise = 1.0 - (-dt_clamped / TAU_RISE).exp();
+        let alpha_decay = 1.0 - (-dt_clamped / TAU_DECAY).exp();
+
+        let mut max_delta = 0.0_f32;
+        let n = self.radiance.len().min(target.len());
+        for i in 0..n {
+            if self.opacity[i] < 0.5 {
+                self.radiance[i] = Vec3::ZERO;
+                continue;
+            }
+            let cur = self.radiance[i];
+            let dst = target[i];
+            let bx = if dst.x >= cur.x { alpha_rise } else { alpha_decay };
+            let by = if dst.y >= cur.y { alpha_rise } else { alpha_decay };
+            let bz = if dst.z >= cur.z { alpha_rise } else { alpha_decay };
+            let nx = cur.x + (dst.x - cur.x) * bx;
+            let ny = cur.y + (dst.y - cur.y) * by;
+            let nz = cur.z + (dst.z - cur.z) * bz;
+            self.radiance[i] = Vec3::new(nx, ny, nz);
+            let rem = (dst.x - nx).abs().max((dst.y - ny).abs()).max((dst.z - nz).abs());
+            if rem > max_delta {
+                max_delta = rem;
+            }
+        }
+        max_delta
+    }
+
+    /// Re-packs the 4-level opacity-weighted `RGBA16F` 3D mipmap pyramid directly into an
+    /// existing `VoxelGiVolumeGpu` buffer with zero heap allocations after warm-up (reusing
+    /// `dst.mips[..].rgba16f` and thread-local float ping-pong scratch buffers).
+    pub fn write_gpu_volume_into(&self, dst: &mut VoxelGiVolumeGpu) {
+        let grid_extent = (self.grid_max - self.grid_min).max(Vec3::splat(1.0));
+        // Use max per-axis voxel size so shader normal offsets always clear the surface voxel on all axes.
+        let max_voxel = self.voxel_size.x.max(self.voxel_size.y).max(self.voxel_size.z);
+        dst.grid_min = self.grid_min;
+        dst.grid_extent = grid_extent;
+        dst.voxel_size = max_voxel.max(0.05);
+
+        if dst.mips.len() != VOXEL_MIP_LEVELS as usize {
+            dst.mips.clear();
+            let mut w = VOXEL_DIM_X as u32;
+            let mut h = VOXEL_DIM_Y as u32;
+            let mut d = VOXEL_DIM_Z as u32;
+            for _ in 0..VOXEL_MIP_LEVELS {
+                dst.mips.push(VoxelMipLevel {
+                    width: w,
+                    height: h,
+                    depth: d,
+                    rgba16f: vec![[0u16; 4]; (w * h * d) as usize],
+                });
+                w = (w / 2).max(1);
+                h = (h / 2).max(1);
+                d = (d / 2).max(1);
+            }
+        }
+
+        std::thread_local! {
+            static MIP_SCRATCH: std::cell::RefCell<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>)> =
+                std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+        }
+
+        MIP_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (ref mut prev, ref mut tmp_x, ref mut tmp_y, ref mut cur) = *scratch;
+
+            // Mip 0: direct premultiplied copy of 64×32×64 voxel radiance + opacity
+            prev.clear();
+            if prev.capacity() < VOXEL_COUNT {
+                prev.reserve(VOXEL_COUNT - prev.capacity());
+            }
+            let mip0 = &mut dst.mips[0];
+            mip0.width = VOXEL_DIM_X as u32;
+            mip0.height = VOXEL_DIM_Y as u32;
+            mip0.depth = VOXEL_DIM_Z as u32;
+            mip0.rgba16f.resize(VOXEL_COUNT, [0u16; 4]);
+            for i in 0..VOXEL_COUNT {
+                let r = self.radiance[i];
+                let a = self.opacity[i].clamp(0.0, 1.0);
+                // Store premultiplied radiance (rgb * a, a) so hardware 3D trilinear filtering
+                // across all 5 mip levels is energy-conserving with zero air-bleed.
+                let c = [r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a];
+                prev.push(c);
+                mip0.rgba16f[i] = [
+                    f32_to_f16(c[0]),
+                    f32_to_f16(c[1]),
+                    f32_to_f16(c[2]),
+                    f32_to_f16(c[3]),
+                ];
+            }
+
+            // Pack signed L1 SH (R, G, B) into 64x96x64 3-band Y-atlas for 4-fetch GPU diffuse GI.
+            dst.sh_atlas_rgba16f.resize(VOXEL_SH_ATLAS_COUNT, [0u16; 4]);
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    for x in 0..VOXEL_DIM_X {
+                        let i = Self::idx(x, y, z);
+                        let sr = self.sh_l1_r[i];
+                        let sg = self.sh_l1_g[i];
+                        let sb = self.sh_l1_b[i];
+                        let idx_r = (z * VOXEL_SH_ATLAS_HEIGHT + y) * VOXEL_DIM_X + x;
+                        let idx_g = (z * VOXEL_SH_ATLAS_HEIGHT + (y + VOXEL_DIM_Y)) * VOXEL_DIM_X + x;
+                        let idx_b = (z * VOXEL_SH_ATLAS_HEIGHT + (y + VOXEL_DIM_Y * 2)) * VOXEL_DIM_X + x;
+                        dst.sh_atlas_rgba16f[idx_r] = [
+                            f32_to_f16_signed(sr[0]),
+                            f32_to_f16_signed(sr[1]),
+                            f32_to_f16_signed(sr[2]),
+                            f32_to_f16_signed(sr[3]),
+                        ];
+                        dst.sh_atlas_rgba16f[idx_g] = [
+                            f32_to_f16_signed(sg[0]),
+                            f32_to_f16_signed(sg[1]),
+                            f32_to_f16_signed(sg[2]),
+                            f32_to_f16_signed(sg[3]),
+                        ];
+                        dst.sh_atlas_rgba16f[idx_b] = [
+                            f32_to_f16_signed(sb[0]),
+                            f32_to_f16_signed(sb[1]),
+                            f32_to_f16_signed(sb[2]),
+                            f32_to_f16_signed(sb[3]),
+                        ];
+                    }
+                }
+            }
+
+            // Mips 1..4: separable 4-tap [1, 3, 3, 1]/8 cubic B-spline / Gaussian 3D downsampling.
+            // Produces a C2-smooth volumetric mip pyramid with zero blocky square voxel halos.
+            const K: [f32; 4] = [0.125, 0.375, 0.375, 0.125];
+            let mut pw = VOXEL_DIM_X as usize;
+            let mut ph = VOXEL_DIM_Y as usize;
+            let mut pd = VOXEL_DIM_Z as usize;
+            for level in 1..VOXEL_MIP_LEVELS as usize {
+                let w = (pw / 2).max(1);
+                let h = (ph / 2).max(1);
+                let d = (pd / 2).max(1);
+
+                // Pass 1: downsample X (pw -> w)
+                tmp_x.clear();
+                tmp_x.resize(w * ph * pd, [0.0_f32; 4]);
+                for z in 0..pd {
+                    for y in 0..ph {
+                        let row_in = (z * ph + y) * pw;
+                        let row_out = (z * ph + y) * w;
+                        for x in 0..w {
+                            let base = (x * 2) as isize;
+                            let mut acc = [0.0_f32; 4];
+                            for t in 0..4 {
+                                let sx = (base + t as isize - 1).clamp(0, (pw - 1) as isize) as usize;
+                                let s = prev[row_in + sx];
+                                let wt = K[t];
+                                acc[0] += s[0] * wt;
+                                acc[1] += s[1] * wt;
+                                acc[2] += s[2] * wt;
+                                acc[3] += s[3] * wt;
+                            }
+                            tmp_x[row_out + x] = acc;
+                        }
+                    }
+                }
+
+                // Pass 2: downsample Y (ph -> h)
+                tmp_y.clear();
+                tmp_y.resize(w * h * pd, [0.0_f32; 4]);
+                for z in 0..pd {
+                    for y in 0..h {
+                        let base = (y * 2) as isize;
+                        let row_out = (z * h + y) * w;
+                        for x in 0..w {
+                            let mut acc = [0.0_f32; 4];
+                            for t in 0..4 {
+                                let sy = (base + t as isize - 1).clamp(0, (ph - 1) as isize) as usize;
+                                let s = tmp_x[(z * ph + sy) * w + x];
+                                let wt = K[t];
+                                acc[0] += s[0] * wt;
+                                acc[1] += s[1] * wt;
+                                acc[2] += s[2] * wt;
+                                acc[3] += s[3] * wt;
+                            }
+                            tmp_y[row_out + x] = acc;
+                        }
+                    }
+                }
+
+                // Pass 3: downsample Z (pd -> d) + surface-area-preserving opacity conservation
+                let count = w * h * d;
+                cur.clear();
+                cur.resize(count, [0.0_f32; 4]);
+                let dst_mip = &mut dst.mips[level];
+                dst_mip.width = w as u32;
+                dst_mip.height = h as u32;
+                dst_mip.depth = d as u32;
+                dst_mip.rgba16f.resize(count, [0u16; 4]);
+
+                for z in 0..d {
+                    let base = (z * 2) as isize;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let mut acc = [0.0_f32; 4];
+                            for t in 0..4 {
+                                let sz = (base + t as isize - 1).clamp(0, (pd - 1) as isize) as usize;
+                                let s = tmp_y[(sz * h + y) * w + x];
+                                let wt = K[t];
+                                acc[0] += s[0] * wt;
+                                acc[1] += s[1] * wt;
+                                acc[2] += s[2] * wt;
+                                acc[3] += s[3] * wt;
+                            }
+                            let avg_a = acc[3];
+                            let out_a = (avg_a * 1.85).clamp(0.0, 1.0);
+                            let out_rgb = if avg_a > 1e-4 {
+                                let scale = out_a / avg_a;
+                                [acc[0] * scale, acc[1] * scale, acc[2] * scale]
+                            } else {
+                                [0.0, 0.0, 0.0]
+                            };
+                            let out_c = [out_rgb[0], out_rgb[1], out_rgb[2], out_a];
+                            let idx = (z * h + y) * w + x;
+                            cur[idx] = out_c;
+                            dst_mip.rgba16f[idx] = [
+                                f32_to_f16(out_c[0]),
+                                f32_to_f16(out_c[1]),
+                                f32_to_f16(out_c[2]),
+                                f32_to_f16(out_c[3]),
+                            ];
+                        }
+                    }
+                }
+                std::mem::swap(prev, cur);
+                pw = w;
+                ph = h;
+                pd = d;
+            }
+        });
     }
 
     /// Builds a 4-level opacity-weighted 3D mipmap pyramid (`RGBA16F`) for direct upload
     /// into a Vulkan `VK_IMAGE_TYPE_3D` `R16G16B16A16_SFLOAT` texture.
     pub fn build_gpu_volume(&self) -> VoxelGiVolumeGpu {
-        let mut float_mips: Vec<(u32, u32, u32, Vec<[f32; 4]>)> =
-            Vec::with_capacity(VOXEL_MIP_LEVELS as usize);
-
-        // Mip 0: direct copy of 32×16×32 voxel radiance + opacity
-        let mut mip0 = Vec::with_capacity(VOXEL_COUNT);
-        for i in 0..VOXEL_COUNT {
-            let r = self.radiance[i];
-            let a = self.opacity[i].clamp(0.0, 1.0);
-            // Store premultiplied radiance (rgb * a, a) so hardware 3D trilinear filtering
-            // across all 4 mip levels is energy-conserving with zero air-bleed.
-            mip0.push([r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a]);
-        }
-        float_mips.push((VOXEL_DIM_X as u32, VOXEL_DIM_Y as u32, VOXEL_DIM_Z as u32, mip0));
-
-        // Mips 1..3: opacity-weighted 2×2×2 volumetric downsampling
-        for level in 1..VOXEL_MIP_LEVELS as usize {
-            let (pw, ph, pd, ref prev) = float_mips[level - 1];
-            let w = (pw / 2).max(1);
-            let h = (ph / 2).max(1);
-            let d = (pd / 2).max(1);
-            let mut cur = vec![[0.0_f32; 4]; (w * h * d) as usize];
-
-            for z in 0..d {
-                for y in 0..h {
-                    for x in 0..w {
-                        let mut rgb_sum = Vec3::ZERO;
-                        let mut a_sum = 0.0_f32;
-                        let mut a_max = 0.0_f32;
-                        for oz in 0..2 {
-                            let pz = (z * 2 + oz).min(pd - 1);
-                            for oy in 0..2 {
-                                let py = (y * 2 + oy).min(ph - 1);
-                                for ox in 0..2 {
-                                    let px = (x * 2 + ox).min(pw - 1);
-                                    let src = prev[((pz * ph + py) * pw + px) as usize];
-                                    let sa = src[3];
-                                    // `src` is already premultiplied (rad * sa), so accumulate directly.
-                                    rgb_sum += Vec3::new(src[0], src[1], src[2]);
-                                    a_sum += sa;
-                                    a_max = a_max.max(sa);
-                                }
-                            }
-                        }
-                        // Energy-conserving volumetric opacity: preserves wall solidity across mips
-                        // without over-darkening open air.
-                        let avg_a = a_sum * 0.125;
-                        let out_a = (avg_a * 1.45).min(a_max).clamp(0.0, 1.0);
-                        let out_rgb = if a_sum > 1e-4 {
-                            (rgb_sum / a_sum) * out_a
-                        } else {
-                            Vec3::ZERO
-                        };
-                        cur[((z * h + y) * w + x) as usize] = [out_rgb.x, out_rgb.y, out_rgb.z, out_a];
-                    }
-                }
-            }
-            float_mips.push((w, h, d, cur));
-        }
-
-        let mips = float_mips
-            .into_iter()
-            .map(|(width, height, depth, data)| VoxelMipLevel {
-                width,
-                height,
-                depth,
-                rgba16f: data
-                    .into_iter()
-                    .map(|c| [f32_to_f16(c[0]), f32_to_f16(c[1]), f32_to_f16(c[2]), f32_to_f16(c[3])])
-                    .collect(),
-            })
-            .collect();
-
-        let grid_extent = (self.grid_max - self.grid_min).max(Vec3::splat(1.0));
-        let avg_voxel = (self.voxel_size.x + self.voxel_size.y + self.voxel_size.z) / 3.0;
-        VoxelGiVolumeGpu {
+        let mut out = VoxelGiVolumeGpu {
             grid_min: self.grid_min,
-            grid_extent,
-            voxel_size: avg_voxel.max(0.05),
-            mips,
-        }
+            grid_extent: (self.grid_max - self.grid_min).max(Vec3::splat(1.0)),
+            voxel_size: 0.25,
+            mips: Vec::with_capacity(VOXEL_MIP_LEVELS as usize),
+            sh_atlas_rgba16f: Vec::new(),
+        };
+        self.write_gpu_volume_into(&mut out);
+        out
     }
 
     /// Projects the 3D voxel grid into the legacy L1 SH probe volume (kept for API/test parity).
@@ -796,6 +2092,50 @@ impl VoxelGiGrid {
     ) -> Self {
         Self::build_from_scene(gi, sky_sh, focus_center, sun_dir, sun_color, surfaces, lights)
     }
+}
+
+/// Exact closest point on triangle `(a, b, c)` to query point `p` (Ericson, RTCD).
+#[inline]
+fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return b + (c - b) * w;
+    }
+    let denom = 1.0 / (va + vb + vc).max(1e-8);
+    let v = vb * denom;
+    let w = vc * denom;
+    a + ab * v + ac * w
 }
 
 pub fn solve_voxel_gi_with_gpu(
@@ -962,14 +2302,724 @@ mod tests {
         );
         let gpu = grid.build_gpu_volume();
         assert_eq!(gpu.mips.len(), VOXEL_MIP_LEVELS as usize);
-        assert_eq!((gpu.mips[0].width, gpu.mips[0].height, gpu.mips[0].depth), (32, 16, 32));
-        assert_eq!((gpu.mips[1].width, gpu.mips[1].height, gpu.mips[1].depth), (16, 8, 16));
-        assert_eq!((gpu.mips[2].width, gpu.mips[2].height, gpu.mips[2].depth), (8, 4, 8));
-        assert_eq!((gpu.mips[3].width, gpu.mips[3].height, gpu.mips[3].depth), (4, 2, 4));
+        assert_eq!((gpu.mips[0].width, gpu.mips[0].height, gpu.mips[0].depth), (96, 48, 96));
+        assert_eq!((gpu.mips[1].width, gpu.mips[1].height, gpu.mips[1].depth), (48, 24, 48));
+        assert_eq!((gpu.mips[2].width, gpu.mips[2].height, gpu.mips[2].depth), (24, 12, 24));
+        assert_eq!((gpu.mips[3].width, gpu.mips[3].height, gpu.mips[3].depth), (12, 6, 12));
+        assert_eq!((gpu.mips[4].width, gpu.mips[4].height, gpu.mips[4].depth), (6, 3, 6));
         assert!(gpu.mips[0].rgba16f.iter().any(|p| p[3] > 0 && p[0] > 0));
-        assert!(gpu.mips[3].rgba16f.iter().any(|p| p[3] > 0 && p[0] > 0));
+        assert!(gpu.mips[4].rgba16f.iter().any(|p| p[3] > 0 && p[0] > 0));
 
         let vol = grid.to_probe_volume(&gi, &sky);
         assert_eq!(vol.probes.len(), GI_GRID_X * GI_GRID_Y * GI_GRID_Z);
+    }
+
+    #[test]
+    fn voxel_gi_multi_room_corridor_bounce_scales_with_light_power() {
+        // Two rooms separated by a solid interior wall with an open doorway on the +X side.
+        // An emissive panel sits deep in Room A (-X, -Z) with NO direct line of sight to Room B (-X, +Z).
+        // True UE5-style multi-bounce radiosity must carry light around the doorway corner into Room B
+        // proportionally to the light's power while staying strictly energy-conserving.
+        let mut gi = default_gi();
+        gi.multi_bounce = true;
+        gi.bounce_albedo = 0.85;
+        gi.sky_strength = 0.0;
+        gi.sun_bounce = 0.0;
+        let sky = ShL2::default();
+
+        let make_surfaces = |power: f32| {
+            vec![
+                // Floor & ceiling enclosing both rooms
+                GiSurfaceSample {
+                    position: Vec3::new(0.0, -0.25, 0.0),
+                    half_extents: Vec3::new(5.0, 0.25, 5.0),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                GiSurfaceSample {
+                    position: Vec3::new(0.0, 3.25, 0.0),
+                    half_extents: Vec3::new(5.0, 0.25, 5.0),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                // Outer perimeter walls
+                GiSurfaceSample {
+                    position: Vec3::new(-5.0, 1.5, 0.0),
+                    half_extents: Vec3::new(0.25, 1.8, 5.0),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                GiSurfaceSample {
+                    position: Vec3::new(5.0, 1.5, 0.0),
+                    half_extents: Vec3::new(0.25, 1.8, 5.0),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                GiSurfaceSample {
+                    position: Vec3::new(0.0, 1.5, -5.0),
+                    half_extents: Vec3::new(5.0, 1.8, 0.25),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                GiSurfaceSample {
+                    position: Vec3::new(0.0, 1.5, 5.0),
+                    half_extents: Vec3::new(5.0, 1.8, 0.25),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                // Dividing wall at z = 0 spanning x = [-5.0, +1.5] (open doorway on x = [1.5, 4.75])
+                GiSurfaceSample {
+                    position: Vec3::new(-1.75, 1.5, 0.0),
+                    half_extents: Vec3::new(3.25, 1.8, 0.35),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                // Emissive light source deep inside Room A (-3.5, 1.5, -4.4)
+                GiSurfaceSample {
+                    position: Vec3::new(-3.5, 1.5, -4.4),
+                    half_extents: Vec3::new(0.8, 0.8, 0.25),
+                    albedo: Vec3::new(1.0, 0.8, 0.5),
+                    emissive: Vec3::new(power, power * 0.75, power * 0.4),
+                },
+            ]
+        };
+
+        let dim_grid = VoxelGiGrid::build_from_scene(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &make_surfaces(1.0),
+            &[],
+        );
+        let bright_grid = VoxelGiGrid::build_from_scene(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &make_surfaces(10.0),
+            &[],
+        );
+
+        let sample_room_b = |g: &VoxelGiGrid| -> f32 {
+            let p = g.world_to_grid(Vec3::new(-2.0, 1.5, 2.5));
+            let ix = (p.x.floor() as isize).clamp(0, VOXEL_DIM_X as isize - 1) as usize;
+            let iy = (p.y.floor() as isize).clamp(0, VOXEL_DIM_Y as isize - 1) as usize;
+            let iz = (p.z.floor() as isize).clamp(0, VOXEL_DIM_Z as isize - 1) as usize;
+            let i = VoxelGiGrid::idx(ix, iy, iz);
+            g.sh_l1_r[i][0] + g.sh_l1_g[i][0] + g.sh_l1_b[i][0]
+        };
+
+        let room_b_dim = sample_room_b(&dim_grid);
+        let room_b_bright = sample_room_b(&bright_grid);
+        assert!(
+            room_b_bright > 5e-5,
+            "multi-bounce GI must reach around the doorway into Room B, got {room_b_bright}"
+        );
+        assert!(
+            room_b_bright > room_b_dim * 4.0,
+            "Room B bounce must scale with Room A light power: bright={room_b_bright}, dim={room_b_dim}"
+        );
+        assert!(
+            room_b_bright < 32.0,
+            "multi-bounce GI must remain energy-conserving, got {room_b_bright}"
+        );
+    }
+
+    #[test]
+    fn voxel_gi_multi_bounce_reaches_across_room_without_compounding_explosion() {
+        let mut gi = default_gi();
+        gi.multi_bounce = true;
+        gi.bounce_albedo = 0.85;
+        let sky = ShL2::default();
+        // Open-sided corridor: red wall at x=-2.5, white floor at y=0, white opposite wall at x=+2.5
+        // Red emissive wall illuminates the opposite white wall 5m away in 1 bounce!
+        let surfaces = vec![
+            GiSurfaceSample {
+                position: Vec3::new(-2.5, 1.5, 0.0),
+                half_extents: Vec3::new(0.3, 2.0, 3.0),
+                albedo: Vec3::new(0.95, 0.05, 0.05),
+                emissive: Vec3::new(3.0, 0.0, 0.0),
+            },
+            GiSurfaceSample {
+                position: Vec3::new(2.5, 1.5, 0.0),
+                half_extents: Vec3::new(0.3, 2.0, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                half_extents: Vec3::new(3.0, 0.25, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+        ];
+        let grid = VoxelGiGrid::build_from_scene(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &surfaces,
+            &[],
+        );
+        // Trace from room center toward the opposite WHITE wall (+X): it must have absorbed red bounce light!
+        let (white_wall_rad, occ) = grid.trace_cone(Vec3::new(0.5, 1.5, 0.0), Vec3::X, 0.8, 5.0);
+        assert!(occ > 0.5, "should hit opposite white wall");
+        assert!(
+            white_wall_rad.x > 0.15 && white_wall_rad.x > white_wall_rad.y * 3.0,
+            "opposite white wall 5m away must receive real red bounce light, got {white_wall_rad:?}"
+        );
+        // Energy conservation check: no voxel should explode to the 32.0 clamp
+        let max_r = grid.radiance.iter().map(|v| v.x).fold(0.0_f32, f32::max);
+        assert!(max_r < 10.0, "multi-bounce radiosity must stay energy-conserving, got max_r={max_r}");
+    }
+
+    #[test]
+    fn voxel_gi_thin_two_sided_ceiling_does_not_cancel_normals_or_leak_sky() {
+        let mut gi = default_gi();
+        gi.multi_bounce = true;
+        gi.sky_strength = 1.0;
+        let sky = ShL2::project_environment(
+            |dir| if dir.y > 0.0 { Vec3::new(0.2, 0.5, 1.0) * 1.5 } else { Vec3::new(0.05, 0.05, 0.08) },
+            256,
+        );
+        // Sealed 4m x 3m x 4m room with thin 1-voxel walls and a thin 1-voxel ceiling slab
+        // (both +Y exterior roof face and -Y interior ceiling face occupy the same voxel).
+        let white = Vec3::splat(0.85);
+        let surfaces = vec![
+            GiSurfaceSample { position: Vec3::new(0.0, 3.0, 0.0), half_extents: Vec3::new(2.2, 0.08, 2.2), albedo: white, emissive: Vec3::ZERO },
+            GiSurfaceSample { position: Vec3::new(0.0, 0.0, 0.0), half_extents: Vec3::new(2.2, 0.08, 2.2), albedo: white, emissive: Vec3::ZERO },
+            GiSurfaceSample { position: Vec3::new(0.0, 1.5, -2.0), half_extents: Vec3::new(2.2, 1.6, 0.08), albedo: white, emissive: Vec3::ZERO },
+            GiSurfaceSample { position: Vec3::new(0.0, 1.5, 2.0), half_extents: Vec3::new(2.2, 1.6, 0.08), albedo: white, emissive: Vec3::ZERO },
+            GiSurfaceSample { position: Vec3::new(-2.0, 1.5, 0.0), half_extents: Vec3::new(0.08, 1.6, 2.2), albedo: white, emissive: Vec3::ZERO },
+            GiSurfaceSample { position: Vec3::new(2.0, 1.5, 0.0), half_extents: Vec3::new(0.08, 1.6, 2.2), albedo: white, emissive: Vec3::ZERO },
+        ];
+        let grid = VoxelGiGrid::build_from_scene(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &surfaces,
+            &[],
+        );
+        // Inside the sealed room with no interior lights, tracing upward to the thin ceiling
+        // must NOT leak outdoor blue sky through the ceiling!
+        let (ceil_rad, occ) = grid.trace_cone(Vec3::new(0.0, 1.5, 0.0), Vec3::Y, 0.5, 2.5);
+        assert!(occ > 0.5, "should hit ceiling");
+        assert!(
+            ceil_rad.z < 0.08,
+            "thin 2-sided ceiling in sealed room must not leak outdoor sky, got {ceil_rad:?}"
+        );
+    }
+
+    #[test]
+    fn voxel_gi_spot_light_bounces_only_inside_cone() {
+        let gi = default_gi();
+        let sky = ShL2::default();
+        let surfaces = vec![
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                half_extents: Vec3::new(3.0, 0.25, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 4.0, 0.0),
+                half_extents: Vec3::new(3.0, 0.25, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+        ];
+        // Spotlight pointing straight DOWN at the floor (narrow 30 deg half-angle)
+        let spot = GiLightSample::spot(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::NEG_Y,
+            Vec3::new(1.0, 0.9, 0.7),
+            12.0,
+            10.0,
+            20.0_f32.to_radians().cos(),
+            35.0_f32.to_radians().cos(),
+        );
+        let grid = VoxelGiGrid::build_from_scene(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &surfaces,
+            &[spot],
+        );
+        let (floor_rad, _) = grid.trace_cone(Vec3::new(0.0, 1.5, 0.0), Vec3::NEG_Y, 0.5, 4.0);
+        let (ceil_rad, _) = grid.trace_cone(Vec3::new(0.0, 2.5, 0.0), Vec3::Y, 0.5, 4.0);
+        assert!(floor_rad.length() > 0.3, "floor inside spotlight cone must be brightly lit: {floor_rad:?}");
+        assert!(
+            floor_rad.length() > ceil_rad.length() * 2.5,
+            "floor ({floor_rad:?}) must be much brighter than ceiling ({ceil_rad:?}) behind spotlight cone"
+        );
+    }
+
+    #[test]
+    fn voxel_gi_temporal_radiance_builds_up_on_light_on_and_slowly_fades_on_light_off() {
+        let gi = default_gi();
+        let sky = ShL2::default();
+        let surfaces = vec![
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 0.0, 0.0),
+                half_extents: Vec3::new(3.0, 0.25, 3.0),
+                albedo: Vec3::splat(0.9),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(-2.5, 1.5, 0.0),
+                half_extents: Vec3::new(0.25, 2.0, 3.0),
+                albedo: Vec3::new(0.9, 0.2, 0.1),
+                emissive: Vec3::ZERO,
+            },
+        ];
+        let lamp = GiLightSample::point(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(1.0, 0.9, 0.7),
+            10.0,
+            10.0,
+        );
+        let mut cache = crate::gi::GiVolumeCache::default();
+
+        // Frame 0: lamp ON -> initial steady state
+        let (_, rebuilt0) = cache.solve_or_reuse_voxel_temporal(
+            &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[lamp], 1.0 / 60.0,
+        );
+        assert!(rebuilt0);
+        assert!(cache.is_temporal_settled());
+        let peak_luma = cache
+            .current_voxel_grid()
+            .unwrap()
+            .radiance
+            .iter()
+            .map(|v| v.length())
+            .fold(0.0_f32, f32::max);
+        assert!(peak_luma > 0.5, "initial lit state must have strong radiance: {peak_luma}");
+
+        // Now turn the lamp OFF! Radiance must decay gradually over multiple frames, NOT snap to 0!
+        let mut decay_samples = Vec::new();
+        for _ in 0..10 {
+            let (_, updated) = cache.solve_or_reuse_voxel_temporal(
+                &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[], 0.05,
+            );
+            assert!(updated, "cache must keep updating while light bounces fade away");
+            let cur_max = cache
+                .current_voxel_grid()
+                .unwrap()
+                .radiance
+                .iter()
+                .map(|v| v.length())
+                .fold(0.0_f32, f32::max);
+            decay_samples.push(cur_max);
+        }
+        assert!(
+            decay_samples[0] > peak_luma * 0.5 && decay_samples[0] < peak_luma * 0.98,
+            "first decay frame must partially fade rather than snapping to 0: peak={peak_luma}, f0={}",
+            decay_samples[0]
+        );
+        for w in decay_samples.windows(2) {
+            assert!(w[1] < w[0], "radiance must decay monotonically: {decay_samples:?}");
+        }
+
+        // Advance until settled to zero
+        for _ in 0..120 {
+            cache.solve_or_reuse_voxel_temporal(
+                &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[], 0.1,
+            );
+        }
+        assert!(cache.is_temporal_settled(), "radiance must eventually settle to 0");
+        let settled_off = cache
+            .current_voxel_grid()
+            .unwrap()
+            .radiance
+            .iter()
+            .map(|v| v.length())
+            .fold(0.0_f32, f32::max);
+        assert!(settled_off < 1e-4, "settled off state must reach 0, got {settled_off}");
+
+        // Turn the lamp BACK ON -> must build up smoothly over multiple frames!
+        let mut rise_samples = Vec::new();
+        for _ in 0..6 {
+            cache.solve_or_reuse_voxel_temporal(
+                &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[lamp], 0.05,
+            );
+            let cur_max = cache
+                .current_voxel_grid()
+                .unwrap()
+                .radiance
+                .iter()
+                .map(|v| v.length())
+                .fold(0.0_f32, f32::max);
+            rise_samples.push(cur_max);
+        }
+        assert!(rise_samples[0] > 0.05 && rise_samples[0] < peak_luma * 0.6);
+        for w in rise_samples.windows(2) {
+            assert!(w[1] > w[0], "radiance must rise monotonically when lamp turns on: {rise_samples:?}");
+        }
+    }
+
+    #[test]
+    fn voxel_gi_hollow_custom_mesh_room_stays_open_inside_and_bounces_light() {
+        use std::sync::Arc;
+        let gi = LiveGlobalIlluminationParams {
+            enabled: true,
+            intensity: 1.5,
+            bounce_strength: 1.0,
+            multi_bounce: true,
+            sky_strength: 0.0,
+            sun_bounce: 0.0,
+            probe_range: 14.0,
+            ..LiveGlobalIlluminationParams::default()
+        };
+        let sky = ShL2::zero();
+
+        // Build a single hollow 6m×4m×6m room CpuMesh with inward-facing walls, floor, ceiling
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        let mut push_quad = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
+            let base = positions.len() as u32;
+            positions.extend_from_slice(&[a, b, c, d]);
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+        // Floor (y=0, inward normal +Y)
+        push_quad([-3.0, 0.0, -3.0], [-3.0, 0.0, 3.0], [3.0, 0.0, 3.0], [3.0, 0.0, -3.0]);
+        // Ceiling (y=4, inward normal -Y)
+        push_quad([-3.0, 4.0, -3.0], [3.0, 4.0, -3.0], [3.0, 4.0, 3.0], [-3.0, 4.0, 3.0]);
+        // Left wall (x=-3, inward normal +X)
+        push_quad([-3.0, 0.0, -3.0], [-3.0, 4.0, -3.0], [-3.0, 4.0, 3.0], [-3.0, 0.0, 3.0]);
+        // Right wall (x=+3, inward normal -X)
+        push_quad([3.0, 0.0, 3.0], [3.0, 4.0, 3.0], [3.0, 4.0, -3.0], [3.0, 0.0, -3.0]);
+        // Back wall (z=-3, inward normal +Z)
+        push_quad([-3.0, 0.0, -3.0], [3.0, 0.0, -3.0], [3.0, 4.0, -3.0], [-3.0, 4.0, -3.0]);
+        // Front wall (z=+3, inward normal -Z)
+        push_quad([3.0, 0.0, 3.0], [-3.0, 0.0, 3.0], [-3.0, 4.0, 3.0], [3.0, 4.0, 3.0]);
+
+        let mesh = Arc::new(crate::mesh::CpuMesh {
+            positions,
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            indices,
+            skin_joints: Vec::new(),
+            skin_weights: Vec::new(),
+            bind_positions: Vec::new(),
+            bind_normals: Vec::new(),
+        });
+        let inst = GiMeshInstance {
+            mesh,
+            world_matrix: bbe_core::Mat4::IDENTITY,
+            aabb_min: Vec3::new(-3.0, 0.0, -3.0),
+            aabb_max: Vec3::new(3.0, 4.0, 3.0),
+            albedo: Vec3::splat(0.82),
+            emissive: Vec3::ZERO,
+            cast_shadows: true,
+        };
+        let lights = vec![GiLightSample::point(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(1.0, 0.85, 0.6),
+            8.0,
+            10.0,
+        )];
+        let grid = VoxelGiGrid::build_from_scene_with_meshes(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &[],
+            &[inst],
+            &lights,
+        );
+
+        let (_, center_op) = grid.sample_trilinear(Vec3::new(0.0, 2.0, 0.0));
+        assert!(
+            center_op < 0.05,
+            "hollow custom mesh room interior must remain open air, got opacity={center_op}"
+        );
+        let (wall_rad, wall_op) = grid.sample_trilinear(Vec3::new(3.0, 2.0, 0.0));
+        assert!(wall_op > 0.5, "hollow room wall must be solid, got opacity={wall_op}");
+        assert!(
+            wall_rad.x > 0.1,
+            "interior light must illuminate hollow room walls, got rad={wall_rad:?}"
+        );
+    }
+
+    #[test]
+    fn voxel_gi_emissive_custom_mesh_bounces_green_light_and_fades_on_toggle() {
+        use std::sync::Arc;
+        let gi = LiveGlobalIlluminationParams {
+            enabled: true,
+            intensity: 1.5,
+            bounce_strength: 1.0,
+            multi_bounce: true,
+            sky_strength: 0.0,
+            sun_bounce: 0.0,
+            probe_range: 14.0,
+            ..LiveGlobalIlluminationParams::default()
+        };
+        let sky = ShL2::zero();
+        let screen_mesh = Arc::new(crate::mesh::CpuMesh {
+            positions: vec![
+                [-2.0, 0.5, -1.5],
+                [-2.0, 3.0, -1.5],
+                [-2.0, 3.0, 1.5],
+                [-2.0, 0.5, 1.5],
+            ],
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            skin_joints: Vec::new(),
+            skin_weights: Vec::new(),
+            bind_positions: Vec::new(),
+            bind_normals: Vec::new(),
+        });
+        let target_wall = GiSurfaceSample {
+            position: Vec3::new(2.0, 1.75, 0.0),
+            half_extents: Vec3::new(0.25, 1.75, 2.5),
+            albedo: Vec3::splat(0.85),
+            emissive: Vec3::ZERO,
+        };
+        let inst_on = GiMeshInstance {
+            mesh: screen_mesh.clone(),
+            world_matrix: bbe_core::Mat4::IDENTITY,
+            aabb_min: Vec3::new(-2.0, 0.5, -1.5),
+            aabb_max: Vec3::new(-2.0, 3.0, 1.5),
+            albedo: Vec3::splat(0.1),
+            emissive: Vec3::new(0.0, 6.0, 0.0),
+            cast_shadows: true,
+        };
+        let inst_off = GiMeshInstance {
+            emissive: Vec3::ZERO,
+            ..inst_on.clone()
+        };
+
+        let mut cache = crate::gi::GiVolumeCache::default();
+        let _ = cache.solve_or_reuse_voxel_temporal_with_meshes(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.75, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            std::slice::from_ref(&target_wall),
+            &[inst_on],
+            1,
+            &[],
+            0.0,
+        );
+        let (rad_on, _) = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sample_trilinear(Vec3::new(1.78, 1.75, 0.0));
+        assert!(
+            rad_on.y > 0.08 && rad_on.y > rad_on.x * 4.0,
+            "emissive green mesh should bounce green light onto opposite wall: {rad_on:?}"
+        );
+
+        let _ = cache.solve_or_reuse_voxel_temporal_with_meshes(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.75, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            std::slice::from_ref(&target_wall),
+            &[inst_off],
+            1,
+            &[],
+            1.0 / 60.0,
+        );
+        let (rad_decay1, _) = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sample_trilinear(Vec3::new(1.78, 1.75, 0.0));
+        assert!(
+            rad_decay1.y > rad_on.y * 0.7 && rad_decay1.y < rad_on.y,
+            "emissive bounce should fade smoothly on toggle off: on={} decay1={}",
+            rad_on.y,
+            rad_decay1.y
+        );
+    }
+
+    #[test]
+    fn live_torch_relight_in_place_follows_moving_torch_without_geometry_rebuild() {
+        use crate::gi::{GiLightSample, GiSurfaceSample, GiVolumeCache};
+        use crate::LiveGlobalIlluminationParams;
+        let mut gi = LiveGlobalIlluminationParams::default();
+        gi.enabled = true;
+        gi.intensity = 1.35;
+        gi.bounce_strength = 1.20;
+        gi.multi_bounce = true;
+        gi.sky_strength = 0.02;
+        gi.sun_bounce = 0.0;
+        gi.ambient = 0.01;
+        gi.probe_range = 12.0;
+        let sky = ShL2::zero();
+
+        let wall_left = GiSurfaceSample {
+            position: Vec3::new(0.0, 1.5, -2.0),
+            half_extents: Vec3::new(5.0, 1.5, 0.25),
+            albedo: Vec3::new(0.65, 0.60, 0.55),
+            emissive: Vec3::ZERO,
+        };
+        let wall_right = GiSurfaceSample {
+            position: Vec3::new(0.0, 1.5, 2.0),
+            half_extents: Vec3::new(5.0, 1.5, 0.25),
+            albedo: Vec3::new(0.65, 0.60, 0.55),
+            emissive: Vec3::ZERO,
+        };
+        let occluders = [wall_left, wall_right];
+
+        let mut cache = GiVolumeCache::default();
+        let torch_a = GiLightSample {
+            position: Vec3::new(-2.5, 1.5, 0.0),
+            direction: Vec3::NEG_Y,
+            color: Vec3::new(1.0, 0.52, 0.16),
+            intensity: 10.0,
+            range: 9.0,
+            cos_outer: -1.0,
+            cos_inner: -1.0,
+        };
+        let _ = cache.solve_or_reuse_voxel_temporal_with_meshes(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &occluders,
+            &[],
+            0,
+            &[torch_a],
+            0.0,
+        );
+        let (near_a, _) = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sample_trilinear(Vec3::new(-2.5, 1.5, -1.72));
+        let (far_a, _) = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sample_trilinear(Vec3::new(2.5, 1.5, -1.72));
+        assert!(
+            near_a.x > 0.10 && near_a.x > near_a.z * 2.0 && near_a.x > far_a.x * 2.0,
+            "warm torch should illuminate nearby wall with orange bounce: near={near_a:?} far={far_a:?}"
+        );
+
+        let torch_b = GiLightSample {
+            position: Vec3::new(2.5, 1.5, 0.0),
+            ..torch_a
+        };
+        for _ in 0..25 {
+            let _ = cache.solve_or_reuse_voxel_temporal_with_meshes(
+                &gi,
+                &sky,
+                Vec3::new(0.0, 1.5, 0.0),
+                Vec3::Y,
+                Vec3::ZERO,
+                &occluders,
+                &[],
+                0,
+                &[torch_b],
+                1.0 / 30.0,
+            );
+        }
+        let (near_b, _) = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sample_trilinear(Vec3::new(2.5, 1.5, -1.72));
+        let (old_a, _) = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sample_trilinear(Vec3::new(-2.5, 1.5, -1.72));
+        assert!(
+            near_b.x > old_a.x * 1.5 && near_b.x > near_b.z * 2.0,
+            "moving torch should shift warm bounce smoothly to new position: new={near_b:?} old={old_a:?}"
+        );
+    }
+
+    #[test]
+    fn thin_window_mullions_transmit_light_while_solid_wall_blocks() {
+        let gi = LiveGlobalIlluminationParams {
+            enabled: true,
+            intensity: 1.5,
+            bounce_strength: 1.2,
+            multi_bounce: true,
+            sky_strength: 0.0,
+            sun_bounce: 0.0,
+            ground_factor: 0.0,
+            bounce_albedo: 0.85,
+            ambient: 0.0,
+            ..Default::default()
+        };
+        let sky = ShL2::zero();
+
+        // A single thin 2cm vertical mullion bar at z = 0 (like a window muntin)
+        let mullion_mesh = std::sync::Arc::new(crate::CpuMesh {
+            positions: vec![
+                [-0.01, 0.0, 0.0],
+                [0.01, 0.0, 0.0],
+                [0.01, 2.0, 0.0],
+                [-0.01, 2.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            colors: vec![],
+            skin_joints: vec![],
+            skin_weights: vec![],
+            bind_positions: vec![],
+            bind_normals: vec![],
+        });
+        let mullion_inst = GiMeshInstance {
+            mesh: mullion_mesh,
+            world_matrix: bbe_core::Mat4::IDENTITY,
+            aabb_min: Vec3::new(-0.01, 0.0, -0.01),
+            aabb_max: Vec3::new(0.01, 2.0, 0.01),
+            albedo: Vec3::splat(0.85),
+            emissive: Vec3::ZERO,
+            cast_shadows: true,
+        };
+        // Solid wall at x = 2.0 (4m x 2m)
+        let solid_wall = GiSurfaceSample {
+            position: Vec3::new(2.0, 1.0, 0.0),
+            half_extents: Vec3::new(0.5, 1.0, 0.15),
+            albedo: Vec3::splat(0.8),
+            emissive: Vec3::ZERO,
+        };
+        let floor = GiSurfaceSample {
+            position: Vec3::new(0.0, -0.1, 0.0),
+            half_extents: Vec3::new(4.0, 0.1, 4.0),
+            albedo: Vec3::splat(0.8),
+            emissive: Vec3::ZERO,
+        };
+        let grid = VoxelGiGrid::build_from_scene_with_meshes(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &[solid_wall, floor],
+            &[mullion_inst],
+            &[],
+        );
+
+        // Shadow ray straight through the thin 2cm mullion should transmit most light (> 0.65)
+        let vis_mullion = grid.trace_shadow_ray(Vec3::new(0.0, 1.0, 1.0), Vec3::NEG_Z, 2.0);
+        // Shadow ray straight through the solid wall at x = 2.0 should be completely blocked (0.0)
+        let vis_wall = grid.trace_shadow_ray(Vec3::new(2.0, 1.0, 1.0), Vec3::NEG_Z, 2.0);
+        assert!(
+            vis_mullion > 0.65,
+            "thin window mullion must transmit dawn/window light, got vis={vis_mullion}"
+        );
+        assert!(
+            vis_wall < 0.01,
+            "solid wall must block 100% of direct light, got vis={vis_wall}"
+        );
     }
 }

@@ -1,6 +1,8 @@
 package com.bludosdev.bbe
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -139,7 +141,12 @@ object BbeNativeBridge {
     external fun engineLoadProfileJson(path: String): String
     external fun takePendingApkInstallPath(): String?
     external fun setSigningKeyVaultDir(path: String)
+    external fun setAndroidTemplateApkPath(path: String)
+    external fun setStandaloneGamePakPath(path: String)
     external fun takePendingKeyMirrorPath(): String?
+    external fun takePendingClipboardText(): String?
+    external fun mcpGetRelayConfigJson(): String?
+    external fun mcpReportRelayStatus(connected: Boolean, quotaUsed: Long, quotaLimit: Long)
 }
 
 private sealed class ImportReadResult {
@@ -803,7 +810,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (pendingCrash.isNotEmpty()) {
                 renderResumed = false
                 stopRenderFrameOnThread()
-                BbeAudioPlayer.stopAll()
+                McpRelayClient.stop()
+        BbeAudioPlayer.stopAll()
                 val crashProject = BbeNativeBridge.studioGetActiveProjectName()
                 CrashHandler.handleRustCrash(this@MainActivity, pendingCrash, crashProject)
                 return@FrameCallback
@@ -890,6 +898,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     SigningKeyStore.mirrorEncryptedKeyToDocuments(this, keyPath)
                 }
             }
+            BbeNativeBridge.takePendingClipboardText()?.let { clipText ->
+                if (clipText.isNotEmpty()) {
+                    runOnUiThread {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("BludosBittenEngine", clipText))
+                    }
+                }
+            }
             if ((flags and BbeNativeBridge.FRAME_STATUS_IMPORT_REQUESTED) != 0) {
                 if (BbeNativeBridge.studioPollImportRequest()) {
                     runOnUiThread {
@@ -925,9 +941,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        McpRelayClient.start()
         CrashHandler.install(this)
         BbeNativeBridge.studioSetPendingCrashDir(CrashHandler.pendingCrashesDir(this).absolutePath)
         BbeNativeBridge.setSigningKeyVaultDir(SigningKeyStore.resolveVaultDir(this))
+        try {
+            val selfApk = applicationInfo?.sourceDir
+            if (!selfApk.isNullOrBlank()) {
+                BbeNativeBridge.setAndroidTemplateApkPath(selfApk)
+            }
+        } catch (_: Throwable) {}
+        try {
+            val rootAssets = assets.list("") ?: emptyArray()
+            if (rootAssets.contains("game.bbpak")) {
+                val outPak = java.io.File(filesDir, "standalone_game.bbpak")
+                assets.open("game.bbpak").use { input ->
+                    outPak.outputStream().use { output -> input.copyTo(output) }
+                }
+                BbeNativeBridge.setStandaloneGamePakPath(outPak.absolutePath)
+            }
+        } catch (_: Throwable) {}
         val root = applyStorageRoot()
         CrashHandler.updateContext(this, root.absolutePath, "")
         CrashHandler.checkPreviousUncleanExit(this, root.absolutePath)
@@ -1134,6 +1167,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         lastKbToggleMs = SystemClock.uptimeMillis()
         BbeAudioPlayer.stopAll()
         super.onPause()
+    }
+
+    override fun onStop() {
+        // Proactively release unused transient caches when backgrounded so Android LMK
+        // is far less likely to reclaim the process while switched away.
+        renderHandler.post {
+            BbeNativeBridge.studioOnTrimMemory(TRIM_MEMORY_UI_HIDDEN)
+        }
+        super.onStop()
     }
 
     override fun onDestroy() {

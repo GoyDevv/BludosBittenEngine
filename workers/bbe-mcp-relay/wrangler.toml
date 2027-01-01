@@ -1,0 +1,21 @@
+name = "bbe-mcp-relay"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Cloudflare Workers Free Plan includes 100,000 requests/day.
+# Adjust if you upgrade to Workers Paid.
+DAILY_QUOTA_LIMIT = "100000"
+
+[[durable_objects.bindings]]
+name = "DEVICE_TUNNEL"
+class_name = "DeviceTunnel"
+
+[[durable_objects.bindings]]
+name = "QUOTA_TRACKER"
+class_name = "DailyQuotaTracker"
+
+# SQLite-backed Durable Objects are supported on the Cloudflare Workers Free Plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["DeviceTunnel", "DailyQuotaTracker"]

@@ -869,6 +869,15 @@ impl PlaytestSession {
         self.active_camera_id
     }
 
+    /// Synchronize live Global Illumination settings into the main and node VMs
+    /// so BB `get_gi_*()` calls always observe the current live renderer state.
+    pub fn set_host_gi(&mut self, gi: bbe_bb::HostGiState) {
+        self.vm.set_host_gi(gi);
+        for ns in &mut self.node_scripts {
+            ns.vm.set_host_gi(gi);
+        }
+    }
+
     pub fn set_ui_joystick(&mut self, node_id: u64, x: f32, y: f32) -> Result<Vec<HostCommand>, String> {
         let cx = x.clamp(-1.0, 1.0);
         let cy = y.clamp(-1.0, 1.0);

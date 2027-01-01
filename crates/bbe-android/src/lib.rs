@@ -374,7 +374,10 @@ struct SharedEditorScene {
     playtest_keys_down: std::collections::HashSet<String>,
     pending_apk_install_path: Option<String>,
     signing_key_vault_dir: Option<std::path::PathBuf>,
+    android_template_apk_path: Option<std::path::PathBuf>,
+    standalone_game_pak_path: Option<std::path::PathBuf>,
     pending_key_mirror_path: Option<String>,
+    pending_clipboard_text: Option<String>,
     wind_zones: Vec<WindZoneConfig>,
     pending_ui_text_updates: Vec<(u64, String)>,
     pending_ui_color_updates: Vec<(u64, [f32; 4])>,
@@ -403,6 +406,7 @@ struct SharedEditorScene {
     saved_playtest_objects: Option<Vec<LiveSceneObject>>,
     saved_parent_map: Option<HashMap<u64, u64>>,
     saved_playtest_env: Option<(bool, f32, [f32; 3], f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)>,
+    saved_playtest_gi: Option<bbe_renderer::LiveGlobalIlluminationParams>,
     camera_shake_intensity: f32,
     camera_shake_duration: f32,
     camera_shake_remaining: f32,
@@ -444,7 +448,10 @@ impl Default for SharedEditorScene {
             playtest_keys_down: std::collections::HashSet::new(),
             pending_apk_install_path: None,
             signing_key_vault_dir: None,
+            android_template_apk_path: None,
+            standalone_game_pak_path: None,
             pending_key_mirror_path: None,
+            pending_clipboard_text: None,
             wind_zones: Vec::new(),
             pending_ui_text_updates: Vec::new(),
             pending_ui_color_updates: Vec::new(),
@@ -473,6 +480,7 @@ impl Default for SharedEditorScene {
             saved_playtest_objects: None,
             saved_parent_map: None,
             saved_playtest_env: None,
+            saved_playtest_gi: None,
             camera_shake_intensity: 0.0,
             camera_shake_duration: 0.0,
             camera_shake_remaining: 0.0,
@@ -1600,6 +1608,19 @@ impl SharedEditorScene {
                         self.params.lens_distortion,
                         self.params.motion_blur_intensity,
                     ));
+                    self.saved_playtest_gi = Some(self.params.env_gi.clone());
+                    session.set_host_gi(bbe_bb::HostGiState {
+                        enabled: self.params.env_gi.enabled,
+                        intensity: self.params.env_gi.intensity,
+                        bounce_strength: self.params.env_gi.bounce_strength,
+                        multi_bounce: self.params.env_gi.multi_bounce,
+                        sky_strength: self.params.env_gi.sky_strength,
+                        sun_bounce: self.params.env_gi.sun_bounce,
+                        ground_factor: self.params.env_gi.ground_factor,
+                        bounce_albedo: self.params.env_gi.bounce_albedo,
+                        ambient: self.params.env_gi.ambient,
+                        probe_range: self.params.env_gi.probe_range,
+                    });
                     let attachments: Vec<NodeScriptAttachment> = self
                         .node_scripts
                         .iter()
@@ -1729,6 +1750,9 @@ impl SharedEditorScene {
                 self.params.tint = tint;
                 self.params.lens_distortion = lens;
                 self.params.motion_blur_intensity = mblur;
+            }
+            if let Some(saved_gi) = self.saved_playtest_gi.take() {
+                self.params.env_gi = saved_gi;
             }
             self.camera_shake_intensity = 0.0;
             self.camera_shake_duration = 0.0;
@@ -2038,11 +2062,6 @@ impl SharedEditorScene {
                     self.params.render_scale = q.render_scale;
                     self.params.shadow_distance = q.shadow_distance;
                     self.params.max_lights = u32::from(q.max_dynamic_lights);
-                    self.params.dynamic_resolution_enabled = matches!(
-                        preset,
-                        bbe_engine::MobileQualityPreset::LowEndMobile
-                            | bbe_engine::MobileQualityPreset::BalancedMobile
-                    );
                     self.params.dynamic_resolution_target_fps = q.target_fps;
                 }
                 HostCommand::SetLightEnabled { node_id, enabled } => {
@@ -2261,6 +2280,44 @@ impl SharedEditorScene {
                 HostCommand::SetSkyExposure { exposure } => {
                     self.params.exposure = exposure.clamp(0.05, 4.0);
                 }
+                HostCommand::SetGiParam { slot, value } => match slot {
+                    0 => self.params.env_gi.enabled = value > 0.5,
+                    1 => self.params.env_gi.intensity = value.clamp(0.0, 3.0),
+                    2 => self.params.env_gi.bounce_strength = value.clamp(0.0, 2.0),
+                    3 => self.params.env_gi.multi_bounce = value > 0.5,
+                    4 => self.params.env_gi.sky_strength = value.clamp(0.0, 2.5),
+                    5 => self.params.env_gi.sun_bounce = value.clamp(0.0, 2.5),
+                    6 => self.params.env_gi.ground_factor = value.clamp(0.0, 1.5),
+                    7 => self.params.env_gi.bounce_albedo = value.clamp(0.0, 1.0),
+                    8 => self.params.env_gi.ambient = value.clamp(0.0, 1.5),
+                    9 => self.params.env_gi.probe_range = value.clamp(6.0, 64.0),
+                    _ => {}
+                },
+                HostCommand::SetGiPreset { ref preset } => {
+                    let mut st = bbe_bb::HostGiState {
+                        enabled: self.params.env_gi.enabled,
+                        intensity: self.params.env_gi.intensity,
+                        bounce_strength: self.params.env_gi.bounce_strength,
+                        multi_bounce: self.params.env_gi.multi_bounce,
+                        sky_strength: self.params.env_gi.sky_strength,
+                        sun_bounce: self.params.env_gi.sun_bounce,
+                        ground_factor: self.params.env_gi.ground_factor,
+                        bounce_albedo: self.params.env_gi.bounce_albedo,
+                        ambient: self.params.env_gi.ambient,
+                        probe_range: self.params.env_gi.probe_range,
+                    };
+                    st.apply_preset(&preset);
+                    self.params.env_gi.enabled = st.enabled;
+                    self.params.env_gi.intensity = st.intensity;
+                    self.params.env_gi.bounce_strength = st.bounce_strength;
+                    self.params.env_gi.multi_bounce = st.multi_bounce;
+                    self.params.env_gi.sky_strength = st.sky_strength;
+                    self.params.env_gi.sun_bounce = st.sun_bounce;
+                    self.params.env_gi.ground_factor = st.ground_factor;
+                    self.params.env_gi.bounce_albedo = st.bounce_albedo;
+                    self.params.env_gi.ambient = st.ambient;
+                    self.params.env_gi.probe_range = st.probe_range;
+                }
                 HostCommand::CameraShake {
                     intensity,
                     duration,
@@ -2450,6 +2507,18 @@ impl SharedEditorScene {
                 fwd[2],
             );
         }
+        session.set_host_gi(bbe_bb::HostGiState {
+            enabled: self.params.env_gi.enabled,
+            intensity: self.params.env_gi.intensity,
+            bounce_strength: self.params.env_gi.bounce_strength,
+            multi_bounce: self.params.env_gi.multi_bounce,
+            sky_strength: self.params.env_gi.sky_strength,
+            sun_bounce: self.params.env_gi.sun_bounce,
+            ground_factor: self.params.env_gi.ground_factor,
+            bounce_albedo: self.params.env_gi.bounce_albedo,
+            ambient: self.params.env_gi.ambient,
+            probe_range: self.params.env_gi.probe_range,
+        });
         match session.step(dt) {
             Ok(tick) => {
                 for update in &tick.body_updates {
@@ -4303,6 +4372,42 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setSigningKeyVault
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setAndroidTemplateApkPath<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) {
+    crate::crash_guard::run_guarded("setAndroidTemplateApkPath", (), || {
+        let dir_str = unowned_env
+            .with_env(|env| path.try_to_string(env))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        if !dir_str.trim().is_empty() {
+            if let Ok(mut scene) = scene_state().lock() {
+                scene.android_template_apk_path = Some(std::path::PathBuf::from(dir_str.trim()));
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setStandaloneGamePakPath<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) {
+    crate::crash_guard::run_guarded("setStandaloneGamePakPath", (), || {
+        let pak_str = unowned_env
+            .with_env(|env| path.try_to_string(env))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        if !pak_str.trim().is_empty() {
+            if let Ok(mut scene) = scene_state().lock() {
+                scene.standalone_game_pak_path = Some(std::path::PathBuf::from(pak_str.trim()));
+            }
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_takePendingKeyMirrorPath<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -4319,6 +4424,59 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_takePendingKeyMirr
             None => JString::default(),
         }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_takePendingClipboardText<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    crate::crash_guard::run_guarded("takePendingClipboardText", JString::default(), || {
+        let text_opt = scene_state()
+            .lock()
+            .ok()
+            .and_then(|mut s| s.pending_clipboard_text.take());
+        match text_opt {
+            Some(t) => unowned_env
+                .with_env(|env| env.new_string(t))
+                .resolve::<jni::errors::ThrowRuntimeExAndDefault>(),
+            None => JString::default(),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_mcpGetRelayConfigJson<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    crate::crash_guard::run_guarded("mcpGetRelayConfigJson", JString::default(), || {
+        let cfg = bbe_engine::mcp::active_relay_config_json();
+        if cfg.is_empty() {
+            JString::default()
+        } else {
+            unowned_env
+                .with_env(|env| env.new_string(cfg))
+                .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_mcpReportRelayStatus<'local>(
+    _unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    connected: jboolean,
+    quota_used: jlong,
+    quota_limit: jlong,
+) {
+    crate::crash_guard::run_guarded("mcpReportRelayStatus", (), || {
+        bbe_engine::mcp::report_external_relay_status(
+            connected,
+            quota_used.max(0) as u64,
+            quota_limit.max(0) as u64,
+        );
+    });
 }
 
 #[cfg(test)]

@@ -516,12 +516,70 @@ pub struct GiSurfaceSample {
     pub emissive: Vec3,
 }
 
+/// World-space custom triangle mesh instance for triangle-accurate thin-shell Voxel GI
+/// voxelization (preserves hollow room interiors instead of filling the entire AABB solid).
+#[derive(Clone, Debug)]
+pub struct GiMeshInstance {
+    pub mesh: std::sync::Arc<crate::mesh::CpuMesh>,
+    pub world_matrix: bbe_core::Mat4,
+    pub aabb_min: Vec3,
+    pub aabb_max: Vec3,
+    pub albedo: Vec3,
+    pub emissive: Vec3,
+    /// Whether this mesh blocks direct-light shadow rays in the Voxel GI grid.
+    /// Non-shadow-casting sky backdrops / glass cards still radiate emissive light without
+    /// blocking outdoor spotlights/sunlight from entering interior rooms.
+    pub cast_shadows: bool,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct GiLightSample {
     pub position: Vec3,
     pub color: Vec3,
     pub intensity: f32,
     pub range: f32,
+    /// Normalized forward direction for spot/area lights (`Vec3::NEG_Y` for omnidirectional point lights).
+    pub direction: Vec3,
+    /// Cosine of outer cone half-angle (`<= -0.99` = omnidirectional point light).
+    pub cos_outer: f32,
+    /// Cosine of inner cone half-angle (`>= cos_outer`).
+    pub cos_inner: f32,
+}
+
+impl GiLightSample {
+    #[inline]
+    pub fn point(position: Vec3, color: Vec3, intensity: f32, range: f32) -> Self {
+        Self {
+            position,
+            color,
+            intensity,
+            range,
+            direction: Vec3::NEG_Y,
+            cos_outer: -1.0,
+            cos_inner: -1.0,
+        }
+    }
+
+    #[inline]
+    pub fn spot(
+        position: Vec3,
+        direction: Vec3,
+        color: Vec3,
+        intensity: f32,
+        range: f32,
+        cos_inner: f32,
+        cos_outer: f32,
+    ) -> Self {
+        Self {
+            position,
+            color,
+            intensity,
+            range,
+            direction: direction.normalize_or_zero(),
+            cos_outer,
+            cos_inner: cos_inner.max(cos_outer),
+        }
+    }
 }
 
 pub const MAX_GI_PROBES: usize = 256;
@@ -1113,15 +1171,29 @@ pub fn solve_world_gi_volume(
 #[derive(Clone, Debug, Default)]
 pub struct GiVolumeCache {
     last_hash: u64,
+    last_geo_hash: u64,
     generation: u64,
     cached: Option<GiProbeVolume>,
     cached_voxel_gpu: Option<crate::voxel_gi::VoxelGiVolumeGpu>,
+    current_grid: Option<crate::voxel_gi::VoxelGiGrid>,
+    target_radiance: Vec<Vec3>,
+    temporal_settled: bool,
 }
 
 impl GiVolumeCache {
     #[inline]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    #[inline]
+    pub fn is_temporal_settled(&self) -> bool {
+        self.temporal_settled
+    }
+
+    #[inline]
+    pub fn current_voxel_grid(&self) -> Option<&crate::voxel_gi::VoxelGiGrid> {
+        self.current_grid.as_ref()
     }
 
     pub fn compute_hash(
@@ -1196,12 +1268,234 @@ impl GiVolumeCache {
             mix_f(&mut h, l.color.z);
             mix_f(&mut h, l.intensity);
             mix_f(&mut h, l.range);
+            mix_f(&mut h, l.direction.x);
+            mix_f(&mut h, l.direction.y);
+            mix_f(&mut h, l.direction.z);
+            mix_f(&mut h, l.cos_outer);
+            mix_f(&mut h, l.cos_inner);
+        }
+        h
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_hash_with_meshes(
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        meshes: &[GiMeshInstance],
+        custom_meshes_version: u64,
+        lights: &[GiLightSample],
+    ) -> u64 {
+        let mut h = Self::compute_hash(gi, sky_sh, focus_center, sun_dir, sun_color, surfaces, lights);
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100000001b3);
+        };
+        let mix_f = |h: &mut u64, f: f32| {
+            mix(h, (f * 1000.0).round() as i64 as u64);
+        };
+        mix(&mut h, custom_meshes_version);
+        mix(&mut h, meshes.len() as u64);
+        for m in meshes {
+            mix(&mut h, m.mesh.indices.len() as u64);
+            mix_f(&mut h, m.aabb_min.x);
+            mix_f(&mut h, m.aabb_min.y);
+            mix_f(&mut h, m.aabb_min.z);
+            mix_f(&mut h, m.aabb_max.x);
+            mix_f(&mut h, m.aabb_max.y);
+            mix_f(&mut h, m.aabb_max.z);
+            mix_f(&mut h, m.albedo.x);
+            mix_f(&mut h, m.albedo.y);
+            mix_f(&mut h, m.albedo.z);
+            mix_f(&mut h, m.emissive.x);
+            mix_f(&mut h, m.emissive.y);
+            mix_f(&mut h, m.emissive.z);
         }
         h
     }
 
     pub fn voxel_gpu(&self) -> Option<&crate::voxel_gi::VoxelGiVolumeGpu> {
         self.cached_voxel_gpu.as_ref()
+    }
+
+    /// Real-time Voxel GI update with physical temporal radiance accumulation & decay.
+    ///
+    /// - When `dt > 0.0` and a previous grid exists, turning lights ON smoothly builds up
+    ///   indirect bounces (`tau_rise = 0.22s`) and turning lights OFF smoothly decays the
+    ///   indirect radiosity glow (`tau_decay = 0.48s`) instead of snapping in a single frame.
+    /// - When the grid bounds shift (camera moves to a new block), previous voxel radiance is
+    ///   trilinearly reprojected into the new grid so there is no pop.
+    /// - Once converged (`max_delta < 1.5e-3`), `temporal_settled` flips to `true` and static
+    ///   scenes pay 0.00 ms CPU / 0 GPU uploads until something changes again.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_or_reuse_voxel_temporal(
+        &mut self,
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        lights: &[GiLightSample],
+        dt: f32,
+    ) -> (&crate::voxel_gi::VoxelGiVolumeGpu, bool) {
+        self.solve_or_reuse_voxel_temporal_with_meshes(
+            gi,
+            sky_sh,
+            focus_center,
+            sun_dir,
+            sun_color,
+            surfaces,
+            &[],
+            0,
+            lights,
+            dt,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_or_reuse_voxel_temporal_with_meshes(
+        &mut self,
+        gi: &LiveGlobalIlluminationParams,
+        sky_sh: &ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: &[GiSurfaceSample],
+        meshes: &[GiMeshInstance],
+        custom_meshes_version: u64,
+        lights: &[GiLightSample],
+        dt: f32,
+    ) -> (&crate::voxel_gi::VoxelGiVolumeGpu, bool) {
+        let hash = Self::compute_hash_with_meshes(
+            gi,
+            sky_sh,
+            focus_center,
+            sun_dir,
+            sun_color,
+            surfaces,
+            meshes,
+            custom_meshes_version,
+            lights,
+        );
+        let geo_hash = {
+            let mut gh: u64 = 0xcbf29ce484222325;
+            let mix = |h: &mut u64, v: u64| {
+                *h ^= v;
+                *h = h.wrapping_mul(0x100000001b3);
+            };
+            let mix_f = |h: &mut u64, f: f32| {
+                mix(h, (f * 1000.0).round() as i64 as u64);
+            };
+            mix_f(&mut gh, gi.probe_range);
+            mix(&mut gh, (focus_center.x * 0.25).round() as i64 as u64);
+            mix(&mut gh, (focus_center.y * 0.25).round() as i64 as u64);
+            mix(&mut gh, (focus_center.z * 0.25).round() as i64 as u64);
+            mix(&mut gh, surfaces.len() as u64);
+            for s in surfaces {
+                mix_f(&mut gh, s.position.x);
+                mix_f(&mut gh, s.position.y);
+                mix_f(&mut gh, s.position.z);
+                mix_f(&mut gh, s.half_extents.x);
+                mix_f(&mut gh, s.half_extents.y);
+                mix_f(&mut gh, s.half_extents.z);
+                mix_f(&mut gh, s.albedo.x);
+                mix_f(&mut gh, s.albedo.y);
+                mix_f(&mut gh, s.albedo.z);
+                mix_f(&mut gh, s.emissive.x);
+                mix_f(&mut gh, s.emissive.y);
+                mix_f(&mut gh, s.emissive.z);
+            }
+            mix(&mut gh, custom_meshes_version);
+            mix(&mut gh, meshes.len() as u64);
+            for m in meshes {
+                mix(&mut gh, m.mesh.indices.len() as u64);
+                mix_f(&mut gh, m.aabb_min.x);
+                mix_f(&mut gh, m.aabb_min.y);
+                mix_f(&mut gh, m.aabb_min.z);
+                mix_f(&mut gh, m.aabb_max.x);
+                mix_f(&mut gh, m.aabb_max.y);
+                mix_f(&mut gh, m.aabb_max.z);
+                mix_f(&mut gh, m.albedo.x);
+                mix_f(&mut gh, m.albedo.y);
+                mix_f(&mut gh, m.albedo.z);
+                mix_f(&mut gh, m.emissive.x);
+                mix_f(&mut gh, m.emissive.y);
+                mix_f(&mut gh, m.emissive.z);
+            }
+            gh
+        };
+        let scene_dirty = self.current_grid.is_none() || self.last_hash != hash;
+        if !scene_dirty && self.temporal_settled && self.cached_voxel_gpu.is_some() {
+            return (self.cached_voxel_gpu.as_ref().unwrap(), false);
+        }
+
+        if scene_dirty {
+            let can_fast_relight = self.current_grid.is_some() && self.last_geo_hash == geo_hash;
+            if can_fast_relight {
+                // Fast dynamic-light path (e.g. moving/flickering torches, lamps, sun, GI tweaks):
+                // skips geometry voxelization completely and re-injects lighting in-place.
+                let grid = self.current_grid.as_mut().unwrap();
+                let prev_rad = grid.radiance.clone();
+                grid.relight_in_place(gi, sky_sh, sun_dir, sun_color, lights);
+                let target_rad = grid.radiance.clone();
+                if dt > 1e-5 {
+                    grid.radiance = prev_rad;
+                    self.temporal_settled = false;
+                } else {
+                    self.temporal_settled = true;
+                }
+                self.target_radiance = target_rad;
+            } else {
+                let mut next_grid = crate::voxel_gi::VoxelGiGrid::build_from_scene_with_meshes(
+                    gi,
+                    sky_sh,
+                    focus_center,
+                    sun_dir,
+                    sun_color,
+                    surfaces,
+                    meshes,
+                    lights,
+                );
+                let target_rad = next_grid.radiance.clone();
+                if dt > 1e-5 {
+                    if let Some(prev_grid) = self.current_grid.as_ref() {
+                        next_grid.seed_radiance_from_previous(prev_grid);
+                        self.temporal_settled = false;
+                    } else {
+                        self.temporal_settled = true;
+                    }
+                } else {
+                    self.temporal_settled = true;
+                }
+                self.current_grid = Some(next_grid);
+                self.target_radiance = target_rad;
+                self.last_geo_hash = geo_hash;
+            }
+            self.last_hash = hash;
+        }
+
+        if !self.temporal_settled {
+            if let Some(grid) = self.current_grid.as_mut() {
+                let max_delta = grid.step_temporal_radiance(&self.target_radiance, dt.max(1.0 / 240.0));
+                if max_delta < 1.5e-3 {
+                    grid.radiance.copy_from_slice(&self.target_radiance);
+                    self.temporal_settled = true;
+                }
+            }
+        }
+
+        let grid = self.current_grid.as_ref().unwrap();
+        if let Some(vgpu) = self.cached_voxel_gpu.as_mut() {
+            grid.write_gpu_volume_into(vgpu);
+        } else {
+            self.cached_voxel_gpu = Some(grid.build_gpu_volume());
+        }
+        self.generation = self.generation.wrapping_add(1).max(1);
+        (self.cached_voxel_gpu.as_ref().unwrap(), true)
     }
 
     pub fn solve_or_reuse_voxel(
@@ -1214,11 +1508,7 @@ impl GiVolumeCache {
         surfaces: &[GiSurfaceSample],
         lights: &[GiLightSample],
     ) -> (&crate::voxel_gi::VoxelGiVolumeGpu, bool) {
-        let hash = Self::compute_hash(gi, sky_sh, focus_center, sun_dir, sun_color, surfaces, lights);
-        if self.cached_voxel_gpu.is_some() && self.last_hash == hash {
-            return (self.cached_voxel_gpu.as_ref().unwrap(), false);
-        }
-        let grid = crate::voxel_gi::VoxelGiGrid::build_from_scene(
+        self.solve_or_reuse_voxel_temporal(
             gi,
             sky_sh,
             focus_center,
@@ -1226,12 +1516,8 @@ impl GiVolumeCache {
             sun_color,
             surfaces,
             lights,
-        );
-        let gpu_vol = grid.build_gpu_volume();
-        self.last_hash = hash;
-        self.generation = self.generation.wrapping_add(1).max(1);
-        self.cached_voxel_gpu = Some(gpu_vol);
-        (self.cached_voxel_gpu.as_ref().unwrap(), true)
+            0.0,
+        )
     }
 
     pub fn solve_or_reuse(
@@ -1532,12 +1818,12 @@ mod tests {
             },
         ];
 
-        let lights = vec![GiLightSample {
-            position: Vec3::new(0.0, 4.65, 0.0),
-            color: Vec3::new(1.0, 0.94, 0.84),
-            intensity: 16.0,
-            range: 14.0,
-        }];
+        let lights = vec![GiLightSample::point(
+            Vec3::new(0.0, 4.65, 0.0),
+            Vec3::new(1.0, 0.94, 0.84),
+            16.0,
+            14.0,
+        )];
 
         let bright_blue_sky = ShL2::project_environment(|_| Vec3::new(0.1, 0.35, 2.5), 256);
         let mut gi = LiveGlobalIlluminationParams::default();

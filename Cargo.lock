@@ -228,6 +228,7 @@ dependencies = [
  "bbe-net",
  "bbe-physics",
  "bbe-renderer",
+ "flate2",
  "serde",
  "serde_json",
 ]

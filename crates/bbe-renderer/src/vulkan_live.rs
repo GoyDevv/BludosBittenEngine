@@ -34,7 +34,7 @@ use crate::skybox::{
 use crate::vulkan::{
     load_pipeline_cache, pick_pre_transform_for_live, pre_transform_physical_extent,
     pre_transform_rect_px, pre_transform_viewport, pre_transform_wgsl_mat2, save_pipeline_cache,
-    select_depth_format, select_present_mode, select_present_mode_mobile,
+    select_depth_format, select_present_mode_for_preference,
 };
 use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
 use ash::vk;
@@ -67,9 +67,6 @@ const LIGHT_TILE_COLS: usize = 16;
 const LIGHT_TILE_ROWS: usize = 9;
 const LIGHT_TILE_COUNT: usize = LIGHT_TILE_COLS * LIGHT_TILE_ROWS;
 const LIGHT_TILE_PACKED: usize = LIGHT_TILE_COUNT / 2;
-#[cfg(target_os = "android")]
-const LOCAL_SHADOW_ATLAS_SIZE: u32 = 1024;
-#[cfg(not(target_os = "android"))]
 const LOCAL_SHADOW_ATLAS_SIZE: u32 = 2048;
 const MAX_LOCAL_SHADOW_TILES: usize = 24;
 const MAX_LOCAL_SHADOW_LIGHTS: usize = 4;
@@ -1367,13 +1364,7 @@ impl LiveSceneParams {
     }
 
     pub fn sky_cache_key_changed(&self, prev: &Self) -> bool {
-        (self.time_of_day_hours - prev.time_of_day_hours).abs() > 1e-3
-            || (self.turbidity - prev.turbidity).abs() > 1e-3
-            || (self.sun_angle_deg - prev.sun_angle_deg).abs() > 1e-2
-            || (self.atmosphere_density - prev.atmosphere_density).abs() > 1e-3
-            || (self.exposure * 1000.0).round() as i32 != (prev.exposure * 1000.0).round() as i32
-            || self.sky_mode != prev.sky_mode
-            || self.sun_enabled != prev.sun_enabled
+        SkyCacheKey::from_params(self).changed(&SkyCacheKey::from_params(prev))
     }
 
     pub fn orbit(&mut self, delta_yaw: f32, delta_pitch: f32, delta_zoom: f32) {
@@ -2183,6 +2174,7 @@ struct CachedCustomDrawMeta {
     lod_ib: [vk::Buffer; 3],
     lod_index_type: [vk::IndexType; 3],
     lod_index_count: [u32; 3],
+    current_lod: u8,
 }
 
 struct DeferredCustomMeshDestroy {
@@ -2254,6 +2246,41 @@ struct ImageAlloc {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SkyCacheKey {
+    time_of_day_hours: f32,
+    turbidity: f32,
+    sun_angle_deg: f32,
+    atmosphere_density: f32,
+    exposure_milli: i32,
+    sky_mode: u32,
+    sun_enabled: bool,
+}
+
+impl SkyCacheKey {
+    fn from_params(p: &LiveSceneParams) -> Self {
+        Self {
+            time_of_day_hours: p.time_of_day_hours,
+            turbidity: p.turbidity,
+            sun_angle_deg: p.sun_angle_deg,
+            atmosphere_density: p.atmosphere_density,
+            exposure_milli: (p.exposure * 1000.0).round() as i32,
+            sky_mode: p.sky_mode,
+            sun_enabled: p.sun_enabled,
+        }
+    }
+
+    fn changed(&self, prev: &Self) -> bool {
+        (self.time_of_day_hours - prev.time_of_day_hours).abs() > 1e-3
+            || (self.turbidity - prev.turbidity).abs() > 1e-3
+            || (self.sun_angle_deg - prev.sun_angle_deg).abs() > 1e-2
+            || (self.atmosphere_density - prev.atmosphere_density).abs() > 1e-3
+            || self.exposure_milli != prev.exposure_milli
+            || self.sky_mode != prev.sky_mode
+            || self.sun_enabled != prev.sun_enabled
+    }
 }
 
 pub struct VulkanLiveRenderer {
@@ -2473,6 +2500,11 @@ pub struct VulkanLiveRenderer {
     dfg_img: ImageAlloc,
     sky_env_img: ImageAlloc,
     voxel_gi_img: ImageAlloc,
+    voxel_gi_staging_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    voxel_sh_img: ImageAlloc,
+    voxel_sh_staging_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    voxel_gi_stage_scratch: Vec<u8>,
+    voxel_gi_regions_scratch: Vec<vk::BufferImageCopy>,
     voxel_gi_uploaded_gen: u64,
     shadow_sampler: vk::Sampler,
     shadow_compare_sampler: vk::Sampler,
@@ -2492,7 +2524,9 @@ pub struct VulkanLiveRenderer {
     prev_pitch: f32,
     smooth_vel: [f32; 2],
     params: LiveSceneParams,
-    baked_sky_params: LiveSceneParams,
+    baked_sky_key: SkyCacheKey,
+    swapchain_vsync_mailbox: bool,
+    material_state_rev: u64,
     baked_objects: Vec<LiveSceneObject>,
     baked_outline_objects: Vec<LiveSceneObject>,
     gpu_custom_meshes: HashMap<String, GpuCachedCustomMesh>,
@@ -2551,7 +2585,6 @@ pub struct VulkanLiveRenderer {
     cached_batch_slots: [Vec<(usize, Option<usize>)>; FRAMES_IN_FLIGHT],
     cached_custom_meta_rev: Option<(u64, u64, usize)>,
     cached_custom_meta: Vec<Option<CachedCustomDrawMeta>>,
-    custom_lod_state: HashMap<u64, u8>,
     scratch_shadow_custom_draws: Vec<(usize, usize)>,
     scratch_shadow_alpha_custom_draws: Vec<(usize, usize, usize)>,
     synced_custom_meshes_version: u64,
@@ -2914,6 +2947,7 @@ impl VulkanLiveRenderer {
                 width.max(1),
                 height.max(1),
                 vk::SwapchainKHR::null(),
+                initial_params.vsync_mailbox,
             )?;
             (Some(sc), log_ext, phys_ext, pre_xform, views, fbs, rf, None, None)
         } else {
@@ -3490,6 +3524,51 @@ impl VulkanLiveRenderer {
             voxel_gi_img.image,
             &empty_voxel_gi,
         )?;
+        let voxel_gi_staging_bytes = (crate::voxel_gi::VOXEL_COUNT * std::mem::size_of::<[u16; 4]>() * 5) / 4 + 4096;
+        let voxel_gi_staging_zero = vec![0u8; voxel_gi_staging_bytes];
+        let voxel_gi_staging_bufs = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &voxel_gi_staging_zero,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &voxel_gi_staging_zero,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?,
+        ];
+        let voxel_sh_img = create_voxel_sh_3d_image(&instance, physical_device, &device)?;
+        upload_voxel_sh_3d_atlas(
+            &instance,
+            physical_device,
+            &device,
+            graphics_queue,
+            command_pool,
+            voxel_sh_img.image,
+            &empty_voxel_gi,
+        )?;
+        let voxel_sh_staging_zero = vec![0u8; crate::voxel_gi::VOXEL_SH_ATLAS_COUNT * std::mem::size_of::<[u16; 4]>()];
+        let voxel_sh_staging_bufs = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &voxel_sh_staging_zero,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &voxel_sh_staging_zero,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?,
+        ];
         let sky_env_sampler = create_sky_env_sampler(&device, quirks.use_nearest_sky_env_mips())?;
         let voxel_gi_sampler = create_voxel_gi_sampler(&device)?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
@@ -3558,6 +3637,11 @@ impl VulkanLiveRenderer {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(12)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(13)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
@@ -4288,6 +4372,9 @@ impl VulkanLiveRenderer {
             let voxel_gi_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(voxel_gi_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let voxel_sh_img_info = [vk::DescriptorImageInfo::default()
+                .image_view(voxel_sh_img.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let voxel_gi_smp_info =
                 [vk::DescriptorImageInfo::default().sampler(voxel_gi_sampler)];
             let gi_probe_info = [vk::DescriptorBufferInfo::default()
@@ -4368,6 +4455,11 @@ impl VulkanLiveRenderer {
                     .dst_binding(12)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&voxel_gi_smp_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(pbr_sets[i])
+                    .dst_binding(13)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&voxel_sh_img_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(sky_sets[i])
                     .dst_binding(0)
@@ -5489,6 +5581,11 @@ impl VulkanLiveRenderer {
             dfg_img,
             sky_env_img,
             voxel_gi_img,
+            voxel_gi_staging_bufs,
+            voxel_sh_img,
+            voxel_sh_staging_bufs,
+            voxel_gi_stage_scratch: Vec::with_capacity(voxel_gi_staging_bytes),
+            voxel_gi_regions_scratch: Vec::with_capacity(crate::voxel_gi::VOXEL_MIP_LEVELS as usize),
             voxel_gi_uploaded_gen: 0,
             shadow_sampler,
             shadow_compare_sampler,
@@ -5522,7 +5619,9 @@ impl VulkanLiveRenderer {
             smoke_wake_holes: Vec::with_capacity(16),
             last_wake_drop_pos: HashMap::new(),
             scratch_skin_palette_data: Vec::with_capacity(BONE_PALETTE_VEC4_CAPACITY),
-            baked_sky_params: initial_params.clone(),
+            baked_sky_key: SkyCacheKey::from_params(&initial_params),
+            swapchain_vsync_mailbox: initial_params.vsync_mailbox,
+            material_state_rev: 1,
             baked_objects: init_prim_objects,
             baked_outline_objects: init_outline_objects,
             gpu_custom_meshes,
@@ -5581,7 +5680,6 @@ impl VulkanLiveRenderer {
             cached_batch_slots: std::array::from_fn(|_| Vec::new()),
             cached_custom_meta_rev: None,
             cached_custom_meta: Vec::new(),
-            custom_lod_state: HashMap::new(),
             scratch_shadow_custom_draws: Vec::new(),
             scratch_shadow_alpha_custom_draws: Vec::new(),
             synced_custom_meshes_version: u64::MAX,
@@ -5729,7 +5827,7 @@ impl VulkanLiveRenderer {
     }
 
     pub fn set_params(&mut self, params: LiveSceneParams) {
-        if params.sky_cache_key_changed(&self.baked_sky_params) {
+        if SkyCacheKey::from_params(&params).changed(&self.baked_sky_key) {
             self.sky_sh_dirty = true;
         }
         let skip_scene_scan =
@@ -5760,6 +5858,13 @@ impl VulkanLiveRenderer {
         {
             self.outline_dirty = true;
         }
+        if self.params.object_materials != params.object_materials
+            || self.params.object_overlay_materials != params.object_overlay_materials
+            || self.params.custom_meshes_version != params.custom_meshes_version
+            || self.params.objects.len() != params.objects.len()
+        {
+            self.material_state_rev = self.material_state_rev.wrapping_add(1).max(1);
+        }
         self.params = params;
     }
 
@@ -5789,14 +5894,59 @@ impl VulkanLiveRenderer {
     }
 
     pub fn set_params_ref(&mut self, params: &LiveSceneParams) {
-        if params.sky_cache_key_changed(&self.baked_sky_params) {
+        if SkyCacheKey::from_params(params).changed(&self.baked_sky_key) {
             self.sky_sh_dirty = true;
         }
         let fast_reuse = params.scene_revision != 0
             && params.scene_revision == self.last_scene_revision
             && params.custom_meshes_version == self.params.custom_meshes_version
             && params.objects.len() == self.params.objects.len();
-        if fast_reuse {
+        let playtest_in_place = !fast_reuse
+            && params.scene_revision == 0
+            && params.custom_meshes_version == self.params.custom_meshes_version;
+        if fast_reuse || playtest_in_place {
+            if playtest_in_place {
+                let obj_len_changed = self.params.objects.len() != params.objects.len();
+                let prim_objects = primitive_objects_only(&params.objects, &params.custom_meshes);
+                if prim_objects != self.baked_objects {
+                    self.mesh_dirty = true;
+                }
+                let prim_outlines = selected_primitive_outline_objects(params);
+                if prim_outlines != self.baked_outline_objects {
+                    self.outline_dirty = true;
+                }
+                let custom_hash = custom_shadow_hash(&params.objects, &params.custom_meshes);
+                if custom_hash != self.baked_custom_shadow_hash {
+                    self.shadow_dirty = true;
+                    self.local_shadow_dirty = true;
+                }
+                let mut mesh_binding_changed = obj_len_changed;
+                if !mesh_binding_changed {
+                    for (a, b) in self.params.objects.iter().zip(params.objects.iter()) {
+                        if a.id != b.id || a.mesh_path != b.mesh_path {
+                            mesh_binding_changed = true;
+                            break;
+                        }
+                    }
+                }
+                self.params.objects.clone_from(&params.objects);
+                let mut mats_changed = mesh_binding_changed;
+                if self.params.object_materials != params.object_materials {
+                    self.params.object_materials.clone_from(&params.object_materials);
+                    mats_changed = true;
+                }
+                if self.params.object_overlay_materials != params.object_overlay_materials {
+                    self.params
+                        .object_overlay_materials
+                        .clone_from(&params.object_overlay_materials);
+                    mats_changed = true;
+                }
+                if mats_changed {
+                    self.material_state_rev = self.material_state_rev.wrapping_add(1).max(1);
+                }
+                self.params.scene_revision = 0;
+                self.last_scene_revision = 0;
+            }
             self.params.time_of_day_hours = params.time_of_day_hours;
             self.params.turbidity = params.turbidity;
             self.params.exposure = params.exposure;
@@ -5981,6 +6131,9 @@ impl VulkanLiveRenderer {
         if desired_shadow_size != self.shadow_size {
             let _ = self.recreate_shadow_target(desired_shadow_size);
         }
+        if self.swapchain.is_some() && self.params.vsync_mailbox != self.swapchain_vsync_mailbox {
+            let _ = self.recreate_swapchain(self.logical_extent.width, self.logical_extent.height);
+        }
         self.render_frame_internal(
             pixels_per_point,
             textures_delta,
@@ -6117,6 +6270,7 @@ impl VulkanLiveRenderer {
             width.max(1),
             height.max(1),
             vk::SwapchainKHR::null(),
+            self.params.vsync_mailbox,
         ) {
             Ok(bundle) => bundle,
             Err(e) => {
@@ -6128,6 +6282,7 @@ impl VulkanLiveRenderer {
         };
         self.surface = Some(surface);
         self.swapchain = Some(new_swapchain);
+        self.swapchain_vsync_mailbox = self.params.vsync_mailbox;
         self.logical_extent = new_logical_extent;
         self.physical_extent = new_physical_extent;
         self.pre_transform = new_pre_transform;
@@ -6188,6 +6343,7 @@ impl VulkanLiveRenderer {
             width,
             height,
             old_swapchain,
+            self.params.vsync_mailbox,
         )?;
 
         unsafe {
@@ -6204,6 +6360,7 @@ impl VulkanLiveRenderer {
         }
 
         self.swapchain = Some(new_swapchain);
+        self.swapchain_vsync_mailbox = self.params.vsync_mailbox;
         self.logical_extent = new_logical_extent;
         self.physical_extent = new_physical_extent;
         self.pre_transform = new_pre_transform;
@@ -6712,7 +6869,7 @@ impl VulkanLiveRenderer {
                 self.sky_env_format,
                 &atmo_params,
             )?;
-            self.baked_sky_params = self.params.clone();
+            self.baked_sky_key = SkyCacheKey::from_params(&self.params);
             self.sky_sh_dirty = false;
         }
 
@@ -7014,7 +7171,7 @@ impl VulkanLiveRenderer {
         } else {
             self.params.camera_target()
         };
-        let shadow_hyst = (self.params.shadow_distance.clamp(12.0, 120.0) * 0.04).clamp(0.5, 4.0);
+        let shadow_hyst = (self.params.shadow_distance.clamp(4.0, 500.0) * 0.04).clamp(0.5, 4.0);
         let stable_shadow_focus = match self.last_shadow_focus {
             Some(prev)
                 if !self.shadow_dirty
@@ -7027,6 +7184,9 @@ impl VulkanLiveRenderer {
                 raw_shadow_focus
             }
         };
+        let ae_now = Instant::now();
+        let ae_dt = ae_now.saturating_duration_since(self.last_ae_instant).as_secs_f32().clamp(0.001, 0.1);
+        self.last_ae_instant = ae_now;
         let (mut scene_u, atmo_u, local_shadow_u, frustum_planes) =
             build_uniforms_with_local_shadows_into(
                 &self.params,
@@ -7043,6 +7203,8 @@ impl VulkanLiveRenderer {
                 &mut self.scratch_partitioned_lights,
                 Some(&mut self.gi_probes_scratch),
                 Some(&mut self.gi_cache),
+                ae_dt,
+                Some(&self.gpu_custom_meshes),
             );
         if !self.scratch_local_shadow_jobs.is_empty() && self.local_shadow_img.is_none() {
             self.ensure_local_shadow_atlas()?;
@@ -7050,9 +7212,6 @@ impl VulkanLiveRenderer {
         let hdr_w = self.hdr_extent.width.max(1) as f32;
         let hdr_h = self.hdr_extent.height.max(1) as f32;
         scene_u.screen_size = [hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h];
-        let ae_now = Instant::now();
-        let ae_dt = ae_now.saturating_duration_since(self.last_ae_instant).as_secs_f32().clamp(0.001, 0.1);
-        self.last_ae_instant = ae_now;
         if self.params.auto_exposure_reset_seq != self.last_ae_reset_seq {
             self.last_ae_reset_seq = self.params.auto_exposure_reset_seq;
             self.adapted_ev = 1.15;
@@ -7083,20 +7242,19 @@ impl VulkanLiveRenderer {
             std::slice::from_ref(&scene_u),
         )?;
         let gi_gen = self.gi_cache.generation();
+        let mut has_pending_voxel_gi_upload = false;
         if gi_gen != 0 && self.voxel_gi_uploaded_gen != gi_gen {
             if let Some(vgpu) = self.gi_cache.voxel_gpu() {
-                unsafe {
-                    self.device
-                        .wait_for_fences(&self.in_flight, true, u64::MAX)
-                        .map_err(RenderError::Vulkan)?;
-                }
-                upload_voxel_gi_3d_mips(
-                    &self.instance,
-                    self.physical_device,
+                has_pending_voxel_gi_upload = stage_voxel_gi_3d_mips(
                     &self.device,
-                    self.graphics_queue,
-                    self.command_pool,
-                    self.voxel_gi_img.image,
+                    &self.voxel_gi_staging_bufs[fi],
+                    vgpu,
+                    &mut self.voxel_gi_stage_scratch,
+                    &mut self.voxel_gi_regions_scratch,
+                )?;
+                stage_voxel_sh_3d_atlas(
+                    &self.device,
+                    &self.voxel_sh_staging_bufs[fi],
                     vgpu,
                 )?;
                 self.voxel_gi_uploaded_gen = gi_gen;
@@ -7256,12 +7414,11 @@ impl VulkanLiveRenderer {
             || !self.params.object_overlay_materials.is_empty()
             || self.cached_draw_batches_need_per_batch;
         let slot_cache_key = (
-            self.params.scene_revision,
+            self.material_state_rev,
             self.params.custom_meshes_version,
             obj_count,
         );
-        let can_reuse_slots = self.params.scene_revision != 0
-            && self.material_slots_cached_rev[fi] == Some(slot_cache_key)
+        let can_reuse_slots = self.material_slots_cached_rev[fi] == Some(slot_cache_key)
             && (!needs_per_batch_draw
                 || self.cached_batch_slots[fi].len() == self.draw_batches.len());
         let mut custom_draw_indices = std::mem::take(&mut self.scratch_custom_draw_indices);
@@ -7322,11 +7479,7 @@ impl VulkanLiveRenderer {
             self.cached_custom_draw_indices[fi].extend_from_slice(&custom_draw_indices);
             self.cached_batch_slots[fi].clear();
             self.cached_batch_slots[fi].extend_from_slice(&batch_slots);
-            self.material_slots_cached_rev[fi] = if self.params.scene_revision != 0 {
-                Some(slot_cache_key)
-            } else {
-                None
-            };
+            self.material_slots_cached_rev[fi] = Some(slot_cache_key);
         }
 
         if self.params.scene_revision == 0
@@ -7401,6 +7554,7 @@ impl VulkanLiveRenderer {
                                     cached.lod1_index_count,
                                     cached.lod2_index_count,
                                 ],
+                                current_lod: 0,
                             });
                         }
                     }
@@ -7452,21 +7606,23 @@ impl VulkanLiveRenderer {
                     let has_l2 = meta.lod_index_count[2] > 0;
                     if has_l1 || has_l2 {
                         let obj = &self.params.objects[obj_idx];
-                        let dist = (meta.center - lod_cam_pos).length();
-                        let prev = self.custom_lod_state.get(&obj.id).copied().unwrap_or(0);
-                        let lod = crate::lod::select_lod_level(
-                            dist,
+                        let dist_sq = (meta.center - lod_cam_pos).length_squared();
+                        let prev = meta.current_lod;
+                        let lod = crate::lod::select_lod_level_sq(
+                            dist_sq,
                             meta.radius,
                             obj.lod_bias,
                             prev,
                             has_l1,
                             has_l2,
                         );
-                        self.custom_lod_state.insert(obj.id, lod);
-                        let li = lod as usize;
-                        meta.mesh_ib = meta.lod_ib[li];
-                        meta.mesh_index_type = meta.lod_index_type[li];
-                        meta.mesh_index_count = meta.lod_index_count[li];
+                        if lod != prev {
+                            meta.current_lod = lod;
+                            let li = lod as usize;
+                            meta.mesh_ib = meta.lod_ib[li];
+                            meta.mesh_index_type = meta.lod_index_type[li];
+                            meta.mesh_index_count = meta.lod_index_count[li];
+                        }
                     }
                 }
             }
@@ -7914,6 +8070,21 @@ impl VulkanLiveRenderer {
                 self.device.cmd_reset_query_pool(cmd, pool, ts_base, TIMESTAMP_QUERIES_PER_FRAME);
                 self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 14);
                 self.timestamp_pass_written[fi][7] = true;
+            }
+            if has_pending_voxel_gi_upload && !self.voxel_gi_regions_scratch.is_empty() {
+                record_voxel_gi_3d_upload(
+                    &self.device,
+                    cmd,
+                    self.voxel_gi_staging_bufs[fi].buffer,
+                    self.voxel_gi_img.image,
+                    &self.voxel_gi_regions_scratch,
+                );
+                record_voxel_sh_3d_upload(
+                    &self.device,
+                    cmd,
+                    self.voxel_sh_staging_bufs[fi].buffer,
+                    self.voxel_sh_img.image,
+                );
             }
 
             if viewport_3d.is_some() {
@@ -9347,9 +9518,7 @@ impl VulkanLiveRenderer {
                         .iter()
                         .filter(|&&(am, _, _, _, _, _)| am == 0)
                         .count();
-                    if !self.quirks.use_r11g11b10f_hdr
-                        && opaque_custom_count >= 8
-                        && !use_hw_wireframe
+                    if opaque_custom_count >= 8 && !use_hw_wireframe
                     {
                         let mut bound_dp: Option<vk::Pipeline> = None;
                         let mut bound_dp_mesh: Option<usize> = None;
@@ -11111,6 +11280,7 @@ impl Drop for VulkanLiveRenderer {
             destroy_image(&self.device, &self.dummy_depth_img);
             destroy_image(&self.device, &self.shadow_img);
             destroy_image(&self.device, &self.voxel_gi_img);
+            destroy_image(&self.device, &self.voxel_sh_img);
             destroy_image(&self.device, &self.sky_env_img);
             destroy_image(&self.device, &self.dfg_img);
             self.texture_cache.destroy(&self.device);
@@ -11154,6 +11324,12 @@ impl Drop for VulkanLiveRenderer {
                 destroy_buffer(&self.device, b);
             }
             for b in &self.bone_palette_bufs {
+                destroy_buffer(&self.device, b);
+            }
+            for b in &self.voxel_gi_staging_bufs {
+                destroy_buffer(&self.device, b);
+            }
+            for b in &self.voxel_sh_staging_bufs {
                 destroy_buffer(&self.device, b);
             }
             for b in &self.gi_probe_bufs {
@@ -12916,6 +13092,8 @@ fn build_uniforms_with_local_shadows(
         &mut partitioned,
         None,
         None,
+        0.0,
+        None,
     );
     (scene_u, atmo_u, local_shadow_u, local_shadow_jobs)
 }
@@ -12936,6 +13114,8 @@ fn build_uniforms_with_local_shadows_into(
     partitioned: &mut Vec<usize>,
     out_gi_probes: Option<&mut Vec<crate::gi::GiProbeL1>>,
     gi_cache: Option<&mut crate::gi::GiVolumeCache>,
+    dt_secs: f32,
+    custom_meshes: Option<&HashMap<String, GpuCachedCustomMesh>>,
 ) -> (
     SceneUniform,
     AtmosphereUniform,
@@ -12965,7 +13145,7 @@ fn build_uniforms_with_local_shadows_into(
             focus_center
         }
     });
-    let shadow_dist = params.shadow_distance.clamp(12.0, 120.0);
+    let shadow_dist = params.shadow_distance.clamp(4.0, 500.0);
     let shadow_res = actual_shadow_res.unwrap_or(params.shadow_resolution).clamp(256, 4096);
     let shadow_radius = ((shadow_dist * 0.5) * 4.0).ceil() / 4.0;
     let shadow_texel_world = (2.0 * shadow_radius) / shadow_res as f32;
@@ -12980,51 +13160,175 @@ fn build_uniforms_with_local_shadows_into(
     let gi_scale = exposure;
     let (mut scaled_sh, gi_grid_origin_inv_x, gi_grid_cell_size_enabled, gi_grid_dims_intensity) =
         if params.env_gi.enabled && params.env_gi.intensity > 1e-4 {
-            let mut gi_surfs = Vec::with_capacity(params.objects.len().min(96));
-            for obj in params.objects.iter().take(96) {
-                gi_surfs.push(crate::gi::GiSurfaceSample {
-                    position: Vec3::from_array(obj.position),
-                    half_extents: Vec3::new(
-                        obj.scale[0].abs().max(0.1) * 0.5,
-                        obj.scale[1].abs().max(0.1) * 0.5,
-                        obj.scale[2].abs().max(0.1) * 0.5,
-                    ),
-                    albedo: Vec3::from_array(obj.base_color),
-                    emissive: Vec3::from_array(obj.emissive),
-                });
-            }
-            let mut gi_lights = Vec::with_capacity(params.lights.len().min(32));
-            for l in params.lights.iter().take(32) {
-                if l.intensity > 1e-4 && l.range > 1e-3 {
-                    gi_lights.push(crate::gi::GiLightSample {
-                        position: Vec3::from_array(l.position),
-                        color: Vec3::from_array(l.color),
-                        intensity: l.intensity,
-                        range: l.range,
+            let mut gi_surfs = Vec::with_capacity(params.objects.len());
+            let mut gi_meshes = Vec::new();
+            for obj in &params.objects {
+                if obj.is_fully_transparent() {
+                    continue;
+                }
+                let mat_opt = params.object_materials.get(&obj.id);
+                if let Some(m) = mat_opt {
+                    if m.opacity <= 0.01 {
+                        continue;
+                    }
+                }
+                let world_mat = if let Some(wm) = obj.world_matrix {
+                    Mat4::from_cols_array_2d(&wm)
+                } else {
+                    let rx = obj.rotation_deg[0].to_radians();
+                    let ry = obj.rotation_deg[1].to_radians();
+                    let rz = obj.rotation_deg[2].to_radians();
+                    Mat4::from_translation(Vec3::from_array(obj.position))
+                        * Mat4::from_rotation_y(ry)
+                        * Mat4::from_rotation_x(rx)
+                        * Mat4::from_rotation_z(rz)
+                        * Mat4::from_scale(Vec3::from_array(obj.scale))
+                };
+                let default_bounds = if obj.shape == PrimitiveShape::Plane {
+                    (Vec3::new(-0.5, -0.02, -0.5), Vec3::new(0.5, 0.02, 0.5))
+                } else {
+                    (Vec3::splat(-0.5), Vec3::splat(0.5))
+                };
+                let (local_min, local_max) = obj
+                    .mesh_path
+                    .as_deref()
+                    .and_then(|p| custom_meshes.and_then(|m| m.get(p)))
+                    .map(|cm| (Vec3::from_array(cm.bounds_min), Vec3::from_array(cm.bounds_max)))
+                    .unwrap_or(default_bounds);
+                let local_center = (local_min + local_max) * 0.5;
+                let local_he = ((local_max - local_min) * 0.5).max(Vec3::splat(0.05));
+                let world_center = world_mat.transform_point3(local_center);
+                let col_x = world_mat.x_axis.truncate().abs();
+                let col_y = world_mat.y_axis.truncate().abs();
+                let col_z = world_mat.z_axis.truncate().abs();
+                let world_he = (col_x * local_he.x + col_y * local_he.y + col_z * local_he.z)
+                    .max(Vec3::splat(0.05));
+
+                let mut emissive = Vec3::from_array(srgb_to_linear_rgb(obj.emissive));
+                if let Some(m) = mat_opt {
+                    if m.emission_strength > 1e-4 {
+                        let mat_em = Vec3::from_array(srgb_to_linear_rgb(m.emission_color))
+                            * m.emission_strength;
+                        emissive += mat_em;
+                    }
+                }
+                let albedo = Vec3::from_array(obj.base_color);
+
+                if let Some(cpu_mesh) = obj
+                    .mesh_path
+                    .as_deref()
+                    .and_then(|p| params.custom_meshes.get(p))
+                    .filter(|cm| !cm.indices.is_empty() && !cm.positions.is_empty())
+                {
+                    gi_meshes.push(crate::gi::GiMeshInstance {
+                        mesh: std::sync::Arc::clone(cpu_mesh),
+                        world_matrix: world_mat,
+                        aabb_min: world_center - world_he,
+                        aabb_max: world_center + world_he,
+                        albedo,
+                        emissive,
+                        cast_shadows: obj.cast_shadows,
+                    });
+                } else {
+                    gi_surfs.push(crate::gi::GiSurfaceSample {
+                        position: world_center,
+                        half_extents: world_he,
+                        albedo,
+                        emissive,
                     });
                 }
             }
+            let mut gi_lights = Vec::with_capacity(params.lights.len());
+            for l in &params.lights {
+                if l.intensity > 1e-4 && l.range > 1e-3 {
+                    if l.area_shape != 0 {
+                        // Stratified 4-tap area light injection preserving total energy
+                        let pos = Vec3::from_array(l.position);
+                        let dir = Vec3::from_array(l.direction).normalize_or_zero();
+                        let dir = if dir.length_squared() > 1e-6 { dir } else { -Vec3::Y };
+                        let mut right = Vec3::from_array(l.area_right).normalize_or_zero();
+                        if right.length_squared() < 1e-6 || right.dot(dir).abs() > 0.99 {
+                            let ref_up = if dir.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
+                            right = ref_up.cross(dir).normalize_or_zero();
+                        }
+                        let up = dir.cross(right).normalize_or_zero();
+                        let hw = (l.area_width * 0.25).clamp(0.02, 4.0);
+                        let hh = (l.area_height * 0.25).clamp(0.02, 4.0);
+                        let col = Vec3::from_array(l.color);
+                        let tap_intensity = l.intensity * 0.25;
+                        for &(sx, sy) in &[(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                            let tap_pos = pos + right * (sx * hw) + up * (sy * hh);
+                            if l.area_two_sided {
+                                gi_lights.push(crate::gi::GiLightSample::point(
+                                    tap_pos,
+                                    col,
+                                    tap_intensity,
+                                    l.range,
+                                ));
+                            } else {
+                                gi_lights.push(crate::gi::GiLightSample::spot(
+                                    tap_pos,
+                                    dir,
+                                    col,
+                                    tap_intensity,
+                                    l.range,
+                                    0.35,
+                                    0.0,
+                                ));
+                            }
+                        }
+                    } else {
+                        let is_spot = l.spot_angle_deg > 0.5 && l.spot_angle_deg < 179.0;
+                        if is_spot {
+                            let cos_outer = (l.spot_angle_deg * 0.5).to_radians().cos();
+                            let cos_inner = l.inner_cone_cos.max(cos_outer);
+                            gi_lights.push(crate::gi::GiLightSample::spot(
+                                Vec3::from_array(l.position),
+                                Vec3::from_array(l.direction),
+                                Vec3::from_array(l.color),
+                                l.intensity,
+                                l.range,
+                                cos_inner,
+                                cos_outer,
+                            ));
+                        } else {
+                            gi_lights.push(crate::gi::GiLightSample::point(
+                                Vec3::from_array(l.position),
+                                Vec3::from_array(l.color),
+                                l.intensity,
+                                l.range,
+                            ));
+                        }
+                    }
+                }
+            }
             let (center_sh, grid_min, grid_extent, voxel_size) = if let Some(cache) = gi_cache {
-                let (vgpu, _rebuilt) = cache.solve_or_reuse_voxel(
+                let (vgpu, _rebuilt) = cache.solve_or_reuse_voxel_temporal_with_meshes(
                     &params.env_gi,
                     sky_sh,
                     focus_center,
                     light_dir,
                     cel.active_light_color,
                     &gi_surfs,
+                    &gi_meshes,
+                    params.custom_meshes_version,
                     &gi_lights,
+                    dt_secs,
                 );
                 (*sky_sh, vgpu.grid_min, vgpu.grid_extent, vgpu.voxel_size)
             } else {
-                let (vol, vgpu) = crate::voxel_gi::solve_voxel_gi_with_gpu(
+                let grid = crate::voxel_gi::VoxelGiGrid::build_from_scene_with_meshes(
                     &params.env_gi,
                     sky_sh,
                     focus_center,
                     light_dir,
                     cel.active_light_color,
                     &gi_surfs,
+                    &gi_meshes,
                     &gi_lights,
                 );
+                let vol = grid.to_probe_volume(&params.env_gi, sky_sh);
+                let vgpu = grid.build_gpu_volume();
                 if let Some(dst) = out_gi_probes {
                     dst.clear();
                     dst.extend_from_slice(&vol.probes);
@@ -13560,6 +13864,7 @@ fn build_uniforms_with_local_shadows_into(
 
 fn scene_supports_fast_pbr(params: &LiveSceneParams) -> bool {
     params.shading_mode == 0
+        && !params.env_gi.enabled
         && params.lights.is_empty()
         && params.reflection_probes.is_empty()
         && params.fog_volumes.is_empty()
@@ -13593,10 +13898,13 @@ fn volumetric_pass_active(params: &LiveSceneParams) -> bool {
 }
 
 fn volumetric_effective_preset(params: &LiveSceneParams) -> u32 {
-    if params.volumetric_fog.enabled && params.volumetric_fog.density > 0.0001 {
-        params.volumetric_fog.preset
-    } else {
-        1
+    let fog_on = params.volumetric_fog.enabled && params.volumetric_fog.density > 0.0001;
+    let clouds_on = params.volumetric_clouds.enabled && params.volumetric_clouds.density > 0.0001;
+    match (fog_on, clouds_on) {
+        (true, true) => params.volumetric_fog.preset.max(params.volumetric_clouds.preset),
+        (true, false) => params.volumetric_fog.preset,
+        (false, true) => params.volumetric_clouds.preset,
+        (false, false) => params.volumetric_fog.preset.max(params.volumetric_clouds.preset),
     }
 }
 
@@ -14087,7 +14395,11 @@ fn build_postfx_uniform(
         far_plane,
         pre_transform_mat: [1.0, 0.0, 0.0, 1.0],
         gi_params_a: [
-            params.gi_intensity.clamp(0.0, 4.0),
+            if params.env_gi.enabled {
+                0.0
+            } else {
+                params.gi_intensity.clamp(0.0, 4.0)
+            },
             params.gi_radius.clamp(0.5, 20.0),
             (params.gi_ray_steps.clamp(4, 16)) as f32,
             params.gi_bounce_saturation.clamp(0.0, 2.5),
@@ -14114,7 +14426,11 @@ fn build_postfx_uniform(
                 (ty * asp, ty)
             };
             [
-                params.gi_specular_intensity.clamp(0.0, 2.0),
+                if params.env_gi.enabled {
+                    0.0
+                } else {
+                    params.gi_specular_intensity.clamp(0.0, 2.0)
+                },
                 params.gi_sky_fallback.clamp(0.0, 2.0),
                 px,
                 py,
@@ -15037,6 +15353,7 @@ fn create_swapchain_bundle(
     width: u32,
     height: u32,
     old_swapchain: vk::SwapchainKHR,
+    prefer_mailbox: bool,
 ) -> Result<
     (
         vk::SwapchainKHR,
@@ -15084,11 +15401,7 @@ fn create_swapchain_bundle(
         surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
     }
     .unwrap_or_default();
-    let present_mode = if cfg!(target_os = "android") {
-        select_present_mode_mobile(&present_modes)
-    } else {
-        select_present_mode(&present_modes)
-    };
+    let present_mode = select_present_mode_for_preference(&present_modes, prefer_mailbox);
 
     let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
@@ -15903,6 +16216,262 @@ fn upload_sky_env_mips(
     Ok(())
 }
 
+fn create_voxel_sh_3d_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+) -> Result<ImageAlloc, RenderError> {
+    let format = vk::Format::R16G16B16A16_SFLOAT;
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_3D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width: crate::voxel_gi::VOXEL_DIM_X as u32,
+            height: crate::voxel_gi::VOXEL_SH_ATLAS_HEIGHT as u32,
+            depth: crate::voxel_gi::VOXEL_DIM_Z as u32,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.create_image(&info, None) }.map_err(RenderError::Vulkan)?;
+    let req = unsafe { device.get_image_memory_requirements(image) };
+    let mem_type = find_memory_type(
+        instance,
+        physical_device,
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(mem_type);
+    let memory = unsafe { device.allocate_memory(&alloc_info, None) }
+        .map_err(RenderError::Vulkan)?;
+    unsafe { device.bind_image_memory(image, memory, 0) }.map_err(RenderError::Vulkan)?;
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_3D)
+        .format(format)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let view = unsafe { device.create_image_view(&view_info, None) }.map_err(RenderError::Vulkan)?;
+    Ok(ImageAlloc { image, memory, view })
+}
+
+fn stage_voxel_sh_3d_atlas(
+    device: &ash::Device,
+    staging: &BufferAlloc,
+    volume: &crate::voxel_gi::VoxelGiVolumeGpu,
+) -> Result<(), RenderError> {
+    if volume.sh_atlas_rgba16f.len() != crate::voxel_gi::VOXEL_SH_ATLAS_COUNT {
+        return Ok(());
+    }
+    let byte_len = volume.sh_atlas_rgba16f.len() * std::mem::size_of::<[u16; 4]>();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(volume.sh_atlas_rgba16f.as_ptr() as *const u8, byte_len)
+    };
+    write_buffer_data(device, staging, bytes)
+}
+
+fn record_voxel_sh_3d_upload(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    staging_buffer: vk::Buffer,
+    image: vk::Image,
+) {
+    let subresource = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_dst = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::SHADER_READ)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+    let to_read = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+    let region = [vk::BufferImageCopy::default()
+        .buffer_offset(0)
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .image_extent(vk::Extent3D {
+            width: crate::voxel_gi::VOXEL_DIM_X as u32,
+            height: crate::voxel_gi::VOXEL_SH_ATLAS_HEIGHT as u32,
+            depth: crate::voxel_gi::VOXEL_DIM_Z as u32,
+        })];
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging_buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+        );
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+    }
+}
+
+fn upload_voxel_sh_3d_atlas(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    image: vk::Image,
+    volume: &crate::voxel_gi::VoxelGiVolumeGpu,
+) -> Result<(), RenderError> {
+    let byte_len = volume.sh_atlas_rgba16f.len() * std::mem::size_of::<[u16; 4]>();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(volume.sh_atlas_rgba16f.as_ptr() as *const u8, byte_len)
+    };
+    let staging = create_buffer_with_data(
+        instance,
+        physical_device,
+        device,
+        bytes,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+    let cmd = unsafe {
+        device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .map_err(RenderError::Vulkan)?[0]
+    };
+    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+        .map_err(RenderError::Vulkan)?;
+    unsafe {
+        device
+            .begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(RenderError::Vulkan)?;
+    }
+    let subresource = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_dst = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+    let to_read = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+    let region = [vk::BufferImageCopy::default()
+        .buffer_offset(0)
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .image_extent(vk::Extent3D {
+            width: crate::voxel_gi::VOXEL_DIM_X as u32,
+            height: crate::voxel_gi::VOXEL_SH_ATLAS_HEIGHT as u32,
+            depth: crate::voxel_gi::VOXEL_DIM_Z as u32,
+        })];
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging.buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+        );
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+    }
+    unsafe {
+        device.end_command_buffer(cmd).map_err(RenderError::Vulkan)?;
+        let submits = [vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd))];
+        device.queue_submit(queue, &submits, fence).map_err(RenderError::Vulkan)?;
+        device.wait_for_fences(&[fence], true, u64::MAX).map_err(RenderError::Vulkan)?;
+        device.destroy_fence(fence, None);
+        device.free_command_buffers(command_pool, &[cmd]);
+    }
+    unsafe { destroy_buffer(device, &staging); }
+    Ok(())
+}
+
 fn create_voxel_gi_3d_image(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -15973,6 +16542,112 @@ fn create_voxel_gi_sampler(device: &ash::Device) -> Result<vk::Sampler, RenderEr
 }
 
 #[allow(clippy::too_many_arguments)]
+fn stage_voxel_gi_3d_mips(
+    device: &ash::Device,
+    staging: &BufferAlloc,
+    volume: &crate::voxel_gi::VoxelGiVolumeGpu,
+    packed_bytes: &mut Vec<u8>,
+    regions: &mut Vec<vk::BufferImageCopy>,
+) -> Result<bool, RenderError> {
+    packed_bytes.clear();
+    regions.clear();
+    for (mip_level, mip) in volume.mips.iter().enumerate() {
+        while !packed_bytes.len().is_multiple_of(16) {
+            packed_bytes.push(0);
+        }
+        let offset = packed_bytes.len() as u64;
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(
+                mip.rgba16f.as_ptr() as *const u8,
+                mip.rgba16f.len() * std::mem::size_of::<[u16; 4]>(),
+            )
+        };
+        packed_bytes.extend_from_slice(byte_slice);
+        regions.push(
+            vk::BufferImageCopy::default()
+                .buffer_offset(offset)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: mip_level as u32,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: mip.width,
+                    height: mip.height,
+                    depth: mip.depth,
+                }),
+        );
+    }
+    if packed_bytes.is_empty() || regions.is_empty() || packed_bytes.len() > (crate::voxel_gi::VOXEL_COUNT * std::mem::size_of::<[u16; 4]>() * 5) / 4 + 4096 {
+        regions.clear();
+        return Ok(false);
+    }
+    write_buffer_data(device, staging, packed_bytes)?;
+    Ok(true)
+}
+
+unsafe fn record_voxel_gi_3d_upload(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    staging_buffer: vk::Buffer,
+    image: vk::Image,
+    regions: &[vk::BufferImageCopy],
+) {
+    let subresource = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: crate::voxel_gi::VOXEL_MIP_LEVELS,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_dst = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+    let to_read = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging_buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            regions,
+        );
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+    }
+}
+
 fn upload_voxel_gi_3d_mips(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -19909,6 +20584,23 @@ mod tests {
     }
 
     #[test]
+    fn local_shadow_atlas_is_universal_2048_and_volumetric_preset_honors_clouds_only() {
+        assert_eq!(super::LOCAL_SHADOW_ATLAS_SIZE, 2048);
+        let mut p = LiveSceneParams::default();
+        p.volumetric_fog.enabled = false;
+        p.volumetric_clouds.enabled = true;
+        p.volumetric_clouds.density = 1.0;
+        p.volumetric_clouds.preset = 2;
+        assert_eq!(super::volumetric_effective_preset(&p), 2);
+        p.volumetric_clouds.preset = 0;
+        assert_eq!(super::volumetric_effective_preset(&p), 0);
+        p.volumetric_fog.enabled = true;
+        p.volumetric_fog.density = 0.05;
+        p.volumetric_fog.preset = 2;
+        assert_eq!(super::volumetric_effective_preset(&p), 2);
+    }
+
+    #[test]
     fn compact_bloom_ubo_uses_mip2_source_for_single_upsample_step() {
         let params = LiveSceneParams::default();
         let hdr_ext = vk::Extent2D {
@@ -19982,6 +20674,8 @@ mod tests {
             &mut partitioned,
             None,
             None,
+            0.0,
+            None,
         );
         assert!(scene_low.sun_dir[3].abs() < 1e-6);
 
@@ -19999,6 +20693,8 @@ mod tests {
             &mut scored,
             &mut partitioned,
             None,
+            None,
+            0.0,
             None,
         );
         assert!((scene_low.camera_pos[3] / scene_high.camera_pos[3] - 2.0).abs() < 1e-4);
@@ -20074,6 +20770,8 @@ mod tests {
             &mut scored,
             &mut partitioned,
             None,
+            None,
+            0.0,
             None,
         );
         let vu = super::build_volumetric_uniform(

@@ -35,7 +35,7 @@ impl DeviceQuirks {
     }
 
     pub fn max_anisotropy(&self) -> f32 {
-        8.0
+        16.0
     }
 
     pub fn compact_mobile_bloom(&self) -> bool {
@@ -72,7 +72,7 @@ mod tests {
             assert_eq!(q.default_render_scale_cap(), 1.0);
             assert!(!q.compact_mobile_bloom());
             assert!(!q.use_nearest_sky_env_mips());
-            assert_eq!(q.max_anisotropy(), 8.0);
+            assert_eq!(q.max_anisotropy(), 16.0);
         }
     }
 }

@@ -534,21 +534,39 @@ pub fn compute_global_transforms(
     }
 }
 
+pub fn compute_skinning_palette_mat3x4_with_scratch(
+    skeleton: &Skeleton,
+    pose: &PoseBuffer,
+    scratch_globals: &mut Vec<Mat4>,
+    out_palette: &mut Vec<Mat3x4>,
+) {
+    compute_global_transforms(skeleton, pose, scratch_globals);
+
+    out_palette.clear();
+    out_palette.reserve(scratch_globals.len());
+
+    for (global, inv_bind) in scratch_globals
+        .iter()
+        .zip(skeleton.inverse_bind_matrices.iter())
+    {
+        let skin = *global * *inv_bind;
+        out_palette.push(mat4_to_mat3x4(skin));
+    }
+}
+
 pub fn compute_skinning_palette_mat3x4(
     skeleton: &Skeleton,
     pose: &PoseBuffer,
     out_palette: &mut Vec<Mat3x4>,
 ) {
-    let mut globals = Vec::with_capacity(skeleton.joint_count());
-    compute_global_transforms(skeleton, pose, &mut globals);
-
-    out_palette.clear();
-    out_palette.reserve(globals.len());
-
-    for (global, inv_bind) in globals.iter().zip(skeleton.inverse_bind_matrices.iter()) {
-        let skin = *global * *inv_bind;
-        out_palette.push(mat4_to_mat3x4(skin));
+    thread_local! {
+        static SKIN_GLOBALS_SCRATCH: std::cell::RefCell<Vec<Mat4>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
+    SKIN_GLOBALS_SCRATCH.with(|cell| {
+        let mut globals = cell.borrow_mut();
+        compute_skinning_palette_mat3x4_with_scratch(skeleton, pose, &mut globals, out_palette);
+    });
 }
 
 pub fn mat4_to_mat3x4(m: Mat4) -> Mat3x4 {

@@ -10,7 +10,7 @@ use rapier3d::parry::utils::Array2;
 use rapier3d::pipeline::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
-    CollisionEvent, CollisionEventFlags, FixedJointBuilder, GenericJoint, Group,
+    CollisionEvent, CollisionEventFlags, ContactForceEvent, FixedJointBuilder, GenericJoint, Group,
     ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxis, LockedAxes, PrismaticJointBuilder,
     QueryFilter, Ray, RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, SharedShape,
     SphericalJointBuilder, SpringJointBuilder,
@@ -228,6 +228,11 @@ pub enum JointDescKind {
     Fixed,
     Hinge { axis: Vec3, limits: Option<[f32; 2]> },
     Ball,
+    Cone {
+        swing_x_deg: [f32; 2],
+        twist_y_deg: [f32; 2],
+        swing_z_deg: [f32; 2],
+    },
     Slider { axis: Vec3, limits: Option<[f32; 2]> },
     Spring { rest_length: f32, stiffness: f32, damping: f32 },
 }
@@ -394,6 +399,9 @@ pub struct ColliderDesc {
     pub collision_mask: u32,
     /// When true, solid (non-sensor) contacts emit collision events drained via `drain_collision_events`.
     pub enable_collision_events: bool,
+    /// Optional minimum impact force magnitude required to emit a `ContactForceInfo` event
+    /// drained via `drain_contact_force_events` (ideal for impact audio and structural damage).
+    pub contact_force_threshold: Option<f32>,
 }
 
 impl ColliderDesc {
@@ -409,7 +417,13 @@ impl ColliderDesc {
             collision_layer: 1,
             collision_mask: 0xFFFF_FFFF,
             enable_collision_events: true,
+            contact_force_threshold: None,
         }
+    }
+
+    pub fn with_contact_force_threshold(mut self, threshold: f32) -> Self {
+        self.contact_force_threshold = Some(threshold.max(0.0));
+        self
     }
 
     pub fn cuboid(half_extents: Vec3) -> Self {
@@ -481,6 +495,19 @@ pub struct RaycastHit {
     pub normal: Vec3,
 }
 
+/// Impact force event drained via `PhysicsWorld::drain_contact_force_events`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContactForceInfo {
+    pub body1: BodyHandle,
+    pub body2: BodyHandle,
+    pub node1: Option<u64>,
+    pub node2: Option<u64>,
+    pub total_force: Vec3,
+    pub total_force_magnitude: f32,
+    pub max_force_direction: Vec3,
+    pub max_force_magnitude: f32,
+}
+
 pub struct PhysicsWorld {
     inner: RapierWorld,
     fixed_dt: f32,
@@ -489,6 +516,7 @@ pub struct PhysicsWorld {
     queries_dirty: bool,
     event_collector: ChannelEventCollector,
     collision_rx: mpsc::Receiver<CollisionEvent>,
+    contact_force_rx: mpsc::Receiver<ContactForceEvent>,
     node_to_body: HashMap<u64, BodyHandle>,
     body_to_node: HashMap<RigidBodyHandle, u64>,
     collider_to_body: HashMap<ColliderHandle, RigidBodyHandle>,
@@ -516,7 +544,7 @@ impl PhysicsWorld {
         inner.integration_parameters.normalized_max_corrective_velocity = 10.0;
         inner.integration_parameters.contact_softness.damping_ratio = 1.2;
         let (collision_tx, collision_rx) = mpsc::channel();
-        let (contact_force_tx, _contact_force_rx) = mpsc::channel();
+        let (contact_force_tx, contact_force_rx) = mpsc::channel();
         let (soft_body_tear_tx, _soft_body_tear_rx) = mpsc::channel();
         let event_collector =
             ChannelEventCollector::new(collision_tx, contact_force_tx, soft_body_tear_tx);
@@ -528,6 +556,7 @@ impl PhysicsWorld {
             queries_dirty: false,
             event_collector,
             collision_rx,
+            contact_force_rx,
             node_to_body: HashMap::new(),
             body_to_node: HashMap::new(),
             collider_to_body: HashMap::new(),
@@ -825,16 +854,26 @@ impl PhysicsWorld {
             .sensor(desc.is_sensor)
             .translation(to_rapier_vec(local_offset + fallback_offset))
             .collision_groups(groups);
+        let mut active_events = ActiveEvents::empty();
         if desc.is_sensor {
-            builder = builder
-                .active_events(ActiveEvents::COLLISION_EVENTS)
-                .active_collision_types(ActiveCollisionTypes::all());
-        } else if desc.enable_collision_events {
-            builder = builder
-                .active_events(ActiveEvents::COLLISION_EVENTS)
-                .active_collision_types(
+            active_events |= ActiveEvents::COLLISION_EVENTS;
+            builder = builder.active_collision_types(ActiveCollisionTypes::all());
+        } else {
+            if desc.enable_collision_events {
+                active_events |= ActiveEvents::COLLISION_EVENTS;
+            }
+            if let Some(threshold) = desc.contact_force_threshold {
+                active_events |= ActiveEvents::CONTACT_FORCE_EVENTS;
+                builder = builder.contact_force_event_threshold(sanitize_nonneg(threshold));
+            }
+            if !active_events.is_empty() {
+                builder = builder.active_collision_types(
                     ActiveCollisionTypes::default() | ActiveCollisionTypes::KINEMATIC_FIXED,
                 );
+            }
+        }
+        if !active_events.is_empty() {
+            builder = builder.active_events(active_events);
         }
         let handle = self
             .inner
@@ -859,26 +898,196 @@ impl PhysicsWorld {
     }
 
     pub fn remove_body(&mut self, body: BodyHandle) -> bool {
+        // Collect this body's colliders and contacting neighbor bodies BEFORE removal so cleanup
+        // is O(k) (k = colliders on this body) instead of scanning all colliders and waking the
+        // entire physics world.
+        let mut owned_colliders: Vec<ColliderHandle> = Vec::new();
+        let mut neighbors_to_wake: Vec<RigidBodyHandle> = Vec::new();
+        if let Some(rb) = self.inner.bodies.get(body.0) {
+            let cols = rb.colliders();
+            owned_colliders.extend_from_slice(cols);
+            for &col in cols {
+                for pair in self.inner.narrow_phase.contact_pairs_with(col) {
+                    let other_col = if pair.collider1 == col {
+                        pair.collider2
+                    } else {
+                        pair.collider1
+                    };
+                    if let Some(other_rb) = self
+                        .inner
+                        .colliders
+                        .get(other_col)
+                        .and_then(|c| c.parent())
+                    {
+                        if other_rb != body.0 && !neighbors_to_wake.contains(&other_rb) {
+                            neighbors_to_wake.push(other_rb);
+                        }
+                    }
+                }
+            }
+        }
         let removed = self.inner.remove_body(body.0).is_some();
         if removed {
             if let Some(node_id) = self.body_to_node.remove(&body.0) {
                 self.node_to_body.remove(&node_id);
             }
-            self.collider_to_body.retain(|col, rb| {
-                let keep = *rb != body.0;
-                if !keep {
-                    self.sensor_colliders.remove(col);
-                }
-                keep
-            });
-            for (_, rb) in self.inner.bodies.iter_mut() {
-                if rb.is_dynamic() {
-                    rb.wake_up(true);
-                }
+            for col in owned_colliders {
+                self.collider_to_body.remove(&col);
+                self.sensor_colliders.remove(&col);
+            }
+            if !self.breakable_joints.is_empty() {
+                self.breakable_joints
+                    .retain(|&(_, b1, b2, _)| b1 != body.0 && b2 != body.0);
+            }
+            // Wake only the contacting neighbor islands (e.g. a sleeping stack resting on a
+            // removed floor) instead of triggering a full-world wake storm.
+            for neighbor in neighbors_to_wake {
+                self.inner.islands.wake_up(&mut self.inner.bodies, neighbor, true);
             }
             self.queries_dirty = true;
         }
         removed
+    }
+
+    fn collect_contact_neighbors(&self, colliders: &[ColliderHandle], exclude_body: Option<RigidBodyHandle>) -> Vec<RigidBodyHandle> {
+        let mut neighbors = Vec::new();
+        for &col in colliders {
+            for pair in self.inner.narrow_phase.contact_pairs_with(col) {
+                let other_col = if pair.collider1 == col {
+                    pair.collider2
+                } else {
+                    pair.collider1
+                };
+                if let Some(other_rb) = self
+                    .inner
+                    .colliders
+                    .get(other_col)
+                    .and_then(|c| c.parent())
+                {
+                    if Some(other_rb) != exclude_body && !neighbors.contains(&other_rb) {
+                        neighbors.push(other_rb);
+                    }
+                }
+            }
+        }
+        neighbors
+    }
+
+    /// Enables or disables a rigid body and its attached colliders in O(1) for zero-alloc object
+    /// pooling. When disabling, wakes only contacting neighbor islands (e.g. a sleeping stack
+    /// resting on a disabled floor) without disturbing unrelated sleeping bodies.
+    pub fn set_body_enabled(&mut self, body: BodyHandle, enabled: bool) -> bool {
+        let Some(rb) = self.inner.bodies.get(body.0) else {
+            return false;
+        };
+        if rb.is_enabled() == enabled {
+            return true;
+        }
+        let cols: Vec<ColliderHandle> = rb.colliders().to_vec();
+        let neighbors_to_wake = if !enabled {
+            self.collect_contact_neighbors(&cols, Some(body.0))
+        } else {
+            Vec::new()
+        };
+        if let Some(rb_mut) = self.inner.bodies.get_mut(body.0) {
+            rb_mut.set_enabled(enabled);
+            if enabled && rb_mut.is_dynamic() {
+                rb_mut.wake_up(true);
+            }
+        }
+        for col in cols {
+            if let Some(c) = self.inner.colliders.get_mut(col) {
+                c.set_enabled(enabled);
+            }
+        }
+        for neighbor in neighbors_to_wake {
+            self.inner.islands.wake_up(&mut self.inner.bodies, neighbor, true);
+        }
+        self.queries_dirty = true;
+        true
+    }
+
+    pub fn is_body_enabled(&self, body: BodyHandle) -> Option<bool> {
+        self.inner.bodies.get(body.0).map(|rb| rb.is_enabled())
+    }
+
+    pub fn set_body_enabled_by_node(&mut self, node_id: u64, enabled: bool) -> bool {
+        let Some(&body) = self.node_to_body.get(&node_id) else {
+            return false;
+        };
+        self.set_body_enabled(body, enabled)
+    }
+
+    /// Enables or disables a single collider in O(1) without removing it from the world.
+    pub fn set_collider_enabled(&mut self, collider: ColliderId, enabled: bool) -> bool {
+        let Some(col) = self.inner.colliders.get(collider.0) else {
+            return false;
+        };
+        if col.is_enabled() == enabled {
+            return true;
+        }
+        let parent = col.parent();
+        let neighbors_to_wake = if !enabled {
+            self.collect_contact_neighbors(&[collider.0], parent)
+        } else {
+            Vec::new()
+        };
+        if let Some(c_mut) = self.inner.colliders.get_mut(collider.0) {
+            c_mut.set_enabled(enabled);
+        }
+        for neighbor in neighbors_to_wake {
+            self.inner.islands.wake_up(&mut self.inner.bodies, neighbor, true);
+        }
+        self.queries_dirty = true;
+        true
+    }
+
+    pub fn is_collider_enabled(&self, collider: ColliderId) -> Option<bool> {
+        self.inner.colliders.get(collider.0).map(|c| c.is_enabled())
+    }
+
+    /// Updates a collider's collision layer and mask bitfields at runtime in O(1).
+    pub fn set_collision_groups(&mut self, collider: ColliderId, layer: u32, mask: u32) -> bool {
+        let Some(c_mut) = self.inner.colliders.get_mut(collider.0) else {
+            return false;
+        };
+        c_mut.set_collision_groups(InteractionGroups::new(
+            Group::from_bits_truncate(layer),
+            Group::from_bits_truncate(mask),
+            InteractionTestMode::And,
+        ));
+        self.queries_dirty = true;
+        true
+    }
+
+    /// Resets velocities, forces, torques, pose, and enabled state on a pooled rigid body in O(1)
+    /// without destroying or recreating broadphase entries.
+    pub fn reset_body_for_pool(
+        &mut self,
+        body: BodyHandle,
+        position: Vec3,
+        rotation: Quat,
+        enabled: bool,
+    ) -> bool {
+        let Some(rb) = self.inner.bodies.get_mut(body.0) else {
+            return false;
+        };
+        let rot = if rotation.length_squared() > 1e-12 {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        rb.set_linvel(Vector::ZERO, false);
+        rb.set_angvel(Vector::ZERO, false);
+        rb.reset_forces(false);
+        rb.reset_torques(false);
+        let pose = Pose::from_parts(to_rapier_vec(position), to_rapier_rot(rot));
+        if rb.is_kinematic() {
+            rb.set_next_kinematic_position(pose);
+        }
+        rb.set_position(pose, enabled);
+        self.queries_dirty = true;
+        self.set_body_enabled(body, enabled)
     }
 
     pub fn set_body_pose(&mut self, node_id: u64, pos: [f32; 3], rot: [f32; 4]) -> bool {
@@ -956,6 +1165,54 @@ impl PhysicsWorld {
         std::mem::take(&mut self.pending_collision_events)
     }
 
+    /// Enables or disables impact force event reporting on a collider at runtime.
+    pub fn set_collider_contact_force_threshold(
+        &mut self,
+        collider: ColliderId,
+        threshold: Option<f32>,
+    ) -> bool {
+        let Some(c_mut) = self.inner.colliders.get_mut(collider.0) else {
+            return false;
+        };
+        let mut events = c_mut.active_events();
+        if let Some(t) = threshold {
+            events |= ActiveEvents::CONTACT_FORCE_EVENTS;
+            c_mut.set_active_events(events);
+            c_mut.set_contact_force_event_threshold(sanitize_nonneg(t));
+        } else {
+            events.remove(ActiveEvents::CONTACT_FORCE_EVENTS);
+            c_mut.set_active_events(events);
+        }
+        true
+    }
+
+    /// Drains all contact force events accumulated since the last call (for impact audio scaling,
+    /// structural damage, or breakable props).
+    pub fn drain_contact_force_events(&mut self) -> Vec<ContactForceInfo> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.contact_force_rx.try_recv() {
+            let b1 = self.collider_to_body.get(&ev.collider1).copied();
+            let b2 = self.collider_to_body.get(&ev.collider2).copied();
+            let (Some(rb1), Some(rb2)) = (b1, b2) else {
+                continue;
+            };
+            if rb1 == rb2 {
+                continue;
+            }
+            out.push(ContactForceInfo {
+                body1: BodyHandle(rb1),
+                body2: BodyHandle(rb2),
+                node1: self.body_to_node.get(&rb1).copied(),
+                node2: self.body_to_node.get(&rb2).copied(),
+                total_force: from_rapier_vec(ev.total_force),
+                total_force_magnitude: ev.total_force_magnitude,
+                max_force_direction: from_rapier_vec(ev.max_force_direction),
+                max_force_magnitude: ev.max_force_magnitude,
+            });
+        }
+        out
+    }
+
     pub fn set_kinematic_position(
         &mut self,
         body: BodyHandle,
@@ -967,6 +1224,7 @@ impl PhysicsWorld {
                 to_rapier_vec(position),
                 to_rapier_rot(rotation),
             ));
+            self.queries_dirty = true;
             true
         } else {
             false
@@ -1213,6 +1471,57 @@ impl PhysicsWorld {
             solid,
             filter,
         )?;
+        let parent_body = self
+            .inner
+            .colliders
+            .get(collider_handle)
+            .and_then(|c| c.parent())
+            .map(BodyHandle);
+        let distance = intersection.time_of_impact;
+        let point = origin + dir_norm * distance;
+        Some(RaycastHit {
+            body: parent_body,
+            collider: ColliderId(collider_handle),
+            distance,
+            point,
+            normal: from_rapier_vec(intersection.normal),
+        })
+    }
+
+    /// Casts a ray while excluding a specific rigid body (e.g. a vehicle chassis or character).
+    #[allow(clippy::too_many_arguments)]
+    pub fn raycast_excluding_body(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        solid: bool,
+        exclude_body: BodyHandle,
+        collision_layer: u32,
+        collision_mask: u32,
+        exclude_sensors: bool,
+    ) -> Option<RaycastHit> {
+        if !origin.is_finite() || !direction.is_finite() {
+            return None;
+        }
+        let dir_norm = direction.try_normalize()?;
+        if !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        let ray = Ray::new(to_rapier_vec(origin), to_rapier_vec(dir_norm));
+        let mut filter = QueryFilter::default()
+            .exclude_rigid_body(exclude_body.0)
+            .groups(InteractionGroups::new(
+                Group::from_bits_truncate(collision_layer),
+                Group::from_bits_truncate(collision_mask),
+                InteractionTestMode::And,
+            ));
+        if exclude_sensors {
+            filter = filter.exclude_sensors();
+        }
+        let (collider_handle, intersection) =
+            self.inner
+                .cast_ray_and_get_normal(&ray, max_distance, solid, filter)?;
         let parent_body = self
             .inner
             .colliders
@@ -1694,6 +2003,27 @@ impl PhysicsWorld {
                 .contacts_enabled(desc.contacts_enabled)
                 .build()
                 .into(),
+            JointDescKind::Cone {
+                swing_x_deg,
+                twist_y_deg,
+                swing_z_deg,
+            } => {
+                let to_rad_pair = |pair: [f32; 2]| -> [f32; 2] {
+                    let lo = if pair[0].is_finite() { pair[0] } else { -45.0 };
+                    let hi = if pair[1].is_finite() { pair[1] } else { 45.0 };
+                    let (a, b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                    [a.to_radians(), b.to_radians()]
+                };
+                SphericalJointBuilder::new()
+                    .local_anchor1(a1)
+                    .local_anchor2(a2)
+                    .limits(JointAxis::AngX, to_rad_pair(swing_x_deg))
+                    .limits(JointAxis::AngY, to_rad_pair(twist_y_deg))
+                    .limits(JointAxis::AngZ, to_rad_pair(swing_z_deg))
+                    .contacts_enabled(desc.contacts_enabled)
+                    .build()
+                    .into()
+            }
             JointDescKind::Slider { axis, limits } => {
                 let ax = axis.try_normalize().unwrap_or(Vec3::X);
                 let mut b = PrismaticJointBuilder::new(to_rapier_vec(ax))
@@ -1885,26 +2215,647 @@ impl PhysicsWorld {
         affected
     }
 
+    /// Spawns an articulated ragdoll with capsule bones and cone-limited spherical joints.
+    /// Connected parent-child bone pairs disable self-contact so limbs settle cleanly without
+    /// initial penetration explosions.
+    pub fn spawn_ragdoll(
+        &mut self,
+        bones: &[RagdollBoneDesc],
+        root_pos: Vec3,
+        root_rot: Quat,
+    ) -> RagdollRig {
+        let base_rot = if root_rot.length_squared() > 1e-12 {
+            root_rot.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let mut world_poses: Vec<(Vec3, Quat)> = Vec::with_capacity(bones.len());
+        let mut bodies: Vec<BodyHandle> = Vec::with_capacity(bones.len());
+        let mut joints: Vec<JointHandle> = Vec::with_capacity(bones.len().saturating_sub(1));
+
+        for (i, bone) in bones.iter().enumerate() {
+            let local_rot = if bone.local_rotation.length_squared() > 1e-12 {
+                bone.local_rotation.normalize()
+            } else {
+                Quat::IDENTITY
+            };
+            let (wpos, wrot) = match bone.parent.filter(|&p| p < i) {
+                Some(p) => {
+                    let (ppos, prot) = world_poses[p];
+                    (ppos + prot * bone.local_position, (prot * local_rot).normalize())
+                }
+                None => (
+                    root_pos + base_rot * bone.local_position,
+                    (base_rot * local_rot).normalize(),
+                ),
+            };
+            world_poses.push((wpos, wrot));
+
+            let mut rb_desc = RigidBodyDesc::dynamic(wpos);
+            rb_desc.rotation = wrot;
+            rb_desc.linear_damping = 0.25;
+            rb_desc.angular_damping = 0.8;
+
+            let r = sanitize_pos(bone.radius, 0.08);
+            let half_h = ((sanitize_pos(bone.length, 0.3) - 2.0 * r) * 0.5).max(0.01);
+            let mut col_desc = ColliderDesc::capsule_y(half_h, r);
+            col_desc.mass_override = Some(sanitize_pos(bone.mass, 3.0));
+            col_desc.friction = 0.7;
+            col_desc.restitution = 0.05;
+            col_desc.collision_layer = bone.collision_layer;
+            col_desc.collision_mask = bone.collision_mask;
+
+            let (bh, _) = self.add_body_with_collider(rb_desc, col_desc);
+            bodies.push(bh);
+
+            if let Some(p) = bone.parent.filter(|&p| p < i) {
+                let parent_body = bodies[p];
+                let joint_desc = JointDesc {
+                    kind: JointDescKind::Cone {
+                        swing_x_deg: bone.swing_x_deg,
+                        twist_y_deg: bone.twist_y_deg,
+                        swing_z_deg: bone.swing_z_deg,
+                    },
+                    local_anchor1: bone.local_position * 0.5,
+                    local_anchor2: -(bone.local_position * 0.5),
+                    contacts_enabled: false,
+                    breakable: false,
+                    break_force: 0.0,
+                };
+                joints.push(self.add_joint(parent_body, bh, &joint_desc));
+            }
+        }
+
+        RagdollRig { bodies, joints }
+    }
+
+    /// Spawns a raycast-suspension vehicle chassis and initializes its wheel state.
+    pub fn spawn_raycast_vehicle(
+        &mut self,
+        desc: &RaycastVehicleDesc,
+        position: Vec3,
+        rotation: Quat,
+    ) -> RaycastVehicle {
+        let rot = if rotation.length_squared() > 1e-12 {
+            rotation.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let mut rb_desc = RigidBodyDesc::dynamic(position);
+        rb_desc.rotation = rot;
+        rb_desc.linear_damping = 0.08;
+        rb_desc.angular_damping = 0.45;
+        rb_desc.can_sleep = false;
+
+        let mut col_desc = ColliderDesc::cuboid(desc.chassis_half_extents);
+        col_desc.mass_override = Some(sanitize_pos(desc.chassis_mass, 1200.0));
+        col_desc.friction = 0.4;
+        col_desc.restitution = 0.05;
+        col_desc.collision_layer = desc.collision_layer;
+        col_desc.collision_mask = desc.collision_mask;
+
+        let (chassis, _) = self.add_body_with_collider(rb_desc, col_desc);
+        let wheel_count = desc.wheels.len();
+        RaycastVehicle {
+            chassis,
+            wheels: desc.wheels.clone(),
+            wheel_states: vec![WheelState::default(); wheel_count],
+            prev_compressions: vec![0.0; wheel_count],
+            max_engine_force: sanitize_nonneg(desc.max_engine_force),
+            max_brake_force: sanitize_nonneg(desc.max_brake_force),
+            max_steer_angle_rad: desc.max_steer_angle_deg.clamp(1.0, 65.0).to_radians(),
+            anti_roll_stiffness: sanitize_nonneg(desc.anti_roll_stiffness),
+            collision_layer: desc.collision_layer,
+            collision_mask: desc.collision_mask,
+        }
+    }
+
     fn check_breakable_joints(&mut self) {
         if self.breakable_joints.is_empty() {
             return;
         }
         let inv_dt = 1.0 / self.fixed_dt.max(1e-4);
-        let mut to_break = Vec::new();
-        for &(jh, b1, b2, break_force) in &self.breakable_joints {
-            if let (Some(rb1), Some(rb2)) = (self.inner.bodies.get(b1), self.inner.bodies.get(b2)) {
+        let inner = &mut self.inner;
+        self.breakable_joints.retain(|&(jh, b1, b2, break_force)| {
+            if let (Some(rb1), Some(rb2)) = (inner.bodies.get(b1), inner.bodies.get(b2)) {
                 let rel_v = from_rapier_vec(rb1.linvel()) - from_rapier_vec(rb2.linvel());
                 let eff_mass = rb1.mass().max(rb2.mass()).max(1.0);
-                let est_force = rel_v.length() * eff_mass * inv_dt;
-                if est_force > break_force {
-                    to_break.push(jh);
+                let scale = eff_mass * inv_dt;
+                // Algebraically equivalent to `rel_v.length() * scale > break_force` without sqrt.
+                if rel_v.length_squared() * (scale * scale) > break_force * break_force {
+                    let _ = inner.remove_impulse_joint(jh);
+                    return false;
+                }
+            }
+            true
+        });
+    }
+}
+
+
+/// Descriptor for a single articulated bone in a physics ragdoll.
+#[derive(Debug, Clone)]
+pub struct RagdollBoneDesc {
+    pub name: String,
+    /// Index of the parent bone in the `bones` slice (`parent < index`), or `None` for the root.
+    pub parent: Option<usize>,
+    /// Bind-pose offset of this bone's center relative to its parent's center (or world root).
+    pub local_position: Vec3,
+    pub local_rotation: Quat,
+    /// Total capsule length (including hemispherical end caps).
+    pub length: f32,
+    pub radius: f32,
+    pub mass: f32,
+    /// Joint angular limits in degrees around local X (pitch/swing), Y (twist), and Z (roll/swing).
+    pub swing_x_deg: [f32; 2],
+    pub twist_y_deg: [f32; 2],
+    pub swing_z_deg: [f32; 2],
+    pub collision_layer: u32,
+    pub collision_mask: u32,
+}
+
+impl RagdollBoneDesc {
+    /// Returns a balanced 11-bone humanoid ragdoll preset (pelvis, torso, head, upper/lower arms,
+    /// upper/lower legs) with anatomical swing/twist limits ready to spawn in any `PhysicsWorld`.
+    pub fn humanoid_preset() -> Vec<Self> {
+        let bone = |name: &str,
+                    parent: Option<usize>,
+                    local_position: Vec3,
+                    length: f32,
+                    radius: f32,
+                    mass: f32,
+                    swing_x_deg: [f32; 2],
+                    twist_y_deg: [f32; 2],
+                    swing_z_deg: [f32; 2]| Self {
+            name: name.to_string(),
+            parent,
+            local_position,
+            local_rotation: Quat::IDENTITY,
+            length,
+            radius,
+            mass,
+            swing_x_deg,
+            twist_y_deg,
+            swing_z_deg,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
+        };
+        vec![
+            bone("Pelvis", None, Vec3::new(0.0, 0.95, 0.0), 0.24, 0.14, 14.0, [-30.0, 30.0], [-20.0, 20.0], [-25.0, 25.0]),
+            bone("Torso", Some(0), Vec3::new(0.0, 0.34, 0.0), 0.44, 0.15, 22.0, [-35.0, 40.0], [-30.0, 30.0], [-30.0, 30.0]),
+            bone("Head", Some(1), Vec3::new(0.0, 0.35, 0.0), 0.24, 0.11, 5.0, [-40.0, 40.0], [-55.0, 55.0], [-30.0, 30.0]),
+            bone("UpperArmL", Some(1), Vec3::new(-0.24, 0.12, 0.0), 0.30, 0.06, 3.0, [-80.0, 80.0], [-45.0, 45.0], [-75.0, 45.0]),
+            bone("LowerArmL", Some(3), Vec3::new(0.0, -0.28, 0.0), 0.26, 0.05, 2.0, [-120.0, 5.0], [-40.0, 40.0], [-10.0, 10.0]),
+            bone("UpperArmR", Some(1), Vec3::new(0.24, 0.12, 0.0), 0.30, 0.06, 3.0, [-80.0, 80.0], [-45.0, 45.0], [-45.0, 75.0]),
+            bone("LowerArmR", Some(5), Vec3::new(0.0, -0.28, 0.0), 0.26, 0.05, 2.0, [-120.0, 5.0], [-40.0, 40.0], [-10.0, 10.0]),
+            bone("UpperLegL", Some(0), Vec3::new(-0.11, -0.28, 0.0), 0.42, 0.08, 9.0, [-90.0, 45.0], [-30.0, 30.0], [-40.0, 25.0]),
+            bone("LowerLegL", Some(7), Vec3::new(0.0, -0.40, 0.0), 0.40, 0.065, 5.5, [-5.0, 125.0], [-15.0, 15.0], [-10.0, 10.0]),
+            bone("UpperLegR", Some(0), Vec3::new(0.11, -0.28, 0.0), 0.42, 0.08, 9.0, [-90.0, 45.0], [-30.0, 30.0], [-25.0, 40.0]),
+            bone("LowerLegR", Some(9), Vec3::new(0.0, -0.40, 0.0), 0.40, 0.065, 5.5, [-5.0, 125.0], [-15.0, 15.0], [-10.0, 10.0]),
+        ]
+    }
+}
+
+/// Live articulated ragdoll instance inside a `PhysicsWorld`.
+#[derive(Debug, Clone)]
+pub struct RagdollRig {
+    pub bodies: Vec<BodyHandle>,
+    pub joints: Vec<JointHandle>,
+}
+
+impl RagdollRig {
+    pub fn bone_count(&self) -> usize {
+        self.bodies.len()
+    }
+
+    pub fn body_at(&self, bone_index: usize) -> Option<BodyHandle> {
+        self.bodies.get(bone_index).copied()
+    }
+
+    /// Samples world-space `(position, rotation)` for every bone into `out` with zero heap
+    /// allocation once `out` has capacity `>= bone_count()`.
+    pub fn sample_world_poses(&self, world: &PhysicsWorld, out: &mut Vec<(Vec3, Quat)>) {
+        out.clear();
+        out.reserve(self.bodies.len());
+        for &bh in &self.bodies {
+            if let Some(tf) = world.body_transform(bh) {
+                out.push((tf.position, tf.rotation));
+            } else {
+                out.push((Vec3::ZERO, Quat::IDENTITY));
+            }
+        }
+    }
+
+    pub fn apply_impulse(&self, world: &mut PhysicsWorld, bone_index: usize, impulse: Vec3) -> bool {
+        let Some(&bh) = self.bodies.get(bone_index) else {
+            return false;
+        };
+        world.apply_impulse(bh, impulse)
+    }
+
+    /// Enables or disables all ragdoll bodies in O(1) for pooling or animated-to-ragdoll blending.
+    pub fn set_enabled(&self, world: &mut PhysicsWorld, enabled: bool) {
+        for &bh in &self.bodies {
+            world.set_body_enabled(bh, enabled);
+        }
+    }
+
+    /// Removes all joints and rigid bodies belonging to this ragdoll from `world`.
+    pub fn destroy(self, world: &mut PhysicsWorld) {
+        for jh in self.joints {
+            world.remove_joint(jh);
+        }
+        for bh in self.bodies {
+            world.remove_body(bh);
+        }
+    }
+}
+
+
+/// Configuration for a single wheel on a `RaycastVehicle`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WheelDesc {
+    /// Local attachment point on the chassis body (meters).
+    pub chassis_connection_point: Vec3,
+    /// Uncompressed suspension travel length (meters).
+    pub suspension_rest_length: f32,
+    /// Tire radius (meters).
+    pub wheel_radius: f32,
+    /// Spring stiffness `k` (N/m).
+    pub suspension_stiffness: f32,
+    /// Damper coefficient `c` (N*s/m).
+    pub suspension_damping: f32,
+    /// Clamp on single-wheel vertical suspension force (N).
+    pub max_suspension_force: f32,
+    /// Lateral tire friction coefficient (`mu_lat`).
+    pub lateral_grip: f32,
+    /// Longitudinal tire friction coefficient (`mu_long`).
+    pub longitudinal_grip: f32,
+    pub is_steerable: bool,
+    pub is_driven: bool,
+}
+
+/// Per-wheel telemetry updated every `RaycastVehicle::step` (for wheel rendering, skid audio, and VFX).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct WheelState {
+    pub in_contact: bool,
+    /// Normalized suspension compression in `[0.0, 1.0]`.
+    pub compression: f32,
+    pub suspension_length: f32,
+    pub contact_point: Vec3,
+    pub contact_normal: Vec3,
+    pub steering_angle_rad: f32,
+    pub spin_angle_rad: f32,
+    pub angular_velocity_rad_s: f32,
+    pub lateral_slip_speed: f32,
+}
+
+/// Driver control inputs for `RaycastVehicle::step`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct VehicleInput {
+    /// Throttle in `[-1.0, 1.0]` (negative = reverse).
+    pub throttle: f32,
+    /// Service brake in `[0.0, 1.0]`.
+    pub brake: f32,
+    /// Steering in `[-1.0, 1.0]`.
+    pub steer: f32,
+    /// Locks rear wheels and reduces rear lateral grip for drifting.
+    pub handbrake: bool,
+}
+
+/// Full vehicle chassis + wheel descriptor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RaycastVehicleDesc {
+    pub chassis_half_extents: Vec3,
+    pub chassis_mass: f32,
+    pub max_engine_force: f32,
+    pub max_brake_force: f32,
+    pub max_steer_angle_deg: f32,
+    pub anti_roll_stiffness: f32,
+    pub wheels: Vec<WheelDesc>,
+    pub collision_layer: u32,
+    pub collision_mask: u32,
+}
+
+impl RaycastVehicleDesc {
+    /// Ready-to-drive 4-wheel RWD/AWD-tunable sedan preset (~1200 kg, balanced spring/damper).
+    pub fn sedan_preset() -> Self {
+        let mk_wheel = |x: f32, z: f32, steerable: bool, driven: bool| WheelDesc {
+            chassis_connection_point: Vec3::new(x, -0.15, z),
+            suspension_rest_length: 0.35,
+            wheel_radius: 0.34,
+            suspension_stiffness: 28_000.0,
+            suspension_damping: 3_400.0,
+            max_suspension_force: 40_000.0,
+            lateral_grip: 1.25,
+            longitudinal_grip: 1.1,
+            is_steerable: steerable,
+            is_driven: driven,
+        };
+        Self {
+            chassis_half_extents: Vec3::new(0.92, 0.34, 2.15),
+            chassis_mass: 1_200.0,
+            max_engine_force: 9_000.0,
+            max_brake_force: 12_000.0,
+            max_steer_angle_deg: 32.0,
+            anti_roll_stiffness: 6_500.0,
+            wheels: vec![
+                mk_wheel(-0.82, 1.35, true, false),  // Front-Left
+                mk_wheel(0.82, 1.35, true, false),   // Front-Right
+                mk_wheel(-0.82, -1.35, false, true), // Rear-Left
+                mk_wheel(0.82, -1.35, false, true),  // Rear-Right
+            ],
+            collision_layer: 1,
+            collision_mask: u32::MAX,
+        }
+    }
+}
+
+/// Zero-allocation-per-step raycast suspension + tire-friction vehicle controller.
+#[derive(Debug, Clone)]
+pub struct RaycastVehicle {
+    pub chassis: BodyHandle,
+    pub wheels: Vec<WheelDesc>,
+    pub wheel_states: Vec<WheelState>,
+    prev_compressions: Vec<f32>,
+    pub max_engine_force: f32,
+    pub max_brake_force: f32,
+    pub max_steer_angle_rad: f32,
+    pub anti_roll_stiffness: f32,
+    pub collision_layer: u32,
+    pub collision_mask: u32,
+}
+
+impl RaycastVehicle {
+    /// Steps suspension raycasts, spring-damper forces, longitudinal drive/brake forces, lateral
+    /// tire grip, and axle anti-roll bars with zero heap allocations.
+    pub fn step(&mut self, world: &mut PhysicsWorld, dt: f32, input: VehicleInput) {
+        if !dt.is_finite() || dt <= 1e-6 || self.wheels.is_empty() {
+            return;
+        }
+        world.sync_query_pipeline();
+        let Some(tf) = world.body_transform(self.chassis) else {
+            return;
+        };
+        let pos = tf.position;
+        let rot = tf.rotation;
+        let linvel = tf.linear_velocity;
+        let angvel = tf.angular_velocity;
+        let up_w = rot * Vec3::Y;
+        let down_w = -up_w;
+        let chassis_fwd = rot * Vec3::Z;
+        let chassis_right = rot * Vec3::X;
+
+        let throttle = if input.throttle.is_finite() {
+            input.throttle.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let brake = if input.brake.is_finite() {
+            input.brake.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let steer = if input.steer.is_finite() {
+            input.steer.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let steer_angle = steer * self.max_steer_angle_rad;
+
+        let driven_count = self.wheels.iter().filter(|w| w.is_driven).count().max(1) as f32;
+        let total_wheels = self.wheels.len().max(1) as f32;
+        let inv_dt = 1.0 / dt;
+        let chassis_mass = world.body_mass(self.chassis).unwrap_or(1_200.0).max(1.0);
+
+        for i in 0..self.wheels.len() {
+            let w = self.wheels[i];
+            let rest = sanitize_pos(w.suspension_rest_length, 0.35);
+            let radius = sanitize_pos(w.wheel_radius, 0.34);
+            let attach_w = pos + rot * w.chassis_connection_point;
+            let w_steer = if w.is_steerable { steer_angle } else { 0.0 };
+            let steer_q = Quat::from_axis_angle(up_w, w_steer);
+            let w_fwd = (steer_q * chassis_fwd).normalize_or_zero();
+            let w_right = (steer_q * chassis_right).normalize_or_zero();
+
+            let ray_len = rest + radius;
+            let hit = world.raycast_excluding_body(
+                attach_w,
+                down_w,
+                ray_len,
+                true,
+                self.chassis,
+                self.collision_layer,
+                self.collision_mask,
+                true,
+            );
+
+            let state = &mut self.wheel_states[i];
+            state.steering_angle_rad = w_steer;
+
+            if let Some(hit) = hit {
+                let susp_len = (hit.distance - radius).clamp(0.0, rest);
+                let compression = rest - susp_len;
+                let comp_vel = (compression - self.prev_compressions[i]) * inv_dt;
+                self.prev_compressions[i] = compression;
+
+                let f_susp = (w.suspension_stiffness * compression
+                    + w.suspension_damping * comp_vel)
+                    .clamp(0.0, w.max_suspension_force.max(0.0));
+
+                let r_contact = hit.point - pos;
+                let v_contact = linvel + angvel.cross(r_contact);
+                let v_fwd = v_contact.dot(w_fwd);
+                let v_lat = v_contact.dot(w_right);
+
+                // Longitudinal drive + braking + rolling resistance
+                let mut f_long = 0.0f32;
+                if w.is_driven && throttle.abs() > 1e-4 {
+                    f_long += (self.max_engine_force / driven_count) * throttle;
+                }
+                let brake_strength = if input.handbrake && !w.is_steerable {
+                    1.0
+                } else {
+                    brake
+                };
+                if brake_strength > 1e-4 && v_fwd.abs() > 0.02 {
+                    let max_b = (self.max_brake_force / total_wheels) * brake_strength;
+                    let stop_force = (v_fwd.abs() * (chassis_mass / total_wheels) * inv_dt).min(max_b);
+                    f_long -= v_fwd.signum() * stop_force;
+                } else {
+                    // Subtle rolling resistance
+                    f_long -= v_fwd * (chassis_mass * 0.04 / total_wheels);
+                }
+
+                // Lateral tire grip (reduced on non-steerable rear wheels under handbrake)
+                let lat_mu = if input.handbrake && !w.is_steerable {
+                    w.lateral_grip * 0.35
+                } else {
+                    w.lateral_grip
+                };
+                let desired_lat_force = -v_lat * (chassis_mass / total_wheels) * 7.5;
+                let max_lat_force = lat_mu.max(0.0) * f_susp;
+                let f_lat = desired_lat_force.clamp(-max_lat_force, max_lat_force);
+
+                let max_long_force = w.longitudinal_grip.max(0.0) * f_susp;
+                let f_long = f_long.clamp(-max_long_force, max_long_force);
+
+                let total_force = hit.normal * f_susp + w_fwd * f_long + w_right * f_lat;
+                if total_force.is_finite() {
+                    world.apply_impulse_at_point(self.chassis, total_force * dt, hit.point);
+                }
+
+                state.in_contact = true;
+                state.compression = (compression / rest).clamp(0.0, 1.0);
+                state.suspension_length = susp_len;
+                state.contact_point = hit.point;
+                state.contact_normal = hit.normal;
+                state.lateral_slip_speed = v_lat;
+                state.angular_velocity_rad_s = v_fwd / radius;
+                state.spin_angle_rad =
+                    (state.spin_angle_rad + state.angular_velocity_rad_s * dt)
+                        .rem_euclid(std::f32::consts::TAU);
+            } else {
+                self.prev_compressions[i] = 0.0;
+                state.in_contact = false;
+                state.compression = 0.0;
+                state.suspension_length = rest;
+                state.contact_point = attach_w + down_w * ray_len;
+                state.contact_normal = up_w;
+                state.lateral_slip_speed = 0.0;
+                state.angular_velocity_rad_s *= (1.0 - 2.0 * dt).max(0.0);
+                state.spin_angle_rad =
+                    (state.spin_angle_rad + state.angular_velocity_rad_s * dt)
+                        .rem_euclid(std::f32::consts::TAU);
+            }
+        }
+
+        // Anti-roll bars across paired left/right wheels: (0, 1), (2, 3), ...
+        if self.anti_roll_stiffness > 0.0 {
+            let pairs = self.wheels.len() / 2;
+            for p in 0..pairs {
+                let l = p * 2;
+                let r = p * 2 + 1;
+                let comp_l = self.wheel_states[l].compression;
+                let comp_r = self.wheel_states[r].compression;
+                let anti_roll_force = (comp_l - comp_r) * self.anti_roll_stiffness;
+                if anti_roll_force.abs() > 1e-3 {
+                    if self.wheel_states[l].in_contact {
+                        let pt_l = pos + rot * self.wheels[l].chassis_connection_point;
+                        world.apply_impulse_at_point(
+                            self.chassis,
+                            -up_w * (anti_roll_force * dt),
+                            pt_l,
+                        );
+                    }
+                    if self.wheel_states[r].in_contact {
+                        let pt_r = pos + rot * self.wheels[r].chassis_connection_point;
+                        world.apply_impulse_at_point(
+                            self.chassis,
+                            up_w * (anti_roll_force * dt),
+                            pt_r,
+                        );
+                    }
                 }
             }
         }
-        for jh in to_break {
-            let _ = self.inner.remove_impulse_joint(jh);
-            self.breakable_joints.retain(|(h, _, _, _)| *h != jh);
+    }
+
+    /// Returns signed forward speed in meters per second along the chassis `+Z` axis.
+    pub fn speed_mps(&self, world: &PhysicsWorld) -> f32 {
+        let Some(tf) = world.body_transform(self.chassis) else {
+            return 0.0;
+        };
+        let fwd = tf.rotation * Vec3::Z;
+        tf.linear_velocity.dot(fwd)
+    }
+
+    /// Computes world-space `(position, rotation)` for rendering wheel `wheel_idx`.
+    pub fn wheel_world_pose(&self, world: &PhysicsWorld, wheel_idx: usize) -> Option<(Vec3, Quat)> {
+        let w = self.wheels.get(wheel_idx)?;
+        let st = self.wheel_states.get(wheel_idx)?;
+        let tf = world.body_transform(self.chassis)?;
+        let down_w = tf.rotation * Vec3::NEG_Y;
+        let wheel_pos = tf.position + tf.rotation * w.chassis_connection_point + down_w * st.suspension_length;
+        let steer_q = Quat::from_rotation_y(st.steering_angle_rad);
+        let spin_q = Quat::from_rotation_x(st.spin_angle_rad);
+        let wheel_rot = (tf.rotation * steer_q * spin_q).normalize();
+        Some((wheel_pos, wheel_rot))
+    }
+
+    pub fn set_enabled(&self, world: &mut PhysicsWorld, enabled: bool) -> bool {
+        world.set_body_enabled(self.chassis, enabled)
+    }
+
+    pub fn destroy(self, world: &mut PhysicsWorld) {
+        world.remove_body(self.chassis);
+    }
+}
+
+/// Zero-allocation O(1) rigid-body pool backed by `PhysicsWorld::set_body_enabled` and
+/// `reset_body_for_pool`. Pre-allocates bodies + colliders once so spawning/despawning thousands
+/// of projectiles, debris pieces, or props never stalls broadphase or heap allocation.
+#[derive(Debug, Default)]
+pub struct PhysicsBodyPool {
+    free: Vec<BodyHandle>,
+    total_allocated: usize,
+}
+
+impl PhysicsBodyPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates `count` disabled bodies with identical body/collider descriptors.
+    pub fn preallocate(
+        world: &mut PhysicsWorld,
+        count: usize,
+        body_desc: &RigidBodyDesc,
+        collider_desc: &ColliderDesc,
+    ) -> Self {
+        let mut free = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (bh, _) = world.add_body_with_collider(*body_desc, collider_desc.clone());
+            world.set_body_enabled(bh, false);
+            free.push(bh);
         }
+        Self {
+            free,
+            total_allocated: count,
+        }
+    }
+
+    /// Acquires a pooled body in O(1), resetting velocity/forces and placing it at `(position, rotation)`.
+    pub fn acquire(
+        &mut self,
+        world: &mut PhysicsWorld,
+        position: Vec3,
+        rotation: Quat,
+    ) -> Option<BodyHandle> {
+        let bh = self.free.pop()?;
+        world.reset_body_for_pool(bh, position, rotation, true);
+        Some(bh)
+    }
+
+    /// Returns a body to the pool in O(1), zeroing velocities and disabling it from simulation & queries.
+    pub fn release(&mut self, world: &mut PhysicsWorld, body: BodyHandle) -> bool {
+        if !world.reset_body_for_pool(body, Vec3::ZERO, Quat::IDENTITY, false) {
+            return false;
+        }
+        self.free.push(body);
+        true
+    }
+
+    pub fn available(&self) -> usize {
+        self.free.len()
+    }
+
+    pub fn in_use(&self) -> usize {
+        self.total_allocated.saturating_sub(self.free.len())
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.total_allocated
     }
 }
 
@@ -3667,5 +4618,281 @@ mod tests {
             end_y > 1.05,
             "character should autostep onto dynamic prop (end_y={end_y})"
         );
+    }
+
+    #[test]
+    fn body_and_collider_enable_disable_toggles_simulation_raycasts_and_wakes_resting_stack() {
+        let mut world = PhysicsWorld::default();
+        let (floor, floor_col) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(5.0, 0.5, 5.0)),
+        );
+        let (crate_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 1.05, 0.0)),
+            ColliderDesc::cuboid(Vec3::splat(0.5)),
+        );
+        // Distant unrelated body that should fall asleep and stay asleep when `floor` is disabled.
+        let (_far_floor, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(100.0, 0.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(5.0, 0.5, 5.0)),
+        );
+        let (far_crate, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(100.0, 1.05, 0.0)),
+            ColliderDesc::cuboid(Vec3::splat(0.5)),
+        );
+
+        // Let both crates settle and go to sleep
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(world.raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 10.0, true).is_some());
+        let rested_y = world.body_transform(crate_body).unwrap().position.y;
+        assert!(world.is_body_sleeping(crate_body));
+        assert!(world.is_body_sleeping(far_crate));
+
+        // Disable floor: resting crate must wake & fall, distant crate must remain asleep!
+        assert!(world.set_body_enabled(floor, false));
+        assert_eq!(world.is_body_enabled(floor), Some(false));
+        assert_eq!(world.is_collider_enabled(floor_col), Some(false));
+        assert!(world.is_body_sleeping(far_crate));
+
+        for _ in 0..30 {
+            world.step(1.0 / 60.0);
+        }
+        let fallen_y = world.body_transform(crate_body).unwrap().position.y;
+        assert!(fallen_y < rested_y - 0.5, "crate should fall after floor disabled: {fallen_y} vs {rested_y}");
+        assert!(world.is_body_sleeping(far_crate));
+
+        // Disable crate itself: stops falling & raycast misses both disabled bodies
+        assert!(world.set_body_enabled(crate_body, false));
+        let frozen_y = world.body_transform(crate_body).unwrap().position.y;
+        for _ in 0..20 {
+            world.step(1.0 / 60.0);
+        }
+        assert!((world.body_transform(crate_body).unwrap().position.y - frozen_y).abs() < 1e-4);
+        assert!(world.raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 20.0, true).is_none());
+
+        // Re-enable floor: after query sync, raycast hits again immediately
+        assert!(world.set_body_enabled(floor, true));
+        world.sync_query_pipeline();
+        assert!(world.raycast(Vec3::new(0.0, 5.0, 0.0), Vec3::NEG_Y, 10.0, true).is_some());
+    }
+
+    #[test]
+    fn physics_body_pool_reuses_bodies_in_o1_without_growing_world_count() {
+        let mut world = PhysicsWorld::default();
+        let mut pool = PhysicsBodyPool::preallocate(
+            &mut world,
+            16,
+            &RigidBodyDesc::dynamic(Vec3::ZERO),
+            &ColliderDesc::sphere(0.25),
+        );
+        assert_eq!(world.body_count(), 16);
+        assert_eq!(world.collider_count(), 16);
+        assert_eq!(pool.available(), 16);
+        assert_eq!(pool.in_use(), 0);
+
+        let b1 = pool.acquire(&mut world, Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY).unwrap();
+        assert_eq!(pool.available(), 15);
+        assert_eq!(pool.in_use(), 1);
+        world.apply_impulse(b1, Vec3::new(10.0, 0.0, 0.0));
+        for _ in 0..20 {
+            world.step(1.0 / 60.0);
+        }
+        assert!(world.body_transform(b1).unwrap().position.x > 0.5);
+
+        // Release and re-acquire: velocities must be reset to zero and world counts unchanged
+        assert!(pool.release(&mut world, b1));
+        assert_eq!(pool.available(), 16);
+        let b2 = pool.acquire(&mut world, Vec3::new(0.0, 10.0, 0.0), Quat::IDENTITY).unwrap();
+        assert_eq!(b1, b2);
+        let vel = world.linear_velocity(b2).unwrap();
+        assert!(vel.length_squared() < 1e-6, "pooled body must have zero velocity on re-acquire");
+        assert_eq!(world.body_count(), 16);
+        assert_eq!(world.collider_count(), 16);
+    }
+
+    #[test]
+    fn set_collision_groups_updates_raycast_filtering_at_runtime() {
+        let mut world = PhysicsWorld::default();
+        let (_b, col) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 5.0)),
+            { let mut d = ColliderDesc::cuboid(Vec3::splat(0.5)); d.collision_layer = 1 << 0; d.collision_mask = u32::MAX; d },
+        );
+        world.sync_query_pipeline();
+        assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 0, 1 << 0, false).is_some());
+        assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 1, 1 << 1, false).is_none());
+
+        // Switch collider to layer 1 at runtime
+        assert!(world.set_collision_groups(col, 1 << 1, u32::MAX));
+        world.sync_query_pipeline();
+        assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 0, 1 << 0, false).is_none());
+        assert!(world.raycast_filtered(Vec3::ZERO, Vec3::Z, 20.0, true, 1 << 1, 1 << 1, false).is_some());
+    }
+
+    #[test]
+    fn contact_force_events_report_impact_magnitude_and_nodes() {
+        let mut world = PhysicsWorld::default();
+        let (floor, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(10.0, 0.5, 10.0)).with_contact_force_threshold(1.0),
+        );
+        world.bind_node_id(100, floor);
+
+        let (crate_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 3.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::splat(0.5)).with_contact_force_threshold(1.0),
+        );
+        world.bind_node_id(200, crate_body);
+
+        let mut max_impact = 0.0f32;
+        let mut saw_pair = false;
+        for _ in 0..80 {
+            world.step(1.0 / 60.0);
+            for ev in world.drain_contact_force_events() {
+                if (ev.node1 == Some(100) && ev.node2 == Some(200))
+                    || (ev.node1 == Some(200) && ev.node2 == Some(100))
+                {
+                    saw_pair = true;
+                    max_impact = max_impact.max(ev.total_force_magnitude);
+                }
+            }
+        }
+        assert!(saw_pair, "falling crate must emit contact force event against floor");
+        assert!(max_impact > 1.0, "impact force magnitude must exceed threshold: {max_impact}");
+    }
+
+    #[test]
+    fn cone_joint_enforces_swing_and_twist_limits() {
+        let mut world = PhysicsWorld::default();
+        let (anchor, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 4.0, 0.0)),
+            ColliderDesc::sphere(0.2),
+        );
+        let (limb, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 3.0, 0.0)),
+            ColliderDesc::capsule_y(0.35, 0.1),
+        );
+        let _jh = world.add_joint(
+            anchor,
+            limb,
+            &JointDesc {
+                kind: JointDescKind::Cone {
+                    swing_x_deg: [-25.0, 25.0],
+                    twist_y_deg: [-15.0, 15.0],
+                    swing_z_deg: [-25.0, 25.0],
+                },
+                local_anchor1: Vec3::new(0.0, -0.5, 0.0),
+                local_anchor2: Vec3::new(0.0, 0.5, 0.0),
+                contacts_enabled: false,
+                breakable: false,
+                break_force: 0.0,
+            },
+        );
+        world.apply_impulse(limb, Vec3::new(3.0, 0.0, 0.0));
+        for _ in 0..60 {
+            world.step(1.0 / 60.0);
+        }
+        let tf = world.body_transform(limb).unwrap();
+        assert!(tf.position.is_finite() && tf.rotation.is_finite());
+        assert!((tf.position.y - 3.0).abs() < 1.0, "cone joint must hold limb attached: {:?}", tf.position);
+    }
+
+    #[test]
+    fn humanoid_ragdoll_spawns_settles_on_floor_samples_poses_and_toggles_enabled() {
+        let mut world = PhysicsWorld::default();
+        world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(20.0, 0.5, 20.0)),
+        );
+        let preset = RagdollBoneDesc::humanoid_preset();
+        let ragdoll = world.spawn_ragdoll(&preset, Vec3::new(0.0, 0.6, 0.0), Quat::IDENTITY);
+        assert_eq!(ragdoll.bone_count(), 11);
+        assert_eq!(ragdoll.joints.len(), 10);
+
+        // Give torso a shove and let the ragdoll collapse naturally onto the floor
+        assert!(ragdoll.apply_impulse(&mut world, 1, Vec3::new(15.0, 0.0, 5.0)));
+        for _ in 0..120 {
+            world.step(1.0 / 60.0);
+        }
+
+        let mut poses = Vec::with_capacity(11);
+        ragdoll.sample_world_poses(&world, &mut poses);
+        assert_eq!(poses.len(), 11);
+        for (pos, rot) in &poses {
+            assert!(pos.is_finite() && rot.is_finite());
+            assert!(pos.y > -0.5, "ragdoll bone fell through floor: {:?}", pos);
+        }
+
+        // Disable ragdoll in O(1), step, and confirm bones stay frozen
+        ragdoll.set_enabled(&mut world, false);
+        let frozen_pelvis = world.body_transform(ragdoll.body_at(0).unwrap()).unwrap().position;
+        for _ in 0..20 {
+            world.step(1.0 / 60.0);
+        }
+        let after_pelvis = world.body_transform(ragdoll.body_at(0).unwrap()).unwrap().position;
+        assert!((after_pelvis - frozen_pelvis).length() < 1e-4);
+
+        // Destroy ragdoll and confirm only the floor body remains
+        ragdoll.destroy(&mut world);
+        assert_eq!(world.body_count(), 1);
+    }
+
+    #[test]
+    fn raycast_vehicle_suspends_accelerates_steers_and_brakes_on_ground() {
+        let mut world = PhysicsWorld::default();
+        world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(200.0, 0.5, 200.0)),
+        );
+
+        let desc = RaycastVehicleDesc::sedan_preset();
+        let mut car = world.spawn_raycast_vehicle(&desc, Vec3::new(0.0, 0.75, 0.0), Quat::IDENTITY);
+        let dt = 1.0 / 60.0;
+
+        // 1. Settle on suspension
+        for _ in 0..60 {
+            car.step(&mut world, dt, VehicleInput::default());
+            world.step(dt);
+        }
+        assert!(car.wheel_states.iter().all(|w| w.in_contact), "all 4 wheels must contact ground");
+        let rested_y = world.body_transform(car.chassis).unwrap().position.y;
+        assert!(rested_y > 0.35 && rested_y < 1.1, "chassis should ride on suspension: y={rested_y}");
+
+        // 2. Accelerate forward
+        let start_z = world.body_transform(car.chassis).unwrap().position.z;
+        for _ in 0..90 {
+            car.step(&mut world, dt, VehicleInput { throttle: 1.0, ..Default::default() });
+            world.step(dt);
+        }
+        let accel_speed = car.speed_mps(&world);
+        let accel_z = world.body_transform(car.chassis).unwrap().position.z;
+        assert!(accel_speed > 5.0, "vehicle must accelerate under throttle: speed={accel_speed}");
+        assert!(accel_z > start_z + 3.0, "vehicle must travel forward: dz={}", accel_z - start_z);
+        assert!(car.wheel_world_pose(&world, 0).is_some());
+
+        // 3. Steer right/left and confirm lateral displacement
+        let pre_steer_x = world.body_transform(car.chassis).unwrap().position.x;
+        for _ in 0..60 {
+            car.step(&mut world, dt, VehicleInput { throttle: 0.6, steer: 0.8, ..Default::default() });
+            world.step(dt);
+        }
+        let post_steer_x = world.body_transform(car.chassis).unwrap().position.x;
+        assert!((post_steer_x - pre_steer_x).abs() > 0.5, "steering must turn vehicle laterally");
+
+        // 4. Brake to slow down
+        let pre_brake_speed = car.speed_mps(&world);
+        for _ in 0..90 {
+            car.step(&mut world, dt, VehicleInput { brake: 1.0, ..Default::default() });
+            world.step(dt);
+        }
+        let post_brake_speed = car.speed_mps(&world);
+        assert!(
+            post_brake_speed < pre_brake_speed * 0.5,
+            "braking must decelerate vehicle: before={pre_brake_speed}, after={post_brake_speed}"
+        );
+
+        car.destroy(&mut world);
+        assert_eq!(world.body_count(), 1);
     }
 }

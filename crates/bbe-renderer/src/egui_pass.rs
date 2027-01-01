@@ -836,6 +836,7 @@ impl EguiVulkanPass {
             device.cmd_bind_index_buffer(cmd, ib.buffer, 0, vk::IndexType::UINT32);
 
             let mut bound_tex: Option<egui::TextureId> = None;
+            let mut last_scissor: Option<vk::Rect2D> = None;
             for batch in &self.draw_batches {
                 if batch.primitive_index < prim_range.start
                     || batch.primitive_index >= prim_range.end
@@ -866,8 +867,11 @@ impl EguiVulkanPass {
                 if scissor_rect.extent.width == 0 || scissor_rect.extent.height == 0 {
                     continue;
                 }
-                let scissor = [scissor_rect];
-                device.cmd_set_scissor(cmd, 0, &scissor);
+                if last_scissor != Some(scissor_rect) {
+                    let scissor = [scissor_rect];
+                    device.cmd_set_scissor(cmd, 0, &scissor);
+                    last_scissor = Some(scissor_rect);
+                }
 
                 if bound_tex != Some(batch.texture_id) {
                     if let Some(tex) = self.textures.get(&batch.texture_id) {

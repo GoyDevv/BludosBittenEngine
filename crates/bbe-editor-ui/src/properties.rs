@@ -6986,6 +6986,22 @@ fn render_environment_properties(
                         t.mark_discrete();
                     }
                 }
+                if gi_hit || matches_filter(filter, "Preset") {
+                    let cur_preset = gi.detect_preset();
+                    kv_row(ui, split_x, "GI Preset", |ui| {
+                        ComboBox::from_id_salt("gi_preset_combo")
+                            .width(ui.available_width().max(48.0))
+                            .selected_text(cur_preset.label())
+                            .show_ui(ui, |ui| {
+                                for &preset in crate::model::GiPreset::SELECTABLE {
+                                    if ui.selectable_label(cur_preset == preset, preset.label()).clicked() {
+                                        gi.apply_preset(preset);
+                                        t.mark_discrete();
+                                    }
+                                }
+                            });
+                    });
+                }
                 if gi.enabled {
                     if gi_hit || matches_filter(filter, "Intensity") {
                         t.merge(kv_drag_row(ui, split_x, "Intensity", &mut gi.intensity, 0.0..=3.0, 0.05, 2, ""));
