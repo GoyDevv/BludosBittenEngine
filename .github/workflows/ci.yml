@@ -2,7 +2,7 @@ name: BBE CI
 
 on:
   push:
-    branches: ["main", "feat/**"]
+    branches: ["main", "feat/**", "cursor/**"]
   pull_request:
     branches: ["main"]
   workflow_dispatch:
@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install Mesa Lavapipe Vulkan ICD for headless tests
-        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libvulkan-dev libx11-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev pkg-config
       - name: Run workspace tests
         run: cargo test --workspace
       - name: Run .bb vs Lua 5.4 benchmark smoke
@@ -105,5 +105,72 @@ jobs:
         with:
           name: BludosBittenEngine-release-apk
           path: android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 30
+          if-no-files-found: error
+
+  windows-release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows release studio and player
+        shell: pwsh
+        run: cargo build --release -p bbe-desktop --bins
+      - name: Install Vulkan runtime and Mesa lavapipe for smoke test
+        shell: pwsh
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri 'https://sdk.lunarg.com/sdk/download/latest/windows/vulkan-runtime.exe' -OutFile "$env:RUNNER_TEMP\vulkan-runtime.exe"
+          Start-Process -FilePath "$env:RUNNER_TEMP\vulkan-runtime.exe" -ArgumentList '/S' -Wait
+          Invoke-WebRequest -Uri 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z' -OutFile "$env:RUNNER_TEMP\mesa.7z"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\mesa" | Out-Null
+          & 'C:\Program Files\7-Zip\7z.exe' x -y "-o$env:RUNNER_TEMP\mesa" "$env:RUNNER_TEMP\mesa.7z" | Out-Null
+          $icd = Join-Path $env:RUNNER_TEMP 'mesa\x64\lvp_icd.x86_64.json'
+          if (-not (Test-Path $icd)) { throw "lavapipe ICD missing at $icd" }
+          "VK_DRIVER_FILES=$icd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VK_ICD_FILENAMES=$icd" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $drivers = 'HKLM:\SOFTWARE\Khronos\Vulkan\Drivers'
+          New-Item -Path $drivers -Force | Out-Null
+          New-ItemProperty -Path $drivers -Name $icd -PropertyType DWord -Value 0 -Force | Out-Null
+      - name: Smoke-run Windows player headless
+        shell: pwsh
+        run: |
+          $exe = 'target\release\bbe-game.exe'
+          $shot = Join-Path $env:RUNNER_TEMP 'bbe-windows-smoke.png'
+          & $exe --demo --frames 45 --width 640 --height 360 --screenshot $shot
+          if ($LASTEXITCODE -ne 0) { throw "bbe-game smoke run failed with exit $LASTEXITCODE" }
+          if (-not (Test-Path $shot)) { throw "screenshot was not written" }
+      - name: Package Windows release zip
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'bbe-windows'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target\release\bbe-studio.exe' (Join-Path $stage 'bbe-studio.exe')
+          Copy-Item 'target\release\bbe-game.exe' (Join-Path $stage 'bbe-game.exe')
+          Copy-Item 'target\release\bbe-player.exe' (Join-Path $stage 'bbe-player.exe')
+          Copy-Item 'target\release\bbe-game.exe' (Join-Path $stage 'bbe-windows-template.exe')
+          @"
+          BludosBittenEngine Windows
+          bbe-studio.exe opens the desktop editor.
+          bbe-game.exe runs a standalone game. Place game.bbpak next to the exe, or pass the pak path.
+          F11 or Alt+Enter toggles borderless fullscreen.
+          "@ | Set-Content -Path (Join-Path $stage 'README.txt') -Encoding utf8
+          $zip = Join-Path $env:RUNNER_TEMP 'BludosBittenEngine-windows-x64.zip'
+          if (Test-Path $zip) { Remove-Item $zip }
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+          Copy-Item $zip 'BludosBittenEngine-windows-x64.zip'
+          Copy-Item 'target\release\bbe-game.exe' 'bbe-game.exe'
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BludosBittenEngine-windows-exe
+          path: bbe-game.exe
+          retention-days: 30
+          if-no-files-found: error
+      - name: Upload Windows ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BludosBittenEngine-windows-zip
+          path: BludosBittenEngine-windows-x64.zip
           retention-days: 30
           if-no-files-found: error

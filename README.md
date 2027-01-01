@@ -68,6 +68,18 @@ See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCH
 cargo test --workspace
 ```
 
+### Windows Desktop Studio and Player
+Requires the MSVC toolchain (`x86_64-pc-windows-msvc`), Visual Studio Build Tools with the C++ workload, and a Vulkan 1.1+ driver.
+
+```powershell
+cargo build --release -p bbe-desktop --bins
+.\target\release\bbe-studio.exe
+.\target\release\bbe-game.exe path\to\game.bbpak
+.\target\release\bbe-game.exe --demo --frames 120
+```
+
+`bbe-game.exe` is the Windows export template. Place `game.bbpak` next to the executable, or pass the pak path. F11 or Alt+Enter toggles borderless fullscreen. User data lives under `%LOCALAPPDATA%\BludosBittenEngine` and `%APPDATA%\BludosBittenEngine`.
+
 ### Android Native Libraries & Signed Release APK
 ```bash
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 \
