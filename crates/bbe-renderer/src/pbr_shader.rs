@@ -1442,7 +1442,7 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 
     let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let irr = mix(sky_fallback, sh_irr, w_bounds) * intensity;
-    let vx_ao = clamp(1.0 - occ_mid * 0.22, 0.78, 1.0);
+    let vx_ao = 1.0;
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
@@ -3094,7 +3094,7 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 
     let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let irr = mix(sky_fallback, sh_irr, w_bounds) * intensity;
-    let vx_ao = clamp(1.0 - occ_mid * 0.22, 0.78, 1.0);
+    let vx_ao = 1.0;
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 

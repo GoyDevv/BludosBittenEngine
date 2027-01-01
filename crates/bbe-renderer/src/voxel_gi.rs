@@ -955,7 +955,7 @@ impl VoxelGiGrid {
         //      lights/sky behind thin doors or ceilings NEVER bleed into interior air, while thin
         //      fractional mullions (`opacity < 0.55`) stay open to window light!
         //    - Two passes of edge-aware 6-neighbor denoise produce silky-smooth studio gradients.
-        const FIB_N: usize = 32;
+        const FIB_N: usize = 64;
         let inv_n = 1.0 / (FIB_N as f32);
         let mut fib_dirs = [Vec3::Y; FIB_N];
         for (k, slot) in fib_dirs.iter_mut().enumerate() {
@@ -1066,7 +1066,7 @@ impl VoxelGiGrid {
         }
 
         // Four passes of edge-aware 6-neighbor spatial denoise over air voxels (never crosses solid walls)
-        for pass in 0..6 {
+        for pass in 0..12 {
             let (src_r, src_g, src_b) = if pass == 0 {
                 (&raw_r, &raw_g, &raw_b)
             } else {
@@ -1107,7 +1107,7 @@ impl VoxelGiGrid {
                             if self_enclosed && air_sky_vis[ni] > 0.45 {
                                 continue;
                             }
-                            let w = 0.65f32;
+                            let w = 0.82f32;
                             for c in 0..4 {
                                 sr[c] += src_r[ni][c] * w;
                                 sg[c] += src_g[ni][c] * w;
@@ -1129,77 +1129,82 @@ impl VoxelGiGrid {
             grid.sh_l1_b = dst_b;
         }
 
-        // Solid voxels copy their open air neighbors (preferring enclosed interior air neighbors
-        // so thin ceilings/doors/walls never pull exterior sky or outside light into rooms).
-        for z in 0..VOXEL_DIM_Z {
-            for y in 0..VOXEL_DIM_Y {
-                for x in 0..VOXEL_DIM_X {
-                    let i = Self::idx(x, y, z);
-                    if grid.opacity[i] < 0.55 {
-                        continue;
-                    }
-                    let mut has_enclosed_air = false;
-                    for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
-                        let nx = x as isize + dx;
-                        let ny = y as isize + dy;
-                        let nz = z as isize + dz;
-                        if nx < 0
-                            || ny < 0
-                            || nz < 0
-                            || nx >= VOXEL_DIM_X as isize
-                            || ny >= VOXEL_DIM_Y as isize
-                            || nz >= VOXEL_DIM_Z as isize
-                        {
+        // Solid voxels copy their open air neighbors across 3 dilation passes (preferring
+        // enclosed interior air neighbors so thin ceilings/doors/walls never pull exterior sky,
+        // and deep solid fixture/corner voxels never stay 0.0 to cause dark trilinear blobs).
+        let mut valid_sh: Vec<bool> = (0..VOXEL_COUNT).map(|i| grid.opacity[i] < 0.55).collect();
+        for _dilate in 0..3 {
+            let prev_valid = valid_sh.clone();
+            let prev_r = grid.sh_l1_r.clone();
+            let prev_g = grid.sh_l1_g.clone();
+            let prev_b = grid.sh_l1_b.clone();
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    for x in 0..VOXEL_DIM_X {
+                        let i = Self::idx(x, y, z);
+                        if prev_valid[i] {
                             continue;
                         }
-                        let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                        if grid.opacity[ni] < 0.55 && air_sky_vis[ni] < 0.18 {
-                            has_enclosed_air = true;
-                            break;
+                        let mut has_enclosed_air = false;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0
+                                || ny < 0
+                                || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
+                            {
+                                continue;
+                            }
+                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                            if prev_valid[ni] && air_sky_vis[ni] < 0.18 {
+                                has_enclosed_air = true;
+                                break;
+                            }
                         }
-                    }
-                    let mut sr = [0.0f32; 4];
-                    let mut sg = [0.0f32; 4];
-                    let mut sb = [0.0f32; 4];
-                    let mut cnt = 0.0f32;
-                    for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
-                        let nx = x as isize + dx;
-                        let ny = y as isize + dy;
-                        let nz = z as isize + dz;
-                        if nx < 0
-                            || ny < 0
-                            || nz < 0
-                            || nx >= VOXEL_DIM_X as isize
-                            || ny >= VOXEL_DIM_Y as isize
-                            || nz >= VOXEL_DIM_Z as isize
-                        {
-                            continue;
+                        let mut sr = [0.0f32; 4];
+                        let mut sg = [0.0f32; 4];
+                        let mut sb = [0.0f32; 4];
+                        let mut cnt = 0.0f32;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0
+                                || ny < 0
+                                || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
+                            {
+                                continue;
+                            }
+                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                            if !prev_valid[ni] {
+                                continue;
+                            }
+                            if has_enclosed_air && air_sky_vis[ni] > 0.30 {
+                                continue;
+                            }
+                            for c in 0..4 {
+                                sr[c] += prev_r[ni][c];
+                                sg[c] += prev_g[ni][c];
+                                sb[c] += prev_b[ni][c];
+                            }
+                            cnt += 1.0;
                         }
-                        let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                        if grid.opacity[ni] >= 0.55 {
-                            continue;
+                        if cnt > 0.0 {
+                            let inv_c = 1.0 / cnt;
+                            for c in 0..4 {
+                                grid.sh_l1_r[i][c] = sr[c] * inv_c;
+                                grid.sh_l1_g[i][c] = sg[c] * inv_c;
+                                grid.sh_l1_b[i][c] = sb[c] * inv_c;
+                            }
+                            valid_sh[i] = true;
                         }
-                        if has_enclosed_air && air_sky_vis[ni] > 0.30 {
-                            continue;
-                        }
-                        for c in 0..4 {
-                            sr[c] += grid.sh_l1_r[ni][c];
-                            sg[c] += grid.sh_l1_g[ni][c];
-                            sb[c] += grid.sh_l1_b[ni][c];
-                        }
-                        cnt += 1.0;
-                    }
-                    if cnt > 0.0 {
-                        let inv_c = 1.0 / cnt;
-                        for c in 0..4 {
-                            grid.sh_l1_r[i][c] = sr[c] * inv_c;
-                            grid.sh_l1_g[i][c] = sg[c] * inv_c;
-                            grid.sh_l1_b[i][c] = sb[c] * inv_c;
-                        }
-                    } else {
-                        grid.sh_l1_r[i] = [0.0; 4];
-                        grid.sh_l1_g[i] = [0.0; 4];
-                        grid.sh_l1_b[i] = [0.0; 4];
                     }
                 }
             }
