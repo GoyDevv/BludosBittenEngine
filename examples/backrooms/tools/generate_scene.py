@@ -761,7 +761,7 @@ on repeat(dt) {{
         iz = iz / mag
     }}
     bite speed = 3.35
-    if is_key_down("Shift") > 0.5 or is_key_down("F") > 0.5 or is_button_pressed({sprint_btn}) > 0.5 {{
+    if is_key_down("Shift") > 0.5 or is_key_down("F") > 0.5 or is_key_down("West") > 0.5 or is_button_pressed({sprint_btn}) > 0.5 {{
         speed = 5.1
     }}
     bite fx = get_forward_x({player})
@@ -840,7 +840,7 @@ on repeat(dt) {{
     if elapsed() > 1.0 and sqrt(ddx * ddx + ddz * ddz) < 1.85 and abs(ex) + abs(ez) > 1.0 {{
         near = 1.0
     }}
-    if won < 0.5 and near > 0.5 and (is_key_down("E") > 0.5 or is_key_down("Space") > 0.5 or is_button_pressed({interact_btn}) > 0.5 or is_button_clicked({interact_btn}) > 0.5) {{
+    if won < 0.5 and near > 0.5 and (is_key_down("E") > 0.5 or is_key_down("Space") > 0.5 or is_key_down("South") > 0.5 or is_button_pressed({interact_btn}) > 0.5 or is_button_clicked({interact_btn}) > 0.5) {{
         won = 1.0
         play_sound({door_sfx})
         set_visible({door}, 0)
