@@ -32,9 +32,9 @@ const GI_GRID_X: usize = 8;
 const GI_GRID_Y: usize = 4;
 const GI_GRID_Z: usize = 8;
 
-pub const VOXEL_DIM_X: usize = 64;
-pub const VOXEL_DIM_Y: usize = 32;
-pub const VOXEL_DIM_Z: usize = 64;
+pub const VOXEL_DIM_X: usize = 96;
+pub const VOXEL_DIM_Y: usize = 48;
+pub const VOXEL_DIM_Z: usize = 96;
 pub const VOXEL_COUNT: usize = VOXEL_DIM_X * VOXEL_DIM_Y * VOXEL_DIM_Z;
 pub const VOXEL_MIP_LEVELS: u32 = 5;
 /// Stacked 3-band Y-atlas height for signed L1 SH (R = 0..32, G = 32..64, B = 64..96).
@@ -253,7 +253,7 @@ impl VoxelGiGrid {
             .max(0.05)
             * 0.65;
         let start_t = step_len * 0.35;
-        let max_steps = ((max_dist / step_len).ceil() as usize).clamp(1, 112);
+        let max_steps = ((max_dist / step_len).ceil() as usize).clamp(1, 168);
         let g_start = self.world_to_grid(origin + dir_n * start_t);
         let mut gx = g_start.x;
         let mut gy = g_start.y;
@@ -476,6 +476,12 @@ impl VoxelGiGrid {
             }
 
             let safe_he = surf.half_extents.max(Vec3::splat(1e-3));
+            let full_sz = surf.half_extents * 2.0;
+            let rx = (full_sz.x / voxel_size.x.max(1e-4)).min(1.0);
+            let ry = (full_sz.y / voxel_size.y.max(1e-4)).min(1.0);
+            let rz = (full_sz.z / voxel_size.z.max(1e-4)).min(1.0);
+            let box_cov = (ry * rz).max(rx * rz).max(rx * ry).clamp(0.08, 1.0);
+            let prim_op = if surf.emissive.length_squared() > 1e-4 { 1.0 } else { box_cov };
             for z in iz0..=iz1 {
                 for y in iy0..=iy1 {
                     for x in ix0..=ix1 {
@@ -486,8 +492,8 @@ impl VoxelGiGrid {
                             continue;
                         }
                         let i = Self::idx(x, y, z);
-                        grid.opacity[i] = 1.0;
-                        grid.shadow_opacity[i] = 1.0;
+                        grid.opacity[i] = grid.opacity[i].max(prim_op);
+                        grid.shadow_opacity[i] = grid.shadow_opacity[i].max(prim_op);
                         grid.emissive[i] += surf.emissive;
 
                         // Estimate outward box normal at this voxel
@@ -537,7 +543,7 @@ impl VoxelGiGrid {
             let mut tri_face_mask = vec![0u8; VOXEL_COUNT];
             let mut tri_alb_sum = vec![Vec3::ZERO; VOXEL_COUNT];
             let mut tri_em_sum = vec![Vec3::ZERO; VOXEL_COUNT];
-            let shell_pad = voxel_size * 0.42;
+            let shell_pad = voxel_size * 0.56;
             let inv_shell_pad = Vec3::new(
                 1.0 / shell_pad.x.max(1e-4),
                 1.0 / shell_pad.y.max(1e-4),
@@ -959,7 +965,7 @@ impl VoxelGiGrid {
                                             let mut gy = g0.y + bd.dgy * 0.5;
                                             let mut gz = g0.z + bd.dgz * 0.5;
                                             let mut t = bounce_step * 0.5;
-                                            for _ in 0..56 {
+                                            for _ in 0..84 {
                                                 if t >= bounce_max_dist
                                                     || gx < 0.0
                                                     || gy < 0.0
@@ -1019,7 +1025,7 @@ impl VoxelGiGrid {
                             let mut gy = g0.y + bd.dgy * 0.5;
                             let mut gz = g0.z + bd.dgz * 0.5;
                             let mut t = bounce_step * 0.5;
-                            for _ in 0..56 {
+                            for _ in 0..84 {
                                 if t >= bounce_max_dist
                                     || gx < 0.0
                                     || gy < 0.0
@@ -1113,7 +1119,7 @@ impl VoxelGiGrid {
         }
 
         let is_cold = grid.probe_frame_index == 0;
-        let fib_n: usize = if is_cold { 24 } else { 16 };
+        let fib_n: usize = if is_cold { 32 } else { 20 };
         let phi_offset = (grid.probe_frame_index as f32) * 2.399_963_2;
         let inv_n = 1.0 / (fib_n as f32);
         let probe_max_dist = (max_diag * 0.70).clamp(4.0, 26.0);
@@ -1231,7 +1237,7 @@ impl VoxelGiGrid {
                                     let mut hit = false;
                                     let mut rad = Vec3::ZERO;
 
-                                    for _ in 0..48 {
+                                    for _ in 0..76 {
                                         if t >= probe_max_dist
                                             || gx < 0.0
                                             || gy < 0.0
@@ -1371,7 +1377,7 @@ impl VoxelGiGrid {
                 1 => VOXEL_DIM_X,
                 _ => VOXEL_DIM_X * VOXEL_DIM_Y,
             };
-            const W_NEIGHBOR: f32 = 0.88;
+            const W_NEIGHBOR: f32 = 0.90;
             for z in 0..VOXEL_DIM_Z {
                 for y in 0..VOXEL_DIM_Y {
                     let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
@@ -1433,7 +1439,7 @@ impl VoxelGiGrid {
 
         // 5 passes x 3 axes = 15 odd-count 1D steps: buf -> sh_l1 -> buf -> sh_l1 ... ends in sh_l1!
         let mut src_is_buf = true;
-        for _ in 0..5 {
+        for _ in 0..9 {
             for axis in 0..3 {
                 if src_is_buf {
                     diffuse_1d(
@@ -1461,7 +1467,7 @@ impl VoxelGiGrid {
         // as zero-allocation ping-pong scratch buffers.
         let mut valid_sh: Vec<bool> = (0..VOXEL_COUNT).map(|i| grid.opacity[i] < 0.55).collect();
         let mut next_valid = valid_sh.clone();
-        for _dilate in 0..3 {
+        for _dilate in 0..4 {
             buf_r.copy_from_slice(&grid.sh_l1_r);
             buf_g.copy_from_slice(&grid.sh_l1_g);
             buf_b.copy_from_slice(&grid.sh_l1_b);
@@ -2120,11 +2126,11 @@ mod tests {
         );
         let gpu = grid.build_gpu_volume();
         assert_eq!(gpu.mips.len(), VOXEL_MIP_LEVELS as usize);
-        assert_eq!((gpu.mips[0].width, gpu.mips[0].height, gpu.mips[0].depth), (64, 32, 64));
-        assert_eq!((gpu.mips[1].width, gpu.mips[1].height, gpu.mips[1].depth), (32, 16, 32));
-        assert_eq!((gpu.mips[2].width, gpu.mips[2].height, gpu.mips[2].depth), (16, 8, 16));
-        assert_eq!((gpu.mips[3].width, gpu.mips[3].height, gpu.mips[3].depth), (8, 4, 8));
-        assert_eq!((gpu.mips[4].width, gpu.mips[4].height, gpu.mips[4].depth), (4, 2, 4));
+        assert_eq!((gpu.mips[0].width, gpu.mips[0].height, gpu.mips[0].depth), (96, 48, 96));
+        assert_eq!((gpu.mips[1].width, gpu.mips[1].height, gpu.mips[1].depth), (48, 24, 48));
+        assert_eq!((gpu.mips[2].width, gpu.mips[2].height, gpu.mips[2].depth), (24, 12, 24));
+        assert_eq!((gpu.mips[3].width, gpu.mips[3].height, gpu.mips[3].depth), (12, 6, 12));
+        assert_eq!((gpu.mips[4].width, gpu.mips[4].height, gpu.mips[4].depth), (6, 3, 6));
         assert!(gpu.mips[0].rgba16f.iter().any(|p| p[3] > 0 && p[0] > 0));
         assert!(gpu.mips[4].rgba16f.iter().any(|p| p[3] > 0 && p[0] > 0));
 
