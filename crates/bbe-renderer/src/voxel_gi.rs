@@ -37,6 +37,9 @@ pub const VOXEL_DIM_Y: usize = 32;
 pub const VOXEL_DIM_Z: usize = 64;
 pub const VOXEL_COUNT: usize = VOXEL_DIM_X * VOXEL_DIM_Y * VOXEL_DIM_Z;
 pub const VOXEL_MIP_LEVELS: u32 = 5;
+/// Stacked 3-band Y-atlas height for signed L1 SH (R = 0..32, G = 32..64, B = 64..96).
+pub const VOXEL_SH_ATLAS_HEIGHT: usize = VOXEL_DIM_Y * 3;
+pub const VOXEL_SH_ATLAS_COUNT: usize = VOXEL_DIM_X * VOXEL_SH_ATLAS_HEIGHT * VOXEL_DIM_Z;
 
 #[derive(Clone, Debug)]
 pub struct VoxelMipLevel {
@@ -54,6 +57,9 @@ pub struct VoxelGiVolumeGpu {
     pub grid_extent: Vec3,
     pub voxel_size: f32,
     pub mips: Vec<VoxelMipLevel>,
+    /// Signed L1 Spherical Harmonics (A, Bx, By, Bz) packed into a 64x96x64 RGBA16F 3D atlas
+    /// (3 stacked Y-bands for R, G, B) for 4-fetch-per-pixel directional diffuse GI.
+    pub sh_atlas_rgba16f: Vec<[u16; 4]>,
 }
 
 impl Default for VoxelGiVolumeGpu {
@@ -82,6 +88,7 @@ impl VoxelGiVolumeGpu {
             grid_extent: Vec3::new(24.0, 12.0, 24.0),
             voxel_size: 0.75,
             mips,
+            sh_atlas_rgba16f: vec![[0u16; 4]; VOXEL_SH_ATLAS_COUNT],
         }
     }
 }
@@ -108,6 +115,17 @@ pub fn f32_to_f16(v: f32) -> u16 {
         return 0x7BFF; // max finite half-float (65504.0)
     }
     (((exp as u32) << 10) | (mant >> 13)) as u16
+}
+
+/// Signed IEEE-754 binary32 -> binary16 (half-float) encoder in `[-65504.0, 65504.0]`
+/// for L1 Spherical Harmonics directional coefficients `(A, Bx, By, Bz)`.
+#[inline]
+pub fn f32_to_f16_signed(v: f32) -> u16 {
+    if !v.is_finite() {
+        return 0;
+    }
+    let sign = if v < 0.0 { 0x8000u16 } else { 0u16 };
+    sign | f32_to_f16(v.abs())
 }
 
 /// 7 upper-hemisphere sky-visibility test directions (zenith + 6 azimuth rays at 45 deg).
@@ -146,6 +164,10 @@ pub struct VoxelGiGrid {
     /// never cancel opposing normals to zero during voxelization.
     pub face_mask: Vec<u8>,
     pub radiance: Vec<Vec3>,
+    /// Per-voxel L1 Spherical Harmonics (E/pi = A + B.n) for R, G, B channels.
+    pub sh_l1_r: Vec<[f32; 4]>,
+    pub sh_l1_g: Vec<[f32; 4]>,
+    pub sh_l1_b: Vec<[f32; 4]>,
 }
 
 impl VoxelGiGrid {
@@ -397,6 +419,9 @@ impl VoxelGiGrid {
             normal: vec![Vec3::Y; VOXEL_COUNT],
             face_mask: vec![0u8; VOXEL_COUNT],
             radiance: vec![Vec3::ZERO; VOXEL_COUNT],
+            sh_l1_r: vec![[0.0; 4]; VOXEL_COUNT],
+            sh_l1_g: vec![[0.0; 4]; VOXEL_COUNT],
+            sh_l1_b: vec![[0.0; 4]; VOXEL_COUNT],
         };
 
         // 1. Tight conservative surface voxelization:
@@ -885,6 +910,253 @@ impl VoxelGiGrid {
             }
             grid.radiance[i] = if w_sum > 0.0 { sum / w_sum } else { Vec3::ZERO };
         }
+
+        // 4. GoyGI-grade L1 Spherical Harmonics (E/pi = A + B.n) Air-Probe Volume
+        //    - Every air voxel probes the full sphere with 18 jittered Fibonacci directions,
+        //      reading ONLY the opposing face of hit solid voxels (cur_face_rad[hi][hf]) so
+        //      outdoor lights/sky behind thin doors or ceilings NEVER bleed into interior air!
+        //    - Solid voxels never probe from inside geometry; they copy open interior air neighbors.
+        //    - One edge-aware 6-neighbor denoise pass removes all discrete ray variance without crossing walls.
+        const FIB_N: usize = 18;
+        let inv_n = 1.0 / (FIB_N as f32);
+        let probe_max_dist = (max_diag * 0.65).clamp(4.0, 24.0);
+        let probe_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.90).max(0.08);
+        let probe_max_steps = ((probe_max_dist / probe_step).ceil() as usize).clamp(8, 56);
+        let inv_pi = std::f32::consts::FRAC_1_PI;
+        let sky_scale = gi.sky_strength.clamp(0.0, 2.0) * 0.16 * inv_pi;
+
+        let mut raw_r = vec![[0.0f32; 4]; VOXEL_COUNT];
+        let mut raw_g = vec![[0.0f32; 4]; VOXEL_COUNT];
+        let mut raw_b = vec![[0.0f32; 4]; VOXEL_COUNT];
+        let mut air_sky_vis = vec![0.0f32; VOXEL_COUNT];
+
+        for z in 0..VOXEL_DIM_Z {
+            for y in 0..VOXEL_DIM_Y {
+                for x in 0..VOXEL_DIM_X {
+                    let i = Self::idx(x, y, z);
+                    if grid.opacity[i] >= 0.5 {
+                        continue;
+                    }
+                    let pos = grid.voxel_center(x, y, z);
+                    // Low-discrepancy per-voxel Fibonacci sphere rotation (golden ratio hash)
+                    let h = ((x as u32).wrapping_mul(73856093)
+                        ^ (y as u32).wrapping_mul(19349663)
+                        ^ (z as u32).wrapping_mul(83492791)) as f32;
+                    let u_jit = (h * 0.618_034).fract();
+                    let rot = (h * 0.754_877_7).fract() * std::f32::consts::TAU;
+
+                    let mut sh_r = [0.0f32; 4];
+                    let mut sh_g = [0.0f32; 4];
+                    let mut sh_b = [0.0f32; 4];
+                    let mut sky_hits = 0.0f32;
+
+                    for k in 0..FIB_N {
+                        let zk = 1.0 - 2.0 * (k as f32 + u_jit) * inv_n;
+                        let rk = (1.0 - zk * zk).max(0.0).sqrt();
+                        let phi = 2.399_963_2 * (k as f32) + rot;
+                        let dir = Vec3::new(rk * phi.cos(), zk, rk * phi.sin());
+
+                        let mut t = probe_step * 0.65;
+                        let mut hit = false;
+                        let mut rad = Vec3::ZERO;
+                        for _ in 0..probe_max_steps {
+                            if t >= probe_max_dist {
+                                break;
+                            }
+                            let p = pos + dir * t;
+                            let g = grid.world_to_grid(p);
+                            if g.x < 0.0
+                                || g.y < 0.0
+                                || g.z < 0.0
+                                || g.x >= VOXEL_DIM_X as f32
+                                || g.y >= VOXEL_DIM_Y as f32
+                                || g.z >= VOXEL_DIM_Z as f32
+                            {
+                                break;
+                            }
+                            let ix = (g.x as usize).min(VOXEL_DIM_X - 1);
+                            let iy = (g.y as usize).min(VOXEL_DIM_Y - 1);
+                            let iz = (g.z as usize).min(VOXEL_DIM_Z - 1);
+                            let hi = Self::idx(ix, iy, iz);
+                            if grid.opacity[hi] >= 0.5 {
+                                hit = true;
+                                let inv_dir = -dir;
+                                let mut h_rad = Vec3::ZERO;
+                                let mut w_sum = 0.0f32;
+                                for hf in 0..6 {
+                                    let nd = CARDINAL_DIRS[hf].dot(inv_dir);
+                                    if nd > 0.05 {
+                                        h_rad += cur_face_rad[hi][hf] * nd;
+                                        w_sum += nd;
+                                    }
+                                }
+                                if w_sum > 1e-4 {
+                                    rad = h_rad / w_sum;
+                                }
+                                break;
+                            }
+                            t += probe_step;
+                        }
+                        if !hit {
+                            if dir.y > 0.05 {
+                                sky_hits += 1.0;
+                            }
+                            if sky_scale > 1e-6 {
+                                rad = sky_sh.evaluate_irradiance(dir).max(Vec3::ZERO) * sky_scale;
+                            }
+                        }
+                        // Exact L1 SH projection of E/pi: A = (1/N) sum L_k, B = (2/N) sum L_k * dir
+                        let w0 = inv_n;
+                        let w1 = 2.0 * inv_n;
+                        sh_r[0] += rad.x * w0;
+                        sh_r[1] += rad.x * dir.x * w1;
+                        sh_r[2] += rad.x * dir.y * w1;
+                        sh_r[3] += rad.x * dir.z * w1;
+
+                        sh_g[0] += rad.y * w0;
+                        sh_g[1] += rad.y * dir.x * w1;
+                        sh_g[2] += rad.y * dir.y * w1;
+                        sh_g[3] += rad.y * dir.z * w1;
+
+                        sh_b[0] += rad.z * w0;
+                        sh_b[1] += rad.z * dir.x * w1;
+                        sh_b[2] += rad.z * dir.y * w1;
+                        sh_b[3] += rad.z * dir.z * w1;
+                    }
+                    raw_r[i] = sh_r;
+                    raw_g[i] = sh_g;
+                    raw_b[i] = sh_b;
+                    air_sky_vis[i] = sky_hits * inv_n;
+                }
+            }
+        }
+
+        // Edge-aware 6-neighbor spatial denoise over air voxels (never crosses solid walls)
+        for z in 0..VOXEL_DIM_Z {
+            for y in 0..VOXEL_DIM_Y {
+                for x in 0..VOXEL_DIM_X {
+                    let i = Self::idx(x, y, z);
+                    if grid.opacity[i] >= 0.5 {
+                        continue;
+                    }
+                    let mut sr = raw_r[i];
+                    let mut sg = raw_g[i];
+                    let mut sb = raw_b[i];
+                    let mut w_tot = 1.0f32;
+                    let self_enclosed = air_sky_vis[i] < 0.18;
+                    for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        let nz = z as isize + dz;
+                        if nx < 0
+                            || ny < 0
+                            || nz < 0
+                            || nx >= VOXEL_DIM_X as isize
+                            || ny >= VOXEL_DIM_Y as isize
+                            || nz >= VOXEL_DIM_Z as isize
+                        {
+                            continue;
+                        }
+                        let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                        if grid.opacity[ni] >= 0.5 {
+                            continue;
+                        }
+                        if self_enclosed && air_sky_vis[ni] > 0.35 {
+                            continue;
+                        }
+                        let w = 0.38f32;
+                        for c in 0..4 {
+                            sr[c] += raw_r[ni][c] * w;
+                            sg[c] += raw_g[ni][c] * w;
+                            sb[c] += raw_b[ni][c] * w;
+                        }
+                        w_tot += w;
+                    }
+                    let inv_w = 1.0 / w_tot;
+                    for c in 0..4 {
+                        grid.sh_l1_r[i][c] = sr[c] * inv_w;
+                        grid.sh_l1_g[i][c] = sg[c] * inv_w;
+                        grid.sh_l1_b[i][c] = sb[c] * inv_w;
+                    }
+                }
+            }
+        }
+
+        // Solid voxels copy their open air neighbors (preferring enclosed interior air neighbors
+        // so thin ceilings/doors/walls never pull exterior sky or outside light into rooms).
+        for z in 0..VOXEL_DIM_Z {
+            for y in 0..VOXEL_DIM_Y {
+                for x in 0..VOXEL_DIM_X {
+                    let i = Self::idx(x, y, z);
+                    if grid.opacity[i] < 0.5 {
+                        continue;
+                    }
+                    let mut has_enclosed_air = false;
+                    for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        let nz = z as isize + dz;
+                        if nx < 0
+                            || ny < 0
+                            || nz < 0
+                            || nx >= VOXEL_DIM_X as isize
+                            || ny >= VOXEL_DIM_Y as isize
+                            || nz >= VOXEL_DIM_Z as isize
+                        {
+                            continue;
+                        }
+                        let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                        if grid.opacity[ni] < 0.5 && air_sky_vis[ni] < 0.18 {
+                            has_enclosed_air = true;
+                            break;
+                        }
+                    }
+                    let mut sr = [0.0f32; 4];
+                    let mut sg = [0.0f32; 4];
+                    let mut sb = [0.0f32; 4];
+                    let mut cnt = 0.0f32;
+                    for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        let nz = z as isize + dz;
+                        if nx < 0
+                            || ny < 0
+                            || nz < 0
+                            || nx >= VOXEL_DIM_X as isize
+                            || ny >= VOXEL_DIM_Y as isize
+                            || nz >= VOXEL_DIM_Z as isize
+                        {
+                            continue;
+                        }
+                        let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                        if grid.opacity[ni] >= 0.5 {
+                            continue;
+                        }
+                        if has_enclosed_air && air_sky_vis[ni] > 0.30 {
+                            continue;
+                        }
+                        for c in 0..4 {
+                            sr[c] += grid.sh_l1_r[ni][c];
+                            sg[c] += grid.sh_l1_g[ni][c];
+                            sb[c] += grid.sh_l1_b[ni][c];
+                        }
+                        cnt += 1.0;
+                    }
+                    if cnt > 0.0 {
+                        let inv_c = 1.0 / cnt;
+                        for c in 0..4 {
+                            grid.sh_l1_r[i][c] = sr[c] * inv_c;
+                            grid.sh_l1_g[i][c] = sg[c] * inv_c;
+                            grid.sh_l1_b[i][c] = sb[c] * inv_c;
+                        }
+                    } else {
+                        grid.sh_l1_r[i] = [0.0; 4];
+                        grid.sh_l1_g[i] = [0.0; 4];
+                        grid.sh_l1_b[i] = [0.0; 4];
+                    }
+                }
+            }
+        }
     }
 
     /// Seeds this grid's initial radiance from a previous frame's voxel grid so temporal
@@ -1017,6 +1289,40 @@ impl VoxelGiGrid {
                 ];
             }
 
+            // Pack signed L1 SH (R, G, B) into 64x96x64 3-band Y-atlas for 4-fetch GPU diffuse GI.
+            dst.sh_atlas_rgba16f.resize(VOXEL_SH_ATLAS_COUNT, [0u16; 4]);
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    for x in 0..VOXEL_DIM_X {
+                        let i = Self::idx(x, y, z);
+                        let sr = self.sh_l1_r[i];
+                        let sg = self.sh_l1_g[i];
+                        let sb = self.sh_l1_b[i];
+                        let idx_r = (z * VOXEL_SH_ATLAS_HEIGHT + y) * VOXEL_DIM_X + x;
+                        let idx_g = (z * VOXEL_SH_ATLAS_HEIGHT + (y + VOXEL_DIM_Y)) * VOXEL_DIM_X + x;
+                        let idx_b = (z * VOXEL_SH_ATLAS_HEIGHT + (y + VOXEL_DIM_Y * 2)) * VOXEL_DIM_X + x;
+                        dst.sh_atlas_rgba16f[idx_r] = [
+                            f32_to_f16_signed(sr[0]),
+                            f32_to_f16_signed(sr[1]),
+                            f32_to_f16_signed(sr[2]),
+                            f32_to_f16_signed(sr[3]),
+                        ];
+                        dst.sh_atlas_rgba16f[idx_g] = [
+                            f32_to_f16_signed(sg[0]),
+                            f32_to_f16_signed(sg[1]),
+                            f32_to_f16_signed(sg[2]),
+                            f32_to_f16_signed(sg[3]),
+                        ];
+                        dst.sh_atlas_rgba16f[idx_b] = [
+                            f32_to_f16_signed(sb[0]),
+                            f32_to_f16_signed(sb[1]),
+                            f32_to_f16_signed(sb[2]),
+                            f32_to_f16_signed(sb[3]),
+                        ];
+                    }
+                }
+            }
+
             // Mips 1..4: separable 4-tap [1, 3, 3, 1]/8 cubic B-spline / Gaussian 3D downsampling.
             // Produces a C2-smooth volumetric mip pyramid with zero blocky square voxel halos.
             const K: [f32; 4] = [0.125, 0.375, 0.375, 0.125];
@@ -1135,6 +1441,7 @@ impl VoxelGiGrid {
             grid_extent: (self.grid_max - self.grid_min).max(Vec3::splat(1.0)),
             voxel_size: 0.25,
             mips: Vec::with_capacity(VOXEL_MIP_LEVELS as usize),
+            sh_atlas_rgba16f: Vec::new(),
         };
         self.write_gpu_volume_into(&mut out);
         out

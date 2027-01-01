@@ -2501,6 +2501,8 @@ pub struct VulkanLiveRenderer {
     sky_env_img: ImageAlloc,
     voxel_gi_img: ImageAlloc,
     voxel_gi_staging_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    voxel_sh_img: ImageAlloc,
+    voxel_sh_staging_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
     voxel_gi_stage_scratch: Vec<u8>,
     voxel_gi_regions_scratch: Vec<vk::BufferImageCopy>,
     voxel_gi_uploaded_gen: u64,
@@ -3539,6 +3541,33 @@ impl VulkanLiveRenderer {
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?,
         ];
+        let voxel_sh_img = create_voxel_sh_3d_image(&instance, physical_device, &device)?;
+        upload_voxel_sh_3d_atlas(
+            &instance,
+            physical_device,
+            &device,
+            graphics_queue,
+            command_pool,
+            voxel_sh_img.image,
+            &empty_voxel_gi,
+        )?;
+        let voxel_sh_staging_zero = vec![0u8; crate::voxel_gi::VOXEL_SH_ATLAS_COUNT * std::mem::size_of::<[u16; 4]>()];
+        let voxel_sh_staging_bufs = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &voxel_sh_staging_zero,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &voxel_sh_staging_zero,
+                vk::BufferUsageFlags::TRANSFER_SRC,
+            )?,
+        ];
         let sky_env_sampler = create_sky_env_sampler(&device, quirks.use_nearest_sky_env_mips())?;
         let voxel_gi_sampler = create_voxel_gi_sampler(&device)?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
@@ -3607,6 +3636,11 @@ impl VulkanLiveRenderer {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(12)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(13)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
@@ -4337,6 +4371,9 @@ impl VulkanLiveRenderer {
             let voxel_gi_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(voxel_gi_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let voxel_sh_img_info = [vk::DescriptorImageInfo::default()
+                .image_view(voxel_sh_img.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let voxel_gi_smp_info =
                 [vk::DescriptorImageInfo::default().sampler(voxel_gi_sampler)];
             let gi_probe_info = [vk::DescriptorBufferInfo::default()
@@ -4417,6 +4454,11 @@ impl VulkanLiveRenderer {
                     .dst_binding(12)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&voxel_gi_smp_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(pbr_sets[i])
+                    .dst_binding(13)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&voxel_sh_img_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(sky_sets[i])
                     .dst_binding(0)
@@ -5539,6 +5581,8 @@ impl VulkanLiveRenderer {
             sky_env_img,
             voxel_gi_img,
             voxel_gi_staging_bufs,
+            voxel_sh_img,
+            voxel_sh_staging_bufs,
             voxel_gi_stage_scratch: Vec::with_capacity(1240 * 1024),
             voxel_gi_regions_scratch: Vec::with_capacity(crate::voxel_gi::VOXEL_MIP_LEVELS as usize),
             voxel_gi_uploaded_gen: 0,
@@ -7207,6 +7251,11 @@ impl VulkanLiveRenderer {
                     &mut self.voxel_gi_stage_scratch,
                     &mut self.voxel_gi_regions_scratch,
                 )?;
+                stage_voxel_sh_3d_atlas(
+                    &self.device,
+                    &self.voxel_sh_staging_bufs[fi],
+                    vgpu,
+                )?;
                 self.voxel_gi_uploaded_gen = gi_gen;
             }
         }
@@ -8028,6 +8077,12 @@ impl VulkanLiveRenderer {
                     self.voxel_gi_staging_bufs[fi].buffer,
                     self.voxel_gi_img.image,
                     &self.voxel_gi_regions_scratch,
+                );
+                record_voxel_sh_3d_upload(
+                    &self.device,
+                    cmd,
+                    self.voxel_sh_staging_bufs[fi].buffer,
+                    self.voxel_sh_img.image,
                 );
             }
 
@@ -11224,6 +11279,7 @@ impl Drop for VulkanLiveRenderer {
             destroy_image(&self.device, &self.dummy_depth_img);
             destroy_image(&self.device, &self.shadow_img);
             destroy_image(&self.device, &self.voxel_gi_img);
+            destroy_image(&self.device, &self.voxel_sh_img);
             destroy_image(&self.device, &self.sky_env_img);
             destroy_image(&self.device, &self.dfg_img);
             self.texture_cache.destroy(&self.device);
@@ -11270,6 +11326,9 @@ impl Drop for VulkanLiveRenderer {
                 destroy_buffer(&self.device, b);
             }
             for b in &self.voxel_gi_staging_bufs {
+                destroy_buffer(&self.device, b);
+            }
+            for b in &self.voxel_sh_staging_bufs {
                 destroy_buffer(&self.device, b);
             }
             for b in &self.gi_probe_bufs {
@@ -16152,6 +16211,262 @@ fn upload_sky_env_mips(
         device.free_command_buffers(command_pool, &[cmd]);
         destroy_buffer(device, &staging);
     }
+    Ok(())
+}
+
+fn create_voxel_sh_3d_image(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+) -> Result<ImageAlloc, RenderError> {
+    let format = vk::Format::R16G16B16A16_SFLOAT;
+    let info = vk::ImageCreateInfo::default()
+        .image_type(vk::ImageType::TYPE_3D)
+        .format(format)
+        .extent(vk::Extent3D {
+            width: crate::voxel_gi::VOXEL_DIM_X as u32,
+            height: crate::voxel_gi::VOXEL_SH_ATLAS_HEIGHT as u32,
+            depth: crate::voxel_gi::VOXEL_DIM_Z as u32,
+        })
+        .mip_levels(1)
+        .array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let image = unsafe { device.create_image(&info, None) }.map_err(RenderError::Vulkan)?;
+    let req = unsafe { device.get_image_memory_requirements(image) };
+    let mem_type = find_memory_type(
+        instance,
+        physical_device,
+        req.memory_type_bits,
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+    )?;
+    let alloc_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(req.size)
+        .memory_type_index(mem_type);
+    let memory = unsafe { device.allocate_memory(&alloc_info, None) }
+        .map_err(RenderError::Vulkan)?;
+    unsafe { device.bind_image_memory(image, memory, 0) }.map_err(RenderError::Vulkan)?;
+    let view_info = vk::ImageViewCreateInfo::default()
+        .image(image)
+        .view_type(vk::ImageViewType::TYPE_3D)
+        .format(format)
+        .subresource_range(vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        });
+    let view = unsafe { device.create_image_view(&view_info, None) }.map_err(RenderError::Vulkan)?;
+    Ok(ImageAlloc { image, memory, view })
+}
+
+fn stage_voxel_sh_3d_atlas(
+    device: &ash::Device,
+    staging: &BufferAlloc,
+    volume: &crate::voxel_gi::VoxelGiVolumeGpu,
+) -> Result<(), RenderError> {
+    if volume.sh_atlas_rgba16f.len() != crate::voxel_gi::VOXEL_SH_ATLAS_COUNT {
+        return Ok(());
+    }
+    let byte_len = volume.sh_atlas_rgba16f.len() * std::mem::size_of::<[u16; 4]>();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(volume.sh_atlas_rgba16f.as_ptr() as *const u8, byte_len)
+    };
+    write_buffer_data(device, staging, bytes)
+}
+
+fn record_voxel_sh_3d_upload(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    staging_buffer: vk::Buffer,
+    image: vk::Image,
+) {
+    let subresource = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_dst = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::SHADER_READ)
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+    let to_read = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+    let region = [vk::BufferImageCopy::default()
+        .buffer_offset(0)
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .image_extent(vk::Extent3D {
+            width: crate::voxel_gi::VOXEL_DIM_X as u32,
+            height: crate::voxel_gi::VOXEL_SH_ATLAS_HEIGHT as u32,
+            depth: crate::voxel_gi::VOXEL_DIM_Z as u32,
+        })];
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging_buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+        );
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+    }
+}
+
+fn upload_voxel_sh_3d_atlas(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    image: vk::Image,
+    volume: &crate::voxel_gi::VoxelGiVolumeGpu,
+) -> Result<(), RenderError> {
+    let byte_len = volume.sh_atlas_rgba16f.len() * std::mem::size_of::<[u16; 4]>();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(volume.sh_atlas_rgba16f.as_ptr() as *const u8, byte_len)
+    };
+    let staging = create_buffer_with_data(
+        instance,
+        physical_device,
+        device,
+        bytes,
+        vk::BufferUsageFlags::TRANSFER_SRC,
+    )?;
+    let cmd = unsafe {
+        device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .map_err(RenderError::Vulkan)?[0]
+    };
+    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+        .map_err(RenderError::Vulkan)?;
+    unsafe {
+        device
+            .begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(RenderError::Vulkan)?;
+    }
+    let subresource = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let to_dst = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::UNDEFINED)
+        .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::empty())
+        .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+    let to_read = [vk::ImageMemoryBarrier::default()
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image)
+        .subresource_range(subresource)
+        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+    let region = [vk::BufferImageCopy::default()
+        .buffer_offset(0)
+        .image_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .image_extent(vk::Extent3D {
+            width: crate::voxel_gi::VOXEL_DIM_X as u32,
+            height: crate::voxel_gi::VOXEL_SH_ATLAS_HEIGHT as u32,
+            depth: crate::voxel_gi::VOXEL_DIM_Z as u32,
+        })];
+    unsafe {
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_dst,
+        );
+        device.cmd_copy_buffer_to_image(
+            cmd,
+            staging.buffer,
+            image,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+        );
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+    }
+    unsafe {
+        device.end_command_buffer(cmd).map_err(RenderError::Vulkan)?;
+        let submits = [vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&cmd))];
+        device.queue_submit(queue, &submits, fence).map_err(RenderError::Vulkan)?;
+        device.wait_for_fences(&[fence], true, u64::MAX).map_err(RenderError::Vulkan)?;
+        device.destroy_fence(fence, None);
+        device.free_command_buffers(command_pool, &[cmd]);
+    }
+    unsafe { destroy_buffer(device, &staging); }
     Ok(())
 }
 

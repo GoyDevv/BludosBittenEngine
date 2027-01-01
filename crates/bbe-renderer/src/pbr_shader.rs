@@ -1111,6 +1111,9 @@ var voxel_gi_tex: texture_3d<f32>;
 @group(0) @binding(12)
 var voxel_gi_sampler: sampler;
 
+@group(0) @binding(13)
+var voxel_sh_tex: texture_3d<f32>;
+
 @group(1) @binding(0)
 var<uniform> material: MaterialUniform;
 
@@ -1373,44 +1376,44 @@ fn trace_voxel_cone(
 }
 
 fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    let grid_min = scene.gi_grid_origin_inv_x.xyz;
+    let inv_extent = vec3<f32>(
+        scene.gi_grid_origin_inv_x.w,
+        scene.gi_grid_cell_size_enabled.x,
+        scene.gi_grid_cell_size_enabled.y,
+    );
     let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
     let sky_strength = scene.gi_grid_dims_intensity.x;
     let bounce_strength = scene.gi_grid_dims_intensity.y;
-    let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // Offset cleanly outside surface voxel along all axes (voxel_size is max per-axis extent).
-    let start_pos = world_pos + normal * (voxel_size * 0.95);
-    let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
-    let t_vec = normalize(cross(up_ref, normal));
-    let b_vec = cross(normal, t_vec);
+    // 4-fetch-per-pixel L1 Spherical Harmonics (E/pi = A + B.n) + continuous occupancy leak guard.
+    // Never warps the sample coordinate, so C0 hardware trilinear interpolation has zero voxel boxes.
+    let sample_pos = world_pos + normal * (voxel_size * 0.85);
+    let uvw = (sample_pos - grid_min) * inv_extent;
+    let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
+    let w_bounds = smoothstep(0.0, 0.06, edge);
 
-    // True 6-cone cosine-weighted Lambertian hemisphere (Crassin VXGI):
-    // 1 center cone (w=0.25) + 5 symmetric 72-deg ring cones at 60-deg elevation (w=0.15 each).
-    let d1 = normalize(normal * 0.50 + b_vec * 0.866025);
-    let d2 = normalize(normal * 0.50 + t_vec * 0.823639 + b_vec * 0.267617);
-    let d3 = normalize(normal * 0.50 + t_vec * 0.509037 - b_vec * 0.700629);
-    let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
-    let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
+    let mid_pos = world_pos + normal * (voxel_size * 0.58);
+    let mid_uvw = clamp((mid_pos - grid_min) * inv_extent, vec3<f32>(0.0), vec3<f32>(1.0));
+    let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, mid_uvw, 0.0).a;
+    let leak_guard = 1.0 - smoothstep(0.55, 0.96, occ_mid) * 0.72;
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 0.72, 0.55);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 0.72, 0.55);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 0.72, 0.55);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 0.72, 0.55);
-    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 0.72, 0.55);
-    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 0.72, 0.55);
+    let uvw_c = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
+    let vy = clamp(uvw_c.y, 0.015625, 0.984375) * (1.0 / 3.0);
+    let sh_r = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy, uvw_c.z), 0.0);
+    let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (1.0 / 3.0), uvw_c.z), 0.0);
+    let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (2.0 / 3.0), uvw_c.z), 0.0);
 
-    let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
-    let avg_vis = (1.0 - c0.alpha) * 0.25
-        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha) + (1.0 - c4.alpha) + (1.0 - c5.alpha)) * 0.15;
-    let rad_avg = c0.radiance * 0.25
-        + (c1.radiance + c2.radiance + c3.radiance + c4.radiance + c5.radiance) * 0.15;
-    let avg_bounce = rad_avg * (3.14159265 * bounce_strength);
+    // Non-negative L1 SH irradiance reconstruction F(n) = max(A + B.n, 0)
+    let f_r = max(sh_r.x + dot(sh_r.yzw, normal), 0.0);
+    let f_g = max(sh_g.x + dot(sh_g.yzw, normal), 0.0);
+    let f_b = max(sh_b.x + dot(sh_b.yzw, normal), 0.0);
+    let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength * leak_guard);
 
-    let occ = c0.near_occ * 0.25
-        + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ + c5.near_occ) * 0.15;
-    let vx_ao = clamp(1.0 - occ * 0.32, 0.65, 1.0);
-    let irr = (avg_bounce * mix(0.78, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
+    let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);
+    let irr = mix(sky_fallback, sh_irr, w_bounds) * intensity;
+    let vx_ao = clamp(1.0 - occ_mid * 0.22, 0.78, 1.0);
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
@@ -2739,6 +2742,9 @@ var voxel_gi_tex: texture_3d<f32>;
 @group(0) @binding(12)
 var voxel_gi_sampler: sampler;
 
+@group(0) @binding(13)
+var voxel_sh_tex: texture_3d<f32>;
+
 @group(1) @binding(0)
 var<uniform> material: MaterialUniform;
 
@@ -2993,44 +2999,44 @@ fn trace_voxel_cone(
 }
 
 fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
+    let grid_min = scene.gi_grid_origin_inv_x.xyz;
+    let inv_extent = vec3<f32>(
+        scene.gi_grid_origin_inv_x.w,
+        scene.gi_grid_cell_size_enabled.x,
+        scene.gi_grid_cell_size_enabled.y,
+    );
     let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
     let sky_strength = scene.gi_grid_dims_intensity.x;
     let bounce_strength = scene.gi_grid_dims_intensity.y;
-    let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // Offset cleanly outside surface voxel along all axes (voxel_size is max per-axis extent).
-    let start_pos = world_pos + normal * (voxel_size * 0.95);
-    let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
-    let t_vec = normalize(cross(up_ref, normal));
-    let b_vec = cross(normal, t_vec);
+    // 4-fetch-per-pixel L1 Spherical Harmonics (E/pi = A + B.n) + continuous occupancy leak guard.
+    // Never warps the sample coordinate, so C0 hardware trilinear interpolation has zero voxel boxes.
+    let sample_pos = world_pos + normal * (voxel_size * 0.85);
+    let uvw = (sample_pos - grid_min) * inv_extent;
+    let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
+    let w_bounds = smoothstep(0.0, 0.06, edge);
 
-    // True 6-cone cosine-weighted Lambertian hemisphere (Crassin VXGI):
-    // 1 center cone (w=0.25) + 5 symmetric 72-deg ring cones at 60-deg elevation (w=0.15 each).
-    let d1 = normalize(normal * 0.50 + b_vec * 0.866025);
-    let d2 = normalize(normal * 0.50 + t_vec * 0.823639 + b_vec * 0.267617);
-    let d3 = normalize(normal * 0.50 + t_vec * 0.509037 - b_vec * 0.700629);
-    let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
-    let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
+    let mid_pos = world_pos + normal * (voxel_size * 0.58);
+    let mid_uvw = clamp((mid_pos - grid_min) * inv_extent, vec3<f32>(0.0), vec3<f32>(1.0));
+    let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, mid_uvw, 0.0).a;
+    let leak_guard = 1.0 - smoothstep(0.55, 0.96, occ_mid) * 0.72;
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 0.72, 0.55);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 0.72, 0.55);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 0.72, 0.55);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 0.72, 0.55);
-    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 0.72, 0.55);
-    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 0.72, 0.55);
+    let uvw_c = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
+    let vy = clamp(uvw_c.y, 0.015625, 0.984375) * (1.0 / 3.0);
+    let sh_r = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy, uvw_c.z), 0.0);
+    let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (1.0 / 3.0), uvw_c.z), 0.0);
+    let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (2.0 / 3.0), uvw_c.z), 0.0);
 
-    let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
-    let avg_vis = (1.0 - c0.alpha) * 0.25
-        + ((1.0 - c1.alpha) + (1.0 - c2.alpha) + (1.0 - c3.alpha) + (1.0 - c4.alpha) + (1.0 - c5.alpha)) * 0.15;
-    let rad_avg = c0.radiance * 0.25
-        + (c1.radiance + c2.radiance + c3.radiance + c4.radiance + c5.radiance) * 0.15;
-    let avg_bounce = rad_avg * (3.14159265 * bounce_strength);
+    // Non-negative L1 SH irradiance reconstruction F(n) = max(A + B.n, 0)
+    let f_r = max(sh_r.x + dot(sh_r.yzw, normal), 0.0);
+    let f_g = max(sh_g.x + dot(sh_g.yzw, normal), 0.0);
+    let f_b = max(sh_b.x + dot(sh_b.yzw, normal), 0.0);
+    let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength * leak_guard);
 
-    let occ = c0.near_occ * 0.25
-        + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ + c5.near_occ) * 0.15;
-    let vx_ao = clamp(1.0 - occ * 0.32, 0.65, 1.0);
-    let irr = (avg_bounce * mix(0.78, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
+    let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);
+    let irr = mix(sky_fallback, sh_irr, w_bounds) * intensity;
+    let vx_ao = clamp(1.0 - occ_mid * 0.22, 0.78, 1.0);
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
