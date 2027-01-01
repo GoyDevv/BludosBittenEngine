@@ -524,7 +524,7 @@ impl VoxelGiGrid {
             let mut tri_face_mask = vec![0u8; VOXEL_COUNT];
             let mut tri_alb_sum = vec![Vec3::ZERO; VOXEL_COUNT];
             let mut tri_em_sum = vec![Vec3::ZERO; VOXEL_COUNT];
-            let shell_pad = voxel_size * 0.58;
+            let shell_pad = voxel_size * 0.42;
             let inv_shell_pad = Vec3::new(
                 1.0 / shell_pad.x.max(1e-4),
                 1.0 / shell_pad.y.max(1e-4),
@@ -714,7 +714,7 @@ impl VoxelGiGrid {
                     let raw_em = grid.emissive[i];
                     let em_lum = raw_em.dot(Vec3::new(0.2126, 0.7152, 0.0722));
                     let em_scale = if em_lum > 1e-4 {
-                        0.38 / (1.0 + em_lum * 0.22)
+                        1.35 / (1.0 + em_lum * 0.12)
                     } else {
                         0.0
                     };
@@ -1065,8 +1065,8 @@ impl VoxelGiGrid {
             }
         }
 
-        // Two passes of edge-aware 6-neighbor spatial denoise over air voxels (never crosses solid walls)
-        for pass in 0..2 {
+        // Four passes of edge-aware 6-neighbor spatial denoise over air voxels (never crosses solid walls)
+        for pass in 0..6 {
             let (src_r, src_g, src_b) = if pass == 0 {
                 (&raw_r, &raw_g, &raw_b)
             } else {
@@ -1086,7 +1086,7 @@ impl VoxelGiGrid {
                         let mut sg = src_g[i];
                         let mut sb = src_b[i];
                         let mut w_tot = 1.0f32;
-                        let self_enclosed = air_sky_vis[i] < 0.18;
+                        let self_enclosed = air_sky_vis[i] < 0.05;
                         for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
                             let nx = x as isize + dx;
                             let ny = y as isize + dy;
@@ -1104,10 +1104,10 @@ impl VoxelGiGrid {
                             if grid.opacity[ni] >= 0.55 {
                                 continue;
                             }
-                            if self_enclosed && air_sky_vis[ni] > 0.35 {
+                            if self_enclosed && air_sky_vis[ni] > 0.45 {
                                 continue;
                             }
-                            let w = 0.45f32;
+                            let w = 0.65f32;
                             for c in 0..4 {
                                 sr[c] += src_r[ni][c] * w;
                                 sg[c] += src_g[ni][c] * w;

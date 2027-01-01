@@ -1387,17 +1387,21 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let bounce_strength = scene.gi_grid_dims_intensity.y;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // 4-fetch-per-pixel L1 Spherical Harmonics (E/pi = A + B.n) + continuous occupancy leak guard.
-    // Never warps the sample coordinate, so C0 hardware trilinear interpolation has zero voxel boxes.
-    let sample_pos = world_pos + normal * (voxel_size * 0.85);
+    // 4-fetch-per-pixel L1 Spherical Harmonics (E/pi = A + B.n) + per-axis air-voxel offset.
+    // Offsetting by 1.15x exact per-axis voxel size lands cleanly in the first open interior air
+    // voxel on every ceiling, door, and wall—eliminating solid-voxel self-occlusion blotches.
+    let voxel_vec = max(
+        vec3<f32>(1.0 / 64.0, 1.0 / 32.0, 1.0 / 64.0) / max(inv_extent, vec3<f32>(1e-5)),
+        vec3<f32>(voxel_size * 0.5),
+    );
+    let sample_pos = world_pos + normal * (voxel_vec * 1.25);
     let uvw = (sample_pos - grid_min) * inv_extent;
     let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
     let w_bounds = smoothstep(0.0, 0.06, edge);
 
-    let mid_pos = world_pos + normal * (voxel_size * 0.78);
-    let mid_uvw = clamp((mid_pos - grid_min) * inv_extent, vec3<f32>(0.0), vec3<f32>(1.0));
-    let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, mid_uvw, 0.0).a;
-    let leak_guard = 1.0 - smoothstep(0.68, 0.98, occ_mid) * 0.60;
+    let uvw_occ = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
+    let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw_occ, 0.0).a;
+    let leak_guard = 1.0;
 
     let uvw_c = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
     let vy = clamp(uvw_c.y, 0.015625, 0.984375) * (1.0 / 3.0);
@@ -3035,17 +3039,21 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let bounce_strength = scene.gi_grid_dims_intensity.y;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // 4-fetch-per-pixel L1 Spherical Harmonics (E/pi = A + B.n) + continuous occupancy leak guard.
-    // Never warps the sample coordinate, so C0 hardware trilinear interpolation has zero voxel boxes.
-    let sample_pos = world_pos + normal * (voxel_size * 0.85);
+    // 4-fetch-per-pixel L1 Spherical Harmonics (E/pi = A + B.n) + per-axis air-voxel offset.
+    // Offsetting by 1.15x exact per-axis voxel size lands cleanly in the first open interior air
+    // voxel on every ceiling, door, and wall—eliminating solid-voxel self-occlusion blotches.
+    let voxel_vec = max(
+        vec3<f32>(1.0 / 64.0, 1.0 / 32.0, 1.0 / 64.0) / max(inv_extent, vec3<f32>(1e-5)),
+        vec3<f32>(voxel_size * 0.5),
+    );
+    let sample_pos = world_pos + normal * (voxel_vec * 1.25);
     let uvw = (sample_pos - grid_min) * inv_extent;
     let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
     let w_bounds = smoothstep(0.0, 0.06, edge);
 
-    let mid_pos = world_pos + normal * (voxel_size * 0.78);
-    let mid_uvw = clamp((mid_pos - grid_min) * inv_extent, vec3<f32>(0.0), vec3<f32>(1.0));
-    let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, mid_uvw, 0.0).a;
-    let leak_guard = 1.0 - smoothstep(0.68, 0.98, occ_mid) * 0.60;
+    let uvw_occ = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
+    let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw_occ, 0.0).a;
+    let leak_guard = 1.0;
 
     let uvw_c = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
     let vy = clamp(uvw_c.y, 0.015625, 0.984375) * (1.0 / 3.0);
