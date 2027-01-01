@@ -1664,6 +1664,264 @@ impl PlaytestSession {
         self.physics_bodies.len()
     }
 
+    pub fn live_body_mass(&self, node_id: u64) -> Option<f32> {
+        let handle = self.physics.body_handle_for_node(node_id)?;
+        self.physics.body_mass(handle)
+    }
+
+    pub fn live_body_is_dynamic(&self, node_id: u64) -> bool {
+        self.physics_bodies.iter().any(|&(id, _)| id == node_id)
+            && self
+                .node_physics
+                .get(&node_id)
+                .is_some_and(|cfg| cfg.effective_body_type() == 0)
+    }
+
+    fn rebuild_node_physics(&mut self, node_id: u64) {
+        let Some(cfg) = self.node_physics.get(&node_id).cloned() else {
+            return;
+        };
+        if let Some(handle) = self.physics.body_handle_for_node(node_id) {
+            if let Some(tf) = self.physics.body_transform(handle) {
+                self.node_positions.insert(node_id, tf.position.to_array());
+            }
+            if !cfg.enabled && !cfg.is_character_body {
+                let _ = self.physics.set_body_enabled(handle, false);
+                self.physics_bodies.retain(|&(id, _)| id != node_id);
+                self.character_bodies.remove(&node_id);
+                self.physics.sync_query_pipeline();
+                return;
+            }
+            let _ = self.physics.set_body_enabled(handle, true);
+            let pos = self
+                .node_positions
+                .get(&node_id)
+                .copied()
+                .unwrap_or([0.0; 3]);
+            let rot_deg = self
+                .node_rotations
+                .get(&node_id)
+                .copied()
+                .unwrap_or([0.0; 3]);
+            let scale = self.node_scales.get(&node_id).copied().unwrap_or([1.0; 3]);
+            let snap = TransformSnapshot {
+                id: node_id,
+                position: pos,
+                rotation_deg: rot_deg,
+                scale,
+                physics: cfg.clone(),
+            };
+            if cfg.is_character_body {
+                let r = cfg.character_radius.abs().max(0.05);
+                let h = cfg.character_height.abs().max(r * 2.0);
+                let hh = ((h - 2.0 * r) * 0.5).max(0.05);
+                let (char_shape, mut col_desc) = match cfg.character_shape {
+                    1 => (CharacterShapeDesc::Sphere { radius: r }, ColliderDesc::sphere(r)),
+                    2 => (
+                        CharacterShapeDesc::Cylinder { height: h, radius: r },
+                        ColliderDesc::cylinder((h * 0.5).max(0.05), r),
+                    ),
+                    _ => (
+                        CharacterShapeDesc::Capsule { height: h, radius: r },
+                        ColliderDesc::capsule_y(hh, r),
+                    ),
+                };
+                let layer_mask = layer_index_to_mask(cfg.collision_layer);
+                col_desc.local_offset = Vec3::from_array(cfg.character_offset);
+                col_desc.collision_layer = layer_mask;
+                col_desc.collision_mask = cfg.collision_mask;
+                let _ = self.physics.replace_body_collider(handle, col_desc);
+                let _ = self.physics.set_body_runtime_params(
+                    handle,
+                    bbe_physics::BodyType::KinematicPositionBased,
+                    1.0,
+                    0.0,
+                    0.0,
+                    false,
+                    false,
+                    [false; 3],
+                    [false; 3],
+                    true,
+                    0,
+                );
+                self.character_bodies.insert(
+                    node_id,
+                    CharacterBodyRuntime {
+                        handle,
+                        config: CharacterMoveConfig {
+                            shape: char_shape,
+                            offset: cfg.character_skin_width.clamp(0.002, 0.2),
+                            max_slope_deg: cfg.character_slope_limit_deg.clamp(5.0, 89.0),
+                            step_height: cfg.character_step_height.max(0.0),
+                            ground_snap: cfg.character_snap_distance > 0.0,
+                            character_mass: cfg.mass.max(1.0),
+                            push_force: cfg.character_push_force.clamp(0.0, 200.0),
+                            collision_layer: layer_mask,
+                            collision_mask: cfg.collision_mask,
+                            autostep_dynamic_bodies: true,
+                        },
+                        on_floor: false,
+                        on_wall: false,
+                        on_ceiling: false,
+                        last_ground_velocity: Vec3::ZERO,
+                    },
+                );
+            } else {
+                self.character_bodies.remove(&node_id);
+                let skip_collider =
+                    !cfg.collider_enabled || cfg.shape_kind == 255 || cfg.collider_shape == 255;
+                if skip_collider {
+                    if let Some(col) = self
+                        .physics
+                        .replace_body_collider(handle, ColliderDesc::sphere(0.05))
+                    {
+                        let _ = self.physics.set_collider_enabled(col, false);
+                    }
+                } else {
+                    let collider = build_collider_desc(&snap);
+                    let _ = self.physics.replace_body_collider(handle, collider);
+                }
+                let body_type = match cfg.effective_body_type() {
+                    1 => bbe_physics::BodyType::Fixed,
+                    2 => bbe_physics::BodyType::KinematicPositionBased,
+                    3 => bbe_physics::BodyType::KinematicVelocityBased,
+                    _ => bbe_physics::BodyType::Dynamic,
+                };
+                let _ = self.physics.set_body_runtime_params(
+                    handle,
+                    body_type,
+                    cfg.gravity_scale.clamp(-5.0, 5.0),
+                    cfg.linear_damping.clamp(0.0, 100.0),
+                    cfg.angular_damping.clamp(0.0, 100.0),
+                    cfg.ccd_enabled,
+                    cfg.lock_rotation,
+                    cfg.freeze_position,
+                    cfg.freeze_rotation,
+                    cfg.can_sleep,
+                    cfg.dominance_group,
+                );
+            }
+            self.physics_bodies.retain(|&(id, _)| id != node_id);
+            if cfg.is_character_body || cfg.effective_body_type() != 1 {
+                self.physics_bodies.push((node_id, handle));
+            }
+            self.physics.sync_query_pipeline();
+            return;
+        }
+        self.physics_bodies.retain(|&(id, _)| id != node_id);
+        self.character_bodies.remove(&node_id);
+        if !cfg.enabled && !cfg.is_character_body {
+            self.physics.sync_query_pipeline();
+            return;
+        }
+        let pos = self
+            .node_positions
+            .get(&node_id)
+            .copied()
+            .unwrap_or([0.0; 3]);
+        let rot_deg = self
+            .node_rotations
+            .get(&node_id)
+            .copied()
+            .unwrap_or([0.0; 3]);
+        let scale = self.node_scales.get(&node_id).copied().unwrap_or([1.0; 3]);
+        let snap = TransformSnapshot {
+            id: node_id,
+            position: pos,
+            rotation_deg: rot_deg,
+            scale,
+            physics: cfg.clone(),
+        };
+        let rot = euler_deg_to_quat(rot_deg);
+        if cfg.is_character_body {
+            let mut body_desc = RigidBodyDesc::kinematic_position(Vec3::from_array(pos));
+            body_desc.rotation = rot;
+            let r = cfg.character_radius.abs().max(0.05);
+            let h = cfg.character_height.abs().max(r * 2.0);
+            let hh = ((h - 2.0 * r) * 0.5).max(0.05);
+            let (char_shape, mut col_desc) = match cfg.character_shape {
+                1 => (CharacterShapeDesc::Sphere { radius: r }, ColliderDesc::sphere(r)),
+                2 => (
+                    CharacterShapeDesc::Cylinder { height: h, radius: r },
+                    ColliderDesc::cylinder((h * 0.5).max(0.05), r),
+                ),
+                _ => (
+                    CharacterShapeDesc::Capsule { height: h, radius: r },
+                    ColliderDesc::capsule_y(hh, r),
+                ),
+            };
+            let layer_mask = layer_index_to_mask(cfg.collision_layer);
+            col_desc.local_offset = Vec3::from_array(cfg.character_offset);
+            col_desc.collision_layer = layer_mask;
+            col_desc.collision_mask = cfg.collision_mask;
+            let handle = self.physics.add_body_with_collider(body_desc, col_desc).0;
+            self.physics.bind_node_id(node_id, handle);
+            self.physics_bodies.push((node_id, handle));
+            self.character_bodies.insert(
+                node_id,
+                CharacterBodyRuntime {
+                    handle,
+                    config: CharacterMoveConfig {
+                        shape: char_shape,
+                        offset: cfg.character_skin_width.clamp(0.002, 0.2),
+                        max_slope_deg: cfg.character_slope_limit_deg.clamp(5.0, 89.0),
+                        step_height: cfg.character_step_height.max(0.0),
+                        ground_snap: cfg.character_snap_distance > 0.0,
+                        character_mass: cfg.mass.max(1.0),
+                        push_force: cfg.character_push_force.clamp(0.0, 200.0),
+                        collision_layer: layer_mask,
+                        collision_mask: cfg.collision_mask,
+                        autostep_dynamic_bodies: true,
+                    },
+                    on_floor: false,
+                    on_wall: false,
+                    on_ceiling: false,
+                    last_ground_velocity: Vec3::ZERO,
+                },
+            );
+            self.physics.sync_query_pipeline();
+            return;
+        }
+        let effective_type = cfg.effective_body_type();
+        let mut body_desc = match effective_type {
+            1 => RigidBodyDesc::fixed(Vec3::from_array(pos)),
+            2 => RigidBodyDesc::kinematic_position(Vec3::from_array(pos)),
+            3 => RigidBodyDesc::kinematic_velocity(Vec3::from_array(pos)),
+            _ => {
+                let mut d = RigidBodyDesc::dynamic(Vec3::from_array(pos));
+                d.gravity_scale = cfg.gravity_scale.clamp(-5.0, 5.0);
+                d.linear_damping = cfg.linear_damping.clamp(0.0, 100.0);
+                d.angular_damping = cfg.angular_damping.clamp(0.0, 100.0);
+                d.ccd_enabled = cfg.ccd_enabled;
+                d.lock_rotations = cfg.lock_rotation;
+                d.freeze_position = cfg.freeze_position;
+                d.freeze_rotation = cfg.freeze_rotation;
+                d.can_sleep = cfg.can_sleep;
+                d.dominance_group = cfg.dominance_group;
+                d.linear_velocity = Vec3::ZERO;
+                d.angular_velocity = Vec3::ZERO;
+                d
+            }
+        };
+        body_desc.rotation = rot;
+        let skip_collider =
+            !cfg.collider_enabled || cfg.shape_kind == 255 || cfg.collider_shape == 255;
+        let handle = if !skip_collider {
+            let collider = build_collider_desc(&snap);
+            self.physics.add_body_with_collider(body_desc, collider).0
+        } else {
+            self.physics.add_body(body_desc)
+        };
+        self.physics.bind_node_id(node_id, handle);
+        if effective_type == 0 {
+            self.physics.wake_body(handle);
+        }
+        if effective_type != 1 {
+            self.physics_bodies.push((node_id, handle));
+        }
+        self.physics.sync_query_pipeline();
+    }
+
     pub fn sync_node_position(&mut self, node_id: u64, pos: [f32; 3]) {
         self.node_positions.insert(node_id, pos);
         self.vm.set_host_position(node_id, pos);
@@ -1677,6 +1935,7 @@ impl PlaytestSession {
 
     fn apply_commands_to_state_and_physics(&mut self, commands: &[HostCommand]) {
         let mut pose_changed = false;
+        let mut physics_rebuilds = HashSet::new();
         for cmd in commands {
             match cmd {
                 &HostCommand::SetVelocity { node_id, vx, vy, vz } => {
@@ -2120,9 +2379,15 @@ impl PlaytestSession {
                         ns.vm.set_host_prop_num(nid, key.clone(), *value);
                     }
                     if key.starts_with("collider.") {
-                        if let Some(cfg) = self.node_physics.get_mut(&nid) {
-                            apply_collider_prop(cfg, key, *value);
+                        let cfg = self
+                            .node_physics
+                            .entry(nid)
+                            .or_insert_with(PhysicsBodyConfig::default);
+                        apply_collider_prop(cfg, key, *value);
+                        if let Some(snap) = self.snapshots.iter_mut().find(|s| s.id == nid) {
+                            snap.physics = cfg.clone();
                         }
+                        physics_rebuilds.insert(nid);
                     }
                 }
                 HostCommand::SetNodePropText { node_id, key, value } => {
@@ -2253,6 +2518,14 @@ impl PlaytestSession {
                 }
                 _ => {}
             }
+        }
+        if !physics_rebuilds.is_empty() {
+            let mut ids: Vec<u64> = physics_rebuilds.into_iter().collect();
+            ids.sort_unstable();
+            for nid in ids {
+                self.rebuild_node_physics(nid);
+            }
+            pose_changed = true;
         }
         if pose_changed {
             self.physics.sync_queries();
@@ -6312,6 +6585,64 @@ on repeat(dt) {
             err.contains("line") || err.contains(":") || err.contains("on_repeat"),
             "error should include location, got {err}"
         );
+    }
+
+    #[test]
+    fn playtest_script_rebuilds_live_rapier_collider_and_body() {
+        let script = r#"
+bite phase = 0.0
+on update(dt) {
+    if phase < 0.5 {
+        set_var("d0", raycast_dist(0.0, 8.0, 0.0, 0.0, -1.0, 0.0, 20.0))
+        set_collider_size_y(1, 4.0)
+        set_collider_mass(1, 9.0)
+        phase = 1.0
+    } elif phase < 1.5 {
+        set_var("d1", raycast_dist(0.0, 8.0, 0.0, 0.0, -1.0, 0.0, 20.0))
+        set_collider_body_type(1, 1.0)
+        phase = 2.0
+    } else {
+        set_var("y", get_pos_y(1))
+    }
+}
+"#;
+        let mut physics = PhysicsBodyConfig::default();
+        physics.enabled = true;
+        physics.body_type = 0;
+        physics.mass = 1.0;
+        physics.gravity_scale = 0.0;
+        physics.collider_shape = 1;
+        physics.collider_size = [1.0, 1.0, 1.0];
+        let snaps = vec![TransformSnapshot {
+            id: 1,
+            position: [0.0, 2.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics,
+        }];
+        let mut session = PlaytestSession::start(script, snaps).expect("start");
+        session.step(1.0 / 60.0).expect("measure");
+        let d0 = session.script_var("d0").expect("d0");
+        session.step(1.0 / 60.0).expect("rebuild");
+        let d1 = session.script_var("d1").expect("d1");
+        assert!(d0 > 5.0 && d0 < 6.0, "initial top hit should be near 5.5, got {d0}");
+        assert!(d1 > 3.5 && d1 < 4.5, "resized top hit should be near 4.0, got {d1}");
+        assert!(
+            (session.live_body_mass(1).unwrap_or(0.0) - 9.0).abs() < 0.05,
+            "live Rapier mass should follow script mass, got {:?}",
+            session.live_body_mass(1)
+        );
+        session.step(1.0 / 60.0).expect("freeze");
+        let y_static = session.node_position(1).expect("pos")[1];
+        for _ in 0..20 {
+            session.step(1.0 / 60.0).expect("hold");
+        }
+        let y_later = session.node_position(1).expect("pos")[1];
+        assert!(
+            (y_later - y_static).abs() < 0.05,
+            "static rebuild must stop falling, y0={y_static} y1={y_later}"
+        );
+        assert!(!session.live_body_is_dynamic(1));
     }
 
     #[test]

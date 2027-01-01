@@ -53,6 +53,8 @@ Generic component access: `get_prop_num(id, key)`, `set_prop_num(id, key, value)
 
 Keys include `position.x/y/z`, `rotation.x/y/z`, `scale.x/y/z`, `visible`, `camera.fov`, `light.intensity`, `light.range`, `audio.volume`, `material.metallic`, `material.roughness`.
 
+Runtime `set_collider_shape`, `set_collider_size_*`, `set_collider_mass`, and `set_collider_body_type` rebuild the live Rapier collider and body.
+
 Dedicated collider/rigidbody accessors: `get/set_collider_enabled`, `body_type`, `mass`, `restitution`, `gravity_scale`, `friction`, `linear_damping`, `angular_damping`, `ccd`, `lock_rotation`, `freeze_position_x/y/z`, `freeze_rotation_x/y/z`, `can_sleep`, `dominance`, `shape_enabled`, `shape`, `size_x/y/z`, `radius`, `height`, `offset_x/y/z`, `layer`, `mask`, `sensor`, `character`, `character_shape`, `character_radius`, `character_height`, `character_offset_x/y/z`, `slope_limit`, `step_height`, `snap_distance`, `skin_width`, `push_force`.
 
 Dedicated particle accessors: `get/set_particle_emission_rate`, `lifetime`, `speed`, `size`, `spread`, `gravity`, `color_r/g/b/a`, `burst_count`, `playing`, `flipbook_enabled`, `flipbook_columns`, `flipbook_rows`, `flipbook_fps`, `flipbook_loop`, `emitter_shape`, `local_space`, `blend_mode`, `max_particles`, `shape_radius`, `end_color_r/g/b/a`, `end_size_scale`, `drag`, `turbulence`, `wind_influence`, `spin_speed`, `collision_bounce`, plus `get/set_particle_flipbook_texture`.

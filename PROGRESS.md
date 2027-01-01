@@ -5,6 +5,7 @@
 - [x] `TESTED`: Persistent `.bb` globals, `export` inspector vars with hints, enums, maps, shape instances, `vec2`/`color`, `wait`, mouse/gamepad/multi-touch, overlap queries, project settings script access, Window/Audio project settings tabs.
 - [x] `TESTED`: Shape methods and inheritance, Playtest hooks (`on destroy`, `on input`, `on signal`, collision enter/exit, physics update aliases), generic component properties, scene instance/create/destroy, user-data saves, file:line runtime errors, headless sample Playtest.
 - [x] `TESTED`: `super.method()` and dedicated collider/particle/UI getters and setters, with generic `get/set_prop_*` kept as fallback.
+- [x] `TESTED`: Script collider shape/size and rigidbody type/mass changes rebuild the live Rapier body.
 - Docs: `LANGUAGE.md`, `docs/BB_API.md`, `samples/complete_gameplay.bb`.
 - Next: on-device Playtest of exported vars, touch APIs, and project settings round-trip. `UNVERIFIED` on physical hardware.
 
