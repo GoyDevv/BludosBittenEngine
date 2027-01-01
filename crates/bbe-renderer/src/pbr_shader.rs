@@ -1387,9 +1387,10 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let bounce_strength = scene.gi_grid_dims_intensity.y;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // 4-fetch-per-pixel L1 Spherical Harmonics (E/pi = A + B.n) + per-axis air-voxel offset.
-    // Offsetting by 1.15x exact per-axis voxel size lands cleanly in the first open interior air
-    // voxel on every ceiling, door, and wall—eliminating solid-voxel self-occlusion blotches.
+    // 3-fetch-per-pixel C2-smooth L1 Spherical Harmonics (E/pi = A + B.n) + per-axis air-voxel offset.
+    // Offsetting by 1.25x exact per-axis voxel size lands cleanly in the first open interior air
+    // voxel on every ceiling, door, and wall; quintic UV remapping gives C2-continuous interpolation
+    // across flat ceilings and walls with ZERO extra texture fetches (25% less GPU bandwidth).
     let voxel_vec = max(
         vec3<f32>(1.0 / 64.0, 1.0 / 32.0, 1.0 / 64.0) / max(inv_extent, vec3<f32>(1e-5)),
         vec3<f32>(voxel_size * 0.5),
@@ -1399,15 +1400,16 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
     let w_bounds = smoothstep(0.0, 0.06, edge);
 
-    let uvw_occ = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
-    let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw_occ, 0.0).a;
-    let leak_guard = 1.0;
-
-    let uvw_c = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
-    let vy = clamp(uvw_c.y, 0.015625, 0.984375) * (1.0 / 3.0);
-    let sh_r = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy, uvw_c.z), 0.0);
-    let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (1.0 / 3.0), uvw_c.z), 0.0);
-    let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (2.0 / 3.0), uvw_c.z), 0.0);
+    let dims = vec3<f32>(64.0, 32.0, 64.0);
+    let tc = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0)) * dims - vec3<f32>(0.5);
+    let tc_i = floor(tc);
+    let tc_f = tc - tc_i;
+    let tc_s = tc_f * tc_f * tc_f * (tc_f * (tc_f * 6.0 - 15.0) + 10.0);
+    let uvw_s = clamp((tc_i + tc_s + vec3<f32>(0.5)) / dims, vec3<f32>(0.0), vec3<f32>(1.0));
+    let vy = clamp(uvw_s.y, 0.015625, 0.984375) * (1.0 / 3.0);
+    let sh_r = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_s.x, vy, uvw_s.z), 0.0);
+    let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_s.x, vy + (1.0 / 3.0), uvw_s.z), 0.0);
+    let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_s.x, vy + (2.0 / 3.0), uvw_s.z), 0.0);
 
     // Geomerics analytical non-negative L1 SH irradiance (eliminates Gibbs negative ringing
     // when a bright window behind/beside a surface would otherwise cancel positive room bounce)
@@ -1438,7 +1440,7 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let a_b = (1.0 - r_len_b) / (1.0 + r_len_b);
     let f_b = select(0.0, r0_b * (a_b + (1.0 - a_b) * (p_b + 1.0) * pow(max(q_b, 0.0), p_b)), r0_b > 1e-5);
 
-    let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength * leak_guard);
+    let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength);
 
     let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let irr = mix(sky_fallback, sh_irr, w_bounds) * intensity;
@@ -3039,9 +3041,10 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let bounce_strength = scene.gi_grid_dims_intensity.y;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // 4-fetch-per-pixel L1 Spherical Harmonics (E/pi = A + B.n) + per-axis air-voxel offset.
-    // Offsetting by 1.15x exact per-axis voxel size lands cleanly in the first open interior air
-    // voxel on every ceiling, door, and wall—eliminating solid-voxel self-occlusion blotches.
+    // 3-fetch-per-pixel C2-smooth L1 Spherical Harmonics (E/pi = A + B.n) + per-axis air-voxel offset.
+    // Offsetting by 1.25x exact per-axis voxel size lands cleanly in the first open interior air
+    // voxel on every ceiling, door, and wall; quintic UV remapping gives C2-continuous interpolation
+    // across flat ceilings and walls with ZERO extra texture fetches (25% less GPU bandwidth).
     let voxel_vec = max(
         vec3<f32>(1.0 / 64.0, 1.0 / 32.0, 1.0 / 64.0) / max(inv_extent, vec3<f32>(1e-5)),
         vec3<f32>(voxel_size * 0.5),
@@ -3051,15 +3054,16 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
     let w_bounds = smoothstep(0.0, 0.06, edge);
 
-    let uvw_occ = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
-    let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw_occ, 0.0).a;
-    let leak_guard = 1.0;
-
-    let uvw_c = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
-    let vy = clamp(uvw_c.y, 0.015625, 0.984375) * (1.0 / 3.0);
-    let sh_r = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy, uvw_c.z), 0.0);
-    let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (1.0 / 3.0), uvw_c.z), 0.0);
-    let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (2.0 / 3.0), uvw_c.z), 0.0);
+    let dims = vec3<f32>(64.0, 32.0, 64.0);
+    let tc = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0)) * dims - vec3<f32>(0.5);
+    let tc_i = floor(tc);
+    let tc_f = tc - tc_i;
+    let tc_s = tc_f * tc_f * tc_f * (tc_f * (tc_f * 6.0 - 15.0) + 10.0);
+    let uvw_s = clamp((tc_i + tc_s + vec3<f32>(0.5)) / dims, vec3<f32>(0.0), vec3<f32>(1.0));
+    let vy = clamp(uvw_s.y, 0.015625, 0.984375) * (1.0 / 3.0);
+    let sh_r = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_s.x, vy, uvw_s.z), 0.0);
+    let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_s.x, vy + (1.0 / 3.0), uvw_s.z), 0.0);
+    let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_s.x, vy + (2.0 / 3.0), uvw_s.z), 0.0);
 
     // Geomerics analytical non-negative L1 SH irradiance (eliminates Gibbs negative ringing
     // when a bright window behind/beside a surface would otherwise cancel positive room bounce)
@@ -3090,7 +3094,7 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let a_b = (1.0 - r_len_b) / (1.0 + r_len_b);
     let f_b = select(0.0, r0_b * (a_b + (1.0 - a_b) * (p_b + 1.0) * pow(max(q_b, 0.0), p_b)), r0_b > 1e-5);
 
-    let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength * leak_guard);
+    let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength);
 
     let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let irr = mix(sky_fallback, sh_irr, w_bounds) * intensity;

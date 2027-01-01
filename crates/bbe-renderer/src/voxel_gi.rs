@@ -169,6 +169,8 @@ pub struct VoxelGiGrid {
     pub sh_l1_r: Vec<[f32; 4]>,
     pub sh_l1_g: Vec<[f32; 4]>,
     pub sh_l1_b: Vec<[f32; 4]>,
+    /// Monotonic live relight counter used for golden-angle rotating-sphere Fibonacci probing.
+    pub probe_frame_index: u32,
 }
 
 impl VoxelGiGrid {
@@ -252,27 +254,33 @@ impl VoxelGiGrid {
             * 0.65;
         let start_t = step_len * 0.35;
         let max_steps = ((max_dist / step_len).ceil() as usize).clamp(1, 112);
+        let g_start = self.world_to_grid(origin + dir_n * start_t);
+        let mut gx = g_start.x;
+        let mut gy = g_start.y;
+        let mut gz = g_start.z;
+        let dgx = dir_n.x * step_len * self.inv_voxel_size.x;
+        let dgy = dir_n.y * step_len * self.inv_voxel_size.y;
+        let dgz = dir_n.z * step_len * self.inv_voxel_size.z;
+        let mut t = start_t;
         let mut transmittance = 1.0_f32;
-        for s in 0..max_steps {
-            let t = start_t + (s as f32) * step_len;
-            if t >= max_dist {
-                break;
-            }
-            let p = origin + dir_n * t;
-            let g = self.world_to_grid(p);
-            if g.x < 0.0
-                || g.y < 0.0
-                || g.z < 0.0
-                || g.x >= VOXEL_DIM_X as f32
-                || g.y >= VOXEL_DIM_Y as f32
-                || g.z >= VOXEL_DIM_Z as f32
+        let dim_x_f = VOXEL_DIM_X as f32;
+        let dim_y_f = VOXEL_DIM_Y as f32;
+        let dim_z_f = VOXEL_DIM_Z as f32;
+        for _ in 0..max_steps {
+            if t >= max_dist
+                || gx < 0.0
+                || gy < 0.0
+                || gz < 0.0
+                || gx >= dim_x_f
+                || gy >= dim_y_f
+                || gz >= dim_z_f
             {
                 break;
             }
-            let ix = (g.x as usize).min(VOXEL_DIM_X - 1);
-            let iy = (g.y as usize).min(VOXEL_DIM_Y - 1);
-            let iz = (g.z as usize).min(VOXEL_DIM_Z - 1);
-            let op = self.shadow_opacity[Self::idx(ix, iy, iz)];
+            let ix = gx as usize;
+            let iy = gy as usize;
+            let iz = gz as usize;
+            let op = self.shadow_opacity[(iz * VOXEL_DIM_Y + iy) * VOXEL_DIM_X + ix];
             if op >= 0.55 {
                 return 0.0;
             }
@@ -282,6 +290,10 @@ impl VoxelGiGrid {
                     return 0.0;
                 }
             }
+            gx += dgx;
+            gy += dgy;
+            gz += dgz;
+            t += step_len;
         }
         transmittance
     }
@@ -427,6 +439,7 @@ impl VoxelGiGrid {
             sh_l1_r: vec![[0.0; 4]; VOXEL_COUNT],
             sh_l1_g: vec![[0.0; 4]; VOXEL_COUNT],
             sh_l1_b: vec![[0.0; 4]; VOXEL_COUNT],
+            probe_frame_index: 0,
         };
 
         // 1. Tight conservative surface voxelization:
@@ -842,89 +855,212 @@ impl VoxelGiGrid {
         }
 
         // 3. True 6-Face Directional 9-Ray Energy-Conserving Multi-Bounce Radiosity
+        //    Uses grid-space adaptive raymarching + precomputed 3-axis opposing-face weights
+        //    + multi-threaded surface chunking via std::thread::scope.
         let bounces = if gi.multi_bounce { 3 } else { 1 };
         let bounce_rho = gi.bounce_albedo.clamp(0.15, 0.90);
         let bounce_max_dist = (max_diag * 0.72).clamp(4.0, 28.0);
         let bounce_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.95).max(0.08);
-        let bounce_max_steps = ((bounce_max_dist / bounce_step).ceil() as usize).clamp(8, 64);
+        let inv_vs = grid.inv_voxel_size;
+        let g_min = grid.grid_min;
+        let dim_x_f = VOXEL_DIM_X as f32;
+        let dim_y_f = VOXEL_DIM_Y as f32;
+        let dim_z_f = VOXEL_DIM_Z as f32;
+
+        #[derive(Clone, Copy)]
+        struct PrecompBounceDir {
+            dgx: f32,
+            dgy: f32,
+            dgz: f32,
+            weight: f32,
+            fx: usize,
+            fy: usize,
+            fz: usize,
+            wx: f32,
+            wy: f32,
+            wz: f32,
+        }
+        let make_face_weights = |dir: Vec3| -> (usize, usize, usize, f32, f32, f32) {
+            let fx = if dir.x > 0.0 { 1 } else { 0 };
+            let fy = if dir.y > 0.0 { 3 } else { 2 };
+            let fz = if dir.z > 0.0 { 5 } else { 4 };
+            let ax = dir.x.abs();
+            let ay = dir.y.abs();
+            let az = dir.z.abs();
+            let inv = 1.0 / (ax + ay + az).max(1e-5);
+            (fx, fy, fz, ax * inv, ay * inv, az * inv)
+        };
+        let mut face_bounce_dirs = [[PrecompBounceDir {
+            dgx: 0.0, dgy: 0.0, dgz: 0.0, weight: 0.0,
+            fx: 0, fy: 2, fz: 4, wx: 0.0, wy: 1.0, wz: 0.0,
+        }; 9]; 6];
+        for f in 0..6 {
+            let n = CARDINAL_DIRS[f];
+            let up_ref = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
+            let t_vec = up_ref.cross(n).normalize_or_zero();
+            let b_vec = n.cross(t_vec);
+            let raw_dirs = [
+                (n, 0.24_f32),
+                ((n * 0.819 + t_vec * 0.574).normalize_or_zero(), 0.115_f32),
+                ((n * 0.819 - t_vec * 0.574).normalize_or_zero(), 0.115_f32),
+                ((n * 0.819 + b_vec * 0.574).normalize_or_zero(), 0.115_f32),
+                ((n * 0.819 - b_vec * 0.574).normalize_or_zero(), 0.115_f32),
+                ((n * 0.469 + (t_vec + b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
+                ((n * 0.469 + (t_vec - b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
+                ((n * 0.469 + (-t_vec + b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
+                ((n * 0.469 + (-t_vec - b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
+            ];
+            for (k, &(dir, weight)) in raw_dirs.iter().enumerate() {
+                let (fx, fy, fz, wx, wy, wz) = make_face_weights(dir);
+                face_bounce_dirs[f][k] = PrecompBounceDir {
+                    dgx: dir.x * bounce_step * inv_vs.x,
+                    dgy: dir.y * bounce_step * inv_vs.y,
+                    dgz: dir.z * bounce_step * inv_vs.z,
+                    weight,
+                    fx, fy, fz, wx, wy, wz,
+                };
+            }
+        }
 
         let mut cur_face_rad = direct_face_rad.clone();
         let mut next_face_rad = vec![[Vec3::ZERO; 6]; VOXEL_COUNT];
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
 
         for _ in 0..bounces {
-            for &(i, pos, active_mask) in &surface_voxels {
-                for f in 0..6 {
-                    if (active_mask & (1u8 << f)) == 0 {
-                        next_face_rad[i][f] = Vec3::ZERO;
-                        continue;
-                    }
-                    let n = CARDINAL_DIRS[f];
-                    let up_ref = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
-                    let t_vec = up_ref.cross(n).normalize_or_zero();
-                    let b_vec = n.cross(t_vec);
-                    let dirs = [
-                        (n, 0.24_f32),
-                        ((n * 0.819 + t_vec * 0.574).normalize_or_zero(), 0.115_f32),
-                        ((n * 0.819 - t_vec * 0.574).normalize_or_zero(), 0.115_f32),
-                        ((n * 0.819 + b_vec * 0.574).normalize_or_zero(), 0.115_f32),
-                        ((n * 0.819 - b_vec * 0.574).normalize_or_zero(), 0.115_f32),
-                        ((n * 0.469 + (t_vec + b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
-                        ((n * 0.469 + (t_vec - b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
-                        ((n * 0.469 + (-t_vec + b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
-                        ((n * 0.469 + (-t_vec - b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
-                    ];
-                    let origin = pos + n * (voxel_size * 0.95);
-                    let mut gathered = Vec3::ZERO;
-                    for &(dir, weight) in &dirs {
-                        let mut t = bounce_step * 0.5;
-                        for _ in 0..bounce_max_steps {
-                            if t >= bounce_max_dist {
-                                break;
-                            }
-                            let p = origin + dir * t;
-                            let g = grid.world_to_grid(p);
-                            if g.x < 0.0
-                                || g.y < 0.0
-                                || g.z < 0.0
-                                || g.x >= VOXEL_DIM_X as f32
-                                || g.y >= VOXEL_DIM_Y as f32
-                                || g.z >= VOXEL_DIM_Z as f32
-                            {
-                                break;
-                            }
-                            let ix = (g.x as usize).min(VOXEL_DIM_X - 1);
-                            let iy = (g.y as usize).min(VOXEL_DIM_Y - 1);
-                            let iz = (g.z as usize).min(VOXEL_DIM_Z - 1);
-                            let hi = Self::idx(ix, iy, iz);
-                            if grid.opacity[hi] >= 0.55 {
-                                let inv_dir = -dir;
-                                let mut hit_rad = Vec3::ZERO;
-                                let mut w_sum = 0.0_f32;
-                                for hf in 0..6 {
-                                    let nd = CARDINAL_DIRS[hf].dot(inv_dir);
-                                    if nd > 0.05 {
-                                        hit_rad += cur_face_rad[hi][hf] * nd;
-                                        w_sum += nd;
+            let opacity_ref = &grid.opacity;
+            let albedo_ref = &grid.albedo;
+            let cur_ref = &cur_face_rad;
+            let direct_ref = &direct_face_rad;
+
+            let surf_results: Vec<(usize, [Vec3; 6])> = if num_threads > 1 && surface_voxels.len() > 256 {
+                let chunk_sz = (surface_voxels.len() + num_threads - 1) / num_threads;
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = surface_voxels
+                        .chunks(chunk_sz)
+                        .map(|chunk| {
+                            s.spawn(move || {
+                                let mut out = Vec::with_capacity(chunk.len());
+                                for &(i, pos, active_mask) in chunk {
+                                    let mut fr = [Vec3::ZERO; 6];
+                                    let alb = albedo_ref[i];
+                                    for f in 0..6 {
+                                        if (active_mask & (1u8 << f)) == 0 {
+                                            continue;
+                                        }
+                                        let n = CARDINAL_DIRS[f];
+                                        let origin = pos + n * (voxel_size * 0.95);
+                                        let g0 = (origin - g_min) * inv_vs;
+                                        let mut gathered = Vec3::ZERO;
+                                        for bd in &face_bounce_dirs[f] {
+                                            let mut gx = g0.x + bd.dgx * 0.5;
+                                            let mut gy = g0.y + bd.dgy * 0.5;
+                                            let mut gz = g0.z + bd.dgz * 0.5;
+                                            let mut t = bounce_step * 0.5;
+                                            for _ in 0..56 {
+                                                if t >= bounce_max_dist
+                                                    || gx < 0.0
+                                                    || gy < 0.0
+                                                    || gz < 0.0
+                                                    || gx >= dim_x_f
+                                                    || gy >= dim_y_f
+                                                    || gz >= dim_z_f
+                                                {
+                                                    break;
+                                                }
+                                                let hi = ((gz as usize) * VOXEL_DIM_Y + (gy as usize))
+                                                    * VOXEL_DIM_X
+                                                    + (gx as usize);
+                                                if opacity_ref[hi] >= 0.55 {
+                                                    let hit_rad = cur_ref[hi][bd.fx] * bd.wx
+                                                        + cur_ref[hi][bd.fy] * bd.wy
+                                                        + cur_ref[hi][bd.fz] * bd.wz;
+                                                    gathered += hit_rad * bd.weight;
+                                                    break;
+                                                }
+                                                gx += bd.dgx;
+                                                gy += bd.dgy;
+                                                gz += bd.dgz;
+                                                t += bounce_step;
+                                            }
+                                        }
+                                        let bounce_in = alb * gathered * bounce_rho;
+                                        fr[f] = (direct_ref[i][f] + bounce_in).min(Vec3::splat(32.0));
                                     }
+                                    out.push((i, fr));
                                 }
-                                if w_sum > 1e-4 {
-                                    gathered += (hit_rad / w_sum) * weight;
-                                }
-                                break;
-                            }
-                            t += bounce_step;
-                        }
+                                out
+                            })
+                        })
+                        .collect();
+                    let mut merged = Vec::with_capacity(surface_voxels.len());
+                    for h in handles {
+                        merged.extend(h.join().unwrap_or_default());
                     }
-                    let bounce_in = grid.albedo[i] * gathered * bounce_rho;
-                    next_face_rad[i][f] = (direct_face_rad[i][f] + bounce_in).min(Vec3::splat(32.0));
+                    merged
+                })
+            } else {
+                let mut out = Vec::with_capacity(surface_voxels.len());
+                for &(i, pos, active_mask) in &surface_voxels {
+                    let mut fr = [Vec3::ZERO; 6];
+                    let alb = albedo_ref[i];
+                    for f in 0..6 {
+                        if (active_mask & (1u8 << f)) == 0 {
+                            continue;
+                        }
+                        let n = CARDINAL_DIRS[f];
+                        let origin = pos + n * (voxel_size * 0.95);
+                        let g0 = (origin - g_min) * inv_vs;
+                        let mut gathered = Vec3::ZERO;
+                        for bd in &face_bounce_dirs[f] {
+                            let mut gx = g0.x + bd.dgx * 0.5;
+                            let mut gy = g0.y + bd.dgy * 0.5;
+                            let mut gz = g0.z + bd.dgz * 0.5;
+                            let mut t = bounce_step * 0.5;
+                            for _ in 0..56 {
+                                if t >= bounce_max_dist
+                                    || gx < 0.0
+                                    || gy < 0.0
+                                    || gz < 0.0
+                                    || gx >= dim_x_f
+                                    || gy >= dim_y_f
+                                    || gz >= dim_z_f
+                                {
+                                    break;
+                                }
+                                let hi = ((gz as usize) * VOXEL_DIM_Y + (gy as usize))
+                                    * VOXEL_DIM_X
+                                    + (gx as usize);
+                                if opacity_ref[hi] >= 0.55 {
+                                    let hit_rad = cur_ref[hi][bd.fx] * bd.wx
+                                        + cur_ref[hi][bd.fy] * bd.wy
+                                        + cur_ref[hi][bd.fz] * bd.wz;
+                                    gathered += hit_rad * bd.weight;
+                                    break;
+                                }
+                                gx += bd.dgx;
+                                gy += bd.dgy;
+                                gz += bd.dgz;
+                                t += bounce_step;
+                            }
+                        }
+                        let bounce_in = alb * gathered * bounce_rho;
+                        fr[f] = (direct_ref[i][f] + bounce_in).min(Vec3::splat(32.0));
+                    }
+                    out.push((i, fr));
                 }
+                out
+            };
+
+            for (i, fr) in surf_results {
+                next_face_rad[i] = fr;
             }
             std::mem::swap(&mut cur_face_rad, &mut next_face_rad);
         }
 
         // Collapse directional faces into `grid.radiance[i]` for GPU 3D mip pyramid upload.
-        // If a thin 2-sided shell has an exterior sky-exposed face and an enclosed interior face,
-        // suppress the exterior sky face so roof/outside sky never bleeds through thin ceilings.
         for &(i, _pos, active_mask) in &surface_voxels {
             let has_enclosed_face = (0..6).any(|f| {
                 (active_mask & (1u8 << f)) != 0 && face_sky_vis[i][f] < 0.05
@@ -939,8 +1075,6 @@ impl VoxelGiGrid {
                     continue;
                 }
                 let r = cur_face_rad[i][f];
-                // Weight active interior faces by peak channel so an unlit back-face of a
-                // 1-voxel-thin wall never halves the lit front-face bounce radiance.
                 let w = r.x.max(r.y).max(r.z) + 0.015;
                 sum += r * w;
                 w_sum += w;
@@ -948,172 +1082,343 @@ impl VoxelGiGrid {
             grid.radiance[i] = if w_sum > 0.0 { sum / w_sum } else { Vec3::ZERO };
         }
 
-        // 4. GoyGI-grade L1 Spherical Harmonics (E/pi = A + B.n) Air-Probe Volume
-        //    - Every open air voxel probes the full sphere with a deterministic 32-ray Fibonacci
-        //      sphere (zero spatial hash noise / zero ceiling blotches), reading ONLY the opposing
-        //      face of hit solid voxels (`opacity >= 0.55`, `cur_face_rad[hi][hf]`) so outdoor
-        //      lights/sky behind thin doors or ceilings NEVER bleed into interior air, while thin
-        //      fractional mullions (`opacity < 0.55`) stay open to window light!
-        //    - Two passes of edge-aware 6-neighbor denoise produce silky-smooth studio gradients.
-        const FIB_N: usize = 64;
-        let inv_n = 1.0 / (FIB_N as f32);
-        let mut fib_dirs = [Vec3::Y; FIB_N];
-        for (k, slot) in fib_dirs.iter_mut().enumerate() {
-            let zk = 1.0 - 2.0 * (k as f32 + 0.5) * inv_n;
-            let rk = (1.0 - zk * zk).max(0.0).sqrt();
-            let phi = 2.399_963_2 * (k as f32);
-            *slot = Vec3::new(rk * phi.cos(), zk, rk * phi.sin());
-        }
-        let probe_max_dist = (max_diag * 0.70).clamp(4.0, 26.0);
-        let probe_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.85).max(0.07);
-        let probe_max_steps = ((probe_max_dist / probe_step).ceil() as usize).clamp(8, 64);
-        let inv_pi = std::f32::consts::FRAC_1_PI;
-        let sky_scale = gi.sky_strength.clamp(0.0, 2.0) * 0.16 * inv_pi;
-
-        let mut raw_r = vec![[0.0f32; 4]; VOXEL_COUNT];
-        let mut raw_g = vec![[0.0f32; 4]; VOXEL_COUNT];
-        let mut raw_b = vec![[0.0f32; 4]; VOXEL_COUNT];
-        let mut air_sky_vis = vec![0.0f32; VOXEL_COUNT];
-
-        for z in 0..VOXEL_DIM_Z {
-            for y in 0..VOXEL_DIM_Y {
-                for x in 0..VOXEL_DIM_X {
-                    let i = Self::idx(x, y, z);
-                    if grid.opacity[i] >= 0.55 {
-                        continue;
+        // 4. High-Speed Live Two-Tier L1 Spherical Harmonics (E/pi = A + B.n) Air-Probe Volume
+        //    - Near-surface air voxels (within 2 voxels of any solid surface): full-res probing
+        //      with golden-angle rotating Fibonacci sphere (24 rays cold / 16 rays live relight),
+        //      grid-space adaptive raymarching (<=18 steps), precomputed 3-axis face weights & sky.
+        //    - Deep open air voxels (>=3 voxels from any wall): sparse 2x2x2 even-lattice probing
+        //      + trilinear upsampling (8x fewer deep-air probes, zero wall-straddling leaks!).
+        //    - Multi-threaded across Z-slices via std::thread::scope.
+        //    - 5-pass zero-allocation separable X->Y->Z edge-aware 1D diffusion + 3-pass dilation.
+        let mut near_surface = vec![false; VOXEL_COUNT];
+        for &(i, _pos, _mask) in &surface_voxels {
+            let sx = i % VOXEL_DIM_X;
+            let rem = i / VOXEL_DIM_X;
+            let sy = rem % VOXEL_DIM_Y;
+            let sz = rem / VOXEL_DIM_Y;
+            let x0 = sx.saturating_sub(2);
+            let x1 = (sx + 2).min(VOXEL_DIM_X - 1);
+            let y0 = sy.saturating_sub(2);
+            let y1 = (sy + 2).min(VOXEL_DIM_Y - 1);
+            let z0 = sz.saturating_sub(2);
+            let z1 = (sz + 2).min(VOXEL_DIM_Z - 1);
+            for zz in z0..=z1 {
+                for yy in y0..=y1 {
+                    let row = (zz * VOXEL_DIM_Y + yy) * VOXEL_DIM_X;
+                    for xx in x0..=x1 {
+                        near_surface[row + xx] = true;
                     }
-                    let pos = grid.voxel_center(x, y, z);
-
-                    let mut sh_r = [0.0f32; 4];
-                    let mut sh_g = [0.0f32; 4];
-                    let mut sh_b = [0.0f32; 4];
-                    let mut sky_hits = 0.0f32;
-
-                    for &dir in &fib_dirs {
-                        let mut t = probe_step * 0.65;
-                        let mut hit = false;
-                        let mut rad = Vec3::ZERO;
-                        for _ in 0..probe_max_steps {
-                            if t >= probe_max_dist {
-                                break;
-                            }
-                            let p = pos + dir * t;
-                            let g = grid.world_to_grid(p);
-                            if g.x < 0.0
-                                || g.y < 0.0
-                                || g.z < 0.0
-                                || g.x >= VOXEL_DIM_X as f32
-                                || g.y >= VOXEL_DIM_Y as f32
-                                || g.z >= VOXEL_DIM_Z as f32
-                            {
-                                break;
-                            }
-                            let ix = (g.x as usize).min(VOXEL_DIM_X - 1);
-                            let iy = (g.y as usize).min(VOXEL_DIM_Y - 1);
-                            let iz = (g.z as usize).min(VOXEL_DIM_Z - 1);
-                            let hi = Self::idx(ix, iy, iz);
-                            if grid.opacity[hi] >= 0.55 {
-                                hit = true;
-                                let inv_dir = -dir;
-                                let mut h_rad = Vec3::ZERO;
-                                let mut w_sum = 0.0f32;
-                                for hf in 0..6 {
-                                    let nd = CARDINAL_DIRS[hf].dot(inv_dir);
-                                    if nd > 0.05 {
-                                        h_rad += cur_face_rad[hi][hf] * nd;
-                                        w_sum += nd;
-                                    }
-                                }
-                                if w_sum > 1e-4 {
-                                    rad = h_rad / w_sum;
-                                }
-                                break;
-                            }
-                            t += probe_step;
-                        }
-                        if !hit {
-                            if dir.y > 0.05 {
-                                sky_hits += 1.0;
-                            }
-                            if sky_scale > 1e-6 {
-                                rad = sky_sh.evaluate_irradiance(dir).max(Vec3::ZERO) * sky_scale;
-                            }
-                        }
-                        // Exact L1 SH projection of E/pi: A = (1/N) sum L_k, B = (2/N) sum L_k * dir
-                        let w0 = inv_n;
-                        let w1 = 2.0 * inv_n;
-                        sh_r[0] += rad.x * w0;
-                        sh_r[1] += rad.x * dir.x * w1;
-                        sh_r[2] += rad.x * dir.y * w1;
-                        sh_r[3] += rad.x * dir.z * w1;
-
-                        sh_g[0] += rad.y * w0;
-                        sh_g[1] += rad.y * dir.x * w1;
-                        sh_g[2] += rad.y * dir.y * w1;
-                        sh_g[3] += rad.y * dir.z * w1;
-
-                        sh_b[0] += rad.z * w0;
-                        sh_b[1] += rad.z * dir.x * w1;
-                        sh_b[2] += rad.z * dir.y * w1;
-                        sh_b[3] += rad.z * dir.z * w1;
-                    }
-                    raw_r[i] = sh_r;
-                    raw_g[i] = sh_g;
-                    raw_b[i] = sh_b;
-                    air_sky_vis[i] = sky_hits * inv_n;
                 }
             }
         }
 
-        // Four passes of edge-aware 6-neighbor spatial denoise over air voxels (never crosses solid walls)
-        for pass in 0..12 {
-            let (src_r, src_g, src_b) = if pass == 0 {
-                (&raw_r, &raw_g, &raw_b)
+        let is_cold = grid.probe_frame_index == 0;
+        let fib_n: usize = if is_cold { 24 } else { 16 };
+        let phi_offset = (grid.probe_frame_index as f32) * 2.399_963_2;
+        let inv_n = 1.0 / (fib_n as f32);
+        let probe_max_dist = (max_diag * 0.70).clamp(4.0, 26.0);
+        let probe_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.90).max(0.07);
+        let inv_pi = std::f32::consts::FRAC_1_PI;
+        let sky_scale = gi.sky_strength.clamp(0.0, 2.0) * 0.16 * inv_pi;
+
+        #[derive(Clone, Copy)]
+        struct PrecompProbeRay {
+            dir: Vec3,
+            dgx: f32,
+            dgy: f32,
+            dgz: f32,
+            fx: usize,
+            fy: usize,
+            fz: usize,
+            wx: f32,
+            wy: f32,
+            wz: f32,
+            sky_rad: Vec3,
+            is_upper: bool,
+        }
+        let mut fib_rays = Vec::with_capacity(fib_n);
+        for k in 0..fib_n {
+            let zk = 1.0 - 2.0 * (k as f32 + 0.5) * inv_n;
+            let rk = (1.0 - zk * zk).max(0.0).sqrt();
+            let phi = 2.399_963_2 * (k as f32) + phi_offset;
+            let dir = Vec3::new(rk * phi.cos(), zk, rk * phi.sin());
+            let (fx, fy, fz, wx, wy, wz) = make_face_weights(dir);
+            let sky_rad = if sky_scale > 1e-6 {
+                sky_sh.evaluate_irradiance(dir).max(Vec3::ZERO) * sky_scale
             } else {
-                (&grid.sh_l1_r, &grid.sh_l1_g, &grid.sh_l1_b)
+                Vec3::ZERO
             };
-            let mut dst_r = vec![[0.0f32; 4]; VOXEL_COUNT];
-            let mut dst_g = vec![[0.0f32; 4]; VOXEL_COUNT];
-            let mut dst_b = vec![[0.0f32; 4]; VOXEL_COUNT];
+            fib_rays.push(PrecompProbeRay {
+                dir,
+                dgx: dir.x * probe_step * inv_vs.x,
+                dgy: dir.y * probe_step * inv_vs.y,
+                dgz: dir.z * probe_step * inv_vs.z,
+                fx, fy, fz, wx, wy, wz,
+                sky_rad,
+                is_upper: dir.y > 0.05,
+            });
+        }
+
+        let mut buf_r = vec![[0.0f32; 4]; VOXEL_COUNT];
+        let mut buf_g = vec![[0.0f32; 4]; VOXEL_COUNT];
+        let mut buf_b = vec![[0.0f32; 4]; VOXEL_COUNT];
+        let mut air_sky_vis = vec![0.0f32; VOXEL_COUNT];
+
+        let slice_elems = VOXEL_DIM_X * VOXEL_DIM_Y;
+        let z_per_thread = (VOXEL_DIM_Z + num_threads - 1) / num_threads;
+        let opacity_ref = &grid.opacity;
+        let near_ref = &near_surface;
+        let cur_ref = &cur_face_rad;
+        let rays_ref = &fib_rays;
+
+        std::thread::scope(|s| {
+            let mut r_rest = buf_r.as_mut_slice();
+            let mut g_rest = buf_g.as_mut_slice();
+            let mut b_rest = buf_b.as_mut_slice();
+            let mut v_rest = air_sky_vis.as_mut_slice();
+
+            for tid in 0..num_threads {
+                let z_start = tid * z_per_thread;
+                if z_start >= VOXEL_DIM_Z {
+                    break;
+                }
+                let z_end = (z_start + z_per_thread).min(VOXEL_DIM_Z);
+                let count = (z_end - z_start) * slice_elems;
+                let (r_chunk, r_next) = r_rest.split_at_mut(count);
+                let (g_chunk, g_next) = g_rest.split_at_mut(count);
+                let (b_chunk, b_next) = b_rest.split_at_mut(count);
+                let (v_chunk, v_next) = v_rest.split_at_mut(count);
+                r_rest = r_next;
+                g_rest = g_next;
+                b_rest = b_next;
+                v_rest = v_next;
+
+                s.spawn(move || {
+                    for z in z_start..z_end {
+                        let gz0 = z as f32 + 0.5;
+                        for y in 0..VOXEL_DIM_Y {
+                            let gy0 = y as f32 + 0.5;
+                            let local_row = ((z - z_start) * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                            let global_row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                            for x in 0..VOXEL_DIM_X {
+                                let i = global_row + x;
+                                if opacity_ref[i] >= 0.55 {
+                                    continue;
+                                }
+                                let is_near = near_ref[i];
+                                if !is_near && ((x | y | z) & 1) != 0 {
+                                    continue;
+                                }
+                                let gx0 = x as f32 + 0.5;
+                                let ray_step_stride = if is_near { 1 } else { 2 };
+                                let used_rays = (rays_ref.len() + ray_step_stride - 1) / ray_step_stride;
+                                let w0 = 1.0 / (used_rays as f32);
+                                let w1 = 2.0 * w0;
+
+                                let mut sh_r = [0.0f32; 4];
+                                let mut sh_g = [0.0f32; 4];
+                                let mut sh_b = [0.0f32; 4];
+                                let mut sky_hits = 0.0f32;
+
+                                let mut r_idx = 0;
+                                while r_idx < rays_ref.len() {
+                                    let ray = &rays_ref[r_idx];
+                                    r_idx += ray_step_stride;
+                                    let mut gx = gx0 + ray.dgx * 0.65;
+                                    let mut gy = gy0 + ray.dgy * 0.65;
+                                    let mut gz = gz0 + ray.dgz * 0.65;
+                                    let mut t = probe_step * 0.65;
+                                    let mut hit = false;
+                                    let mut rad = Vec3::ZERO;
+
+                                    for _ in 0..48 {
+                                        if t >= probe_max_dist
+                                            || gx < 0.0
+                                            || gy < 0.0
+                                            || gz < 0.0
+                                            || gx >= dim_x_f
+                                            || gy >= dim_y_f
+                                            || gz >= dim_z_f
+                                        {
+                                            break;
+                                        }
+                                        let hi = ((gz as usize) * VOXEL_DIM_Y + (gy as usize))
+                                            * VOXEL_DIM_X
+                                            + (gx as usize);
+                                        if opacity_ref[hi] >= 0.55 {
+                                            hit = true;
+                                            rad = cur_ref[hi][ray.fx] * ray.wx
+                                                + cur_ref[hi][ray.fy] * ray.wy
+                                                + cur_ref[hi][ray.fz] * ray.wz;
+                                            break;
+                                        }
+                                        gx += ray.dgx;
+                                        gy += ray.dgy;
+                                        gz += ray.dgz;
+                                        t += probe_step;
+                                    }
+                                    if !hit {
+                                        if ray.is_upper {
+                                            sky_hits += 1.0;
+                                        }
+                                        rad = ray.sky_rad;
+                                    }
+                                    let d = ray.dir;
+                                    sh_r[0] += rad.x * w0;
+                                    sh_r[1] += rad.x * d.x * w1;
+                                    sh_r[2] += rad.x * d.y * w1;
+                                    sh_r[3] += rad.x * d.z * w1;
+
+                                    sh_g[0] += rad.y * w0;
+                                    sh_g[1] += rad.y * d.x * w1;
+                                    sh_g[2] += rad.y * d.y * w1;
+                                    sh_g[3] += rad.y * d.z * w1;
+
+                                    sh_b[0] += rad.z * w0;
+                                    sh_b[1] += rad.z * d.x * w1;
+                                    sh_b[2] += rad.z * d.y * w1;
+                                    sh_b[3] += rad.z * d.z * w1;
+                                }
+                                let li = local_row + x;
+                                r_chunk[li] = sh_r;
+                                g_chunk[li] = sh_g;
+                                b_chunk[li] = sh_b;
+                                v_chunk[li] = sky_hits * w0;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        // Trilinearly fill odd deep-air voxels (>=3 voxels from every solid surface) from the even lattice.
+        for z in 0..VOXEL_DIM_Z {
+            let z0 = z & !1;
+            let z1 = (z0 + 2).min(VOXEL_DIM_Z - 1);
+            let fz = if (z & 1) != 0 && z1 > z0 { 0.5 } else { 0.0 };
+            for y in 0..VOXEL_DIM_Y {
+                let y0 = y & !1;
+                let y1 = (y0 + 2).min(VOXEL_DIM_Y - 1);
+                let fy = if (y & 1) != 0 && y1 > y0 { 0.5 } else { 0.0 };
+                let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                for x in 0..VOXEL_DIM_X {
+                    if ((x | y | z) & 1) == 0 {
+                        continue;
+                    }
+                    let i = row + x;
+                    if near_surface[i] || grid.opacity[i] >= 0.55 {
+                        continue;
+                    }
+                    let x0 = x & !1;
+                    let x1 = (x0 + 2).min(VOXEL_DIM_X - 1);
+                    let fx = if (x & 1) != 0 && x1 > x0 { 0.5 } else { 0.0 };
+                    let mut sr = [0.0f32; 4];
+                    let mut sg = [0.0f32; 4];
+                    let mut sb = [0.0f32; 4];
+                    let mut sv = 0.0f32;
+                    let mut w_tot = 0.0f32;
+                    for dz in 0..2 {
+                        let wz = if dz == 0 { 1.0 - fz } else { fz };
+                        if wz == 0.0 { continue; }
+                        let zz = if dz == 0 { z0 } else { z1 };
+                        for dy in 0..2 {
+                            let wy = if dy == 0 { 1.0 - fy } else { fy };
+                            if wy == 0.0 { continue; }
+                            let yy = if dy == 0 { y0 } else { y1 };
+                            for dx in 0..2 {
+                                let wx = if dx == 0 { 1.0 - fx } else { fx };
+                                if wx == 0.0 { continue; }
+                                let xx = if dx == 0 { x0 } else { x1 };
+                                let ni = Self::idx(xx, yy, zz);
+                                if grid.opacity[ni] >= 0.55 { continue; }
+                                let w = wx * wy * wz;
+                                for c in 0..4 {
+                                    sr[c] += buf_r[ni][c] * w;
+                                    sg[c] += buf_g[ni][c] * w;
+                                    sb[c] += buf_b[ni][c] * w;
+                                }
+                                sv += air_sky_vis[ni] * w;
+                                w_tot += w;
+                            }
+                        }
+                    }
+                    if w_tot > 0.0 {
+                        let inv_w = 1.0 / w_tot;
+                        for c in 0..4 {
+                            buf_r[i][c] = sr[c] * inv_w;
+                            buf_g[i][c] = sg[c] * inv_w;
+                            buf_b[i][c] = sb[c] * inv_w;
+                        }
+                        air_sky_vis[i] = sv * inv_w;
+                    }
+                }
+            }
+        }
+
+        // 5 passes of zero-allocation separable X -> Y -> Z edge-aware 1D diffusion over air voxels.
+        // Reuses (buf_r/g/b) and (grid.sh_l1_r/g/b) as ping-pong buffers (zero per-pass allocations).
+        let diffuse_1d = |axis: usize,
+                          opacity: &[f32],
+                          sky_v: &[f32],
+                          src_r: &[[f32; 4]],
+                          src_g: &[[f32; 4]],
+                          src_b: &[[f32; 4]],
+                          dst_r: &mut [[f32; 4]],
+                          dst_g: &mut [[f32; 4]],
+                          dst_b: &mut [[f32; 4]]| {
+            let stride = match axis {
+                0 => 1usize,
+                1 => VOXEL_DIM_X,
+                _ => VOXEL_DIM_X * VOXEL_DIM_Y,
+            };
+            const W_NEIGHBOR: f32 = 0.88;
             for z in 0..VOXEL_DIM_Z {
                 for y in 0..VOXEL_DIM_Y {
+                    let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
                     for x in 0..VOXEL_DIM_X {
-                        let i = Self::idx(x, y, z);
-                        if grid.opacity[i] >= 0.55 {
+                        let i = row + x;
+                        if opacity[i] >= 0.55 {
+                            dst_r[i] = [0.0; 4];
+                            dst_g[i] = [0.0; 4];
+                            dst_b[i] = [0.0; 4];
                             continue;
                         }
                         let mut sr = src_r[i];
                         let mut sg = src_g[i];
                         let mut sb = src_b[i];
                         let mut w_tot = 1.0f32;
-                        let self_enclosed = air_sky_vis[i] < 0.05;
-                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
-                            let nx = x as isize + dx;
-                            let ny = y as isize + dy;
-                            let nz = z as isize + dz;
-                            if nx < 0
-                                || ny < 0
-                                || nz < 0
-                                || nx >= VOXEL_DIM_X as isize
-                                || ny >= VOXEL_DIM_Y as isize
-                                || nz >= VOXEL_DIM_Z as isize
-                            {
-                                continue;
+                        let self_enclosed = sky_v[i] < 0.05;
+                        let coord = match axis {
+                            0 => x,
+                            1 => y,
+                            _ => z,
+                        };
+                        let limit = match axis {
+                            0 => VOXEL_DIM_X,
+                            1 => VOXEL_DIM_Y,
+                            _ => VOXEL_DIM_Z,
+                        };
+                        if coord > 0 {
+                            let ni = i - stride;
+                            if opacity[ni] < 0.55 && !(self_enclosed && sky_v[ni] > 0.45) {
+                                for c in 0..4 {
+                                    sr[c] += src_r[ni][c] * W_NEIGHBOR;
+                                    sg[c] += src_g[ni][c] * W_NEIGHBOR;
+                                    sb[c] += src_b[ni][c] * W_NEIGHBOR;
+                                }
+                                w_tot += W_NEIGHBOR;
                             }
-                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                            if grid.opacity[ni] >= 0.55 {
-                                continue;
+                        }
+                        if coord + 1 < limit {
+                            let ni = i + stride;
+                            if opacity[ni] < 0.55 && !(self_enclosed && sky_v[ni] > 0.45) {
+                                for c in 0..4 {
+                                    sr[c] += src_r[ni][c] * W_NEIGHBOR;
+                                    sg[c] += src_g[ni][c] * W_NEIGHBOR;
+                                    sb[c] += src_b[ni][c] * W_NEIGHBOR;
+                                }
+                                w_tot += W_NEIGHBOR;
                             }
-                            if self_enclosed && air_sky_vis[ni] > 0.45 {
-                                continue;
-                            }
-                            let w = 0.82f32;
-                            for c in 0..4 {
-                                sr[c] += src_r[ni][c] * w;
-                                sg[c] += src_g[ni][c] * w;
-                                sb[c] += src_b[ni][c] * w;
-                            }
-                            w_tot += w;
                         }
                         let inv_w = 1.0 / w_tot;
                         for c in 0..4 {
@@ -1124,25 +1429,49 @@ impl VoxelGiGrid {
                     }
                 }
             }
-            grid.sh_l1_r = dst_r;
-            grid.sh_l1_g = dst_g;
-            grid.sh_l1_b = dst_b;
-        }
+        };
 
-        // Solid voxels copy their open air neighbors across 3 dilation passes (preferring
-        // enclosed interior air neighbors so thin ceilings/doors/walls never pull exterior sky,
-        // and deep solid fixture/corner voxels never stay 0.0 to cause dark trilinear blobs).
+        // 5 passes x 3 axes = 15 odd-count 1D steps: buf -> sh_l1 -> buf -> sh_l1 ... ends in sh_l1!
+        let mut src_is_buf = true;
+        for _ in 0..5 {
+            for axis in 0..3 {
+                if src_is_buf {
+                    diffuse_1d(
+                        axis,
+                        &grid.opacity,
+                        &air_sky_vis,
+                        &buf_r, &buf_g, &buf_b,
+                        &mut grid.sh_l1_r, &mut grid.sh_l1_g, &mut grid.sh_l1_b,
+                    );
+                } else {
+                    diffuse_1d(
+                        axis,
+                        &grid.opacity,
+                        &air_sky_vis,
+                        &grid.sh_l1_r, &grid.sh_l1_g, &grid.sh_l1_b,
+                        &mut buf_r, &mut buf_g, &mut buf_b,
+                    );
+                }
+                src_is_buf = !src_is_buf;
+            }
+        }
+        // After 15 steps (odd), the final diffused result is already in grid.sh_l1_r/g/b!
+
+        // Solid voxels copy their open air neighbors across 3 dilation passes reusing buf_r/g/b
+        // as zero-allocation ping-pong scratch buffers.
         let mut valid_sh: Vec<bool> = (0..VOXEL_COUNT).map(|i| grid.opacity[i] < 0.55).collect();
+        let mut next_valid = valid_sh.clone();
         for _dilate in 0..3 {
-            let prev_valid = valid_sh.clone();
-            let prev_r = grid.sh_l1_r.clone();
-            let prev_g = grid.sh_l1_g.clone();
-            let prev_b = grid.sh_l1_b.clone();
+            buf_r.copy_from_slice(&grid.sh_l1_r);
+            buf_g.copy_from_slice(&grid.sh_l1_g);
+            buf_b.copy_from_slice(&grid.sh_l1_b);
+            next_valid.copy_from_slice(&valid_sh);
             for z in 0..VOXEL_DIM_Z {
                 for y in 0..VOXEL_DIM_Y {
+                    let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
                     for x in 0..VOXEL_DIM_X {
-                        let i = Self::idx(x, y, z);
-                        if prev_valid[i] {
+                        let i = row + x;
+                        if valid_sh[i] {
                             continue;
                         }
                         let mut has_enclosed_air = false;
@@ -1150,9 +1479,7 @@ impl VoxelGiGrid {
                             let nx = x as isize + dx;
                             let ny = y as isize + dy;
                             let nz = z as isize + dz;
-                            if nx < 0
-                                || ny < 0
-                                || nz < 0
+                            if nx < 0 || ny < 0 || nz < 0
                                 || nx >= VOXEL_DIM_X as isize
                                 || ny >= VOXEL_DIM_Y as isize
                                 || nz >= VOXEL_DIM_Z as isize
@@ -1160,7 +1487,7 @@ impl VoxelGiGrid {
                                 continue;
                             }
                             let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                            if prev_valid[ni] && air_sky_vis[ni] < 0.18 {
+                            if valid_sh[ni] && air_sky_vis[ni] < 0.18 {
                                 has_enclosed_air = true;
                                 break;
                             }
@@ -1173,9 +1500,7 @@ impl VoxelGiGrid {
                             let nx = x as isize + dx;
                             let ny = y as isize + dy;
                             let nz = z as isize + dz;
-                            if nx < 0
-                                || ny < 0
-                                || nz < 0
+                            if nx < 0 || ny < 0 || nz < 0
                                 || nx >= VOXEL_DIM_X as isize
                                 || ny >= VOXEL_DIM_Y as isize
                                 || nz >= VOXEL_DIM_Z as isize
@@ -1183,16 +1508,16 @@ impl VoxelGiGrid {
                                 continue;
                             }
                             let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                            if !prev_valid[ni] {
+                            if !valid_sh[ni] {
                                 continue;
                             }
                             if has_enclosed_air && air_sky_vis[ni] > 0.30 {
                                 continue;
                             }
                             for c in 0..4 {
-                                sr[c] += prev_r[ni][c];
-                                sg[c] += prev_g[ni][c];
-                                sb[c] += prev_b[ni][c];
+                                sr[c] += buf_r[ni][c];
+                                sg[c] += buf_g[ni][c];
+                                sb[c] += buf_b[ni][c];
                             }
                             cnt += 1.0;
                         }
@@ -1203,12 +1528,15 @@ impl VoxelGiGrid {
                                 grid.sh_l1_g[i][c] = sg[c] * inv_c;
                                 grid.sh_l1_b[i][c] = sb[c] * inv_c;
                             }
-                            valid_sh[i] = true;
+                            next_valid[i] = true;
                         }
                     }
                 }
             }
+            std::mem::swap(&mut valid_sh, &mut next_valid);
         }
+
+        grid.probe_frame_index = grid.probe_frame_index.wrapping_add(1);
     }
 
     /// Seeds this grid's initial radiance from a previous frame's voxel grid so temporal
