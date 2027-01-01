@@ -137,6 +137,13 @@ pub const DOC_BB_SCRIPT_REFERENCE: &str = r#"# BludosBittenEngine `.bb` Script L
 - `input_x() -> f64`, `input_y() -> f64`, `is_pressed(code: i32) -> f64`
 - `is_action_down(name: str) -> f64`, `is_action_just_pressed(name: str) -> f64`, `action_strength(name: str) -> f64`
 - `is_key_down(key: str) -> f64`, `is_key_just_pressed(key: str) -> f64`
+- Mouse: `mouse_x()`, `mouse_y()`, `mouse_dx()`, `mouse_dy()`, `is_mouse_down(btn)`, `is_mouse_just_pressed(btn)`
+- Gamepad: `gamepad_axis_x()`, `gamepad_axis_y()`, `is_gamepad_pressed(name)`, `gamepad_connected()`
+- Touch: `touch_count()`, `touch_x(i)`, `touch_y(i)`, `touch_down(i)`, `touch_just_pressed(i)`
+- Overlaps: `overlap_sphere_count/node`, `overlap_box_count/node`
+- Project: `project_get_num/text`, `project_set_num/text`
+- Audio buses: `set_bus_volume(name, vol)`, `get_bus_volume(name)`
+- `wait(seconds)` yields the current hook
 - `play_sound(id: i32)`, `stop_sound(id: i32)`, `play_sound_3d(id: i32, x, y, z, vol)`, `vibrate(ms: i32, amp: f64)`
 - `nav_move_to(id: i32, x, y, z, speed)`, `nav_stop(id: i32)`, `nav_remaining(id: i32) -> f64`, `nav_add_link(ax, ay, az, bx, by, bz, bidir: i32)`
 - `ai_register(id: i32, sight_range: f64, hear_range: f64)`, `ai_notify_sound(x, y, z, loudness)`, `ai_set_peek(id, x, y, z)`, `ai_get_state(id: i32) -> i32`

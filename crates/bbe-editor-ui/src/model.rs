@@ -4374,6 +4374,80 @@ pub struct ProjectSettings {
     pub windows_template_path: String,
     #[serde(default)]
     pub custom_icon_path: String,
+    #[serde(default = "default_main_scene")]
+    pub main_scene: String,
+    #[serde(default = "default_window_width")]
+    pub window_width: u32,
+    #[serde(default = "default_window_height")]
+    pub window_height: u32,
+    #[serde(default = "default_window_mode")]
+    pub window_mode: String,
+    #[serde(default = "default_vsync_true")]
+    pub vsync: bool,
+    #[serde(default = "default_gi_quality")]
+    pub gi_quality: String,
+    #[serde(default = "default_audio_buses")]
+    pub audio_buses: Vec<AudioBusSetting>,
+    #[serde(default)]
+    pub windows_exe_name: String,
+    #[serde(default)]
+    pub linux_binary_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioBusSetting {
+    pub name: String,
+    pub volume: f32,
+    pub muted: bool,
+}
+
+fn default_main_scene() -> String {
+    "main.scene".to_string()
+}
+
+fn default_window_width() -> u32 {
+    1280
+}
+
+fn default_window_height() -> u32 {
+    720
+}
+
+fn default_window_mode() -> String {
+    "Windowed".to_string()
+}
+
+fn default_vsync_true() -> bool {
+    true
+}
+
+fn default_gi_quality() -> String {
+    "studio".to_string()
+}
+
+pub fn default_audio_buses() -> Vec<AudioBusSetting> {
+    vec![
+        AudioBusSetting {
+            name: "sfx".to_string(),
+            volume: 1.0,
+            muted: false,
+        },
+        AudioBusSetting {
+            name: "music".to_string(),
+            volume: 1.0,
+            muted: false,
+        },
+        AudioBusSetting {
+            name: "ambient".to_string(),
+            volume: 1.0,
+            muted: false,
+        },
+        AudioBusSetting {
+            name: "voice".to_string(),
+            volume: 1.0,
+            muted: false,
+        },
+    ]
 }
 
 fn default_version_code() -> u32 {
@@ -4495,6 +4569,15 @@ impl Default for ProjectSettings {
             android_template_path: String::new(),
             windows_template_path: String::new(),
             custom_icon_path: String::new(),
+            main_scene: default_main_scene(),
+            window_width: default_window_width(),
+            window_height: default_window_height(),
+            window_mode: default_window_mode(),
+            vsync: default_vsync_true(),
+            gi_quality: default_gi_quality(),
+            audio_buses: default_audio_buses(),
+            windows_exe_name: String::new(),
+            linux_binary_name: String::new(),
         }
     }
 }
@@ -4506,6 +4589,12 @@ impl ProjectSettings {
         sanitize_f32(&mut self.max_draw_distance, 0.0);
         sanitize_f32(&mut self.global_lod_bias, 0.0);
         sanitize_f32(&mut self.gravity_y, -9.81);
+        for bus in &mut self.audio_buses {
+            sanitize_f32(&mut bus.volume, 1.0);
+            bus.volume = bus.volume.clamp(0.0, 4.0);
+        }
+        self.window_width = self.window_width.clamp(320, 7680);
+        self.window_height = self.window_height.clamp(240, 4320);
     }
 
     pub fn ensure_physics_layers_initialized(&mut self) {

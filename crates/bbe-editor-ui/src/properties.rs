@@ -826,11 +826,34 @@ pub fn render_properties_card_with_all_assets(
                                                     match ev.kind {
                                                         bbe_bb::EditableVarKind::Number => {
                                                             let mut num = cur_str.parse::<f32>().unwrap_or(0.0);
-                                                            let dr = kv_drag_row(ui, split_x, &ev.name, &mut num, -10000.0..=10000.0, 0.1, 2, "");
-                                                            if dr.changed {
-                                                                node.custom_properties.insert(ev.name.clone(), format!("{num:.3}"));
+                                                            let range = match &ev.hint {
+                                                                Some(bbe_bb::ExportHint::Range { min, max }) => {
+                                                                    (*min as f32)..=(*max as f32)
+                                                                }
+                                                                _ => -10000.0..=10000.0,
+                                                            };
+                                                            if let Some(bbe_bb::ExportHint::Enum(names)) = &ev.hint {
+                                                                let mut idx = num.round() as usize;
+                                                                kv_row(ui, split_x, &ev.name, |ui| {
+                                                                    egui::ComboBox::from_id_salt(format!("bb_enum_{}", ev.name))
+                                                                        .selected_text(names.get(idx).cloned().unwrap_or_else(|| format!("{idx}")))
+                                                                        .show_ui(ui, |ui| {
+                                                                            for (i, name) in names.iter().enumerate() {
+                                                                                if ui.selectable_label(idx == i, name).clicked() {
+                                                                                    idx = i;
+                                                                                    node.custom_properties.insert(ev.name.clone(), format!("{i}"));
+                                                                                    t.mark_discrete();
+                                                                                }
+                                                                            }
+                                                                        });
+                                                                });
+                                                            } else {
+                                                                let dr = kv_drag_row(ui, split_x, &ev.name, &mut num, range, 0.1, 2, "");
+                                                                if dr.changed {
+                                                                    node.custom_properties.insert(ev.name.clone(), format!("{num:.3}"));
+                                                                }
+                                                                t.merge(dr);
                                                             }
-                                                            t.merge(dr);
                                                         }
                                                         bbe_bb::EditableVarKind::Bool => {
                                                             let mut bv = cur_str == "true";

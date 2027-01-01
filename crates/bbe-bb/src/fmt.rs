@@ -24,6 +24,25 @@ fn fmt_program(prog: &Program) -> String {
                 }
                 out.push_str("}\n");
             }
+            Item::Global(g) => {
+                if g.exported {
+                    out.push_str("export ");
+                }
+                let kw = if g.mutable { "bite" } else { "lock" };
+                let ty_str = g
+                    .ty
+                    .as_ref()
+                    .map(|t| format!(": {}", fmt_ty(t)))
+                    .unwrap_or_default();
+                out.push_str(&format!("{} {}{} = {}\n", kw, g.name, ty_str, fmt_expr(&g.init)));
+            }
+            Item::Enum(e) => {
+                out.push_str(&format!("enum {} {{\n", e.name));
+                for (name, value) in &e.variants {
+                    out.push_str(&format!("    {} = {}\n", name, value));
+                }
+                out.push_str("}\n");
+            }
         }
     }
     out
@@ -201,6 +220,23 @@ fn fmt_expr(e: &Expr) -> String {
         ExprKind::Vec3Lit { x, y, z } => {
             format!("vec3({}, {}, {})", fmt_expr(x), fmt_expr(y), fmt_expr(z))
         }
+        ExprKind::Vec2Lit { x, y } => format!("vec2({}, {})", fmt_expr(x), fmt_expr(y)),
+        ExprKind::ColorLit { r, g, b, a } => {
+            format!(
+                "color({}, {}, {}, {})",
+                fmt_expr(r),
+                fmt_expr(g),
+                fmt_expr(b),
+                fmt_expr(a)
+            )
+        }
+        ExprKind::MapLit(entries) => {
+            let parts: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| format!("{}: {}", fmt_expr(k), fmt_expr(v)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
     }
 }
 
@@ -210,7 +246,10 @@ fn fmt_ty(t: &TypeAnn) -> String {
         TypeAnn::F64 => "num".into(),
         TypeAnn::Bool => "bool".into(),
         TypeAnn::Str => "text".into(),
+        TypeAnn::Vec2 => "vec2".into(),
         TypeAnn::Vec3 => "vec3".into(),
+        TypeAnn::Color => "color".into(),
+        TypeAnn::Map => "map".into(),
         TypeAnn::Void | TypeAnn::Inferred => "none".into(),
         TypeAnn::List(inner) => format!("list<{}>", fmt_ty(inner)),
         TypeAnn::Named(n) => n.clone(),

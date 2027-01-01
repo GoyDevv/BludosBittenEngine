@@ -6,10 +6,13 @@ pub enum TypeAnn {
     F64,
     Bool,
     Str,
+    Vec2,
     Vec3,
+    Color,
     Void,
     Inferred,
     List(Box<TypeAnn>),
+    Map,
     Named(String),
 }
 
@@ -72,10 +75,21 @@ pub enum ExprKind {
         index: Box<Expr>,
     },
     ListLit(Vec<Expr>),
+    MapLit(Vec<(Expr, Expr)>),
+    Vec2Lit {
+        x: Box<Expr>,
+        y: Box<Expr>,
+    },
     Vec3Lit {
         x: Box<Expr>,
         y: Box<Expr>,
         z: Box<Expr>,
+    },
+    ColorLit {
+        r: Box<Expr>,
+        g: Box<Expr>,
+        b: Box<Expr>,
+        a: Box<Expr>,
     },
 }
 
@@ -150,10 +164,39 @@ pub struct StructDecl {
     pub span: Span,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExportHint {
+    Range { min: f64, max: f64 },
+    Enum(Vec<String>),
+    File { ext: String },
+    Color,
+    Node,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalDecl {
+    pub name: String,
+    pub mutable: bool,
+    pub exported: bool,
+    pub ty: Option<TypeAnn>,
+    pub init: Expr,
+    pub hint: Option<ExportHint>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    pub variants: Vec<(String, i32)>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug)]
 pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
+    Global(GlobalDecl),
+    Enum(EnumDecl),
 }
 
 #[derive(Clone, Debug)]

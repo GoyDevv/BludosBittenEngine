@@ -517,7 +517,9 @@ impl PlaytestSession {
         let module = compile_source(script_source)
             .map_err(|diags| format_diagnostics(script_source, &diags))?;
 
-        let on_once = lookup_hook(&module, "on_once").or_else(|| lookup_hook(&module, "on_start"));
+        let on_once = lookup_hook(&module, "on_once")
+            .or_else(|| lookup_hook(&module, "on_start"))
+            .or_else(|| lookup_hook(&module, "on_ready"));
         let on_repeat = lookup_hook(&module, "on_repeat");
         let on_update = lookup_hook(&module, "on_update");
         let on_fixed_update = lookup_hook(&module, "on_fixed_update");
@@ -776,6 +778,33 @@ impl PlaytestSession {
         fixed_dt: f32,
     ) {
         self.physics.set_config(gravity_y, solver_iterations, fixed_dt);
+    }
+
+    pub fn apply_project_runtime_settings(
+        &mut self,
+        app_name: &str,
+        version_name: &str,
+        target_fps: u32,
+        gravity_y: f32,
+        window_width: u32,
+        window_height: u32,
+        vsync: bool,
+        gi_quality: &str,
+    ) {
+        let apply = |vm: &mut Vm| {
+            vm.set_host_project_text("app_name", app_name);
+            vm.set_host_project_text("version_name", version_name);
+            vm.set_host_project_num("target_fps", f64::from(target_fps));
+            vm.set_host_project_num("gravity_y", f64::from(gravity_y));
+            vm.set_host_project_num("window_width", f64::from(window_width));
+            vm.set_host_project_num("window_height", f64::from(window_height));
+            vm.set_host_project_num("vsync", if vsync { 1.0 } else { 0.0 });
+            vm.set_host_project_text("gi_quality", gi_quality);
+        };
+        apply(&mut self.vm);
+        for ns in &mut self.node_scripts {
+            apply(&mut ns.vm);
+        }
     }
 
     pub fn set_triggers(&mut self, triggers: Vec<TriggerZoneConfig>) {
@@ -1290,6 +1319,67 @@ impl PlaytestSession {
         if ix != 0.0 || iy != 0.0 || mask != 0 {
             self.set_input(ix, iy, mask);
         }
+        let mouse = self.input.mouse.position;
+        let delta = self.input.mouse.look_delta();
+        let mut buttons = 0u8;
+        let mut just = 0u8;
+        if self.input.mouse.is_pressed(bbe_input::MouseButton::Left) {
+            buttons |= 1;
+        }
+        if self.input.mouse.is_pressed(bbe_input::MouseButton::Right) {
+            buttons |= 2;
+        }
+        if self.input.mouse.is_pressed(bbe_input::MouseButton::Middle) {
+            buttons |= 4;
+        }
+        if self.input.mouse.just_pressed(bbe_input::MouseButton::Left) {
+            just |= 1;
+        }
+        if self.input.mouse.just_pressed(bbe_input::MouseButton::Right) {
+            just |= 2;
+        }
+        if self.input.mouse.just_pressed(bbe_input::MouseButton::Middle) {
+            just |= 4;
+        }
+        let ls = self.input.gamepad.left_stick();
+        let connected = ls.x.abs() > 0.0
+            || ls.y.abs() > 0.0
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::South)
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::East)
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::West)
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::North)
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::Start);
+        let mut pad_buttons = std::collections::HashSet::new();
+        let named = [
+            (bbe_input::GamepadButton::South, "south"),
+            (bbe_input::GamepadButton::East, "east"),
+            (bbe_input::GamepadButton::West, "west"),
+            (bbe_input::GamepadButton::North, "north"),
+            (bbe_input::GamepadButton::Start, "start"),
+            (bbe_input::GamepadButton::Select, "select"),
+        ];
+        for (btn, name) in named {
+            if self.input.gamepad.is_pressed(btn) {
+                pad_buttons.insert(name.to_string());
+            }
+        }
+        let mut touches = Vec::new();
+        let mut just_touch = Vec::new();
+        for p in self.input.touches.active_touches() {
+            touches.push([p.position.x, p.position.y]);
+            just_touch.push(matches!(p.phase, bbe_input::TouchPhase::Began));
+        }
+        self.vm.set_host_mouse(mouse.x, mouse.y, delta.x, delta.y, buttons, just);
+        self.vm
+            .set_host_gamepad(ls.x, ls.y, pad_buttons.clone(), connected);
+        self.vm.set_host_touches(touches.clone(), just_touch.clone());
+        for ns in &mut self.node_scripts {
+            ns.vm
+                .set_host_mouse(mouse.x, mouse.y, delta.x, delta.y, buttons, just);
+            ns.vm
+                .set_host_gamepad(ls.x, ls.y, pad_buttons.clone(), connected);
+            ns.vm.set_host_touches(touches.clone(), just_touch.clone());
+        }
     }
 
     /// Hot-reloads the main scene script without restarting physics or resetting node state.
@@ -1297,7 +1387,8 @@ impl PlaytestSession {
         let new_module = compile_source(new_source)
             .map_err(|diags| format_diagnostics(new_source, &diags))?;
         self.on_once = lookup_hook(&new_module, "on_once")
-            .or_else(|| lookup_hook(&new_module, "on_start"));
+            .or_else(|| lookup_hook(&new_module, "on_start"))
+            .or_else(|| lookup_hook(&new_module, "on_ready"));
         self.on_repeat = lookup_hook(&new_module, "on_repeat");
         self.on_update = lookup_hook(&new_module, "on_update");
         self.on_fixed_update = lookup_hook(&new_module, "on_fixed_update");
@@ -1381,7 +1472,9 @@ impl PlaytestSession {
             }
             let module = compile_source(&att.source)
                 .map_err(|diags| format!("Node #{}: {}", att.node_id, format_diagnostics(&att.source, &diags)))?;
-            let on_once = lookup_hook(&module, "on_once").or_else(|| lookup_hook(&module, "on_start"));
+            let on_once = lookup_hook(&module, "on_once")
+                .or_else(|| lookup_hook(&module, "on_start"))
+                .or_else(|| lookup_hook(&module, "on_ready"));
             let on_repeat = lookup_hook(&module, "on_repeat");
             let on_update = lookup_hook(&module, "on_update");
             let on_fixed_update = lookup_hook(&module, "on_fixed_update");
@@ -2372,10 +2465,10 @@ impl PlaytestSession {
         }
 
         let use_rapier_raycast = self.physics.collider_count() > 0;
-        let collider_aabbs: Vec<(u64, [f32; 3], [f32; 3])> = if use_rapier_raycast {
+        if use_rapier_raycast {
             self.physics.sync_query_pipeline();
-            Vec::new()
-        } else {
+        }
+        let collider_aabbs: Vec<(u64, [f32; 3], [f32; 3])> = {
             let mut aabbs = Vec::with_capacity(self.node_positions.len());
             for (&nid, &pos) in &self.node_positions {
                 let sc = self.node_scales.get(&nid).copied().unwrap_or([1.0; 3]);
@@ -2405,10 +2498,24 @@ impl PlaytestSession {
             }
         };
         let call_vm = |vm: &mut Vm, id: u16, args: &[Value]| -> Result<Value, VmError> {
-            if use_rapier_raycast {
+            let res = if vm.is_yielded() {
+                vm.tick_wait(clamped_dt);
+                if vm.wait_remaining() > 0.0 {
+                    return Ok(Value::NIL);
+                }
+                if use_rapier_raycast {
+                    vm.call_id_with_raycast(vm.resume_function_id(), args, &rapier_cast)
+                } else {
+                    vm.call_id(vm.resume_function_id(), args)
+                }
+            } else if use_rapier_raycast {
                 vm.call_id_with_raycast(id, args, &rapier_cast)
             } else {
                 vm.call_id(id, args)
+            };
+            match res {
+                Err(VmError::Yielded) => Ok(Value::NIL),
+                other => other,
             }
         };
 
@@ -3857,6 +3964,7 @@ fn format_vm_error(entry: &str, err: VmError) -> String {
         VmError::InvalidOpcode(op) => format!("runtime error in {entry}: invalid opcode {op}"),
         VmError::FuelExhausted => format!("runtime error in {entry}: instruction fuel exhausted"),
         VmError::CallDepthExceeded => format!("runtime error in {entry}: call depth exceeded"),
+        VmError::Yielded => format!("runtime yield in {entry}"),
     }
 }
 
@@ -3887,6 +3995,8 @@ fn format_value(vm: &Vm, value: Value) -> Option<String> {
         match vm.heap.get(handle) {
             Some(ObjKind::String(text)) => Some(text.clone()),
             Some(ObjKind::List(items)) => Some(format!("list(len={})", items.len())),
+            Some(ObjKind::Map(entries)) => Some(format!("map(len={})", entries.len())),
+            Some(ObjKind::Struct { fields, .. }) => Some(format!("shape(len={})", fields.len())),
             None => Some("object".to_owned()),
         }
     } else {

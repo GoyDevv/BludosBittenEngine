@@ -1,4 +1,4 @@
-# BludosBitten (`.bb`) Language Specification (v1.0)
+# BludosBitten (`.bb`) Language Specification (v1.1)
 
 BludosBitten (`.bb`) is an original, beginner-friendly game scripting language designed to be **easier to read and write than Luau**—clean `{ }` blocks so scopes are always clear, with no `local`, no `then`, no `do`, no `end` spam, no `mut`, and no mandatory type annotations—while compiling to a zero-overhead 32-bit register bytecode VM that runs fast on Android without JIT.
 
@@ -37,7 +37,13 @@ BludosBitten (`.bb`) is an original, beginner-friendly game scripting language d
 - **`for i in start..end { ... }`** and **`while cond { ... }`** — no `do` keyword required.
 - **Readable Logic**: `and`, `or`, `not`, `is` (`==`), `isnt` (`!=`) with short-circuit evaluation for `and` and `or`.
 - **Compound Assignment**: `+=`, `-=`, `*=`, `/=`.
-- **Data Shapes**: `shape Player { ... }` defines structured data.
+- **Data Shapes**: `shape Player { ... }` defines structured data. Construct with `Player(...)` and read/write fields with `p.hp`.
+- **Top-level state**: `bite` / `lock` / `export` declarations persist across hooks.
+- **Enums**: `enum Mode { Idle, Walk, Run }` exposes `Mode.Idle` and bare variant names.
+- **Maps**: `{ "coins": 3.0 }` plus `bag["coins"]`, `map_len`, `map_keys`.
+- **Vectors and colors**: `vec2`, `vec3`, `color(r, g, b, a)`.
+- **Exports**: `export bite speed = 4.5 range(0.0, 12.0)` appears in the Inspector.
+- **Wait**: `wait(seconds)` yields the current hook until the timer elapses.
 
 ## 3. Examples
 
@@ -78,6 +84,10 @@ on repeat(dt) {
 | `set_ui_value(node_id, val)` | Live-updates a `UiLabel` numeric display during Playtest |
 | `set_ui_progress(node_id, 0..1)` | Live-updates a `UiProgressBar` fill during Playtest |
 | `sin(rad)`, `cos(rad)` | Trigonometric helpers |
+| `mouse_x()`, `mouse_y()`, `touch_count()` | Mouse and multi-touch queries |
+| `project_get_num(key)`, `project_get_text(key)` | Read project settings |
+| `wait(seconds)` | Yield the current hook until the timer elapses |
+| `overlap_sphere_count(x, y, z, r)` | Count overlapping colliders |
 
 ### Readable Conditions & `elif`
 ```bb

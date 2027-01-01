@@ -16,6 +16,7 @@ pub use compiler::compile_source;
 pub use fmt::format_source;
 pub use span::{Diagnostic, LineIndex, Severity, Span};
 pub use value::Value;
+pub use ast::ExportHint;
 pub use vm::{HostCommand, HostGiState, Vm, VmError};
 
 
@@ -26,11 +27,12 @@ pub enum EditableVarKind {
     Text,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct EditableScriptVar {
     pub name: String,
     pub default_value: String,
     pub kind: EditableVarKind,
+    pub hint: Option<ExportHint>,
 }
 
 pub fn extract_editable_script_vars(src: &str) -> Vec<EditableScriptVar> {
@@ -41,17 +43,20 @@ pub fn extract_editable_script_vars(src: &str) -> Vec<EditableScriptVar> {
         let open_b = trimmed.bytes().filter(|&b| b == b'{').count() as i32;
         let close_b = trimmed.bytes().filter(|&b| b == b'}').count() as i32;
         if brace_depth == 0 && !trimmed.is_empty() && !trimmed.starts_with("//") && !trimmed.starts_with('#') {
-            let rest = if let Some(r) = trimmed.strip_prefix("let mut ") {
+            let stripped = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+            let rest = if let Some(r) = stripped.strip_prefix("let mut ") {
                 Some(r)
-            } else if let Some(r) = trimmed.strip_prefix("bite mut ") {
+            } else if let Some(r) = stripped.strip_prefix("bite mut ") {
                 Some(r)
-            } else if let Some(r) = trimmed.strip_prefix("var mut ") {
+            } else if let Some(r) = stripped.strip_prefix("var mut ") {
                 Some(r)
-            } else if let Some(r) = trimmed.strip_prefix("mut ") {
+            } else if let Some(r) = stripped.strip_prefix("mut ") {
                 Some(r)
-            } else if let Some(r) = trimmed.strip_prefix("bite ") {
+            } else if let Some(r) = stripped.strip_prefix("bite ") {
                 Some(r)
-            } else if let Some(r) = trimmed.strip_prefix("var ") {
+            } else if let Some(r) = stripped.strip_prefix("var ") {
+                Some(r)
+            } else if let Some(r) = stripped.strip_prefix("lock ") {
                 Some(r)
             } else {
                 None
@@ -101,10 +106,12 @@ pub fn extract_editable_script_vars(src: &str) -> Vec<EditableScriptVar> {
                             (EditableVarKind::Text, val_raw.to_string())
                         };
                         if !out.iter().any(|v: &EditableScriptVar| v.name == name) {
+                            let hint = parse_export_hint_from_line(trimmed);
                             out.push(EditableScriptVar {
                                 name: name.to_string(),
                                 default_value,
                                 kind,
+                                hint,
                             });
                         }
                     }
@@ -168,4 +175,50 @@ pub fn apply_editable_script_var_overrides(
         joined.push('\n');
     }
     joined
+}
+
+fn parse_export_hint_from_line(line: &str) -> Option<ExportHint> {
+    let lower = line.to_ascii_lowercase();
+    if let Some(idx) = lower.find("range(") {
+        let rest = &line[idx + 6..];
+        if let Some(end) = rest.find(')') {
+            let inner = &rest[..end];
+            let mut parts = inner.split(',');
+            let min = parts.next()?.trim().parse::<f64>().ok()?;
+            let max = parts.next()?.trim().parse::<f64>().ok()?;
+            return Some(ExportHint::Range { min, max });
+        }
+    }
+    if let Some(idx) = lower.find("enum(") {
+        let rest = &line[idx + 5..];
+        if let Some(end) = rest.find(')') {
+            let names = rest[..end]
+                .split(',')
+                .map(|s| s.trim().trim_matches('"').trim_matches('\'').to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            return Some(ExportHint::Enum(names));
+        }
+    }
+    if lower.contains("file(") || lower.ends_with(" file") {
+        let ext = if let Some(idx) = lower.find("file(") {
+            let rest = &line[idx + 5..];
+            rest.split(')')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .to_string()
+        } else {
+            String::new()
+        };
+        return Some(ExportHint::File { ext });
+    }
+    if lower.contains(" color") || lower.ends_with("color") {
+        return Some(ExportHint::Color);
+    }
+    if lower.contains(" node") || lower.ends_with("node") {
+        return Some(ExportHint::Node);
+    }
+    None
 }

@@ -61,6 +61,18 @@ pub enum Op {
     StrLen = 54,
     StrConcat = 55,
     EqStr = 56,
+    LoadGlobal = 57,
+    StoreGlobal = 58,
+    NewMap = 59,
+    MapGet = 60,
+    MapSet = 61,
+    MapHas = 62,
+    NewStruct = 63,
+    StructGet = 64,
+    StructSet = 65,
+    Vec2New = 66,
+    ColorNew = 67,
+    SimdField = 68,
 }
 
 #[repr(u8)]
@@ -246,6 +258,43 @@ pub enum HostFn {
     GetGiAmbient = 177,
     SetGiRange = 178,
     GetGiRange = 179,
+    Wait = 180,
+    MouseX = 181,
+    MouseY = 182,
+    MouseDx = 183,
+    MouseDy = 184,
+    IsMouseDown = 185,
+    IsMouseJustPressed = 186,
+    GamepadAxisX = 187,
+    GamepadAxisY = 188,
+    IsGamepadPressed = 189,
+    GamepadConnected = 190,
+    TouchCount = 191,
+    TouchX = 192,
+    TouchY = 193,
+    TouchDown = 194,
+    TouchJustPressed = 195,
+    OverlapSphereCount = 196,
+    OverlapSphereNode = 197,
+    OverlapBoxCount = 198,
+    OverlapBoxNode = 199,
+    ProjectGetNum = 200,
+    ProjectGetText = 201,
+    ProjectSetNum = 202,
+    ProjectSetText = 203,
+    SetBusVolume = 204,
+    GetBusVolume = 205,
+    SetNodeAudioVolume = 206,
+    GetFov = 207,
+    GetVisible = 208,
+    GetLightIntensity = 209,
+    Vec3Len = 210,
+    LoadSceneName = 211,
+    InstanceScene = 212,
+    RandInt = 213,
+    MapLen = 214,
+    MapKeys = 215,
+    ColorFromVec = 216,
 }
 
 #[inline]
@@ -304,10 +353,25 @@ pub struct FunctionProto {
 }
 
 #[derive(Clone, Debug)]
+pub struct GlobalSlot {
+    pub name: String,
+    pub mutable: bool,
+    pub exported: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructProto {
+    pub name: String,
+    pub fields: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct CompiledModule {
     pub constants: Vec<Value>,
     pub string_constants: Vec<String>,
     pub functions: Vec<FunctionProto>,
     pub fn_lookup: HashMap<String, u16>,
+    pub globals: Vec<GlobalSlot>,
+    pub structs: Vec<StructProto>,
     pub version: u64,
 }

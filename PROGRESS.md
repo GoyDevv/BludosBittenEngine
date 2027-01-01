@@ -1,6 +1,12 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
+## Current Status: `.bb` scripting + project settings completeness (`TESTED` locally — `cargo test --workspace` green, Android `cargo check` green)
+
+- [x] `TESTED`: Persistent `.bb` globals, `export` inspector vars with hints, enums, maps, shape instances, `vec2`/`color`, `wait`, mouse/gamepad/multi-touch, overlap queries, project settings script access, Window/Audio project settings tabs.
+- Docs: `LANGUAGE.md`, `docs/BB_API.md`, `samples/complete_gameplay.bb`.
+- Next: on-device Playtest of exported vars, touch APIs, and project settings round-trip.
+
+## Previous Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).
