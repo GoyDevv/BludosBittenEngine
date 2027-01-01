@@ -4,11 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+rust-version.workspace = true
 
 [dependencies]
 bbe-android = { workspace = true }
 bbe-engine = { workspace = true }
 bbe-assets = { workspace = true }
+bbe-editor-ui = { workspace = true }
 winit = "0.30.12"
 raw-window-handle = "0.6"
 cpal = "0.15.3"

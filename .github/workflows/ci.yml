@@ -85,6 +85,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Install Android targets for the pinned toolchain
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
       - name: Install Android 37.2 SDK, Build-Tools 36, NDK r28c
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -207,6 +209,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - name: Install Android targets for the pinned toolchain
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
       - name: Install Android 37.2 SDK, Build-Tools 36, NDK r28c
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -293,10 +297,16 @@ jobs:
           BBE_KEY_ALIAS: ${{ secrets.BBE_KEY_ALIAS }}
           BBE_KEY_PASSWORD: ${{ secrets.BBE_KEY_PASSWORD }}
         run: gradle assembleEditorRelease --no-daemon
-      - name: Verify 16 KB zipalign & APK signature
+      - name: Verify 16 KB zipalign, signature, and bundled templates
         run: |
-          ${ANDROID_HOME}/build-tools/36.0.0/zipalign -c -P 16 -v 4 android/app/build/outputs/apk/editor/release/app-editor-release.apk
-          ${ANDROID_HOME}/build-tools/36.0.0/apksigner verify --print-certs "${GITHUB_WORKSPACE}/android/app/build/outputs/apk/editor/release/app-editor-release.apk"
+          APK=android/app/build/outputs/apk/editor/release/app-editor-release.apk
+          ${ANDROID_HOME}/build-tools/36.0.0/zipalign -c -P 16 -v 4 "$APK"
+          ${ANDROID_HOME}/build-tools/36.0.0/apksigner verify --print-certs "${GITHUB_WORKSPACE}/$APK"
+          echo "Bundled export templates in editor APK:"
+          unzip -l "$APK" | awk '/assets\/templates\// { print }'
+          for NAME in bbe-android-template.apk bbe-android-template-arm64-v8a.apk bbe-android-template-armeabi-v7a.apk bbe-android-template-x86_64.apk bbe-windows-template.exe bbe-linux-template bbe-templates.json; do
+            unzip -l "$APK" | grep -F "assets/templates/${NAME}" >/dev/null
+          done
       - name: Upload Signed Release APK Artifact
         uses: actions/upload-artifact@v4
         with:

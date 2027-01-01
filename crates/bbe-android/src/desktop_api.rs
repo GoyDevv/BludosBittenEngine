@@ -66,6 +66,10 @@ pub fn focus_lost() {
     crate::studio_host::desktop_focus_lost();
 }
 
+pub fn cursor_left() {
+    crate::studio_host::desktop_cursor_left();
+}
+
 pub fn back() -> bool {
     crate::studio_host::desktop_back()
 }

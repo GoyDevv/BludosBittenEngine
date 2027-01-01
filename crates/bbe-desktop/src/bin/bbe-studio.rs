@@ -7,6 +7,10 @@ fn main() {
         }
         Ok(None) => {}
         Err(err) => {
+            if let Some(urls) = err.strip_prefix("DRYRUN\n") {
+                println!("{urls}");
+                return;
+            }
             eprintln!("bbe-studio: {err}");
             eprintln!("{}", bbe_engine::game_export::cli_help());
             std::process::exit(1);

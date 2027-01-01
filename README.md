@@ -60,7 +60,7 @@ See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCH
 ## Building from Source
 
 ### Prerequisites
-- Rust stable + `cargo-ndk 4.1.2` (`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`)
+- Rust 1.90 or newer (`rust-version` in `Cargo.toml`, pinned by `rust-toolchain.toml`) + `cargo-ndk 4.1.2` (`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`)
 - JDK 17, Gradle 9.9.4, Android SDK `platforms;android-37.2`, Build-Tools `36.0.0`, NDK `28.2.13676358`
 
 ### Host Tests
@@ -77,7 +77,15 @@ sudo apt-get update && sudo apt-get install -y \
 
 cargo build --release -p bbe-desktop --bins
 ./target/release/bbe-studio
-./target/release/bbe-game path/to/game.bbpak
+./target/release/bbe-game examples/physics_demo.bbpak
+```
+
+Optional flags: `--width`, `--height`, `--frames N`, `--project NAME`, `--fullscreen`. `F11` or `Alt+Enter` toggles borderless fullscreen. If the default audio device cannot open, the player tries the other output devices and stays silent when none work.
+
+`examples/physics_demo.bbpak` is the built-in 3D physics template (ground, falling crate, and bouncing sphere). To regenerate it from that template:
+
+```bash
+cargo run --release -p bbe-desktop --bin bbe-game -- --export-sample examples/physics_demo.bbpak
 ```
 
 ### Game Export
@@ -98,7 +106,7 @@ Projects, settings, and crash logs live under XDG directories (`~/.local/share/B
 cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 \
   -o android/app/src/main/jniLibs build --release -p bbe-android
 
-cd android && gradle assembleRelease --no-daemon
+cd android && gradle assembleEditorRelease --no-daemon
 ```
 
 ## Documentation

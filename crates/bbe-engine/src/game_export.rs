@@ -343,13 +343,26 @@ fn check_template_version(templates_dir: &Path, force: bool) -> Result<(), Strin
     Ok(())
 }
 
+pub fn template_release_base() -> String {
+    env::var("BBE_TEMPLATE_RELEASE_BASE")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| GITHUB_RELEASE_BASE.to_string())
+}
+
+pub fn template_download_urls(file_name: &str) -> Vec<String> {
+    let base = template_release_base();
+    vec![
+        format!("{base}/v{ENGINE_VERSION}/{file_name}"),
+        format!("{base}/{ENGINE_VERSION}/{file_name}"),
+    ]
+}
+
 pub fn download_template(file_name: &str, dest_dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("failed to create templates dir: {e}"))?;
     let dest = dest_dir.join(file_name);
-    let urls = [
-        format!("{GITHUB_RELEASE_BASE}/v{ENGINE_VERSION}/{file_name}"),
-        format!("{GITHUB_RELEASE_BASE}/{ENGINE_VERSION}/{file_name}"),
-    ];
+    let urls = template_download_urls(file_name);
     let mut last_err = String::from("no download tool available");
     for url in urls {
         match download_url(&url, &dest) {
@@ -361,6 +374,10 @@ pub fn download_template(file_name: &str, dest_dir: &Path) -> Result<PathBuf, St
     Err(format!(
         "failed to download template '{file_name}' for engine {ENGINE_VERSION}: {last_err}"
     ))
+}
+
+pub fn dry_run_template_download(file_name: &str) -> String {
+    template_download_urls(file_name).join("\n")
 }
 
 fn download_url(url: &str, dest: &Path) -> Result<(), String> {
@@ -1015,7 +1032,11 @@ fn export_linux(
         PathBuf::from(format!("{}.tar.gz", staging.display()))
     };
     tar_gz_directory(&staging, &tar_path)?;
-    let _ = try_write_appimage(&staging, identity, &tar_path);
+    let appimage = try_write_appimage(&staging, identity, &tar_path).ok();
+    let extra = appimage
+        .as_ref()
+        .map(|p| format!("; AppImage {}", p.display()))
+        .unwrap_or_default();
     Ok(GameExportResult {
         platform: GameExportPlatform::Linux,
         output_path: tar_path.clone(),
@@ -1023,7 +1044,7 @@ fn export_linux(
         total_bytes: fs::metadata(&tar_path).map(|m| m.len()).unwrap_or(report.total_bytes),
         signing_fingerprint: None,
         message: format!(
-            "Exported Linux tar.gz to {} (folder {})",
+            "Exported Linux tar.gz to {} (folder {}){extra}",
             tar_path.display(),
             staging.display()
         ),
@@ -1175,15 +1196,50 @@ fn write_octal(dst: &mut [u8], value: u64, digits: usize) {
     dst[start..start + bytes.len()].copy_from_slice(bytes);
 }
 
+fn find_appimagetool() -> Option<PathBuf> {
+    if let Ok(path) = env::var("BBE_APPIMAGETOOL") {
+        let p = PathBuf::from(path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    for name in ["appimagetool", "appimagetool-x86_64.AppImage"] {
+        if Command::new(name)
+            .arg("--version")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Some(PathBuf::from(name));
+        }
+        if Command::new(name)
+            .args(["--appimage-extract-and-run", "--version"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return Some(PathBuf::from(name));
+        }
+    }
+    None
+}
+
+fn default_appimage_icon_png() -> Vec<u8> {
+    vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]
+}
+
 fn try_write_appimage(
     staging: &Path,
     identity: &DiskExportIdentity,
     tar_path: &Path,
 ) -> Result<PathBuf, String> {
-    let tool = match Command::new("appimagetool").arg("--version").status() {
-        Ok(s) if s.success() => "appimagetool",
-        _ => return Err("appimagetool not installed".to_string()),
-    };
+    let tool = find_appimagetool().ok_or_else(|| "appimagetool not installed".to_string())?;
     let appdir = staging.with_extension("AppDir");
     let _ = fs::remove_dir_all(&appdir);
     fs::create_dir_all(appdir.join("usr/bin")).map_err(|e| e.to_string())?;
@@ -1203,9 +1259,22 @@ fn try_write_appimage(
         identity.app_name, bin_name
     );
     fs::write(appdir.join("bbe-game.desktop"), desktop).map_err(|e| e.to_string())?;
+    let icon_src = identity
+        .custom_icon_path
+        .as_deref()
+        .map(PathBuf::from)
+        .filter(|p| p.is_file());
+    if let Some(icon) = icon_src {
+        fs::copy(&icon, appdir.join("bbe-game.png")).map_err(|e| e.to_string())?;
+    } else {
+        fs::write(appdir.join("bbe-game.png"), default_appimage_icon_png())
+            .map_err(|e| e.to_string())?;
+    }
     fs::write(
         appdir.join("AppRun"),
-        format!("#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\nexec \"$HERE/usr/bin/{bin_name}\" \"$@\"\n"),
+        format!(
+            "#!/bin/sh\nHERE=\"$(dirname \"$(readlink -f \"$0\")\")\"\ncd \"$HERE/usr/bin\"\nexec \"./{bin_name}\" \"$@\"\n"
+        ),
     )
     .map_err(|e| e.to_string())?;
     #[cfg(unix)]
@@ -1218,13 +1287,31 @@ fn try_write_appimage(
         fs::set_permissions(appdir.join("AppRun"), perms).map_err(|e| e.to_string())?;
     }
     let out = tar_path.with_extension("").with_extension("AppImage");
-    let status = Command::new(tool)
+    let mut cmd = Command::new(&tool);
+    if tool
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".AppImage"))
+    {
+        cmd.arg("--appimage-extract-and-run");
+    }
+    let status = cmd
+        .env("ARCH", "x86_64")
         .arg(&appdir)
         .arg(&out)
         .status()
         .map_err(|e| e.to_string())?;
     if !status.success() {
-        return Err("appimagetool failed".to_string());
+        let retry = Command::new(&tool)
+            .arg("--appimage-extract-and-run")
+            .env("ARCH", "x86_64")
+            .arg(&appdir)
+            .arg(&out)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !retry.success() {
+            return Err("appimagetool failed".to_string());
+        }
     }
     Ok(out)
 }
@@ -1257,6 +1344,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<GameExportRequest>, Stri
     let mut gradle = false;
     let mut download = true;
     let mut force = false;
+    let mut dry_run = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -1312,6 +1400,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<GameExportRequest>, Stri
             "--gradle" => gradle = true,
             "--no-download" => download = false,
             "--force-templates" => force = true,
+            "--download-dry-run" => dry_run = true,
             "--help-export" => {
                 return Err(cli_help());
             }
@@ -1320,8 +1409,21 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<GameExportRequest>, Stri
         i += 1;
     }
     let Some(platform) = export else {
+        if dry_run {
+            return Err(format!(
+                "DRYRUN\n{}",
+                dry_run_template_download(LINUX_TEMPLATE)
+            ));
+        }
         return Ok(None);
     };
+    if dry_run {
+        let file_name = platform.template_file_name().unwrap_or(LINUX_TEMPLATE);
+        return Err(format!(
+            "DRYRUN\n{}",
+            dry_run_template_download(file_name)
+        ));
+    }
     let project_dir = project.ok_or("--export requires --project <dir>")?;
     let output_path = out.ok_or("--export requires --out <path>")?;
     Ok(Some(GameExportRequest {
@@ -1341,7 +1443,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<Option<GameExportRequest>, Stri
 }
 
 pub fn cli_help() -> String {
-    "bbe-studio --export <android|windows|linux|bbpak> --out <path> --project <dir> [--templates <dir>] [--template <file>] [--abi arm64-v8a] [--signing debug|project|keystore] [--keystore <path>] [--alias <name>] [--gradle] [--no-download] [--force-templates]".to_string()
+    "bbe-studio --export <android|windows|linux|bbpak> --out <path> --project <dir> [--templates <dir>] [--template <file>] [--abi arm64-v8a] [--signing debug|project|keystore] [--keystore <path>] [--alias <name>] [--gradle] [--no-download] [--force-templates] [--download-dry-run]".to_string()
 }
 
 pub fn run_cli_export(args: &[String]) -> Result<Option<GameExportResult>, String> {
@@ -1576,5 +1678,46 @@ mod tests {
         let sum: u32 = tmp.iter().map(|b| *b as u32).sum();
         assert_eq!(stored, format!("{sum:06o}"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn release_download_fallback_fetches_from_local_server() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"LOCAL_LINUX_TEMPLATE".to_vec();
+        let server_payload = payload.clone();
+        thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                thread::sleep(std::time::Duration::from_millis(20));
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let body = server_payload;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        unsafe {
+            env::set_var(
+                "BBE_TEMPLATE_RELEASE_BASE",
+                format!("http://{addr}"),
+            );
+        }
+        let dest = env::temp_dir().join(format!("bbe_dl_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dest);
+        let downloaded = download_template(LINUX_TEMPLATE, &dest).expect("local download");
+        let bytes = fs::read(&downloaded).unwrap();
+        assert_eq!(bytes, payload);
+        unsafe {
+            env::remove_var("BBE_TEMPLATE_RELEASE_BASE");
+        }
+        let _ = fs::remove_dir_all(&dest);
     }
 }

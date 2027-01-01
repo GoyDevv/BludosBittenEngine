@@ -269,6 +269,7 @@ version = "0.1.0"
 dependencies = [
  "bbe-android",
  "bbe-assets",
+ "bbe-editor-ui",
  "bbe-engine",
  "cpal",
  "gilrs",
