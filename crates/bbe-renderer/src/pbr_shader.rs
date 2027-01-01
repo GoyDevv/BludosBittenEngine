@@ -1318,6 +1318,8 @@ fn trace_voxel_cone(
     dir: vec3<f32>,
     aperture: f32,
     max_dist: f32,
+    min_mip: f32,
+    mip_bias: f32,
 ) -> VxgiConeResult {
     let grid_min = scene.gi_grid_origin_inv_x.xyz;
     let inv_extent = vec3<f32>(
@@ -1326,21 +1328,22 @@ fn trace_voxel_cone(
         scene.gi_grid_cell_size_enabled.y,
     );
     let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
-    let ao_dist = voxel_size * 4.5;
+    let ao_dist = voxel_size * 5.0;
 
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
     var near_occ = 0.0;
-    var t = voxel_size * 0.85;
+    var t = voxel_size * 0.65;
 
-    // 8 overlapping trilinear mip-marched cone steps across 5 mip levels (64x32x64 -> 4x2x4).
-    for (var step: i32 = 0; step < 8; step = step + 1) {
+    // 14 densely overlapping Nyquist-filtered cone steps across the 5-mip Gaussian pyramid.
+    // step_len <= 0.28 * diameter while kernel_width >= 1.8 * diameter prevents thin-surface step skipping.
+    for (var step: i32 = 0; step < 14; step = step + 1) {
         if (t > max_dist || alpha >= 0.96) {
             break;
         }
         let diameter = max(voxel_size, 2.0 * aperture * t);
-        let step_len = clamp(diameter * 0.42, voxel_size * 0.55, voxel_size * 2.4);
-        let mip = clamp(log2(diameter / voxel_size), 0.5, 4.0);
+        let step_len = clamp(diameter * 0.28, voxel_size * 0.35, voxel_size * 1.8);
+        let mip = clamp(log2(diameter / voxel_size) + mip_bias, min_mip, 4.0);
         let sample_pos = origin + dir * t;
         let uvw = (sample_pos - grid_min) * inv_extent;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
@@ -1348,15 +1351,16 @@ fn trace_voxel_cone(
         }
         let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
         let a_raw = clamp(s.a, 0.0, 1.0);
-        let overlap = clamp(step_len / max(diameter, voxel_size), 0.28, 1.0);
-        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.40);
+        let kernel_w = voxel_size * exp2(mip);
+        let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
+        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.65);
         let rad_scale = select(0.0, a_s / max(a_raw, 1e-4), a_raw > 1e-4);
         let weight = 1.0 - alpha;
         radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
         alpha = alpha + weight * a_s;
         if (t < ao_dist) {
             let falloff = 1.0 - t / ao_dist;
-            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.25);
+            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.55);
         }
         t = t + step_len;
     }
@@ -1375,8 +1379,8 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // Offset cleanly outside surface voxel (64x32x64 voxels are ~15cm, so 1.15x is tight and leak-free).
-    let start_pos = world_pos + normal * (voxel_size * 1.15);
+    // Offset cleanly outside surface voxel along all axes (voxel_size is max per-axis extent).
+    let start_pos = world_pos + normal * (voxel_size * 1.35);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
@@ -1389,12 +1393,12 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
     let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist);
-    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist);
-    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 1.25, 0.85);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 1.25, 0.85);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 1.25, 0.85);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 1.25, 0.85);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 1.25, 0.85);
+    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 1.25, 0.85);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let avg_vis = (1.0 - c0.alpha) * 0.25
@@ -1421,9 +1425,9 @@ fn eval_vxgi_specular(
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    let start_pos = world_pos + normal * (voxel_size * 0.85);
-    let aperture = clamp(rough * rough * 0.72 + 0.06, 0.06, 0.65);
-    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist);
+    let start_pos = world_pos + normal * (voxel_size * 1.15);
+    let aperture = clamp(rough * 0.45 + 0.16, 0.16, 0.65);
+    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 1.05, 0.65);
     return vec4<f32>(c.radiance * (bounce_strength * intensity), c.alpha);
 }
 
@@ -2933,6 +2937,8 @@ fn trace_voxel_cone(
     dir: vec3<f32>,
     aperture: f32,
     max_dist: f32,
+    min_mip: f32,
+    mip_bias: f32,
 ) -> VxgiConeResult {
     let grid_min = scene.gi_grid_origin_inv_x.xyz;
     let inv_extent = vec3<f32>(
@@ -2941,21 +2947,22 @@ fn trace_voxel_cone(
         scene.gi_grid_cell_size_enabled.y,
     );
     let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
-    let ao_dist = voxel_size * 4.5;
+    let ao_dist = voxel_size * 5.0;
 
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
     var near_occ = 0.0;
-    var t = voxel_size * 0.85;
+    var t = voxel_size * 0.65;
 
-    // 8 overlapping trilinear mip-marched cone steps across 5 mip levels (64x32x64 -> 4x2x4).
-    for (var step: i32 = 0; step < 8; step = step + 1) {
+    // 14 densely overlapping Nyquist-filtered cone steps across the 5-mip Gaussian pyramid.
+    // step_len <= 0.28 * diameter while kernel_width >= 1.8 * diameter prevents thin-surface step skipping.
+    for (var step: i32 = 0; step < 14; step = step + 1) {
         if (t > max_dist || alpha >= 0.96) {
             break;
         }
         let diameter = max(voxel_size, 2.0 * aperture * t);
-        let step_len = clamp(diameter * 0.42, voxel_size * 0.55, voxel_size * 2.4);
-        let mip = clamp(log2(diameter / voxel_size), 0.5, 4.0);
+        let step_len = clamp(diameter * 0.28, voxel_size * 0.35, voxel_size * 1.8);
+        let mip = clamp(log2(diameter / voxel_size) + mip_bias, min_mip, 4.0);
         let sample_pos = origin + dir * t;
         let uvw = (sample_pos - grid_min) * inv_extent;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
@@ -2963,15 +2970,16 @@ fn trace_voxel_cone(
         }
         let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
         let a_raw = clamp(s.a, 0.0, 1.0);
-        let overlap = clamp(step_len / max(diameter, voxel_size), 0.28, 1.0);
-        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.40);
+        let kernel_w = voxel_size * exp2(mip);
+        let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
+        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.65);
         let rad_scale = select(0.0, a_s / max(a_raw, 1e-4), a_raw > 1e-4);
         let weight = 1.0 - alpha;
         radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
         alpha = alpha + weight * a_s;
         if (t < ao_dist) {
             let falloff = 1.0 - t / ao_dist;
-            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.25);
+            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.55);
         }
         t = t + step_len;
     }
@@ -2990,8 +2998,8 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    // Offset cleanly outside surface voxel (64x32x64 voxels are ~15cm, so 1.15x is tight and leak-free).
-    let start_pos = world_pos + normal * (voxel_size * 1.15);
+    // Offset cleanly outside surface voxel along all axes (voxel_size is max per-axis extent).
+    let start_pos = world_pos + normal * (voxel_size * 1.35);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
@@ -3004,12 +3012,12 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
     let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist);
-    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist);
-    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 1.25, 0.85);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 1.25, 0.85);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 1.25, 0.85);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 1.25, 0.85);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 1.25, 0.85);
+    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 1.25, 0.85);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let avg_vis = (1.0 - c0.alpha) * 0.25
@@ -3036,9 +3044,9 @@ fn eval_vxgi_specular(
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    let start_pos = world_pos + normal * (voxel_size * 0.85);
-    let aperture = clamp(rough * rough * 0.72 + 0.06, 0.06, 0.65);
-    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist);
+    let start_pos = world_pos + normal * (voxel_size * 1.15);
+    let aperture = clamp(rough * 0.45 + 0.16, 0.16, 0.65);
+    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 1.05, 0.65);
     return vec4<f32>(c.radiance * (bounce_strength * intensity), c.alpha);
 }
 

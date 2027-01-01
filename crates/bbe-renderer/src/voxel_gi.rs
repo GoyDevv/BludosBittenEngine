@@ -826,10 +826,11 @@ impl VoxelGiGrid {
     /// `dst.mips[..].rgba16f` and thread-local float ping-pong scratch buffers).
     pub fn write_gpu_volume_into(&self, dst: &mut VoxelGiVolumeGpu) {
         let grid_extent = (self.grid_max - self.grid_min).max(Vec3::splat(1.0));
-        let avg_voxel = (self.voxel_size.x + self.voxel_size.y + self.voxel_size.z) / 3.0;
+        // Use max per-axis voxel size so shader normal offsets always clear the surface voxel on all axes.
+        let max_voxel = self.voxel_size.x.max(self.voxel_size.y).max(self.voxel_size.z);
         dst.grid_min = self.grid_min;
         dst.grid_extent = grid_extent;
-        dst.voxel_size = avg_voxel.max(0.05);
+        dst.voxel_size = max_voxel.max(0.05);
 
         if dst.mips.len() != VOXEL_MIP_LEVELS as usize {
             dst.mips.clear();
@@ -850,15 +851,15 @@ impl VoxelGiGrid {
         }
 
         std::thread_local! {
-            static MIP_SCRATCH: std::cell::RefCell<(Vec<[f32; 4]>, Vec<[f32; 4]>)> =
-                std::cell::RefCell::new((Vec::new(), Vec::new()));
+            static MIP_SCRATCH: std::cell::RefCell<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>)> =
+                std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
 
         MIP_SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
-            let (ref mut prev, ref mut cur) = *scratch;
+            let (ref mut prev, ref mut tmp_x, ref mut tmp_y, ref mut cur) = *scratch;
 
-            // Mip 0: direct premultiplied copy of 32×16×32 voxel radiance + opacity
+            // Mip 0: direct premultiplied copy of 64×32×64 voxel radiance + opacity
             prev.clear();
             if prev.capacity() < VOXEL_COUNT {
                 prev.reserve(VOXEL_COUNT - prev.capacity());
@@ -872,7 +873,7 @@ impl VoxelGiGrid {
                 let r = self.radiance[i];
                 let a = self.opacity[i].clamp(0.0, 1.0);
                 // Store premultiplied radiance (rgb * a, a) so hardware 3D trilinear filtering
-                // across all 4 mip levels is energy-conserving with zero air-bleed.
+                // across all 5 mip levels is energy-conserving with zero air-bleed.
                 let c = [r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a];
                 prev.push(c);
                 mip0.rgba16f[i] = [
@@ -883,55 +884,98 @@ impl VoxelGiGrid {
                 ];
             }
 
-            // Mips 1..3: opacity-weighted 2×2×2 volumetric downsampling using ping-pong scratch
-            let mut pw = VOXEL_DIM_X as u32;
-            let mut ph = VOXEL_DIM_Y as u32;
-            let mut pd = VOXEL_DIM_Z as u32;
+            // Mips 1..4: separable 4-tap [1, 3, 3, 1]/8 cubic B-spline / Gaussian 3D downsampling.
+            // Produces a C2-smooth volumetric mip pyramid with zero blocky square voxel halos.
+            const K: [f32; 4] = [0.125, 0.375, 0.375, 0.125];
+            let mut pw = VOXEL_DIM_X as usize;
+            let mut ph = VOXEL_DIM_Y as usize;
+            let mut pd = VOXEL_DIM_Z as usize;
             for level in 1..VOXEL_MIP_LEVELS as usize {
                 let w = (pw / 2).max(1);
                 let h = (ph / 2).max(1);
                 let d = (pd / 2).max(1);
-                let count = (w * h * d) as usize;
+
+                // Pass 1: downsample X (pw -> w)
+                tmp_x.clear();
+                tmp_x.resize(w * ph * pd, [0.0_f32; 4]);
+                for z in 0..pd {
+                    for y in 0..ph {
+                        let row_in = (z * ph + y) * pw;
+                        let row_out = (z * ph + y) * w;
+                        for x in 0..w {
+                            let base = (x * 2) as isize;
+                            let mut acc = [0.0_f32; 4];
+                            for t in 0..4 {
+                                let sx = (base + t as isize - 1).clamp(0, (pw - 1) as isize) as usize;
+                                let s = prev[row_in + sx];
+                                let wt = K[t];
+                                acc[0] += s[0] * wt;
+                                acc[1] += s[1] * wt;
+                                acc[2] += s[2] * wt;
+                                acc[3] += s[3] * wt;
+                            }
+                            tmp_x[row_out + x] = acc;
+                        }
+                    }
+                }
+
+                // Pass 2: downsample Y (ph -> h)
+                tmp_y.clear();
+                tmp_y.resize(w * h * pd, [0.0_f32; 4]);
+                for z in 0..pd {
+                    for y in 0..h {
+                        let base = (y * 2) as isize;
+                        let row_out = (z * h + y) * w;
+                        for x in 0..w {
+                            let mut acc = [0.0_f32; 4];
+                            for t in 0..4 {
+                                let sy = (base + t as isize - 1).clamp(0, (ph - 1) as isize) as usize;
+                                let s = tmp_x[(z * ph + sy) * w + x];
+                                let wt = K[t];
+                                acc[0] += s[0] * wt;
+                                acc[1] += s[1] * wt;
+                                acc[2] += s[2] * wt;
+                                acc[3] += s[3] * wt;
+                            }
+                            tmp_y[row_out + x] = acc;
+                        }
+                    }
+                }
+
+                // Pass 3: downsample Z (pd -> d) + surface-area-preserving opacity conservation
+                let count = w * h * d;
                 cur.clear();
                 cur.resize(count, [0.0_f32; 4]);
                 let dst_mip = &mut dst.mips[level];
-                dst_mip.width = w;
-                dst_mip.height = h;
-                dst_mip.depth = d;
+                dst_mip.width = w as u32;
+                dst_mip.height = h as u32;
+                dst_mip.depth = d as u32;
                 dst_mip.rgba16f.resize(count, [0u16; 4]);
 
                 for z in 0..d {
+                    let base = (z * 2) as isize;
                     for y in 0..h {
                         for x in 0..w {
-                            let mut rgb_sum = Vec3::ZERO;
-                            let mut a_sum = 0.0_f32;
-                            let mut a_max = 0.0_f32;
-                            for oz in 0..2 {
-                                let pz = (z * 2 + oz).min(pd - 1);
-                                for oy in 0..2 {
-                                    let py = (y * 2 + oy).min(ph - 1);
-                                    for ox in 0..2 {
-                                        let px = (x * 2 + ox).min(pw - 1);
-                                        let src = prev[((pz * ph + py) * pw + px) as usize];
-                                        let sa = src[3];
-                                        // `src` is already premultiplied (rad * sa), so accumulate directly.
-                                        rgb_sum += Vec3::new(src[0], src[1], src[2]);
-                                        a_sum += sa;
-                                        a_max = a_max.max(sa);
-                                    }
-                                }
+                            let mut acc = [0.0_f32; 4];
+                            for t in 0..4 {
+                                let sz = (base + t as isize - 1).clamp(0, (pd - 1) as isize) as usize;
+                                let s = tmp_y[(sz * h + y) * w + x];
+                                let wt = K[t];
+                                acc[0] += s[0] * wt;
+                                acc[1] += s[1] * wt;
+                                acc[2] += s[2] * wt;
+                                acc[3] += s[3] * wt;
                             }
-                            // Energy-conserving volumetric opacity: preserves wall solidity across mips
-                            // without over-darkening open air.
-                            let avg_a = a_sum * 0.125;
-                            let out_a = (avg_a * 1.90).min(a_max).clamp(0.0, 1.0);
-                            let out_rgb = if a_sum > 1e-4 {
-                                (rgb_sum / a_sum) * out_a
+                            let avg_a = acc[3];
+                            let out_a = (avg_a * 1.85).clamp(0.0, 1.0);
+                            let out_rgb = if avg_a > 1e-4 {
+                                let scale = out_a / avg_a;
+                                [acc[0] * scale, acc[1] * scale, acc[2] * scale]
                             } else {
-                                Vec3::ZERO
+                                [0.0, 0.0, 0.0]
                             };
-                            let out_c = [out_rgb.x, out_rgb.y, out_rgb.z, out_a];
-                            let idx = ((z * h + y) * w + x) as usize;
+                            let out_c = [out_rgb[0], out_rgb[1], out_rgb[2], out_a];
+                            let idx = (z * h + y) * w + x;
                             cur[idx] = out_c;
                             dst_mip.rgba16f[idx] = [
                                 f32_to_f16(out_c[0]),
