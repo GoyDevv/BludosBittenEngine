@@ -1393,12 +1393,12 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
     let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 0.45, 0.15);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 0.45, 0.15);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 0.45, 0.15);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 0.45, 0.15);
-    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 0.45, 0.15);
-    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 0.45, 0.15);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 0.72, 0.55);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 0.72, 0.55);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 0.72, 0.55);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 0.72, 0.55);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 0.72, 0.55);
+    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 0.72, 0.55);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let avg_vis = (1.0 - c0.alpha) * 0.25
@@ -3013,12 +3013,12 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
     let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 0.45, 0.15);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 0.45, 0.15);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 0.45, 0.15);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 0.45, 0.15);
-    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 0.45, 0.15);
-    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 0.45, 0.15);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 0.72, 0.55);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 0.72, 0.55);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 0.72, 0.55);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 0.72, 0.55);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 0.72, 0.55);
+    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 0.72, 0.55);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let avg_vis = (1.0 - c0.alpha) * 0.25
