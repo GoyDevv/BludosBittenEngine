@@ -4373,7 +4373,21 @@ pub struct ProjectSettings {
     #[serde(default)]
     pub windows_template_path: String,
     #[serde(default)]
+    pub linux_template_path: String,
+    #[serde(default)]
     pub custom_icon_path: String,
+    #[serde(default = "default_export_signing")]
+    pub export_signing: String,
+    #[serde(default)]
+    pub keystore_path: String,
+    #[serde(default)]
+    pub keystore_alias: String,
+    #[serde(default)]
+    pub android_abi: String,
+}
+
+fn default_export_signing() -> String {
+    "debug".to_string()
 }
 
 fn default_version_code() -> u32 {
@@ -4494,7 +4508,12 @@ impl Default for ProjectSettings {
             export_use_gradle: false,
             android_template_path: String::new(),
             windows_template_path: String::new(),
+            linux_template_path: String::new(),
             custom_icon_path: String::new(),
+            export_signing: default_export_signing(),
+            keystore_path: String::new(),
+            keystore_alias: String::new(),
+            android_abi: String::new(),
         }
     }
 }

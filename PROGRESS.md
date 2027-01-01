@@ -1,6 +1,13 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
+## Current Status: Game export pipeline on `cursor/feat-game-export-3fb3` (`TESTED` host + template packaging)
+
+### Game Export (`TESTED` locally)
+- [x] Template export for Android APK, Windows zip, and Linux tar.gz from editor and `bbe-studio --export`.
+- [x] Templates bundled beside the desktop editor and inside the Android editor APK; GitHub Release download is the fallback with engine-version matching.
+- [x] CI builds all export templates on every run and publishes them on `v*` tags.
+
+## Previous Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).

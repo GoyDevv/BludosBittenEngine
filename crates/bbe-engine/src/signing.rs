@@ -1039,7 +1039,7 @@ pub fn default_external_key_vault_dir() -> PathBuf {
     }
     #[cfg(not(target_os = "android"))]
     {
-        if let Ok(home) = std::env::var("HOME") {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             PathBuf::from(home).join("Documents").join("BludosBittenKeys")
         } else {
             std::env::temp_dir().join("BludosBittenKeys")

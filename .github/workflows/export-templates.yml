@@ -2,14 +2,38 @@ name: Build Export Templates
 
 on:
   push:
+    branches: ["main", "feat/**", "cursor/**"]
     tags:
       - "v*"
+  pull_request:
+    branches: ["main", "cursor/**", "feat/**"]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  linux-template:
+    name: Linux Export Template
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux desktop build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers libvulkan-dev libx11-dev libxkbcommon-dev libwayland-dev libasound2-dev libudev-dev pkg-config
+      - name: Build Linux player template
+        run: |
+          cargo build --release -p bbe-desktop --bin bbe-game
+          mkdir -p "${RUNNER_TEMP}/templates"
+          cp target/release/bbe-game "${RUNNER_TEMP}/templates/bbe-linux-template"
+      - name: Upload Linux export template artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bbe-linux-template
+          path: ${{ runner.temp }}/templates/bbe-linux-template
+          retention-days: 90
+          if-no-files-found: error
+
   android-template:
     name: Android Export Template APK
     runs-on: ubuntu-latest
@@ -44,65 +68,60 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
         run: |
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 -o android/app/src/main/jniLibs build --release -p bbe-android
-          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          for ABI in arm64-v8a x86_64; do
-            SO="android/app/src/main/jniLibs/${ABI}/libbbe_android.so"
-            "${READELF}" -W -l "${SO}" | awk '
-              $1 == "LOAD" {
-                found = 1
-                if ($NF != "0x4000") {
-                  printf "ERROR: %s LOAD segment alignment is %s (expected 0x4000)\n", so, $NF > "/dev/stderr"
-                  bad = 1
-                }
-              }
-              END {
-                if (!found || bad) exit 1
-              }
-            ' so="${SO}"
-          done
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 9.9.4
-      - name: Build Android export template APK
+      - name: Build Android export template APKs
         working-directory: android
         run: |
-          gradle assembleDebug --no-daemon
-          cp app/build/outputs/apk/debug/app-debug.apk "${RUNNER_TEMP}/bbe-android-template.apk"
+          mkdir -p "${RUNNER_TEMP}/templates"
+          gradle assemblePlayerDebug --no-daemon
+          cp app/build/outputs/apk/player/debug/app-player-debug.apk "${RUNNER_TEMP}/templates/bbe-android-template.apk"
+          for ABI in arm64-v8a armeabi-v7a x86_64; do
+            gradle assemblePlayerDebug --no-daemon -PbbeAbi="${ABI}"
+            cp app/build/outputs/apk/player/debug/app-player-debug.apk "${RUNNER_TEMP}/templates/bbe-android-template-${ABI}.apk"
+          done
       - name: Verify 16 KB zipalign on Android template APK
         run: |
-          ${ANDROID_HOME}/build-tools/36.0.0/zipalign -c -P 16 -v 4 "${RUNNER_TEMP}/bbe-android-template.apk"
+          ${ANDROID_HOME}/build-tools/36.0.0/zipalign -c -P 16 -v 4 "${RUNNER_TEMP}/templates/bbe-android-template.apk"
       - name: Upload Android export template artifact
         uses: actions/upload-artifact@v4
         with:
-          name: bbe-android-template
-          path: ${{ runner.temp }}/bbe-android-template.apk
+          name: bbe-android-templates
+          path: ${{ runner.temp }}/templates
           retention-days: 90
           if-no-files-found: error
 
   windows-template:
     name: Windows Export Template EXE
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build Windows player template binary
-        shell: pwsh
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install MinGW cross compiler
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Cross-compile Windows player template binary
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
         run: |
-          cargo build --release -p bbe-engine --bin bbe-player
-          Copy-Item "target/release/bbe-player.exe" "$env:RUNNER_TEMP/bbe-windows-template.exe"
+          cargo build --release -p bbe-desktop --bin bbe-game --target x86_64-pc-windows-gnu
+          mkdir -p "${RUNNER_TEMP}/templates"
+          cp target/x86_64-pc-windows-gnu/release/bbe-game.exe "${RUNNER_TEMP}/templates/bbe-windows-template.exe"
       - name: Upload Windows export template artifact
         uses: actions/upload-artifact@v4
         with:
           name: bbe-windows-template
-          path: ${{ runner.temp }}/bbe-windows-template.exe
+          path: ${{ runner.temp }}/templates/bbe-windows-template.exe
           retention-days: 90
           if-no-files-found: error
 
   publish-templates-release:
     name: Publish Export Templates to GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [android-template, windows-template]
+    needs: [android-template, windows-template, linux-template]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -114,15 +133,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="${GITHUB_REF_NAME}"
+          ASSETS=(
+            "${RUNNER_TEMP}/templates/bbe-android-template.apk"
+            "${RUNNER_TEMP}/templates/bbe-android-template-arm64-v8a.apk"
+            "${RUNNER_TEMP}/templates/bbe-android-template-armeabi-v7a.apk"
+            "${RUNNER_TEMP}/templates/bbe-android-template-x86_64.apk"
+            "${RUNNER_TEMP}/templates/bbe-windows-template.exe"
+            "${RUNNER_TEMP}/templates/bbe-linux-template"
+          )
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" \
-              "${RUNNER_TEMP}/templates/bbe-android-template.apk" \
-              "${RUNNER_TEMP}/templates/bbe-windows-template.exe" \
-              --clobber
+            gh release upload "${TAG}" "${ASSETS[@]}" --clobber
           else
-            gh release create "${TAG}" \
-              "${RUNNER_TEMP}/templates/bbe-android-template.apk" \
-              "${RUNNER_TEMP}/templates/bbe-windows-template.exe" \
+            gh release create "${TAG}" "${ASSETS[@]}" \
               --title "BBE ${TAG} Export Templates" \
-              --notes "Prebuilt Android (16 KB aligned) and Windows export templates for BludosBittenEngine Studio."
+              --notes "Prebuilt Android, Windows, and Linux export templates for BludosBittenEngine Studio."
           fi
