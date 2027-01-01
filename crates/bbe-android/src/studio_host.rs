@@ -6983,13 +6983,7 @@ impl StudioHost {
                             self.ui.active_project.as_deref(),
                             scene.playtest.as_mut(),
                         ) {
-                            let save_path = self
-                                .ui
-                                .storage
-                                .project_dir(proj)
-                                .join("saves")
-                                .join("save_slot_0.json");
-                            session.set_save_path(save_path);
+                            session.use_default_user_data_dir(proj);
                         }
                         for node in &self.ui.scene.nodes {
                             if node.kind.is_ui_node() {

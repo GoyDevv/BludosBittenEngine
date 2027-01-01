@@ -160,7 +160,9 @@ pub struct StructField {
 #[derive(Clone, Debug)]
 pub struct StructDecl {
     pub name: String,
+    pub parent: Option<String>,
     pub fields: Vec<StructField>,
+    pub methods: Vec<FnDecl>,
     pub span: Span,
 }
 

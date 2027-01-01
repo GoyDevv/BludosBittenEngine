@@ -363,6 +363,8 @@ struct SharedEditorScene {
     pending_ui_updates: Vec<UiUpdateEvent>,
     pending_particle_bursts: Vec<(u32, u32)>,
     pending_scene_loads: Vec<u32>,
+    pending_scene_name: Option<String>,
+    pending_scene_instances: Vec<(String, [f32; 3])>,
     pending_restart_scene: bool,
     pending_visibility_updates: Vec<(u32, bool)>,
     pending_light_updates: Vec<LightUpdateEvent>,
@@ -444,6 +446,8 @@ impl Default for SharedEditorScene {
             pending_ui_updates: Vec::new(),
             pending_particle_bursts: Vec::new(),
             pending_scene_loads: Vec::new(),
+            pending_scene_name: None,
+            pending_scene_instances: Vec::new(),
             pending_restart_scene: false,
             pending_visibility_updates: Vec::new(),
             pending_light_updates: Vec::new(),
@@ -2359,10 +2363,14 @@ impl SharedEditorScene {
                 }
                 HostCommand::SetBusVolume { .. }
                 | HostCommand::SetNodeAudioVolume { .. }
-                | HostCommand::LoadSceneName { .. }
-                | HostCommand::InstanceScene { .. }
                 | HostCommand::ProjectSetNum { .. }
                 | HostCommand::ProjectSetText { .. } => {}
+                HostCommand::LoadSceneName { ref name } => {
+                    self.pending_scene_name = Some(name.clone());
+                }
+                HostCommand::InstanceScene { ref name, pos } => {
+                    self.pending_scene_instances.push((name.clone(), pos));
+                }
             }
         }
     }

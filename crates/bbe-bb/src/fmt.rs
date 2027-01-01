@@ -18,9 +18,16 @@ fn fmt_program(prog: &Program) -> String {
         match item {
             Item::Fn(f) => fmt_fn(&mut out, f),
             Item::Struct(s) => {
-                out.push_str(&format!("shape {} {{\n", s.name));
+                if let Some(parent) = &s.parent {
+                    out.push_str(&format!("shape {} : {} {{\n", s.name, parent));
+                } else {
+                    out.push_str(&format!("shape {} {{\n", s.name));
+                }
                 for field in &s.fields {
                     out.push_str(&format!("    {}: {}\n", field.name, fmt_ty(&field.ty)));
+                }
+                for method in &s.methods {
+                    fmt_fn(&mut out, method);
                 }
                 out.push_str("}\n");
             }

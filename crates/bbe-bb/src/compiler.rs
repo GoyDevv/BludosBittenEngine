@@ -28,11 +28,17 @@ fn line_for_offset(line_starts: &[u32], offset: u32) -> u32 {
 }
 
 pub fn compile_source(src: &str) -> Result<CompiledModule, Vec<Diagnostic>> {
+    compile_source_named(src, "<script>")
+}
+
+pub fn compile_source_named(src: &str, source_name: &str) -> Result<CompiledModule, Vec<Diagnostic>> {
     let tokens = lex(src);
     let program = parse(src, &tokens)?;
     let typed = check(&program)?;
     let line_starts = compute_line_starts(src);
-    compile_program(&program, &typed, &line_starts)
+    let mut module = compile_program(&program, &typed, &line_starts)?;
+    module.source_name = source_name.to_string();
+    Ok(module)
 }
 
 fn compile_program(
@@ -64,7 +70,9 @@ fn compile_program(
                 struct_lookup.insert(s.name.clone(), id);
                 structs.push(StructProto {
                     name: s.name.clone(),
-                    fields: s.fields.iter().map(|f| f.name.clone()).collect(),
+                    fields: Vec::new(),
+                    parent: None,
+                    methods: HashMap::new(),
                 });
             }
             Item::Global(g) => {
@@ -107,7 +115,81 @@ fn compile_program(
         }
     }
 
-    let init_id = u16::try_from(fn_decls.len())
+    for _ in 0..program.items.len().saturating_add(1) {
+        for item in &program.items {
+            if let Item::Struct(s) = item {
+                let id = *struct_lookup.get(&s.name).unwrap();
+                let parent = s
+                    .parent
+                    .as_ref()
+                    .and_then(|p| struct_lookup.get(p).copied());
+                if s.parent.is_some() && parent.is_none() {
+                    return Err(vec![Diagnostic::error(
+                        s.span,
+                        format!("unknown parent shape `{}`", s.parent.as_deref().unwrap_or("")),
+                    )]);
+                }
+                let mut fields = Vec::new();
+                if let Some(pid) = parent {
+                    fields.extend(structs[pid as usize].fields.clone());
+                }
+                for f in &s.fields {
+                    if let Some(pos) = fields.iter().position(|n| n == &f.name) {
+                        fields[pos] = f.name.clone();
+                    } else {
+                        fields.push(f.name.clone());
+                    }
+                }
+                structs[id as usize].fields = fields;
+                structs[id as usize].parent = parent;
+            }
+        }
+    }
+
+    let mut method_decls = Vec::new();
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            for m in &s.methods {
+                let mut method = m.clone();
+                method.params.insert(
+                    0,
+                    crate::ast::Param {
+                        name: "self".into(),
+                        ty: crate::ast::TypeAnn::Named(s.name.clone()),
+                        span: m.span,
+                    },
+                );
+                method.name = format!("{}.{}", s.name, m.name);
+                let id = u16::try_from(fn_decls.len() + method_decls.len()).map_err(|_| {
+                    vec![Diagnostic::error(m.span, "too many functions in module")]
+                })?;
+                fn_lookup.insert(method.name.clone(), id);
+                if let Some(sid) = struct_lookup.get(&s.name) {
+                    structs[*sid as usize].methods.insert(m.name.clone(), id);
+                }
+                method_decls.push(method);
+            }
+        }
+    }
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            let sid = *struct_lookup.get(&s.name).unwrap();
+            let mut cursor = structs[sid as usize].parent;
+            while let Some(pid) = cursor {
+                let inherited: Vec<(String, u16)> = structs[pid as usize]
+                    .methods
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for (name, fid) in inherited {
+                    structs[sid as usize].methods.entry(name).or_insert(fid);
+                }
+                cursor = structs[pid as usize].parent;
+            }
+        }
+    }
+
+    let init_id = u16::try_from(fn_decls.len() + method_decls.len())
         .map_err(|_| vec![Diagnostic::error(Span::new(0, 0), "too many functions in module")])?;
     fn_lookup.insert("__bb_init_globals".into(), init_id);
 
@@ -142,6 +224,34 @@ fn compile_program(
             name: f.name.clone(),
             arity,
             max_regs: fc.max_reg.max(min_regs),
+            code: fc.code,
+            lines: fc.lines,
+        });
+    }
+    for f in &method_decls {
+        let mut fc = FnCompiler {
+            typed,
+            constants: &mut constants,
+            string_constants: &mut string_constants,
+            fn_lookup: &fn_lookup,
+            global_lookup: &global_lookup,
+            struct_lookup: &struct_lookup,
+            structs: &structs,
+            line_starts,
+            code: Vec::new(),
+            lines: Vec::new(),
+            scopes: vec![HashMap::new()],
+            next_reg: 0,
+            max_reg: 0,
+        };
+        fc.compile_fn(f).map_err(|d| vec![d])?;
+        let arity = u8::try_from(f.params.len())
+            .map_err(|_| vec![Diagnostic::error(f.span, "too many function parameters")])?;
+        fc.sync_lines(f.span);
+        functions.push(FunctionProto {
+            name: f.name.clone(),
+            arity,
+            max_regs: fc.max_reg.max(arity.saturating_add(1)),
             code: fc.code,
             lines: fc.lines,
         });
@@ -188,6 +298,7 @@ fn compile_program(
         fn_lookup,
         globals,
         structs,
+        source_name: "<script>".into(),
         version: 1,
     })
 }
@@ -976,6 +1087,25 @@ impl<'a> FnCompiler<'a> {
                 self.next_reg = saved;
             }
             ExprKind::Call { callee, args } => {
+                if let ExprKind::Field { object, field } = &callee.kind {
+                    let saved = self.next_reg;
+                    let obj_r = self.compile_expr_temp(object)?;
+                    let base = self.next_reg;
+                    for a in args {
+                        let r = self.alloc_reg(a.span)?;
+                        self.compile_expr_into(a, r)?;
+                    }
+                    let argc = u8::try_from(args.len()).map_err(|_| {
+                        Diagnostic::error(expr.span, "too many method arguments")
+                    })?;
+                    let name_idx = self.add_string_const(field, expr.span)?;
+                    self.code
+                        .push(encode_abc(Op::CallMethod, dst, obj_r, argc));
+                    self.code.push(u32::from(name_idx));
+                    self.code.push(u32::from(base));
+                    self.next_reg = saved;
+                    return Ok(());
+                }
                 let ExprKind::Ident(name) = &callee.kind else {
                     return Err(Diagnostic::error(
                         callee.span,
@@ -1094,7 +1224,11 @@ impl<'a> FnCompiler<'a> {
                     | "project_get_num" | "project_get_text" | "project_set_num" | "project_set_text"
                     | "set_bus_volume" | "get_bus_volume" | "set_node_audio_volume" | "get_fov"
                     | "get_visible" | "get_light_intensity" | "vec3_len" | "load_scene_name"
-                    | "instance_scene" | "rand_int" | "map_len" | "map_keys" => {
+                    | "instance_scene" | "rand_int" | "map_len" | "map_keys"
+                    | "get_prop_num" | "set_prop_num" | "get_prop_text" | "set_prop_text"
+                    | "create_node" | "user_data_path" | "get_material_metallic"
+                    | "get_material_roughness" | "get_light_range" | "get_light_enabled"
+                    | "get_audio_volume" | "get_anim_playing" | "connect_signal" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -1312,6 +1446,19 @@ impl<'a> FnCompiler<'a> {
                             "rand_int" => HostFn::RandInt,
                             "map_len" => HostFn::MapLen,
                             "map_keys" => HostFn::MapKeys,
+                            "get_prop_num" => HostFn::GetPropNum,
+                            "set_prop_num" => HostFn::SetPropNum,
+                            "get_prop_text" => HostFn::GetPropText,
+                            "set_prop_text" => HostFn::SetPropText,
+                            "create_node" => HostFn::CreateNode,
+                            "user_data_path" => HostFn::UserDataPath,
+                            "get_material_metallic" => HostFn::GetMaterialMetallic,
+                            "get_material_roughness" => HostFn::GetMaterialRoughness,
+                            "get_light_range" => HostFn::GetLightRange,
+                            "get_light_enabled" => HostFn::GetLightEnabled,
+                            "get_audio_volume" => HostFn::GetAudioVolume,
+                            "get_anim_playing" => HostFn::GetAnimPlaying,
+                            "connect_signal" => HostFn::ConnectSignal,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,

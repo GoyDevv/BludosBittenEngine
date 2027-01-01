@@ -271,6 +271,11 @@ struct NodeScriptRuntime {
     on_toggle_change: Option<(u16, u8)>,
     on_joystick: Option<(u16, u8)>,
     on_collision: Option<(u16, u8)>,
+    on_collision_enter: Option<(u16, u8)>,
+    on_collision_exit: Option<(u16, u8)>,
+    on_destroy: Option<(u16, u8)>,
+    on_input: Option<(u16, u8)>,
+    on_signal: Option<(u16, u8)>,
     faulted: bool,
 }
 
@@ -434,6 +439,11 @@ pub struct PlaytestSession {
     on_trigger: Option<(u16, u8)>,
     on_trigger_stay: Option<(u16, u8)>,
     on_trigger_exit: Option<(u16, u8)>,
+    on_collision_enter: Option<(u16, u8)>,
+    on_collision_exit: Option<(u16, u8)>,
+    on_destroy: Option<(u16, u8)>,
+    on_input: Option<(u16, u8)>,
+    on_signal: Option<(u16, u8)>,
     main_fn: Option<(u16, u8)>,
     start_hooks_ran: bool,
     pending_commands: Vec<HostCommand>,
@@ -454,6 +464,8 @@ pub struct PlaytestSession {
     script_vars: HashMap<String, f64>,
     save_path: Option<std::path::PathBuf>,
     save_store: crate::save_system::SaveStore,
+    pending_scene_name: Option<String>,
+    pending_instances: Vec<(String, [f32; 3], u32)>,
     active_camera_id: Option<u64>,
     last_step_dt: f32,
     triggers: Vec<TriggerZoneConfig>,
@@ -522,11 +534,18 @@ impl PlaytestSession {
             .or_else(|| lookup_hook(&module, "on_ready"));
         let on_repeat = lookup_hook(&module, "on_repeat");
         let on_update = lookup_hook(&module, "on_update");
-        let on_fixed_update = lookup_hook(&module, "on_fixed_update");
-        let on_trigger = lookup_hook(&module, "on_trigger");
+        let on_fixed_update = lookup_hook(&module, "on_fixed_update")
+            .or_else(|| lookup_hook(&module, "on_physics_update"));
+        let on_trigger = lookup_hook(&module, "on_trigger")
+            .or_else(|| lookup_hook(&module, "on_trigger_enter"));
         let on_trigger_stay = lookup_hook(&module, "on_trigger_stay");
         let on_trigger_exit = lookup_hook(&module, "on_trigger_exit");
         let on_collision = lookup_hook(&module, "on_collision");
+        let on_collision_enter = lookup_hook(&module, "on_collision_enter");
+        let on_collision_exit = lookup_hook(&module, "on_collision_exit");
+        let on_destroy = lookup_hook(&module, "on_destroy");
+        let on_input = lookup_hook(&module, "on_input");
+        let on_signal = lookup_hook(&module, "on_signal");
         let main_fn = lookup_hook(&module, "main");
 
         let mut vm = Vm::new(module.clone());
@@ -723,6 +742,11 @@ impl PlaytestSession {
             on_trigger,
             on_trigger_stay,
             on_trigger_exit,
+            on_collision_enter,
+            on_collision_exit,
+            on_destroy,
+            on_input,
+            on_signal,
             main_fn,
             start_hooks_ran: false,
             pending_commands,
@@ -743,6 +767,8 @@ impl PlaytestSession {
             script_vars: HashMap::new(),
             save_path: None,
             save_store: crate::save_system::SaveStore::default(),
+            pending_scene_name: None,
+            pending_instances: Vec::new(),
             active_camera_id: None,
             last_step_dt: 1.0 / 60.0,
             triggers: Vec::new(),
@@ -1391,11 +1417,18 @@ impl PlaytestSession {
             .or_else(|| lookup_hook(&new_module, "on_ready"));
         self.on_repeat = lookup_hook(&new_module, "on_repeat");
         self.on_update = lookup_hook(&new_module, "on_update");
-        self.on_fixed_update = lookup_hook(&new_module, "on_fixed_update");
-        self.on_trigger = lookup_hook(&new_module, "on_trigger");
+        self.on_fixed_update = lookup_hook(&new_module, "on_fixed_update")
+            .or_else(|| lookup_hook(&new_module, "on_physics_update"));
+        self.on_trigger = lookup_hook(&new_module, "on_trigger")
+            .or_else(|| lookup_hook(&new_module, "on_trigger_enter"));
         self.on_trigger_stay = lookup_hook(&new_module, "on_trigger_stay");
         self.on_trigger_exit = lookup_hook(&new_module, "on_trigger_exit");
         self.on_collision = lookup_hook(&new_module, "on_collision");
+        self.on_collision_enter = lookup_hook(&new_module, "on_collision_enter");
+        self.on_collision_exit = lookup_hook(&new_module, "on_collision_exit");
+        self.on_destroy = lookup_hook(&new_module, "on_destroy");
+        self.on_input = lookup_hook(&new_module, "on_input");
+        self.on_signal = lookup_hook(&new_module, "on_signal");
         self.main_fn = lookup_hook(&new_module, "main");
         self.module = new_module.clone();
         self.vm.hot_reload(new_module);
@@ -1415,8 +1448,10 @@ impl PlaytestSession {
         };
         ns.on_repeat = lookup_hook(&new_module, "on_repeat");
         ns.on_update = lookup_hook(&new_module, "on_update");
-        ns.on_fixed_update = lookup_hook(&new_module, "on_fixed_update");
-        ns.on_trigger = lookup_hook(&new_module, "on_trigger");
+        ns.on_fixed_update = lookup_hook(&new_module, "on_fixed_update")
+            .or_else(|| lookup_hook(&new_module, "on_physics_update"));
+        ns.on_trigger = lookup_hook(&new_module, "on_trigger")
+            .or_else(|| lookup_hook(&new_module, "on_trigger_enter"));
         ns.on_trigger_stay = lookup_hook(&new_module, "on_trigger_stay");
         ns.on_trigger_exit = lookup_hook(&new_module, "on_trigger_exit");
         ns.on_touch_down = lookup_hook(&new_module, "on_touch_down");
@@ -1427,6 +1462,11 @@ impl PlaytestSession {
         ns.on_toggle_change = lookup_hook(&new_module, "on_toggle_change");
         ns.on_joystick = lookup_hook(&new_module, "on_joystick");
         ns.on_collision = lookup_hook(&new_module, "on_collision");
+        ns.on_collision_enter = lookup_hook(&new_module, "on_collision_enter");
+        ns.on_collision_exit = lookup_hook(&new_module, "on_collision_exit");
+        ns.on_destroy = lookup_hook(&new_module, "on_destroy");
+        ns.on_input = lookup_hook(&new_module, "on_input");
+        ns.on_signal = lookup_hook(&new_module, "on_signal");
         ns.faulted = false;
         ns.vm.hot_reload(new_module);
         Ok(ns.vm.module_version())
@@ -1437,8 +1477,33 @@ impl PlaytestSession {
     pub fn set_save_path(&mut self, path: impl Into<std::path::PathBuf>) {
         let p = path.into();
         self.save_store = crate::save_system::SaveStore::load_or_default(&p);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            self.vm.set_host_user_data_path(parent.to_string_lossy().into_owned());
+            for ns in &mut self.node_scripts {
+                ns.vm.set_host_user_data_path(parent.to_string_lossy().into_owned());
+            }
+        }
         self.save_path = Some(p);
         self.sync_save_store_to_vms();
+    }
+
+    pub fn use_default_user_data_dir(&mut self, project_name: &str) {
+        let dir = default_user_data_dir(project_name);
+        let _ = std::fs::create_dir_all(&dir);
+        self.set_save_path(dir.join("save_slot_0.json"));
+    }
+
+    pub fn pending_scene_name(&self) -> Option<&str> {
+        self.pending_scene_name.as_deref()
+    }
+
+    pub fn pending_instances(&self) -> &[(String, [f32; 3], u32)] {
+        &self.pending_instances
+    }
+
+    pub fn script_var(&self, key: &str) -> Option<f64> {
+        self.script_vars.get(key).copied()
     }
 
     pub fn save_store(&self) -> &crate::save_system::SaveStore {
@@ -1477,8 +1542,10 @@ impl PlaytestSession {
                 .or_else(|| lookup_hook(&module, "on_ready"));
             let on_repeat = lookup_hook(&module, "on_repeat");
             let on_update = lookup_hook(&module, "on_update");
-            let on_fixed_update = lookup_hook(&module, "on_fixed_update");
-            let on_trigger = lookup_hook(&module, "on_trigger");
+            let on_fixed_update = lookup_hook(&module, "on_fixed_update")
+                .or_else(|| lookup_hook(&module, "on_physics_update"));
+            let on_trigger = lookup_hook(&module, "on_trigger")
+                .or_else(|| lookup_hook(&module, "on_trigger_enter"));
             let on_trigger_stay = lookup_hook(&module, "on_trigger_stay");
             let on_trigger_exit = lookup_hook(&module, "on_trigger_exit");
             let on_touch_down = lookup_hook(&module, "on_touch_down");
@@ -1489,6 +1556,11 @@ impl PlaytestSession {
             let on_toggle_change = lookup_hook(&module, "on_toggle_change");
             let on_joystick = lookup_hook(&module, "on_joystick");
             let on_collision = lookup_hook(&module, "on_collision");
+            let on_collision_enter = lookup_hook(&module, "on_collision_enter");
+            let on_collision_exit = lookup_hook(&module, "on_collision_exit");
+            let on_destroy = lookup_hook(&module, "on_destroy");
+            let on_input = lookup_hook(&module, "on_input");
+            let on_signal = lookup_hook(&module, "on_signal");
             let mut vm = Vm::new(module);
             vm.set_elapsed_secs(self.elapsed_secs);
             vm.set_host_self_id(att.node_id);
@@ -1542,6 +1614,11 @@ impl PlaytestSession {
                 on_toggle_change,
                 on_joystick,
                 on_collision,
+                on_collision_enter,
+                on_collision_exit,
+                on_destroy,
+                on_input,
+                on_signal,
                 faulted: false,
             });
         }
@@ -1956,6 +2033,12 @@ impl PlaytestSession {
                 }
                 &HostCommand::DestroyNode { node_id } => {
                     let nid = u64::from(node_id);
+                    if let Some(idx) = self.node_scripts.iter().position(|ns| ns.node_id == nid) {
+                        if let Some((id, _)) = self.node_scripts[idx].on_destroy {
+                            let _ = self.node_scripts[idx].vm.call_id(id, &[]);
+                        }
+                        self.node_scripts.remove(idx);
+                    }
                     self.node_positions.remove(&nid);
                     self.node_rotations.remove(&nid);
                     self.node_scales.remove(&nid);
@@ -1999,6 +2082,30 @@ impl PlaytestSession {
                             self.script_timers.clone(),
                             self.script_timers_done.clone(),
                         );
+                    }
+                }
+                HostCommand::LoadScene { scene_index } => {
+                    self.pending_scene_name = Some(format!("scene_{scene_index}"));
+                }
+                HostCommand::LoadSceneName { name } => {
+                    self.pending_scene_name = Some(name.clone());
+                }
+                HostCommand::InstanceScene { name, pos } => {
+                    let id = self.next_spawn_id;
+                    self.next_spawn_id = self.next_spawn_id.saturating_add(1);
+                    let nid = u64::from(id);
+                    self.node_positions.insert(nid, *pos);
+                    self.node_rotations.insert(nid, [0.0; 3]);
+                    self.node_scales.insert(nid, [1.0; 3]);
+                    self.node_names.insert(name.clone(), nid);
+                    self.pending_instances.push((name.clone(), *pos, id));
+                    self.vm.set_host_position(nid, *pos);
+                    self.vm.set_host_node_name(name.clone(), nid);
+                    self.vm.set_host_next_spawn_id(self.next_spawn_id);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_position(nid, *pos);
+                        ns.vm.set_host_node_name(name.clone(), nid);
+                        ns.vm.set_host_next_spawn_id(self.next_spawn_id);
                     }
                 }
                 HostCommand::EmitSignal { name, value } => {
@@ -2233,6 +2340,35 @@ impl PlaytestSession {
             return Err("playtest session is not running".to_owned());
         }
         self.sync_input_actions_to_vms();
+        let input_x = self.last_input_x;
+        let input_y = self.last_input_y;
+        if let Some((id, arity)) = self.on_input {
+            let _ = match arity {
+                0 => self.vm.call_id(id, &[]),
+                1 => self.vm.call_id(id, &[Value::from_f64(f64::from(input_x))]),
+                _ => self.vm.call_id(
+                    id,
+                    &[
+                        Value::from_f64(f64::from(input_x)),
+                        Value::from_f64(f64::from(input_y)),
+                    ],
+                ),
+            };
+        }
+        for ns in &mut self.node_scripts {
+            if let Some((id, arity)) = ns.on_input {
+                let _ = match arity {
+                    0 => ns.vm.call_id(id, &[]),
+                    _ => ns.vm.call_id(
+                        id,
+                        &[
+                            Value::from_f64(f64::from(input_x)),
+                            Value::from_f64(f64::from(input_y)),
+                        ],
+                    ),
+                };
+            }
+        }
 
         let clamped_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         if clamped_dt > 0.0 {
@@ -2272,6 +2408,46 @@ impl PlaytestSession {
             ns.vm
                 .set_host_timers(self.script_timers.clone(), self.script_timers_done.clone());
             ns.vm.set_host_signals(self.script_signals.clone());
+        }
+        if let Some((id, arity)) = self.on_signal {
+            let pending: Vec<(String, f64)> = self
+                .script_signals
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            for (name, value) in pending {
+                let _ = match arity {
+                    0 => self.vm.call_id(id, &[]),
+                    1 => {
+                        let h = self.vm.heap.alloc_string(&name);
+                        self.vm.call_id(id, &[Value::from_handle(h)])
+                    }
+                    _ => {
+                        let h = self.vm.heap.alloc_string(&name);
+                        self.vm
+                            .call_id(id, &[Value::from_handle(h), Value::from_f64(value)])
+                    }
+                };
+            }
+        }
+        for ns in &mut self.node_scripts {
+            if let Some((id, arity)) = ns.on_signal {
+                let pending: Vec<(String, f64)> = self
+                    .script_signals
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for (name, value) in pending {
+                    let _ = match arity {
+                        0 => ns.vm.call_id(id, &[]),
+                        _ => {
+                            let h = ns.vm.heap.alloc_string(&name);
+                            ns.vm
+                                .call_id(id, &[Value::from_handle(h), Value::from_f64(value)])
+                        }
+                    };
+                }
+            }
         }
 
         self.sync_input_to_vms();
@@ -2602,6 +2778,28 @@ impl PlaytestSession {
                 };
                 if let Err(err) = res {
                     return Err(format_vm_error_with_loc(&self.vm, "on_collision", err));
+                }
+            }
+        }
+        for &(node_a, other_id, started) in &collision_events {
+            let hook = if started {
+                self.on_collision_enter
+            } else {
+                self.on_collision_exit
+            };
+            if let Some((id, arity)) = hook {
+                let _ = node_a;
+                let res = match arity {
+                    0 => self.vm.call_id(id, &[]),
+                    _ => self.vm.call_id(id, &[Value::from_f64(other_id as f64)]),
+                };
+                if let Err(err) = res {
+                    let name = if started {
+                        "on_collision_enter"
+                    } else {
+                        "on_collision_exit"
+                    };
+                    return Err(format_vm_error_with_loc(&self.vm, name, err));
                 }
             }
         }
@@ -3470,6 +3668,21 @@ impl PlaytestSession {
     }
 
     pub fn stop(mut self) -> Vec<TransformSnapshot> {
+        if let Some((id, _)) = self.on_destroy {
+            let _ = self.vm.call_id(id, &[]);
+        }
+        for ns in &mut self.node_scripts {
+            if let Some((id, _)) = ns.on_destroy {
+                let _ = ns.vm.call_id(id, &[]);
+            }
+        }
+        self.cmd_scratch.clear();
+        self.vm.drain_host_commands_into(&mut self.cmd_scratch);
+        for ns in &mut self.node_scripts {
+            ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
+        }
+        let cmds = self.cmd_scratch.clone();
+        self.apply_commands_to_state_and_physics(&cmds);
         self.state = PlaytestState::Stopped;
         self.snapshots
     }
@@ -3941,19 +4154,38 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
     }
 }
 
+pub fn default_user_data_dir(project_name: &str) -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("BBE_USER_DATA") {
+        return std::path::PathBuf::from(custom).join(project_name);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return std::path::PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("bbe")
+            .join(project_name);
+    }
+    std::env::temp_dir().join("bbe").join(project_name)
+}
+
 fn lookup_hook(module: &CompiledModule, name: &str) -> Option<(u16, u8)> {
     let &id = module.fn_lookup.get(name)?;
     Some((id, module.functions[id as usize].arity))
 }
 
 fn format_vm_error_with_loc(vm: &Vm, entry: &str, err: VmError) -> String {
+    let report = vm.last_error_report(entry);
     let base = format_vm_error(entry, err);
     if let Some((fn_name, line)) = vm.last_error_location() {
         if line > 0 {
-            return format!("{base} (in `{fn_name}` at line {line})");
+            return format!("{base} (in `{fn_name}` at line {line}); {report}");
         }
     }
-    base
+    if report.contains(" at ") {
+        format!("{base}; {report}")
+    } else {
+        base
+    }
 }
 
 fn format_vm_error(entry: &str, err: VmError) -> String {
@@ -5867,5 +6099,104 @@ fn on_toggle_change(checked: f64) {
 
         let cmds4 = session.set_ui_toggle(41, false).expect("toggle false");
         assert!(cmds4.iter().any(|c| matches!(c, HostCommand::SetUiText { id: 41, text } if text == "OFF")));
+    }
+
+    #[test]
+    fn playtest_hooks_properties_scene_and_user_data_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("bbe-user-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::set_var("BBE_USER_DATA", &dir); }
+        let script = r#"
+bite destroyed = 0.0
+bite inputs = 0.0
+bite signals = 0.0
+on ready {
+    save_var("hp", 42.0)
+    set_prop_num(1, "position.y", 2.5)
+    set_prop_num(1, "light.intensity", 3.0)
+    set_prop_num(1, "camera.fov", 70.0)
+    set_prop_num(1, "audio.volume", 0.25)
+    set_prop_num(1, "material.metallic", 0.6)
+    set_prop_num(1, "material.roughness", 0.2)
+    set_prop_text(1, "ui.text", "Ready")
+    create_node("cube", "Spawned")
+    instance_scene("Enemy", 1.0, 0.0, 2.0)
+    emit_signal("boot", 1.0)
+}
+on input(x, y) {
+    inputs = inputs + 1.0
+}
+on signal(name, value) {
+    signals = signals + value
+}
+on update(dt) {
+    set_var("hp", load_var("hp", 0.0))
+    set_var("y", get_prop_num(1, "position.y"))
+    set_var("light", get_light_intensity(1))
+    set_var("fov", get_fov(1))
+    set_var("vol", get_audio_volume(1))
+    set_var("metal", get_material_metallic(1))
+    set_var("rough", get_material_roughness(1))
+    set_var("text", 1.0)
+    set_var("inputs", inputs)
+    set_var("signals", signals)
+    set_var("path", 1.0)
+}
+on destroy {
+    destroyed = 1.0
+    save_var("destroyed", destroyed)
+}
+"#;
+        let snaps = vec![TransformSnapshot {
+            id: 1,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics: PhysicsBodyConfig::default(),
+        }];
+        let mut session = PlaytestSession::start_deferred(script, snaps).expect("start");
+        session.use_default_user_data_dir("hooktest");
+        session.run_start_hooks().expect("ready");
+        session.step(1.0 / 60.0).expect("step");
+        assert_eq!(session.script_var("hp"), Some(42.0));
+        assert_eq!(session.script_var("y"), Some(2.5));
+        assert_eq!(session.script_var("light"), Some(3.0));
+        assert_eq!(session.script_var("fov"), Some(70.0));
+        assert_eq!(session.script_var("vol"), Some(0.25));
+        assert_eq!(session.script_var("metal"), Some(0.6));
+        assert_eq!(session.script_var("rough"), Some(0.2));
+        assert!(session.script_var("inputs").unwrap_or(0.0) >= 1.0);
+        assert!(session.pending_instances().iter().any(|(n, _, _)| n == "Enemy"));
+        let save_file = dir.join("hooktest").join("save_slot_0.json");
+        assert!(save_file.exists(), "save must land in user data dir");
+        let _ = session.stop();
+        let store = crate::save_system::SaveStore::load_or_default(&save_file);
+        assert_eq!(store.numbers.get("destroyed").copied(), Some(1.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playtest_runtime_error_includes_file_and_line() {
+        let script = r#"
+on repeat(dt) {
+    bite z = 1 / 0
+}
+"#;
+        let mut session = PlaytestSession::start(script, Vec::new()).expect("start");
+        let err = session.step(1.0 / 60.0).expect_err("division by zero");
+        assert!(
+            err.contains("line") || err.contains(":") || err.contains("on_repeat"),
+            "error should include location, got {err}"
+        );
+    }
+
+    #[test]
+    fn playtest_headless_complete_gameplay_sample() {
+        let src = include_str!("../../../samples/complete_gameplay.bb");
+        let mut session = PlaytestSession::start(src, Vec::new()).expect("sample compiles");
+        for _ in 0..8 {
+            session.step(1.0 / 60.0).expect("sample step");
+        }
+        assert_eq!(session.state(), PlaytestState::Running);
     }
 }

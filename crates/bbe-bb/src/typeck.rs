@@ -57,6 +57,7 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
         fn_sigs: HashMap::new(),
         structs: HashMap::new(),
         struct_order: HashMap::new(),
+        methods: HashMap::new(),
         enums: HashMap::new(),
         globals: HashMap::new(),
         scopes: Vec::new(),
@@ -342,28 +343,95 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("map_len".into(), FnSig { params: vec![Ty::Map], ret: Ty::I32 });
     checker.fn_sigs.insert("map_keys".into(), FnSig { params: vec![Ty::Map], ret: Ty::List(Box::new(Ty::Str)) });
     checker.fn_sigs.insert("map".into(), FnSig { params: vec![], ret: Ty::Map });
+    checker.fn_sigs.insert("get_prop_num".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_prop_num".into(), FnSig { params: vec![Ty::I32, Ty::Str, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_prop_text".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("set_prop_text".into(), FnSig { params: vec![Ty::I32, Ty::Str, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("create_node".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("user_data_path".into(), FnSig { params: vec![], ret: Ty::Str });
+    checker.fn_sigs.insert("get_material_metallic".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_material_roughness".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_light_range".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_light_enabled".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_audio_volume".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_anim_playing".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("connect_signal".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::Void });
+
+    let mut raw_structs = HashMap::new();
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            raw_structs.insert(s.name.clone(), s);
+        }
+    }
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            let mut order = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = Some(s.name.clone());
+            let mut chain = Vec::new();
+            while let Some(name) = cursor {
+                if !seen.insert(name.clone()) {
+                    checker.diags.push(Diagnostic::error(
+                        s.span,
+                        format!("cyclic shape inheritance involving `{name}`"),
+                    ));
+                    break;
+                }
+                let Some(decl) = raw_structs.get(&name) else {
+                    checker.diags.push(Diagnostic::error(
+                        s.span,
+                        format!("unknown parent shape `{name}`"),
+                    ));
+                    break;
+                };
+                chain.push(*decl);
+                cursor = decl.parent.clone();
+            }
+            chain.reverse();
+            let mut fields = HashMap::new();
+            for decl in &chain {
+                for f in &decl.fields {
+                    let ty = Ty::from_ann(&f.ty);
+                    fields.insert(f.name.clone(), ty.clone());
+                    if let Some(pos) = order.iter().position(|(n, _)| n == &f.name) {
+                        order[pos] = (f.name.clone(), ty);
+                    } else {
+                        order.push((f.name.clone(), ty));
+                    }
+                }
+            }
+            checker.structs.insert(s.name.clone(), fields);
+            checker.struct_order.insert(s.name.clone(), order.clone());
+            let params = order.iter().map(|(_, t)| t.clone()).collect();
+            checker.fn_sigs.insert(
+                s.name.clone(),
+                FnSig {
+                    params,
+                    ret: Ty::Struct(s.name.clone()),
+                },
+            );
+            for decl in &chain {
+                for m in &decl.methods {
+                    let mut params = vec![Ty::Struct(s.name.clone())];
+                    params.extend(m.params.iter().map(|p| Ty::from_ann(&p.ty)));
+                    checker.fn_sigs.insert(
+                        format!("{}.{}", s.name, m.name),
+                        FnSig {
+                            params,
+                            ret: Ty::from_ann(&m.ret),
+                        },
+                    );
+                    checker
+                        .methods
+                        .insert((s.name.clone(), m.name.clone()), Ty::from_ann(&m.ret));
+                }
+            }
+        }
+    }
 
     for item in &program.items {
         match item {
-            Item::Struct(s) => {
-                let mut fields = HashMap::new();
-                let mut order = Vec::new();
-                for f in &s.fields {
-                    let ty = Ty::from_ann(&f.ty);
-                    fields.insert(f.name.clone(), ty.clone());
-                    order.push((f.name.clone(), ty));
-                }
-                checker.structs.insert(s.name.clone(), fields);
-                checker.struct_order.insert(s.name.clone(), order.clone());
-                let params = order.iter().map(|(_, t)| t.clone()).collect();
-                checker.fn_sigs.insert(
-                    s.name.clone(),
-                    FnSig {
-                        params,
-                        ret: Ty::Struct(s.name.clone()),
-                    },
-                );
-            }
+            Item::Struct(_) => {}
             Item::Enum(e) => {
                 let mut variants = HashMap::new();
                 for (name, value) in &e.variants {
@@ -393,6 +461,42 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
                         f.span,
                         format!("duplicate function `{}`", f.name),
                     ));
+                }
+            }
+        }
+    }
+
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            for m in &s.methods {
+                let mut method = m.clone();
+                method.params.insert(
+                    0,
+                    crate::ast::Param {
+                        name: "self".into(),
+                        ty: TypeAnn::Named(s.name.clone()),
+                        span: m.span,
+                    },
+                );
+                method.name = format!("{}.{}", s.name, m.name);
+                checker.check_fn(&method);
+            }
+        }
+    }
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            for m in &s.methods {
+                if let Some(sig) = checker.fn_sigs.get(&format!("{}.{}", s.name, m.name)).cloned() {
+                    for other in &program.items {
+                        if let Item::Struct(child) = other {
+                            let key = format!("{}.{}", child.name, m.name);
+                            if child.name != s.name
+                                && !child.methods.iter().any(|cm| cm.name == m.name)
+                            {
+                                checker.fn_sigs.insert(key, sig.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -444,6 +548,7 @@ struct Checker {
     fn_sigs: HashMap<String, FnSig>,
     structs: HashMap<String, HashMap<String, Ty>>,
     struct_order: HashMap<String, Vec<(String, Ty)>>,
+    methods: HashMap<(String, String), Ty>,
     enums: HashMap<String, HashMap<String, i32>>,
     globals: HashMap<String, (Ty, bool)>,
     scopes: Vec<HashMap<String, Binding>>,
@@ -831,8 +936,43 @@ impl Checker {
                 for a in args {
                     arg_tys.push(self.check_expr(a));
                 }
-                if let ExprKind::Ident(name) = &callee.kind {
-                    if let Some(sig) = self.fn_sigs.get(name).cloned() {
+                if let ExprKind::Field { object, field } = &callee.kind {
+                    let ot = self.check_expr(object);
+                    if let Ty::Struct(sname) = ot {
+                        if self.methods.contains_key(&(sname.clone(), field.clone())) {
+                            if let Some(sig) = self.fn_sigs.get(&format!("{sname}.{field}")).cloned() {
+                                if arg_tys.len() != sig.params.len().saturating_sub(1) {
+                                    self.diags.push(Diagnostic::error(
+                                        expr.span,
+                                        format!(
+                                            "method `{field}` expects {} arguments, found {}",
+                                            sig.params.len().saturating_sub(1),
+                                            arg_tys.len()
+                                        ),
+                                    ));
+                                }
+                                sig.ret
+                            } else {
+                                Ty::Void
+                            }
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                expr.span,
+                                format!("unknown method `{field}` on `{sname}`"),
+                            ));
+                            Ty::Void
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::error(
+                            callee.span,
+                            "method call requires a shape instance",
+                        ));
+                        Ty::Void
+                    }
+                } else if let ExprKind::Ident(name) = &callee.kind {
+                    if name == "super" {
+                        Ty::Void
+                    } else if let Some(sig) = self.fn_sigs.get(name).cloned() {
                         if name == "list_len" && arg_tys.len() == 1 {
                             if !matches!(arg_tys[0], Ty::List(_)) {
                                 self.diags.push(Diagnostic::error(

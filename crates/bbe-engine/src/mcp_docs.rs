@@ -149,7 +149,9 @@ pub const DOC_BB_SCRIPT_REFERENCE: &str = r#"# BludosBittenEngine `.bb` Script L
 - `ai_register(id: i32, sight_range: f64, hear_range: f64)`, `ai_notify_sound(x, y, z, loudness)`, `ai_set_peek(id, x, y, z)`, `ai_get_state(id: i32) -> i32`
 - `set_var(k: str, v: f64)`, `get_var(k: str) -> f64`
 - `save_var(k: str, v: f64)`, `load_var(k: str, default: f64) -> f64`, `has_save_var(k: str) -> f64`, `delete_save_var(k: str)`
-- `save_str(k: str, v: str)`, `load_str(k: str, default: str) -> str`
+- `save_str(k: str, v: str)`, `load_str(k: str, default: str) -> str`, `user_data_path() -> str`
+- `get_prop_num/set_prop_num`, `get_prop_text/set_prop_text`, `create_node(kind, name)`
+- Shape methods: `shape Child : Parent { act name(...) { ... } }`
 - `timer_set(name: str, secs: f64)`, `timer_left(name: str) -> f64`, `timer_done(name: str) -> f64`
 - `emit_signal(name: str, val: f64)`, `has_signal(name: str) -> f64`, `get_signal(name: str) -> f64`
 - `elapsed() -> f64`, `get_dt() -> f64`, `set_time(hours: f64)`, `load_scene(index: i32)`, `restart_scene()`

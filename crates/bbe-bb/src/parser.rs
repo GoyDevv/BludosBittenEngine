@@ -249,6 +249,30 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_export_hint(&mut self) -> Option<ExportHint> {
+        if self.peek_kind() == TokenKind::Enum {
+            self.advance();
+            self.expect(TokenKind::LParen, "expected `(` after `enum`")?;
+            let mut names = Vec::new();
+            while self.peek_kind() != TokenKind::RParen && self.peek_kind() != TokenKind::Eof {
+                if self.peek_kind() == TokenKind::Str {
+                    let tok = self.advance();
+                    let raw = self.slice(tok.span);
+                    names.push(raw[1..raw.len().saturating_sub(1)].to_string());
+                } else if self.peek_kind() == TokenKind::Ident {
+                    let tok = self.advance();
+                    names.push(self.slice(tok.span).to_string());
+                } else {
+                    break;
+                }
+                if self.peek_kind() == TokenKind::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen, "expected `)` after enum hint")?;
+            return Some(ExportHint::Enum(names));
+        }
         if self.peek_kind() != TokenKind::Ident {
             return None;
         }
@@ -392,11 +416,19 @@ impl<'a> Parser<'a> {
         let start = self.advance().span;
         let name_tok = self.expect(TokenKind::Ident, "expected shape name")?;
         let name = self.slice(name_tok.span).to_string();
+        let parent = if self.peek_kind() == TokenKind::Colon {
+            self.advance();
+            let p_tok = self.expect(TokenKind::Ident, "expected parent shape name")?;
+            Some(self.slice(p_tok.span).to_string())
+        } else {
+            None
+        };
         let uses_braces = self.peek_kind() == TokenKind::LBrace;
         if uses_braces {
             self.advance();
         }
         let mut fields = Vec::new();
+        let mut methods = Vec::new();
         loop {
             let k = self.peek_kind();
             if k == TokenKind::Eof
@@ -405,7 +437,15 @@ impl<'a> Parser<'a> {
             {
                 break;
             }
-            let f_tok = self.expect(TokenKind::Ident, "expected field name")?;
+            if matches!(k, TokenKind::Act | TokenKind::Fn) {
+                if let Some(m) = self.parse_fn() {
+                    methods.push(m);
+                } else {
+                    self.advance();
+                }
+                continue;
+            }
+            let f_tok = self.expect(TokenKind::Ident, "expected field or method")?;
             let f_name = self.slice(f_tok.span).to_string();
             let ty = if self.peek_kind() == TokenKind::Colon {
                 self.advance();
@@ -429,7 +469,9 @@ impl<'a> Parser<'a> {
         };
         Some(StructDecl {
             name,
+            parent,
             fields,
+            methods,
             span: start.merge(end),
         })
     }

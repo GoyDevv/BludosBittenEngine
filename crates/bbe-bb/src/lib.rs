@@ -12,7 +12,7 @@ pub mod typeck;
 pub mod value;
 pub mod vm;
 
-pub use compiler::compile_source;
+pub use compiler::{compile_source, compile_source_named};
 pub use fmt::format_source;
 pub use span::{Diagnostic, LineIndex, Severity, Span};
 pub use value::Value;

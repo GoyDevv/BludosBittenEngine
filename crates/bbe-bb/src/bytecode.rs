@@ -73,6 +73,7 @@ pub enum Op {
     Vec2New = 66,
     ColorNew = 67,
     SimdField = 68,
+    CallMethod = 69,
 }
 
 #[repr(u8)]
@@ -295,6 +296,19 @@ pub enum HostFn {
     MapLen = 214,
     MapKeys = 215,
     ColorFromVec = 216,
+    GetPropNum = 217,
+    SetPropNum = 218,
+    GetPropText = 219,
+    SetPropText = 220,
+    CreateNode = 221,
+    UserDataPath = 222,
+    GetMaterialMetallic = 223,
+    GetMaterialRoughness = 224,
+    GetLightRange = 225,
+    GetLightEnabled = 226,
+    GetAudioVolume = 227,
+    GetAnimPlaying = 228,
+    ConnectSignal = 229,
 }
 
 #[inline]
@@ -363,6 +377,8 @@ pub struct GlobalSlot {
 pub struct StructProto {
     pub name: String,
     pub fields: Vec<String>,
+    pub parent: Option<u16>,
+    pub methods: HashMap<String, u16>,
 }
 
 #[derive(Clone, Debug)]
@@ -373,5 +389,6 @@ pub struct CompiledModule {
     pub fn_lookup: HashMap<String, u16>,
     pub globals: Vec<GlobalSlot>,
     pub structs: Vec<StructProto>,
+    pub source_name: String,
     pub version: u64,
 }
