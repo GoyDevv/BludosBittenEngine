@@ -684,6 +684,13 @@ impl VoxelGiGrid {
                         }
                     }
 
+                    // Soft-compress extreme direct hotspots so single spotlight voxels never create
+                    // unnatural neon blobs during multi-bounce radiosity while preserving true hue.
+                    let lum = direct_rad.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                    if lum > 4.5 {
+                        let compressed = 4.5 + (lum - 4.5) / (1.0 + (lum - 4.5) * 0.35);
+                        direct_rad *= compressed / lum;
+                    }
                     grid.radiance[i] = direct_rad;
                 }
             }
@@ -724,12 +731,18 @@ impl VoxelGiGrid {
                 let up_ref = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
                 let t_vec = up_ref.cross(n).normalize_or_zero();
                 let b_vec = n.cross(t_vec);
+                // 9-ray cosine-weighted hemisphere (1 zenith + 4 mid-elevation + 4 diagonal low-elevation)
+                // for smooth, even indirect room fill across doors, ceilings, and corners.
                 let dirs = [
-                    (n, 0.28_f32),
-                    ((n * 0.5 + t_vec * 0.8660254).normalize_or_zero(), 0.18_f32),
-                    ((n * 0.5 - t_vec * 0.8660254).normalize_or_zero(), 0.18_f32),
-                    ((n * 0.5 + b_vec * 0.8660254).normalize_or_zero(), 0.18_f32),
-                    ((n * 0.5 - b_vec * 0.8660254).normalize_or_zero(), 0.18_f32),
+                    (n, 0.20_f32),
+                    ((n * 0.72 + t_vec * 0.694).normalize_or_zero(), 0.11_f32),
+                    ((n * 0.72 - t_vec * 0.694).normalize_or_zero(), 0.11_f32),
+                    ((n * 0.72 + b_vec * 0.694).normalize_or_zero(), 0.11_f32),
+                    ((n * 0.72 - b_vec * 0.694).normalize_or_zero(), 0.11_f32),
+                    ((n * 0.44 + (t_vec + b_vec) * 0.635).normalize_or_zero(), 0.09_f32),
+                    ((n * 0.44 + (t_vec - b_vec) * 0.635).normalize_or_zero(), 0.09_f32),
+                    ((n * 0.44 + (-t_vec + b_vec) * 0.635).normalize_or_zero(), 0.09_f32),
+                    ((n * 0.44 + (-t_vec - b_vec) * 0.635).normalize_or_zero(), 0.09_f32),
                 ];
                 let origin = pos + n * (voxel_size * 1.05);
                 let mut gathered = Vec3::ZERO;

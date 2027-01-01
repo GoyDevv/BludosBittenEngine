@@ -1380,7 +1380,7 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let intensity = scene.gi_grid_dims_intensity.w;
 
     // Offset cleanly outside surface voxel along all axes (voxel_size is max per-axis extent).
-    let start_pos = world_pos + normal * (voxel_size * 1.35);
+    let start_pos = world_pos + normal * (voxel_size * 0.95);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
@@ -1393,12 +1393,12 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
     let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 1.25, 0.85);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 1.25, 0.85);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 1.25, 0.85);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 1.25, 0.85);
-    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 1.25, 0.85);
-    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 1.25, 0.85);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 0.45, 0.15);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 0.45, 0.15);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 0.45, 0.15);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 0.45, 0.15);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 0.45, 0.15);
+    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 0.45, 0.15);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let avg_vis = (1.0 - c0.alpha) * 0.25
@@ -1409,8 +1409,8 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 
     let occ = c0.near_occ * 0.25
         + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ + c5.near_occ) * 0.15;
-    let vx_ao = clamp(1.0 - occ * 0.55, 0.35, 1.0);
-    let irr = (avg_bounce * mix(0.60, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
+    let vx_ao = clamp(1.0 - occ * 0.32, 0.65, 1.0);
+    let irr = (avg_bounce * mix(0.78, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
@@ -2142,7 +2142,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     if (scene.gi_grid_cell_size_enabled.w > 0.5) {
         let vx_diff = eval_vxgi_diffuse(in.world_pos, n);
         irradiance = vx_diff.rgb;
-        mat_ao = mat_ao * vx_diff.a;
+        // Keep coarse voxel AO inside indirect irradiance only; screen-space GTAO handles fine contact AO cleanly.
+        mat_ao = mat_ao * mix(0.88, 1.0, vx_diff.a);
         let local_gi_rad = vx_diff.rgb * 0.31830989;
         if (rough < 0.30 || metal > 0.35) {
             let vx_spec = eval_vxgi_specular(in.world_pos, n, r_dir, rough);
@@ -2999,7 +3000,7 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let intensity = scene.gi_grid_dims_intensity.w;
 
     // Offset cleanly outside surface voxel along all axes (voxel_size is max per-axis extent).
-    let start_pos = world_pos + normal * (voxel_size * 1.35);
+    let start_pos = world_pos + normal * (voxel_size * 0.95);
     let up_ref = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(normal.y) < 0.99);
     let t_vec = normalize(cross(up_ref, normal));
     let b_vec = cross(normal, t_vec);
@@ -3012,12 +3013,12 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let d4 = normalize(normal * 0.50 - t_vec * 0.509037 - b_vec * 0.700629);
     let d5 = normalize(normal * 0.50 - t_vec * 0.823639 + b_vec * 0.267617);
 
-    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 1.25, 0.85);
-    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 1.25, 0.85);
-    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 1.25, 0.85);
-    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 1.25, 0.85);
-    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 1.25, 0.85);
-    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 1.25, 0.85);
+    let c0 = trace_voxel_cone(start_pos, normal, 0.577, max_dist, 0.45, 0.15);
+    let c1 = trace_voxel_cone(start_pos, d1, 0.577, max_dist, 0.45, 0.15);
+    let c2 = trace_voxel_cone(start_pos, d2, 0.577, max_dist, 0.45, 0.15);
+    let c3 = trace_voxel_cone(start_pos, d3, 0.577, max_dist, 0.45, 0.15);
+    let c4 = trace_voxel_cone(start_pos, d4, 0.577, max_dist, 0.45, 0.15);
+    let c5 = trace_voxel_cone(start_pos, d5, 0.577, max_dist, 0.45, 0.15);
 
     let sky_base = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let avg_vis = (1.0 - c0.alpha) * 0.25
@@ -3028,8 +3029,8 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
 
     let occ = c0.near_occ * 0.25
         + (c1.near_occ + c2.near_occ + c3.near_occ + c4.near_occ + c5.near_occ) * 0.15;
-    let vx_ao = clamp(1.0 - occ * 0.55, 0.35, 1.0);
-    let irr = (avg_bounce * mix(0.60, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
+    let vx_ao = clamp(1.0 - occ * 0.32, 0.65, 1.0);
+    let irr = (avg_bounce * mix(0.78, 1.0, vx_ao) + sky_base * avg_vis) * intensity;
     return vec4<f32>(max(irr, vec3<f32>(0.0)), vx_ao);
 }
 
@@ -3747,7 +3748,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     if (scene.gi_grid_cell_size_enabled.w > 0.5) {
         let vx_diff = eval_vxgi_diffuse(in.world_pos, n);
         irradiance = vx_diff.rgb;
-        mat_ao = mat_ao * vx_diff.a;
+        // Keep coarse voxel AO inside indirect irradiance only; screen-space GTAO handles fine contact AO cleanly.
+        mat_ao = mat_ao * mix(0.88, 1.0, vx_diff.a);
         if (rough < 0.45 || metal > 0.25) {
             let vx_spec = eval_vxgi_specular(in.world_pos, n, r_dir, rough);
             let spec_sky = prefiltered * clamp(scene.gi_grid_dims_intensity.x, 0.0, 1.5);
