@@ -1356,7 +1356,8 @@ fn trace_voxel_cone(
         let a_raw = clamp(s.a, 0.0, 1.0);
         let kernel_w = voxel_size * exp2(mip);
         let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
-        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.65);
+        let occ_gain = select(1.65, 3.2, a_raw > 0.35);
+        let a_s = 1.0 - pow(1.0 - a_raw, overlap * occ_gain);
         let rad_scale = select(0.0, a_s / max(a_raw, 1e-4), a_raw > 1e-4);
         let weight = 1.0 - alpha;
         radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
@@ -1453,9 +1454,9 @@ fn eval_vxgi_specular(
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    let start_pos = world_pos + normal * (voxel_size * 1.15);
-    let aperture = clamp(rough * 0.45 + 0.16, 0.16, 0.65);
-    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 0.0, 0.25);
+    let start_pos = world_pos + normal * (voxel_size * 0.65);
+    let aperture = clamp(rough * 0.42 + 0.08, 0.08, 0.60);
+    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 0.0, 0.0);
     return vec4<f32>(c.radiance * (bounce_strength * intensity), c.alpha);
 }
 
@@ -3004,7 +3005,8 @@ fn trace_voxel_cone(
         let a_raw = clamp(s.a, 0.0, 1.0);
         let kernel_w = voxel_size * exp2(mip);
         let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
-        let a_s = 1.0 - pow(1.0 - a_raw, overlap * 1.65);
+        let occ_gain = select(1.65, 3.2, a_raw > 0.35);
+        let a_s = 1.0 - pow(1.0 - a_raw, overlap * occ_gain);
         let rad_scale = select(0.0, a_s / max(a_raw, 1e-4), a_raw > 1e-4);
         let weight = 1.0 - alpha;
         radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
@@ -3101,9 +3103,9 @@ fn eval_vxgi_specular(
     let max_dist = scene.gi_grid_dims_intensity.z;
     let intensity = scene.gi_grid_dims_intensity.w;
 
-    let start_pos = world_pos + normal * (voxel_size * 1.15);
-    let aperture = clamp(rough * 0.45 + 0.16, 0.16, 0.65);
-    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 0.0, 0.25);
+    let start_pos = world_pos + normal * (voxel_size * 0.65);
+    let aperture = clamp(rough * 0.42 + 0.08, 0.08, 0.60);
+    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 0.0, 0.0);
     return vec4<f32>(c.radiance * (bounce_strength * intensity), c.alpha);
 }
 

@@ -171,6 +171,8 @@ pub struct VoxelGiGrid {
     pub sh_l1_b: Vec<[f32; 4]>,
     /// Monotonic live relight counter used for golden-angle rotating-sphere Fibonacci probing.
     pub probe_frame_index: u32,
+    /// Persistent 6-face radiosity surface cache for UE5 Lumen-style infinite-bounce feedback.
+    pub persistent_face_rad: Vec<[Vec3; 6]>,
 }
 
 impl VoxelGiGrid {
@@ -440,6 +442,7 @@ impl VoxelGiGrid {
             sh_l1_g: vec![[0.0; 4]; VOXEL_COUNT],
             sh_l1_b: vec![[0.0; 4]; VOXEL_COUNT],
             probe_frame_index: 0,
+            persistent_face_rad: vec![[Vec3::ZERO; 6]; VOXEL_COUNT],
         };
 
         // 1. Tight conservative surface voxelization:
@@ -860,12 +863,21 @@ impl VoxelGiGrid {
             }
         }
 
-        // 3. True 6-Face Directional 9-Ray Energy-Conserving Multi-Bounce Radiosity
-        //    Uses grid-space adaptive raymarching + precomputed 3-axis opposing-face weights
-        //    + multi-threaded surface chunking via std::thread::scope.
-        let bounces = if gi.multi_bounce { 3 } else { 1 };
+        // 3. UE5 Lumen-Style Infinite-Bounce 6-Face Cosine-Weighted Radiosity Surface Cache
+        //    Solves the discrete rendering equation Neumann series:
+        //      L_out^(k)(i,f) = L_direct(i,f) + rho_i * (1/N) * sum_m L_out^(k-1)(hit(i, w_m), -w_m)
+        //    with 16 cosine-weighted Fibonacci-disk hemisphere rays (pdf = cos(theta)/pi cancels
+        //    identically) across 4 spatially-hashed azimuthal rotations, persistent surface cache
+        //    feedback across live frames (converging to infinite bounces across rooms/corridors),
+        //    and strict energy conservation (rho <= 0.90 => spectral radius < 1, never explodes).
+        let is_cold_bounce = grid.probe_frame_index == 0;
+        let bounces = if gi.multi_bounce {
+            if is_cold_bounce { 8 } else { 3 }
+        } else {
+            1
+        };
         let bounce_rho = gi.bounce_albedo.clamp(0.15, 0.90);
-        let bounce_max_dist = (max_diag * 0.72).clamp(4.0, 28.0);
+        let bounce_max_dist = (max_diag * 0.92).clamp(6.0, 36.0);
         let bounce_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.95).max(0.08);
         let inv_vs = grid.inv_voxel_size;
         let g_min = grid.grid_min;
@@ -896,39 +908,63 @@ impl VoxelGiGrid {
             let inv = 1.0 / (ax + ay + az).max(1e-5);
             (fx, fy, fz, ax * inv, ay * inv, az * inv)
         };
-        let mut face_bounce_dirs = [[PrecompBounceDir {
-            dgx: 0.0, dgy: 0.0, dgz: 0.0, weight: 0.0,
+        // 4 azimuthally-rotated sets of 16 cosine-weighted Malley-disk Fibonacci hemisphere rays.
+        const BOUNCE_RAYS: usize = 16;
+        let inv_br = 1.0 / (BOUNCE_RAYS as f32);
+        let mut face_bounce_dirs = [[[PrecompBounceDir {
+            dgx: 0.0, dgy: 0.0, dgz: 0.0, weight: inv_br,
             fx: 0, fy: 2, fz: 4, wx: 0.0, wy: 1.0, wz: 0.0,
-        }; 9]; 6];
+        }; BOUNCE_RAYS]; 4]; 6];
         for f in 0..6 {
             let n = CARDINAL_DIRS[f];
             let up_ref = if n.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
             let t_vec = up_ref.cross(n).normalize_or_zero();
             let b_vec = n.cross(t_vec);
-            let raw_dirs = [
-                (n, 0.24_f32),
-                ((n * 0.819 + t_vec * 0.574).normalize_or_zero(), 0.115_f32),
-                ((n * 0.819 - t_vec * 0.574).normalize_or_zero(), 0.115_f32),
-                ((n * 0.819 + b_vec * 0.574).normalize_or_zero(), 0.115_f32),
-                ((n * 0.819 - b_vec * 0.574).normalize_or_zero(), 0.115_f32),
-                ((n * 0.469 + (t_vec + b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
-                ((n * 0.469 + (t_vec - b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
-                ((n * 0.469 + (-t_vec + b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
-                ((n * 0.469 + (-t_vec - b_vec) * 0.624).normalize_or_zero(), 0.075_f32),
-            ];
-            for (k, &(dir, weight)) in raw_dirs.iter().enumerate() {
-                let (fx, fy, fz, wx, wy, wz) = make_face_weights(dir);
-                face_bounce_dirs[f][k] = PrecompBounceDir {
-                    dgx: dir.x * bounce_step * inv_vs.x,
-                    dgy: dir.y * bounce_step * inv_vs.y,
-                    dgz: dir.z * bounce_step * inv_vs.z,
-                    weight,
-                    fx, fy, fz, wx, wy, wz,
-                };
+            for rot in 0..4 {
+                let rot_phi = (rot as f32) * std::f32::consts::FRAC_PI_2
+                    + (grid.probe_frame_index as f32) * 2.399_963_2;
+                for k in 0..BOUNCE_RAYS {
+                    // Malley's method: uniform disk -> cosine-weighted hemisphere (z = sqrt(1 - r^2))
+                    let u = (k as f32 + 0.5) * inv_br;
+                    let r_disk = u.sqrt() * 0.96;
+                    let z_hemi = (1.0 - r_disk * r_disk).max(0.04).sqrt();
+                    let phi = 2.399_963_2 * (k as f32) + rot_phi;
+                    let dir = (n * z_hemi + t_vec * (r_disk * phi.cos()) + b_vec * (r_disk * phi.sin()))
+                        .normalize_or_zero();
+                    let (fx, fy, fz, wx, wy, wz) = make_face_weights(dir);
+                    face_bounce_dirs[f][rot][k] = PrecompBounceDir {
+                        dgx: dir.x * bounce_step * inv_vs.x,
+                        dgy: dir.y * bounce_step * inv_vs.y,
+                        dgz: dir.z * bounce_step * inv_vs.z,
+                        weight: inv_br,
+                        fx, fy, fz, wx, wy, wz,
+                    };
+                }
             }
         }
 
-        let mut cur_face_rad = direct_face_rad.clone();
+        // Seed from persistent surface cache on live multi-bounce updates (UE5 Lumen feedback),
+        // or fresh from direct_face_rad on cold start / single-bounce / all-lights-off.
+        let has_direct_energy = surface_voxels.iter().any(|&(i, _, mask)| {
+            (0..6).any(|f| (mask & (1u8 << f)) != 0 && direct_face_rad[i][f].max_element() > 1e-6)
+        });
+        let mut cur_face_rad = if gi.multi_bounce
+            && !is_cold_bounce
+            && has_direct_energy
+            && grid.persistent_face_rad.len() == VOXEL_COUNT
+        {
+            let mut seeded = grid.persistent_face_rad.clone();
+            for &(i, _pos, active_mask) in &surface_voxels {
+                for f in 0..6 {
+                    if (active_mask & (1u8 << f)) != 0 {
+                        seeded[i][f] = seeded[i][f].max(direct_face_rad[i][f]);
+                    }
+                }
+            }
+            seeded
+        } else {
+            direct_face_rad.clone()
+        };
         let mut next_face_rad = vec![[Vec3::ZERO; 6]; VOXEL_COUNT];
         let num_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -940,6 +976,7 @@ impl VoxelGiGrid {
             let albedo_ref = &grid.albedo;
             let cur_ref = &cur_face_rad;
             let direct_ref = &direct_face_rad;
+            let dirs_ref = &face_bounce_dirs;
 
             let surf_results: Vec<(usize, [Vec3; 6])> = if num_threads > 1 && surface_voxels.len() > 256 {
                 let chunk_sz = (surface_voxels.len() + num_threads - 1) / num_threads;
@@ -952,6 +989,7 @@ impl VoxelGiGrid {
                                 for &(i, pos, active_mask) in chunk {
                                     let mut fr = [Vec3::ZERO; 6];
                                     let alb = albedo_ref[i];
+                                    let rot = (i.wrapping_mul(2654435761) >> 28) & 3;
                                     for f in 0..6 {
                                         if (active_mask & (1u8 << f)) == 0 {
                                             continue;
@@ -960,12 +998,12 @@ impl VoxelGiGrid {
                                         let origin = pos + n * (voxel_size * 0.95);
                                         let g0 = (origin - g_min) * inv_vs;
                                         let mut gathered = Vec3::ZERO;
-                                        for bd in &face_bounce_dirs[f] {
+                                        for bd in &dirs_ref[f][rot] {
                                             let mut gx = g0.x + bd.dgx * 0.5;
                                             let mut gy = g0.y + bd.dgy * 0.5;
                                             let mut gz = g0.z + bd.dgz * 0.5;
                                             let mut t = bounce_step * 0.5;
-                                            for _ in 0..84 {
+                                            for step_k in 0..96 {
                                                 if t >= bounce_max_dist
                                                     || gx < 0.0
                                                     || gy < 0.0
@@ -986,10 +1024,11 @@ impl VoxelGiGrid {
                                                     gathered += hit_rad * bd.weight;
                                                     break;
                                                 }
-                                                gx += bd.dgx;
-                                                gy += bd.dgy;
-                                                gz += bd.dgz;
-                                                t += bounce_step;
+                                                let stride = if step_k < 24 { 1.0 } else { 1.5 };
+                                                gx += bd.dgx * stride;
+                                                gy += bd.dgy * stride;
+                                                gz += bd.dgz * stride;
+                                                t += bounce_step * stride;
                                             }
                                         }
                                         let bounce_in = alb * gathered * bounce_rho;
@@ -1012,6 +1051,7 @@ impl VoxelGiGrid {
                 for &(i, pos, active_mask) in &surface_voxels {
                     let mut fr = [Vec3::ZERO; 6];
                     let alb = albedo_ref[i];
+                    let rot = (i.wrapping_mul(2654435761) >> 28) & 3;
                     for f in 0..6 {
                         if (active_mask & (1u8 << f)) == 0 {
                             continue;
@@ -1020,12 +1060,12 @@ impl VoxelGiGrid {
                         let origin = pos + n * (voxel_size * 0.95);
                         let g0 = (origin - g_min) * inv_vs;
                         let mut gathered = Vec3::ZERO;
-                        for bd in &face_bounce_dirs[f] {
+                        for bd in &dirs_ref[f][rot] {
                             let mut gx = g0.x + bd.dgx * 0.5;
                             let mut gy = g0.y + bd.dgy * 0.5;
                             let mut gz = g0.z + bd.dgz * 0.5;
                             let mut t = bounce_step * 0.5;
-                            for _ in 0..84 {
+                            for step_k in 0..96 {
                                 if t >= bounce_max_dist
                                     || gx < 0.0
                                     || gy < 0.0
@@ -1046,10 +1086,11 @@ impl VoxelGiGrid {
                                     gathered += hit_rad * bd.weight;
                                     break;
                                 }
-                                gx += bd.dgx;
-                                gy += bd.dgy;
-                                gz += bd.dgz;
-                                t += bounce_step;
+                                let stride = if step_k < 24 { 1.0 } else { 1.5 };
+                                gx += bd.dgx * stride;
+                                gy += bd.dgy * stride;
+                                gz += bd.dgz * stride;
+                                t += bounce_step * stride;
                             }
                         }
                         let bounce_in = alb * gathered * bounce_rho;
@@ -1064,6 +1105,11 @@ impl VoxelGiGrid {
                 next_face_rad[i] = fr;
             }
             std::mem::swap(&mut cur_face_rad, &mut next_face_rad);
+        }
+        if grid.persistent_face_rad.len() == VOXEL_COUNT {
+            grid.persistent_face_rad.copy_from_slice(&cur_face_rad);
+        } else {
+            grid.persistent_face_rad = cur_face_rad.clone();
         }
 
         // Collapse directional faces into `grid.radiance[i]` for GPU 3D mip pyramid upload.
@@ -1118,8 +1164,13 @@ impl VoxelGiGrid {
             }
         }
 
-        // Pre-smooth surface face radiance across immediate solid neighbors (cone-width filter
-        // for far air-probe hits so discrete rays never produce pin-hole ceiling blotches).
+        // Pre-smooth surface face radiance across immediate solid neighbors that ALSO have
+        // face `f` open to air (never averaging occluded interior Vec3::ZERO faces into
+        // ceiling/beam/corner voxels, which otherwise injects dark blotches).
+        let mut face_active_mask = vec![0u8; VOXEL_COUNT];
+        for &(i, _pos, active_mask) in &surface_voxels {
+            face_active_mask[i] = active_mask;
+        }
         let mut smooth_face_rad = cur_face_rad.clone();
         for &(i, _pos, active_mask) in &surface_voxels {
             let sx = i % VOXEL_DIM_X;
@@ -1127,7 +1178,8 @@ impl VoxelGiGrid {
             let sy = rem % VOXEL_DIM_Y;
             let sz = rem / VOXEL_DIM_Y;
             for f in 0..6 {
-                if (active_mask & (1u8 << f)) == 0 {
+                let fbit = 1u8 << f;
+                if (active_mask & fbit) == 0 {
                     continue;
                 }
                 let mut sum = cur_face_rad[i][f] * 2.0;
@@ -1144,7 +1196,7 @@ impl VoxelGiGrid {
                         continue;
                     }
                     let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                    if grid.opacity[ni] >= 0.55 {
+                    if grid.opacity[ni] >= 0.55 && (face_active_mask[ni] & fbit) != 0 {
                         sum += cur_face_rad[ni][f];
                         w_tot += 1.0;
                     }
@@ -1177,27 +1229,35 @@ impl VoxelGiGrid {
             sky_rad: Vec3,
             is_upper: bool,
         }
-        let mut fib_rays = Vec::with_capacity(fib_n);
-        for k in 0..fib_n {
-            let zk = 1.0 - 2.0 * (k as f32 + 0.5) * inv_n;
-            let rk = (1.0 - zk * zk).max(0.0).sqrt();
-            let phi = 2.399_963_2 * (k as f32) + phi_offset;
-            let dir = Vec3::new(rk * phi.cos(), zk, rk * phi.sin());
-            let (fx, fy, fz, wx, wy, wz) = make_face_weights(dir);
-            let sky_rad = if sky_scale > 1e-6 {
-                sky_sh.evaluate_irradiance(dir).max(Vec3::ZERO) * sky_scale
-            } else {
-                Vec3::ZERO
-            };
-            fib_rays.push(PrecompProbeRay {
-                dir,
-                dgx: dir.x * probe_step * inv_vs.x,
-                dgy: dir.y * probe_step * inv_vs.y,
-                dgz: dir.z * probe_step * inv_vs.z,
-                fx, fy, fz, wx, wy, wz,
-                sky_rad,
-                is_upper: dir.y > 0.05,
-            });
+        let mut fib_ray_sets: [Vec<PrecompProbeRay>; 4] = [
+            Vec::with_capacity(fib_n),
+            Vec::with_capacity(fib_n),
+            Vec::with_capacity(fib_n),
+            Vec::with_capacity(fib_n),
+        ];
+        for rot in 0..4 {
+            let rot_phi = phi_offset + (rot as f32) * std::f32::consts::FRAC_PI_2;
+            for k in 0..fib_n {
+                let zk = 1.0 - 2.0 * (k as f32 + 0.5) * inv_n;
+                let rk = (1.0 - zk * zk).max(0.0).sqrt();
+                let phi = 2.399_963_2 * (k as f32) + rot_phi;
+                let dir = Vec3::new(rk * phi.cos(), zk, rk * phi.sin());
+                let (fx, fy, fz, wx, wy, wz) = make_face_weights(dir);
+                let sky_rad = if sky_scale > 1e-6 {
+                    sky_sh.evaluate_irradiance(dir).max(Vec3::ZERO) * sky_scale
+                } else {
+                    Vec3::ZERO
+                };
+                fib_ray_sets[rot].push(PrecompProbeRay {
+                    dir,
+                    dgx: dir.x * probe_step * inv_vs.x,
+                    dgy: dir.y * probe_step * inv_vs.y,
+                    dgz: dir.z * probe_step * inv_vs.z,
+                    fx, fy, fz, wx, wy, wz,
+                    sky_rad,
+                    is_upper: dir.y > 0.05,
+                });
+            }
         }
 
         let mut buf_r = vec![[0.0f32; 4]; VOXEL_COUNT];
@@ -1211,7 +1271,7 @@ impl VoxelGiGrid {
         let near_ref = &near_surface;
         let cur_ref = &cur_face_rad;
         let smooth_ref = &smooth_face_rad;
-        let rays_ref = &fib_rays;
+        let ray_sets_ref = &fib_ray_sets;
 
         std::thread::scope(|s| {
             let mut r_rest = buf_r.as_mut_slice();
@@ -1252,6 +1312,8 @@ impl VoxelGiGrid {
                                     continue;
                                 }
                                 let gx0 = x as f32 + 0.5;
+                                let ray_set_idx = (x.wrapping_mul(3) ^ y.wrapping_mul(5) ^ z.wrapping_mul(7)) & 3;
+                                let rays_ref = &ray_sets_ref[ray_set_idx];
                                 let ray_step_stride = if is_near { 1 } else { 2 };
                                 let used_rays = (rays_ref.len() + ray_step_stride - 1) / ray_step_stride;
                                 let w0 = 1.0 / (used_rays as f32);
@@ -2250,6 +2312,120 @@ mod tests {
 
         let vol = grid.to_probe_volume(&gi, &sky);
         assert_eq!(vol.probes.len(), GI_GRID_X * GI_GRID_Y * GI_GRID_Z);
+    }
+
+    #[test]
+    fn voxel_gi_multi_room_corridor_bounce_scales_with_light_power() {
+        // Two rooms separated by a solid interior wall with an open doorway on the +X side.
+        // An emissive panel sits deep in Room A (-X, -Z) with NO direct line of sight to Room B (-X, +Z).
+        // True UE5-style multi-bounce radiosity must carry light around the doorway corner into Room B
+        // proportionally to the light's power while staying strictly energy-conserving.
+        let mut gi = default_gi();
+        gi.multi_bounce = true;
+        gi.bounce_albedo = 0.85;
+        gi.sky_strength = 0.0;
+        gi.sun_bounce = 0.0;
+        let sky = ShL2::default();
+
+        let make_surfaces = |power: f32| {
+            vec![
+                // Floor & ceiling enclosing both rooms
+                GiSurfaceSample {
+                    position: Vec3::new(0.0, -0.25, 0.0),
+                    half_extents: Vec3::new(5.0, 0.25, 5.0),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                GiSurfaceSample {
+                    position: Vec3::new(0.0, 3.25, 0.0),
+                    half_extents: Vec3::new(5.0, 0.25, 5.0),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                // Outer perimeter walls
+                GiSurfaceSample {
+                    position: Vec3::new(-5.0, 1.5, 0.0),
+                    half_extents: Vec3::new(0.25, 1.8, 5.0),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                GiSurfaceSample {
+                    position: Vec3::new(5.0, 1.5, 0.0),
+                    half_extents: Vec3::new(0.25, 1.8, 5.0),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                GiSurfaceSample {
+                    position: Vec3::new(0.0, 1.5, -5.0),
+                    half_extents: Vec3::new(5.0, 1.8, 0.25),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                GiSurfaceSample {
+                    position: Vec3::new(0.0, 1.5, 5.0),
+                    half_extents: Vec3::new(5.0, 1.8, 0.25),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                // Dividing wall at z = 0 spanning x = [-5.0, +1.5] (open doorway on x = [1.5, 4.75])
+                GiSurfaceSample {
+                    position: Vec3::new(-1.75, 1.5, 0.0),
+                    half_extents: Vec3::new(3.25, 1.8, 0.35),
+                    albedo: Vec3::splat(0.85),
+                    emissive: Vec3::ZERO,
+                },
+                // Emissive light source deep inside Room A (-3.5, 1.5, -4.4)
+                GiSurfaceSample {
+                    position: Vec3::new(-3.5, 1.5, -4.4),
+                    half_extents: Vec3::new(0.8, 0.8, 0.25),
+                    albedo: Vec3::new(1.0, 0.8, 0.5),
+                    emissive: Vec3::new(power, power * 0.75, power * 0.4),
+                },
+            ]
+        };
+
+        let dim_grid = VoxelGiGrid::build_from_scene(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &make_surfaces(1.0),
+            &[],
+        );
+        let bright_grid = VoxelGiGrid::build_from_scene(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &make_surfaces(10.0),
+            &[],
+        );
+
+        let sample_room_b = |g: &VoxelGiGrid| -> f32 {
+            let p = g.world_to_grid(Vec3::new(-2.0, 1.5, 2.5));
+            let ix = (p.x.floor() as isize).clamp(0, VOXEL_DIM_X as isize - 1) as usize;
+            let iy = (p.y.floor() as isize).clamp(0, VOXEL_DIM_Y as isize - 1) as usize;
+            let iz = (p.z.floor() as isize).clamp(0, VOXEL_DIM_Z as isize - 1) as usize;
+            let i = VoxelGiGrid::idx(ix, iy, iz);
+            g.sh_l1_r[i][0] + g.sh_l1_g[i][0] + g.sh_l1_b[i][0]
+        };
+
+        let room_b_dim = sample_room_b(&dim_grid);
+        let room_b_bright = sample_room_b(&bright_grid);
+        assert!(
+            room_b_bright > 5e-5,
+            "multi-bounce GI must reach around the doorway into Room B, got {room_b_bright}"
+        );
+        assert!(
+            room_b_bright > room_b_dim * 4.0,
+            "Room B bounce must scale with Room A light power: bright={room_b_bright}, dim={room_b_dim}"
+        );
+        assert!(
+            room_b_bright < 32.0,
+            "multi-bounce GI must remain energy-conserving, got {room_b_bright}"
+        );
     }
 
     #[test]
