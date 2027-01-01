@@ -1,0 +1,40 @@
+[package]
+name = "bbe-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+build = "build.rs"
+
+[dependencies]
+bbe-android = { workspace = true }
+bbe-engine = { workspace = true }
+bbe-assets = { workspace = true }
+winit = "0.30.12"
+raw-window-handle = "0.6"
+cpal = "0.15.3"
+gilrs = "0.11.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_UI_WindowsAndMessaging",
+] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.23"
+
+[[bin]]
+name = "bbe-studio"
+path = "src/bin/bbe-studio.rs"
+
+[[bin]]
+name = "bbe-game"
+path = "src/bin/bbe-game.rs"
+
+[[bin]]
+name = "bbe-player"
+path = "src/bin/bbe-player.rs"

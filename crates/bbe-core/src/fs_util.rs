@@ -6,15 +6,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create parent directory {}: {e}",
-                    parent.display()
-                )
-            })?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create parent directory {}: {e}",
+                parent.display()
+            )
+        })?;
     }
 
     let file_name = path
@@ -47,7 +47,7 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         ));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = replace_file(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "failed to rename temporary file {} to {}: {err}",
@@ -57,6 +57,23 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            // Windows `rename` fails when the destination already exists.
+            #[cfg(windows)]
+            {
+                if to.exists() {
+                    fs::remove_file(to)?;
+                    return fs::rename(from, to);
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use bbe_core::EngineClock;
-use bbe_input::KeyCode;
+use bbe_input::{GamepadAxis, GamepadButton, KeyCode, MouseButton};
 
 use crate::player::{PlayerError, StandalonePlayer};
 use crate::playtest::{PlaytestTickOutput, TransformSnapshot};
@@ -33,6 +33,10 @@ impl Default for DesktopRunnerConfig {
 pub enum DesktopEvent {
     Key { key: KeyCode, pressed: bool },
     MouseDelta { dx: f32, dy: f32 },
+    MouseButton { button: MouseButton, pressed: bool },
+    MouseScroll { dx: f32, dy: f32 },
+    GamepadAxis { axis: GamepadAxis, value: f32 },
+    GamepadButton { button: GamepadButton, pressed: bool },
     PointerLock(bool),
     FocusLost,
     SetPaused(bool),
@@ -125,6 +129,34 @@ impl DesktopRunner {
                 DesktopEvent::MouseDelta { dx, dy } => {
                     self.player.session_mut().set_mouse_delta(dx, dy);
                 }
+                DesktopEvent::MouseButton { button, pressed } => {
+                    self.player
+                        .session_mut()
+                        .input_mut()
+                        .mouse
+                        .set_button(button, pressed);
+                }
+                DesktopEvent::MouseScroll { dx, dy } => {
+                    self.player
+                        .session_mut()
+                        .input_mut()
+                        .mouse
+                        .push_scroll(dx, dy);
+                }
+                DesktopEvent::GamepadAxis { axis, value } => {
+                    self.player
+                        .session_mut()
+                        .input_mut()
+                        .gamepad
+                        .set_axis(axis, value);
+                }
+                DesktopEvent::GamepadButton { button, pressed } => {
+                    self.player
+                        .session_mut()
+                        .input_mut()
+                        .gamepad
+                        .set_button(button, pressed);
+                }
                 DesktopEvent::PointerLock(locked) => {
                     self.player.session_mut().set_pointer_locked(locked);
                 }
@@ -165,10 +197,10 @@ impl DesktopRunner {
         let pcm = self.player.render_audio_i16(audio_frames);
         self.total_audio_samples += pcm.len();
 
-        if let Some(limit) = self.config.max_frames {
-            if self.frames_executed >= limit {
-                self.running = false;
-            }
+        if let Some(limit) = self.config.max_frames
+            && self.frames_executed >= limit
+        {
+            self.running = false;
         }
         Ok((output, pcm))
     }

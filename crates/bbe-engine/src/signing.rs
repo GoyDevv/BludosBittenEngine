@@ -1029,9 +1029,27 @@ pub fn sanitize_key_slug(package_id: &str) -> String {
     }
 }
 
+/// Resolves the current user's Documents directory on desktop hosts.
+/// Windows does not set `HOME`; prefer `USERPROFILE`, then `HOME`, then the temp dir.
+pub fn desktop_documents_dir() -> PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let path = PathBuf::from(profile);
+        if !path.as_os_str().is_empty() {
+            return path.join("Documents");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let path = PathBuf::from(home);
+        if !path.as_os_str().is_empty() {
+            return path.join("Documents");
+        }
+    }
+    std::env::temp_dir()
+}
+
 /// Resolves the default external key vault directory **outside app-private data**.
 /// On Android, defaults to `/storage/emulated/0/Documents/BludosBittenKeys` (survives app uninstall).
-/// On Desktop, defaults to `$HOME/Documents/BludosBittenKeys`.
+/// On Desktop, defaults to the user Documents folder (`USERPROFILE` on Windows, `HOME` elsewhere).
 pub fn default_external_key_vault_dir() -> PathBuf {
     #[cfg(target_os = "android")]
     {
@@ -1039,11 +1057,7 @@ pub fn default_external_key_vault_dir() -> PathBuf {
     }
     #[cfg(not(target_os = "android"))]
     {
-        if let Ok(home) = std::env::var("HOME") {
-            PathBuf::from(home).join("Documents").join("BludosBittenKeys")
-        } else {
-            std::env::temp_dir().join("BludosBittenKeys")
-        }
+        desktop_documents_dir().join("BludosBittenKeys")
     }
 }
 

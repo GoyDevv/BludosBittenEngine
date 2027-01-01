@@ -2657,6 +2657,98 @@ impl VulkanLiveRenderer {
         )
     }
 
+    #[cfg(not(target_os = "android"))]
+    pub fn new_windowed(
+        display_handle: raw_window_handle::RawDisplayHandle,
+        window_handle: raw_window_handle::RawWindowHandle,
+        width: u32,
+        height: u32,
+        initial_params: LiveSceneParams,
+    ) -> Result<Self, RenderError> {
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|e| RenderError::ShaderCompile(format!("Vulkan loader: {e}")))?;
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"BludosBittenEngine")
+            .application_version(vk::make_api_version(0, 0, 1, 0))
+            .engine_name(c"BBE")
+            .engine_version(vk::make_api_version(0, 0, 1, 0))
+            .api_version(vk::API_VERSION_1_1);
+        let extension_names = ash_window::enumerate_required_extensions(display_handle)
+            .map_err(RenderError::Vulkan)?
+            .to_vec();
+        let create_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(&extension_names);
+        let instance = unsafe { entry.create_instance(&create_info, None) }
+            .map_err(RenderError::Vulkan)?;
+        let surface = unsafe {
+            ash_window::create_surface(&entry, &instance, display_handle, window_handle, None)
+        }
+        .map_err(RenderError::Vulkan)?;
+        let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
+        Self::init_with_surface(
+            entry,
+            instance,
+            surface_loader,
+            surface,
+            width,
+            height,
+            initial_params,
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    pub unsafe fn new_win32(
+        hwnd: *mut std::ffi::c_void,
+        hinstance: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+        initial_params: LiveSceneParams,
+    ) -> Result<Self, RenderError> {
+        if hwnd.is_null() {
+            return Err(RenderError::ShaderCompile(
+                "Win32 HWND pointer must be non-null".to_string(),
+            ));
+        }
+        let entry = unsafe { ash::Entry::load() }.map_err(|_| RenderError::NoSuitableDevice)?;
+
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"BludosBittenEngine")
+            .application_version(vk::make_api_version(0, 0, 1, 0))
+            .engine_name(c"BBE")
+            .engine_version(vk::make_api_version(0, 0, 1, 0))
+            .api_version(vk::API_VERSION_1_1);
+
+        let ext_names = [
+            ash::khr::surface::NAME.as_ptr(),
+            ash::khr::win32_surface::NAME.as_ptr(),
+        ];
+        let create_info = vk::InstanceCreateInfo::default()
+            .application_info(&app_info)
+            .enabled_extension_names(&ext_names);
+
+        let instance = unsafe { entry.create_instance(&create_info, None) }
+            .map_err(RenderError::Vulkan)?;
+        let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
+        let win32_surface_loader = ash::khr::win32_surface::Instance::new(&entry, &instance);
+
+        let surface_ci = vk::Win32SurfaceCreateInfoKHR::default()
+            .hinstance(hinstance as isize)
+            .hwnd(hwnd as isize);
+        let surface = unsafe { win32_surface_loader.create_win32_surface(&surface_ci, None) }
+            .map_err(RenderError::Vulkan)?;
+
+        Self::init_with_surface(
+            entry,
+            instance,
+            surface_loader,
+            surface,
+            width,
+            height,
+            initial_params,
+        )
+    }
+
     pub fn new_headless(
         width: u32,
         height: u32,
