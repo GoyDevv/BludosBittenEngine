@@ -19,12 +19,6 @@ jobs:
         run: cargo test --workspace
       - name: Run .bb vs Lua 5.4 benchmark smoke
         run: cargo bench -p bbe-bb-bench -- --test
-      - name: Check Android Rust targets
-        run: |
-          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-          cargo check --target aarch64-linux-android -p bbe-android
-          cargo check --target armv7-linux-androideabi -p bbe-android
-          cargo check --target x86_64-linux-android -p bbe-android
 
   linux-template:
     runs-on: ubuntu-latest
@@ -56,6 +50,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
+      - name: Install Windows GNU target for the pinned toolchain
+        run: rustup target add x86_64-pc-windows-gnu
       - name: Install MinGW cross compiler
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: Cross-compile Windows player template

@@ -103,6 +103,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-gnu
+      - name: Install Windows GNU target for the pinned toolchain
+        run: rustup target add x86_64-pc-windows-gnu
       - name: Install MinGW cross compiler
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: Cross-compile Windows player template binary
