@@ -271,6 +271,27 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("set_ui_checked".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
     checker.fn_sigs.insert("play_ui_anim".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::Void });
     checker.fn_sigs.insert("stop_ui_anim".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("set_gi_enabled".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_enabled".into(), FnSig { params: vec![], ret: Ty::I32 });
+    checker.fn_sigs.insert("set_gi_preset".into(), FnSig { params: vec![Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("set_gi_intensity".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_intensity".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_gi_bounce".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_bounce".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_gi_multi_bounce".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_multi_bounce".into(), FnSig { params: vec![], ret: Ty::I32 });
+    checker.fn_sigs.insert("set_gi_sky".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_sky".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_gi_sun_bounce".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_sun_bounce".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_gi_ground".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_ground".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_gi_albedo".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_albedo".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_gi_ambient".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_ambient".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_gi_range".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_gi_range".into(), FnSig { params: vec![], ret: Ty::F64 });
 
     for item in &program.items {
         match item {

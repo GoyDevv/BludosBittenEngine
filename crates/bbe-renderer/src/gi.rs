@@ -1167,6 +1167,7 @@ pub fn solve_world_gi_volume(
 #[derive(Clone, Debug, Default)]
 pub struct GiVolumeCache {
     last_hash: u64,
+    last_geo_hash: u64,
     generation: u64,
     cached: Option<GiProbeVolume>,
     cached_voxel_gpu: Option<crate::voxel_gi::VoxelGiVolumeGpu>,
@@ -1376,35 +1377,100 @@ impl GiVolumeCache {
             custom_meshes_version,
             lights,
         );
+        let geo_hash = {
+            let mut gh: u64 = 0xcbf29ce484222325;
+            let mix = |h: &mut u64, v: u64| {
+                *h ^= v;
+                *h = h.wrapping_mul(0x100000001b3);
+            };
+            let mix_f = |h: &mut u64, f: f32| {
+                mix(h, (f * 1000.0).round() as i64 as u64);
+            };
+            mix_f(&mut gh, gi.probe_range);
+            mix(&mut gh, (focus_center.x * 0.25).round() as i64 as u64);
+            mix(&mut gh, (focus_center.y * 0.25).round() as i64 as u64);
+            mix(&mut gh, (focus_center.z * 0.25).round() as i64 as u64);
+            mix(&mut gh, surfaces.len() as u64);
+            for s in surfaces {
+                mix_f(&mut gh, s.position.x);
+                mix_f(&mut gh, s.position.y);
+                mix_f(&mut gh, s.position.z);
+                mix_f(&mut gh, s.half_extents.x);
+                mix_f(&mut gh, s.half_extents.y);
+                mix_f(&mut gh, s.half_extents.z);
+                mix_f(&mut gh, s.albedo.x);
+                mix_f(&mut gh, s.albedo.y);
+                mix_f(&mut gh, s.albedo.z);
+                mix_f(&mut gh, s.emissive.x);
+                mix_f(&mut gh, s.emissive.y);
+                mix_f(&mut gh, s.emissive.z);
+            }
+            mix(&mut gh, custom_meshes_version);
+            mix(&mut gh, meshes.len() as u64);
+            for m in meshes {
+                mix(&mut gh, m.mesh.indices.len() as u64);
+                mix_f(&mut gh, m.aabb_min.x);
+                mix_f(&mut gh, m.aabb_min.y);
+                mix_f(&mut gh, m.aabb_min.z);
+                mix_f(&mut gh, m.aabb_max.x);
+                mix_f(&mut gh, m.aabb_max.y);
+                mix_f(&mut gh, m.aabb_max.z);
+                mix_f(&mut gh, m.albedo.x);
+                mix_f(&mut gh, m.albedo.y);
+                mix_f(&mut gh, m.albedo.z);
+                mix_f(&mut gh, m.emissive.x);
+                mix_f(&mut gh, m.emissive.y);
+                mix_f(&mut gh, m.emissive.z);
+            }
+            gh
+        };
         let scene_dirty = self.current_grid.is_none() || self.last_hash != hash;
         if !scene_dirty && self.temporal_settled && self.cached_voxel_gpu.is_some() {
             return (self.cached_voxel_gpu.as_ref().unwrap(), false);
         }
 
         if scene_dirty {
-            let mut next_grid = crate::voxel_gi::VoxelGiGrid::build_from_scene_with_meshes(
-                gi,
-                sky_sh,
-                focus_center,
-                sun_dir,
-                sun_color,
-                surfaces,
-                meshes,
-                lights,
-            );
-            let target_rad = next_grid.radiance.clone();
-            if dt > 1e-5 {
-                if let Some(prev_grid) = self.current_grid.as_ref() {
-                    next_grid.seed_radiance_from_previous(prev_grid);
+            let can_fast_relight = self.current_grid.is_some() && self.last_geo_hash == geo_hash;
+            if can_fast_relight {
+                // Fast dynamic-light path (e.g. moving/flickering torches, lamps, sun, GI tweaks):
+                // skips geometry voxelization completely and re-injects lighting in-place.
+                let grid = self.current_grid.as_mut().unwrap();
+                let prev_rad = grid.radiance.clone();
+                grid.relight_in_place(gi, sky_sh, sun_dir, sun_color, lights);
+                let target_rad = grid.radiance.clone();
+                if dt > 1e-5 {
+                    grid.radiance = prev_rad;
                     self.temporal_settled = false;
                 } else {
                     self.temporal_settled = true;
                 }
+                self.target_radiance = target_rad;
             } else {
-                self.temporal_settled = true;
+                let mut next_grid = crate::voxel_gi::VoxelGiGrid::build_from_scene_with_meshes(
+                    gi,
+                    sky_sh,
+                    focus_center,
+                    sun_dir,
+                    sun_color,
+                    surfaces,
+                    meshes,
+                    lights,
+                );
+                let target_rad = next_grid.radiance.clone();
+                if dt > 1e-5 {
+                    if let Some(prev_grid) = self.current_grid.as_ref() {
+                        next_grid.seed_radiance_from_previous(prev_grid);
+                        self.temporal_settled = false;
+                    } else {
+                        self.temporal_settled = true;
+                    }
+                } else {
+                    self.temporal_settled = true;
+                }
+                self.current_grid = Some(next_grid);
+                self.target_radiance = target_rad;
+                self.last_geo_hash = geo_hash;
             }
-            self.current_grid = Some(next_grid);
-            self.target_radiance = target_rad;
             self.last_hash = hash;
         }
 

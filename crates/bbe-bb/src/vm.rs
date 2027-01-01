@@ -143,6 +143,8 @@ pub enum HostCommand {
     SetFog { enabled: bool, density: f32, color: [f32; 3] },
     SetPostfxParam { slot: u32, value: f32 },
     SetSkyExposure { exposure: f32 },
+    SetGiParam { slot: u8, value: f32 },
+    SetGiPreset { preset: String },
     TimerSet { name: String, duration: f32 },
     EmitSignal { name: String, value: f64 },
     CameraShake { intensity: f32, duration: f32 },
@@ -195,6 +197,120 @@ impl CallFrame {
     };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HostGiState {
+    pub enabled: bool,
+    pub intensity: f32,
+    pub bounce_strength: f32,
+    pub multi_bounce: bool,
+    pub sky_strength: f32,
+    pub sun_bounce: f32,
+    pub ground_factor: f32,
+    pub bounce_albedo: f32,
+    pub ambient: f32,
+    pub probe_range: f32,
+}
+
+impl Default for HostGiState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            intensity: 1.0,
+            bounce_strength: 0.75,
+            multi_bounce: true,
+            sky_strength: 1.0,
+            sun_bounce: 0.85,
+            ground_factor: 0.45,
+            bounce_albedo: 0.65,
+            ambient: 0.12,
+            probe_range: 24.0,
+        }
+    }
+}
+
+impl HostGiState {
+    pub fn apply_preset(&mut self, preset: &str) {
+        match preset.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "none" => {
+                self.enabled = false;
+            }
+            "studio" => {
+                self.enabled = true;
+                self.intensity = 1.0;
+                self.bounce_strength = 0.70;
+                self.multi_bounce = true;
+                self.sky_strength = 0.55;
+                self.sun_bounce = 2.20;
+                self.ground_factor = 0.45;
+                self.bounce_albedo = 0.68;
+                self.ambient = 0.08;
+                self.probe_range = 14.0;
+            }
+            "outdoor" | "daylight" => {
+                self.enabled = true;
+                self.intensity = 1.15;
+                self.bounce_strength = 0.85;
+                self.multi_bounce = true;
+                self.sky_strength = 1.00;
+                self.sun_bounce = 2.50;
+                self.ground_factor = 0.55;
+                self.bounce_albedo = 0.72;
+                self.ambient = 0.10;
+                self.probe_range = 24.0;
+            }
+            "indoor" | "architectural" => {
+                self.enabled = true;
+                self.intensity = 1.25;
+                self.bounce_strength = 1.05;
+                self.multi_bounce = true;
+                self.sky_strength = 0.35;
+                self.sun_bounce = 1.60;
+                self.ground_factor = 0.50;
+                self.bounce_albedo = 0.80;
+                self.ambient = 0.05;
+                self.probe_range = 14.0;
+            }
+            "torchlight" | "torch" | "horror" | "dark" => {
+                self.enabled = true;
+                self.intensity = 1.35;
+                self.bounce_strength = 1.20;
+                self.multi_bounce = true;
+                self.sky_strength = 0.05;
+                self.sun_bounce = 0.25;
+                self.ground_factor = 0.30;
+                self.bounce_albedo = 0.78;
+                self.ambient = 0.02;
+                self.probe_range = 12.0;
+            }
+            "cinematic" => {
+                self.enabled = true;
+                self.intensity = 1.15;
+                self.bounce_strength = 0.95;
+                self.multi_bounce = true;
+                self.sky_strength = 0.45;
+                self.sun_bounce = 2.00;
+                self.ground_factor = 0.40;
+                self.bounce_albedo = 0.75;
+                self.ambient = 0.03;
+                self.probe_range = 18.0;
+            }
+            "performance" | "fast" => {
+                self.enabled = true;
+                self.intensity = 1.00;
+                self.bounce_strength = 0.65;
+                self.multi_bounce = false;
+                self.sky_strength = 0.60;
+                self.sun_bounce = 1.80;
+                self.ground_factor = 0.40;
+                self.bounce_albedo = 0.60;
+                self.ambient = 0.10;
+                self.probe_range = 10.0;
+            }
+            _ => {}
+        }
+    }
+}
+
 pub struct Vm {
     module: CompiledModule,
     regs: Vec<Value>,
@@ -236,6 +352,7 @@ pub struct Vm {
     host_ui_checked: HashMap<u64, bool>,
     nav_remaining_map: HashMap<u32, f32>,
     host_dt: f64,
+    host_gi: HostGiState,
     host_next_spawn_id: u32,
     host_timers: HashMap<String, f64>,
     host_timers_done: std::collections::HashSet<String>,
@@ -296,6 +413,7 @@ impl Vm {
             host_ui_checked: HashMap::new(),
             nav_remaining_map: HashMap::new(),
             host_dt: 1.0 / 60.0,
+            host_gi: HostGiState::default(),
             host_next_spawn_id: 100_000,
             host_timers: HashMap::new(),
             host_timers_done: std::collections::HashSet::new(),
@@ -456,6 +574,14 @@ impl Vm {
 
     pub fn set_host_dt(&mut self, dt: f64) {
         self.host_dt = dt.max(0.0);
+    }
+
+    pub fn set_host_gi(&mut self, gi: HostGiState) {
+        self.host_gi = gi;
+    }
+
+    pub fn host_gi(&self) -> HostGiState {
+        self.host_gi
     }
 
     pub fn set_host_next_spawn_id(&mut self, next_id: u32) {
@@ -2485,6 +2611,106 @@ impl Vm {
                             self.host_commands.push(HostCommand::StopUiAnim { id: id_u64 });
                             *regs.add(base + a) = Value::NIL;
                         }
+                        x if x == HostFn::SetGiEnabled as u8 => {
+                            let en = id_u64 != 0;
+                            self.host_gi.enabled = en;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 0, value: if en { 1.0 } else { 0.0 } });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiEnabled as u8 => {
+                            *regs.add(base + a) = Value::from_i32(if self.host_gi.enabled { 1 } else { 0 });
+                        }
+                        x if x == HostFn::SetGiPreset as u8 => {
+                            let arg0 = *regs.add(base + b);
+                            let preset = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            self.host_gi.apply_preset(&preset);
+                            self.host_commands.push(HostCommand::SetGiPreset { preset });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetGiIntensity as u8 => {
+                            let v = (f64_at(0) as f32).clamp(0.0, 3.0);
+                            self.host_gi.intensity = v;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 1, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiIntensity as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.intensity));
+                        }
+                        x if x == HostFn::SetGiBounce as u8 => {
+                            let v = (f64_at(0) as f32).clamp(0.0, 2.0);
+                            self.host_gi.bounce_strength = v;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 2, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiBounce as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.bounce_strength));
+                        }
+                        x if x == HostFn::SetGiMultiBounce as u8 => {
+                            let en = id_u64 != 0;
+                            self.host_gi.multi_bounce = en;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 3, value: if en { 1.0 } else { 0.0 } });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiMultiBounce as u8 => {
+                            *regs.add(base + a) = Value::from_i32(if self.host_gi.multi_bounce { 1 } else { 0 });
+                        }
+                        x if x == HostFn::SetGiSky as u8 => {
+                            let v = (f64_at(0) as f32).clamp(0.0, 2.5);
+                            self.host_gi.sky_strength = v;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 4, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiSky as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.sky_strength));
+                        }
+                        x if x == HostFn::SetGiSunBounce as u8 => {
+                            let v = (f64_at(0) as f32).clamp(0.0, 2.5);
+                            self.host_gi.sun_bounce = v;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 5, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiSunBounce as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.sun_bounce));
+                        }
+                        x if x == HostFn::SetGiGround as u8 => {
+                            let v = (f64_at(0) as f32).clamp(0.0, 1.5);
+                            self.host_gi.ground_factor = v;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 6, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiGround as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.ground_factor));
+                        }
+                        x if x == HostFn::SetGiAlbedo as u8 => {
+                            let v = (f64_at(0) as f32).clamp(0.0, 1.0);
+                            self.host_gi.bounce_albedo = v;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 7, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiAlbedo as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.bounce_albedo));
+                        }
+                        x if x == HostFn::SetGiAmbient as u8 => {
+                            let v = (f64_at(0) as f32).clamp(0.0, 1.5);
+                            self.host_gi.ambient = v;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 8, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiAmbient as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.ambient));
+                        }
+                        x if x == HostFn::SetGiRange as u8 => {
+                            let v = (f64_at(0) as f32).clamp(6.0, 64.0);
+                            self.host_gi.probe_range = v;
+                            self.host_commands.push(HostCommand::SetGiParam { slot: 9, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetGiRange as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.probe_range));
+                        }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
                 },
@@ -3374,5 +3600,56 @@ fn main() -> f64 {
         assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetUiChecked { id: 11, checked: true })));
         assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::PlayUiAnim { id: 12, preset } if preset == "bounce")));
         assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::StopUiAnim { id: 12 })));
+    }
+
+    #[test]
+    fn gi_preset_and_all_properties_host_functions() {
+        let src = r#"
+fn main() -> f64 {
+    set_gi_preset("torchlight")
+    bite i0: f64 = get_gi_intensity()
+    bite b0: f64 = get_gi_bounce()
+    bite mb0: i32 = get_gi_multi_bounce()
+    set_gi_enabled(1)
+    set_gi_intensity(1.8)
+    set_gi_bounce(1.1)
+    set_gi_multi_bounce(0)
+    set_gi_sky(0.25)
+    set_gi_sun_bounce(0.5)
+    set_gi_ground(0.4)
+    set_gi_albedo(0.85)
+    set_gi_ambient(0.06)
+    set_gi_range(16.0)
+    bite en: i32 = get_gi_enabled()
+    bite mb1: i32 = get_gi_multi_bounce()
+    bite bonus: f64 = 0.0
+    if mb0 == 1 { bonus = bonus + 1.0 }
+    if en == 1 { bonus = bonus + 1.0 }
+    if mb1 == 0 { bonus = bonus + 0.0 }
+    return i0 + b0 + bonus
+        + get_gi_intensity()
+        + get_gi_bounce()
+        + get_gi_sky()
+        + get_gi_sun_bounce()
+        + get_gi_ground()
+        + get_gi_albedo()
+        + get_gi_ambient()
+        + get_gi_range()
+}
+"#;
+        let module = compile_source(src).expect("compile gi host fns");
+        let mut vm = Vm::new(module);
+        let ret = vm.call("main", &[]).expect("run main").as_f64_unchecked();
+        // Torchlight preset: intensity=1.35, bounce=1.20, multi_bounce=1.0 -> 3.55
+        // Setters: enabled=1, intensity=1.8, bounce=1.1, multi_bounce=0, sky=0.25,
+        //          sun_bounce=0.5, ground=0.4, albedo=0.85, ambient=0.06, range=16.0 -> 21.96
+        // Total = 25.51
+        assert!((ret - 25.51).abs() < 1e-4, "unexpected gi sum: {ret}");
+        let cmds = vm.drain_host_commands();
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetGiPreset { preset } if preset == "torchlight")));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetGiParam { slot: 1, value } if (*value - 1.8).abs() < 1e-5)));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetGiParam { slot: 9, value } if (*value - 16.0).abs() < 1e-5)));
+        assert!(!vm.host_gi().multi_bounce);
+        assert!((vm.host_gi().probe_range - 16.0).abs() < 1e-5);
     }
 }

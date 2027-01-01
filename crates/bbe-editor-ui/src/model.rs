@@ -3748,6 +3748,142 @@ pub struct GlobalIlluminationSettings {
     pub probe_range: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GiPreset {
+    Studio,
+    Outdoor,
+    Indoor,
+    Torchlight,
+    Cinematic,
+    Performance,
+    Custom,
+}
+
+impl GiPreset {
+    pub const SELECTABLE: &'static [GiPreset] = &[
+        GiPreset::Studio,
+        GiPreset::Outdoor,
+        GiPreset::Indoor,
+        GiPreset::Torchlight,
+        GiPreset::Cinematic,
+        GiPreset::Performance,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GiPreset::Studio => "Studio",
+            GiPreset::Outdoor => "Outdoor Daylight",
+            GiPreset::Indoor => "Indoor / Architectural",
+            GiPreset::Torchlight => "Torchlight / Horror",
+            GiPreset::Cinematic => "Cinematic",
+            GiPreset::Performance => "Performance (Fast)",
+            GiPreset::Custom => "Custom",
+        }
+    }
+}
+
+impl GlobalIlluminationSettings {
+    pub fn apply_preset(&mut self, preset: GiPreset) {
+        match preset {
+            GiPreset::Studio => {
+                self.enabled = true;
+                self.intensity = 1.0;
+                self.bounce_strength = 0.70;
+                self.multi_bounce = true;
+                self.sky_strength = 0.55;
+                self.sun_bounce = 2.20;
+                self.ground_factor = 0.45;
+                self.bounce_albedo = 0.68;
+                self.ambient = 0.08;
+                self.probe_range = 14.0;
+            }
+            GiPreset::Outdoor => {
+                self.enabled = true;
+                self.intensity = 1.15;
+                self.bounce_strength = 0.85;
+                self.multi_bounce = true;
+                self.sky_strength = 1.00;
+                self.sun_bounce = 2.50;
+                self.ground_factor = 0.55;
+                self.bounce_albedo = 0.72;
+                self.ambient = 0.10;
+                self.probe_range = 24.0;
+            }
+            GiPreset::Indoor => {
+                self.enabled = true;
+                self.intensity = 1.25;
+                self.bounce_strength = 1.05;
+                self.multi_bounce = true;
+                self.sky_strength = 0.35;
+                self.sun_bounce = 1.60;
+                self.ground_factor = 0.50;
+                self.bounce_albedo = 0.80;
+                self.ambient = 0.05;
+                self.probe_range = 14.0;
+            }
+            GiPreset::Torchlight => {
+                self.enabled = true;
+                self.intensity = 1.35;
+                self.bounce_strength = 1.20;
+                self.multi_bounce = true;
+                self.sky_strength = 0.05;
+                self.sun_bounce = 0.25;
+                self.ground_factor = 0.30;
+                self.bounce_albedo = 0.78;
+                self.ambient = 0.02;
+                self.probe_range = 12.0;
+            }
+            GiPreset::Cinematic => {
+                self.enabled = true;
+                self.intensity = 1.15;
+                self.bounce_strength = 0.95;
+                self.multi_bounce = true;
+                self.sky_strength = 0.45;
+                self.sun_bounce = 2.00;
+                self.ground_factor = 0.40;
+                self.bounce_albedo = 0.75;
+                self.ambient = 0.03;
+                self.probe_range = 18.0;
+            }
+            GiPreset::Performance => {
+                self.enabled = true;
+                self.intensity = 1.00;
+                self.bounce_strength = 0.65;
+                self.multi_bounce = false;
+                self.sky_strength = 0.60;
+                self.sun_bounce = 1.80;
+                self.ground_factor = 0.40;
+                self.bounce_albedo = 0.60;
+                self.ambient = 0.10;
+                self.probe_range = 10.0;
+            }
+            GiPreset::Custom => {}
+        }
+    }
+
+    pub fn detect_preset(&self) -> GiPreset {
+        let approx = |a: f32, b: f32| (a - b).abs() < 0.015;
+        for &p in GiPreset::SELECTABLE {
+            let mut probe = self.clone();
+            probe.apply_preset(p);
+            if self.enabled == probe.enabled
+                && self.multi_bounce == probe.multi_bounce
+                && approx(self.intensity, probe.intensity)
+                && approx(self.bounce_strength, probe.bounce_strength)
+                && approx(self.sky_strength, probe.sky_strength)
+                && approx(self.sun_bounce, probe.sun_bounce)
+                && approx(self.ground_factor, probe.ground_factor)
+                && approx(self.bounce_albedo, probe.bounce_albedo)
+                && approx(self.ambient, probe.ambient)
+                && approx(self.probe_range, probe.probe_range)
+            {
+                return p;
+            }
+        }
+        GiPreset::Custom
+    }
+}
+
 impl Default for GlobalIlluminationSettings {
     fn default() -> Self {
         Self {
@@ -8834,4 +8970,21 @@ mod wave1d_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn gi_preset_apply_and_detect_round_trip() {
+        let mut gi = GlobalIlluminationSettings::default();
+        for &preset in GiPreset::SELECTABLE {
+            gi.apply_preset(preset);
+            assert!(gi.enabled, "preset {:?} should enable GI", preset);
+            assert_eq!(
+                gi.detect_preset(),
+                preset,
+                "detect_preset should match applied preset {:?}",
+                preset
+            );
+        }
+        gi.intensity = 1.77;
+        assert_eq!(gi.detect_preset(), GiPreset::Custom);
+    }
 }

@@ -406,6 +406,7 @@ struct SharedEditorScene {
     saved_playtest_objects: Option<Vec<LiveSceneObject>>,
     saved_parent_map: Option<HashMap<u64, u64>>,
     saved_playtest_env: Option<(bool, f32, [f32; 3], f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32)>,
+    saved_playtest_gi: Option<bbe_renderer::LiveGlobalIlluminationParams>,
     camera_shake_intensity: f32,
     camera_shake_duration: f32,
     camera_shake_remaining: f32,
@@ -479,6 +480,7 @@ impl Default for SharedEditorScene {
             saved_playtest_objects: None,
             saved_parent_map: None,
             saved_playtest_env: None,
+            saved_playtest_gi: None,
             camera_shake_intensity: 0.0,
             camera_shake_duration: 0.0,
             camera_shake_remaining: 0.0,
@@ -1606,6 +1608,19 @@ impl SharedEditorScene {
                         self.params.lens_distortion,
                         self.params.motion_blur_intensity,
                     ));
+                    self.saved_playtest_gi = Some(self.params.env_gi.clone());
+                    session.set_host_gi(bbe_bb::HostGiState {
+                        enabled: self.params.env_gi.enabled,
+                        intensity: self.params.env_gi.intensity,
+                        bounce_strength: self.params.env_gi.bounce_strength,
+                        multi_bounce: self.params.env_gi.multi_bounce,
+                        sky_strength: self.params.env_gi.sky_strength,
+                        sun_bounce: self.params.env_gi.sun_bounce,
+                        ground_factor: self.params.env_gi.ground_factor,
+                        bounce_albedo: self.params.env_gi.bounce_albedo,
+                        ambient: self.params.env_gi.ambient,
+                        probe_range: self.params.env_gi.probe_range,
+                    });
                     let attachments: Vec<NodeScriptAttachment> = self
                         .node_scripts
                         .iter()
@@ -1735,6 +1750,9 @@ impl SharedEditorScene {
                 self.params.tint = tint;
                 self.params.lens_distortion = lens;
                 self.params.motion_blur_intensity = mblur;
+            }
+            if let Some(saved_gi) = self.saved_playtest_gi.take() {
+                self.params.env_gi = saved_gi;
             }
             self.camera_shake_intensity = 0.0;
             self.camera_shake_duration = 0.0;
@@ -2262,6 +2280,44 @@ impl SharedEditorScene {
                 HostCommand::SetSkyExposure { exposure } => {
                     self.params.exposure = exposure.clamp(0.05, 4.0);
                 }
+                HostCommand::SetGiParam { slot, value } => match slot {
+                    0 => self.params.env_gi.enabled = value > 0.5,
+                    1 => self.params.env_gi.intensity = value.clamp(0.0, 3.0),
+                    2 => self.params.env_gi.bounce_strength = value.clamp(0.0, 2.0),
+                    3 => self.params.env_gi.multi_bounce = value > 0.5,
+                    4 => self.params.env_gi.sky_strength = value.clamp(0.0, 2.5),
+                    5 => self.params.env_gi.sun_bounce = value.clamp(0.0, 2.5),
+                    6 => self.params.env_gi.ground_factor = value.clamp(0.0, 1.5),
+                    7 => self.params.env_gi.bounce_albedo = value.clamp(0.0, 1.0),
+                    8 => self.params.env_gi.ambient = value.clamp(0.0, 1.5),
+                    9 => self.params.env_gi.probe_range = value.clamp(6.0, 64.0),
+                    _ => {}
+                },
+                HostCommand::SetGiPreset { ref preset } => {
+                    let mut st = bbe_bb::HostGiState {
+                        enabled: self.params.env_gi.enabled,
+                        intensity: self.params.env_gi.intensity,
+                        bounce_strength: self.params.env_gi.bounce_strength,
+                        multi_bounce: self.params.env_gi.multi_bounce,
+                        sky_strength: self.params.env_gi.sky_strength,
+                        sun_bounce: self.params.env_gi.sun_bounce,
+                        ground_factor: self.params.env_gi.ground_factor,
+                        bounce_albedo: self.params.env_gi.bounce_albedo,
+                        ambient: self.params.env_gi.ambient,
+                        probe_range: self.params.env_gi.probe_range,
+                    };
+                    st.apply_preset(&preset);
+                    self.params.env_gi.enabled = st.enabled;
+                    self.params.env_gi.intensity = st.intensity;
+                    self.params.env_gi.bounce_strength = st.bounce_strength;
+                    self.params.env_gi.multi_bounce = st.multi_bounce;
+                    self.params.env_gi.sky_strength = st.sky_strength;
+                    self.params.env_gi.sun_bounce = st.sun_bounce;
+                    self.params.env_gi.ground_factor = st.ground_factor;
+                    self.params.env_gi.bounce_albedo = st.bounce_albedo;
+                    self.params.env_gi.ambient = st.ambient;
+                    self.params.env_gi.probe_range = st.probe_range;
+                }
                 HostCommand::CameraShake {
                     intensity,
                     duration,
@@ -2451,6 +2507,18 @@ impl SharedEditorScene {
                 fwd[2],
             );
         }
+        session.set_host_gi(bbe_bb::HostGiState {
+            enabled: self.params.env_gi.enabled,
+            intensity: self.params.env_gi.intensity,
+            bounce_strength: self.params.env_gi.bounce_strength,
+            multi_bounce: self.params.env_gi.multi_bounce,
+            sky_strength: self.params.env_gi.sky_strength,
+            sun_bounce: self.params.env_gi.sun_bounce,
+            ground_factor: self.params.env_gi.ground_factor,
+            bounce_albedo: self.params.env_gi.bounce_albedo,
+            ambient: self.params.env_gi.ambient,
+            probe_range: self.params.env_gi.probe_range,
+        });
         match session.step(dt) {
             Ok(tick) => {
                 for update in &tick.body_updates {
