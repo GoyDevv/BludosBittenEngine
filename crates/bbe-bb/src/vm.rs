@@ -357,6 +357,8 @@ pub struct Vm {
     host_timers: HashMap<String, f64>,
     host_timers_done: std::collections::HashSet<String>,
     host_signals: HashMap<String, f64>,
+    host_mouse_dx: f32,
+    host_mouse_dy: f32,
     last_error_location: Option<(String, u32)>,
 }
 
@@ -418,6 +420,8 @@ impl Vm {
             host_timers: HashMap::new(),
             host_timers_done: std::collections::HashSet::new(),
             host_signals: HashMap::new(),
+            host_mouse_dx: 0.0,
+            host_mouse_dy: 0.0,
             last_error_location: None,
         }
     }
@@ -696,6 +700,11 @@ impl Vm {
         self.host_input_x = input_x.clamp(-1.0, 1.0);
         self.host_input_y = input_y.clamp(-1.0, 1.0);
         self.host_pressed_mask = pressed_mask;
+    }
+
+    pub fn set_host_mouse_delta(&mut self, dx: f32, dy: f32) {
+        self.host_mouse_dx = if dx.is_finite() { dx } else { 0.0 };
+        self.host_mouse_dy = if dy.is_finite() { dy } else { 0.0 };
     }
 
     pub fn set_host_input_actions(
@@ -2710,6 +2719,12 @@ impl Vm {
                         }
                         x if x == HostFn::GetGiRange as u8 => {
                             *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.probe_range));
+                        }
+                        x if x == HostFn::GetMouseDx as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_mouse_dx));
+                        }
+                        x if x == HostFn::GetMouseDy as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_mouse_dy));
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
