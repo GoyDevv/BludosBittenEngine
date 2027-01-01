@@ -526,6 +526,10 @@ pub struct GiMeshInstance {
     pub aabb_max: Vec3,
     pub albedo: Vec3,
     pub emissive: Vec3,
+    /// Whether this mesh blocks direct-light shadow rays in the Voxel GI grid.
+    /// Non-shadow-casting sky backdrops / glass cards still radiate emissive light without
+    /// blocking outdoor spotlights/sunlight from entering interior rooms.
+    pub cast_shadows: bool,
 }
 
 #[derive(Copy, Clone, Debug)]

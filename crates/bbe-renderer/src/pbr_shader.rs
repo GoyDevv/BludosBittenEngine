@@ -1394,10 +1394,10 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
     let w_bounds = smoothstep(0.0, 0.06, edge);
 
-    let mid_pos = world_pos + normal * (voxel_size * 0.58);
+    let mid_pos = world_pos + normal * (voxel_size * 0.78);
     let mid_uvw = clamp((mid_pos - grid_min) * inv_extent, vec3<f32>(0.0), vec3<f32>(1.0));
     let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, mid_uvw, 0.0).a;
-    let leak_guard = 1.0 - smoothstep(0.55, 0.96, occ_mid) * 0.72;
+    let leak_guard = 1.0 - smoothstep(0.68, 0.98, occ_mid) * 0.60;
 
     let uvw_c = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
     let vy = clamp(uvw_c.y, 0.015625, 0.984375) * (1.0 / 3.0);
@@ -1405,10 +1405,35 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (1.0 / 3.0), uvw_c.z), 0.0);
     let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (2.0 / 3.0), uvw_c.z), 0.0);
 
-    // Non-negative L1 SH irradiance reconstruction F(n) = max(A + B.n, 0)
-    let f_r = max(sh_r.x + dot(sh_r.yzw, normal), 0.0);
-    let f_g = max(sh_g.x + dot(sh_g.yzw, normal), 0.0);
-    let f_b = max(sh_b.x + dot(sh_b.yzw, normal), 0.0);
+    // Geomerics analytical non-negative L1 SH irradiance (eliminates Gibbs negative ringing
+    // when a bright window behind/beside a surface would otherwise cancel positive room bounce)
+    let r0_r = max(sh_r.x, 0.0);
+    let r1_r = sh_r.yzw * 0.5;
+    let r1_len_r = length(r1_r);
+    let r_len_r = min(r1_len_r / max(r0_r, 1e-5), 1.0);
+    let q_r = 0.5 * (1.0 + dot(r1_r / max(r1_len_r, 1e-5), normal));
+    let p_r = 1.0 + 2.0 * r_len_r;
+    let a_r = (1.0 - r_len_r) / (1.0 + r_len_r);
+    let f_r = select(0.0, r0_r * (a_r + (1.0 - a_r) * (p_r + 1.0) * pow(max(q_r, 0.0), p_r)), r0_r > 1e-5);
+
+    let r0_g = max(sh_g.x, 0.0);
+    let r1_g = sh_g.yzw * 0.5;
+    let r1_len_g = length(r1_g);
+    let r_len_g = min(r1_len_g / max(r0_g, 1e-5), 1.0);
+    let q_g = 0.5 * (1.0 + dot(r1_g / max(r1_len_g, 1e-5), normal));
+    let p_g = 1.0 + 2.0 * r_len_g;
+    let a_g = (1.0 - r_len_g) / (1.0 + r_len_g);
+    let f_g = select(0.0, r0_g * (a_g + (1.0 - a_g) * (p_g + 1.0) * pow(max(q_g, 0.0), p_g)), r0_g > 1e-5);
+
+    let r0_b = max(sh_b.x, 0.0);
+    let r1_b = sh_b.yzw * 0.5;
+    let r1_len_b = length(r1_b);
+    let r_len_b = min(r1_len_b / max(r0_b, 1e-5), 1.0);
+    let q_b = 0.5 * (1.0 + dot(r1_b / max(r1_len_b, 1e-5), normal));
+    let p_b = 1.0 + 2.0 * r_len_b;
+    let a_b = (1.0 - r_len_b) / (1.0 + r_len_b);
+    let f_b = select(0.0, r0_b * (a_b + (1.0 - a_b) * (p_b + 1.0) * pow(max(q_b, 0.0), p_b)), r0_b > 1e-5);
+
     let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength * leak_guard);
 
     let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);
@@ -3017,10 +3042,10 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
     let w_bounds = smoothstep(0.0, 0.06, edge);
 
-    let mid_pos = world_pos + normal * (voxel_size * 0.58);
+    let mid_pos = world_pos + normal * (voxel_size * 0.78);
     let mid_uvw = clamp((mid_pos - grid_min) * inv_extent, vec3<f32>(0.0), vec3<f32>(1.0));
     let occ_mid = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, mid_uvw, 0.0).a;
-    let leak_guard = 1.0 - smoothstep(0.55, 0.96, occ_mid) * 0.72;
+    let leak_guard = 1.0 - smoothstep(0.68, 0.98, occ_mid) * 0.60;
 
     let uvw_c = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
     let vy = clamp(uvw_c.y, 0.015625, 0.984375) * (1.0 / 3.0);
@@ -3028,10 +3053,35 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (1.0 / 3.0), uvw_c.z), 0.0);
     let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (2.0 / 3.0), uvw_c.z), 0.0);
 
-    // Non-negative L1 SH irradiance reconstruction F(n) = max(A + B.n, 0)
-    let f_r = max(sh_r.x + dot(sh_r.yzw, normal), 0.0);
-    let f_g = max(sh_g.x + dot(sh_g.yzw, normal), 0.0);
-    let f_b = max(sh_b.x + dot(sh_b.yzw, normal), 0.0);
+    // Geomerics analytical non-negative L1 SH irradiance (eliminates Gibbs negative ringing
+    // when a bright window behind/beside a surface would otherwise cancel positive room bounce)
+    let r0_r = max(sh_r.x, 0.0);
+    let r1_r = sh_r.yzw * 0.5;
+    let r1_len_r = length(r1_r);
+    let r_len_r = min(r1_len_r / max(r0_r, 1e-5), 1.0);
+    let q_r = 0.5 * (1.0 + dot(r1_r / max(r1_len_r, 1e-5), normal));
+    let p_r = 1.0 + 2.0 * r_len_r;
+    let a_r = (1.0 - r_len_r) / (1.0 + r_len_r);
+    let f_r = select(0.0, r0_r * (a_r + (1.0 - a_r) * (p_r + 1.0) * pow(max(q_r, 0.0), p_r)), r0_r > 1e-5);
+
+    let r0_g = max(sh_g.x, 0.0);
+    let r1_g = sh_g.yzw * 0.5;
+    let r1_len_g = length(r1_g);
+    let r_len_g = min(r1_len_g / max(r0_g, 1e-5), 1.0);
+    let q_g = 0.5 * (1.0 + dot(r1_g / max(r1_len_g, 1e-5), normal));
+    let p_g = 1.0 + 2.0 * r_len_g;
+    let a_g = (1.0 - r_len_g) / (1.0 + r_len_g);
+    let f_g = select(0.0, r0_g * (a_g + (1.0 - a_g) * (p_g + 1.0) * pow(max(q_g, 0.0), p_g)), r0_g > 1e-5);
+
+    let r0_b = max(sh_b.x, 0.0);
+    let r1_b = sh_b.yzw * 0.5;
+    let r1_len_b = length(r1_b);
+    let r_len_b = min(r1_len_b / max(r0_b, 1e-5), 1.0);
+    let q_b = 0.5 * (1.0 + dot(r1_b / max(r1_len_b, 1e-5), normal));
+    let p_b = 1.0 + 2.0 * r_len_b;
+    let a_b = (1.0 - r_len_b) / (1.0 + r_len_b);
+    let f_b = select(0.0, r0_b * (a_b + (1.0 - a_b) * (p_b + 1.0) * pow(max(q_b, 0.0), p_b)), r0_b > 1e-5);
+
     let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength * leak_guard);
 
     let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);

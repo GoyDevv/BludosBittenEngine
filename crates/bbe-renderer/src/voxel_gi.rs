@@ -157,6 +157,7 @@ pub struct VoxelGiGrid {
     pub voxel_size: Vec3,
     pub inv_voxel_size: Vec3,
     pub opacity: Vec<f32>,
+    pub shadow_opacity: Vec<f32>,
     pub albedo: Vec<Vec3>,
     pub emissive: Vec<Vec3>,
     pub normal: Vec<Vec3>,
@@ -271,9 +272,12 @@ impl VoxelGiGrid {
             let ix = (g.x as usize).min(VOXEL_DIM_X - 1);
             let iy = (g.y as usize).min(VOXEL_DIM_Y - 1);
             let iz = (g.z as usize).min(VOXEL_DIM_Z - 1);
-            let op = self.opacity[Self::idx(ix, iy, iz)];
+            let op = self.shadow_opacity[Self::idx(ix, iy, iz)];
+            if op >= 0.55 {
+                return 0.0;
+            }
             if op > 0.05 {
-                transmittance *= (1.0 - op).max(0.0);
+                transmittance *= (1.0 - op * 0.55).max(0.0);
                 if transmittance <= 0.02 {
                     return 0.0;
                 }
@@ -414,6 +418,7 @@ impl VoxelGiGrid {
             voxel_size,
             inv_voxel_size,
             opacity: vec![0.0; VOXEL_COUNT],
+            shadow_opacity: vec![0.0; VOXEL_COUNT],
             albedo: vec![Vec3::ZERO; VOXEL_COUNT],
             emissive: vec![Vec3::ZERO; VOXEL_COUNT],
             normal: vec![Vec3::Y; VOXEL_COUNT],
@@ -469,6 +474,7 @@ impl VoxelGiGrid {
                         }
                         let i = Self::idx(x, y, z);
                         grid.opacity[i] = 1.0;
+                        grid.shadow_opacity[i] = 1.0;
                         grid.emissive[i] += surf.emissive;
 
                         // Estimate outward box normal at this voxel
@@ -512,6 +518,8 @@ impl VoxelGiGrid {
         // doorways, windows, and furniture preserve open interior air instead of solid AABBs.
         if !meshes.is_empty() {
             let mut tri_hits = vec![0u32; VOXEL_COUNT];
+            let mut tri_proj_sum = vec![Vec3::ZERO; VOXEL_COUNT];
+            let mut tri_shadow_proj_sum = vec![Vec3::ZERO; VOXEL_COUNT];
             let mut tri_norm_sum = vec![Vec3::ZERO; VOXEL_COUNT];
             let mut tri_face_mask = vec![0u8; VOXEL_COUNT];
             let mut tri_alb_sum = vec![Vec3::ZERO; VOXEL_COUNT];
@@ -522,6 +530,9 @@ impl VoxelGiGrid {
                 1.0 / shell_pad.y.max(1e-4),
                 1.0 / shell_pad.z.max(1e-4),
             );
+            let face_yz = (voxel_size.y * voxel_size.z).max(1e-4);
+            let face_xz = (voxel_size.x * voxel_size.z).max(1e-4);
+            let face_xy = (voxel_size.x * voxel_size.y).max(1e-4);
 
             for inst in meshes {
                 if inst.aabb_max.x < grid_min.x
@@ -542,10 +553,17 @@ impl VoxelGiGrid {
                     let v0 = inst.world_matrix.transform_point3(Vec3::from_array(positions[i0]));
                     let v1 = inst.world_matrix.transform_point3(Vec3::from_array(positions[i1]));
                     let v2 = inst.world_matrix.transform_point3(Vec3::from_array(positions[i2]));
-                    let fnorm = (v1 - v0).cross(v2 - v0).normalize_or_zero();
+                    let cross = (v1 - v0).cross(v2 - v0);
+                    let fnorm = cross.normalize_or_zero();
                     if fnorm.length_squared() < 1e-6 {
                         continue;
                     }
+                    // Projected silhouette area on YZ, XZ, XY voxel planes (clamped to 1 voxel face)
+                    let proj = Vec3::new(
+                        (0.5 * cross.x.abs()).min(face_yz),
+                        (0.5 * cross.y.abs()).min(face_xz),
+                        (0.5 * cross.z.abs()).min(face_xy),
+                    );
                     let tmin = v0.min(v1).min(v2) - shell_pad;
                     let tmax = v0.max(v1).max(v2) + shell_pad;
                     let g0 = grid.world_to_grid(tmin);
@@ -575,6 +593,10 @@ impl VoxelGiGrid {
                     if ix0 == ix1 && iy0 == iy1 && iz0 == iz1 {
                         let vi = Self::idx(ix0, iy0, iz0);
                         tri_hits[vi] += 1;
+                        tri_proj_sum[vi] += proj;
+                        if inst.cast_shadows {
+                            tri_shadow_proj_sum[vi] += proj;
+                        }
                         tri_norm_sum[vi] += fnorm;
                         tri_face_mask[vi] |= fbits;
                         tri_alb_sum[vi] += inst.albedo;
@@ -591,6 +613,10 @@ impl VoxelGiGrid {
                                 if d.length_squared() <= 1.0 {
                                     let vi = Self::idx(x, y, z);
                                     tri_hits[vi] += 1;
+                                    tri_proj_sum[vi] += proj;
+                                    if inst.cast_shadows {
+                                        tri_shadow_proj_sum[vi] += proj;
+                                    }
                                     tri_norm_sum[vi] += fnorm;
                                     tri_face_mask[vi] |= fbits;
                                     tri_alb_sum[vi] += inst.albedo;
@@ -605,7 +631,18 @@ impl VoxelGiGrid {
             for i in 0..VOXEL_COUNT {
                 if tri_hits[i] > 0 {
                     let inv_c = 1.0 / tri_hits[i] as f32;
-                    grid.opacity[i] = 1.0;
+                    let cov_x = tri_proj_sum[i].x / face_yz;
+                    let cov_y = tri_proj_sum[i].y / face_xz;
+                    let cov_z = tri_proj_sum[i].z / face_xy;
+                    let cov = cov_x.max(cov_y).max(cov_z).clamp(0.08, 1.0);
+                    grid.opacity[i] = grid.opacity[i].max(cov);
+                    let scov_x = tri_shadow_proj_sum[i].x / face_yz;
+                    let scov_y = tri_shadow_proj_sum[i].y / face_xz;
+                    let scov_z = tri_shadow_proj_sum[i].z / face_xy;
+                    let scov = scov_x.max(scov_y).max(scov_z).clamp(0.0, 1.0);
+                    if scov > 0.01 {
+                        grid.shadow_opacity[i] = grid.shadow_opacity[i].max(scov.clamp(0.08, 1.0));
+                    }
                     grid.albedo[i] = tri_alb_sum[i] * inv_c;
                     grid.emissive[i] += tri_em_sum[i] * inv_c;
                     grid.face_mask[i] |= tri_face_mask[i];
@@ -668,7 +705,7 @@ impl VoxelGiGrid {
             for y in 0..VOXEL_DIM_Y {
                 for x in 0..VOXEL_DIM_X {
                     let i = Self::idx(x, y, z);
-                    if grid.opacity[i] < 0.5 {
+                    if grid.opacity[i] < 0.55 {
                         grid.radiance[i] = Vec3::ZERO;
                         continue;
                     }
@@ -699,7 +736,7 @@ impl VoxelGiGrid {
                         {
                             true
                         } else {
-                            grid.opacity[Self::idx(nx as usize, ny as usize, nz as usize)] < 0.5
+                            grid.opacity[Self::idx(nx as usize, ny as usize, nz as usize)] < 0.55
                         };
                         if neighbor_air && (raw_mask == 0 || (raw_mask & (1u8 << f)) != 0) {
                             active_mask |= 1u8 << f;
@@ -859,7 +896,7 @@ impl VoxelGiGrid {
                             let iy = (g.y as usize).min(VOXEL_DIM_Y - 1);
                             let iz = (g.z as usize).min(VOXEL_DIM_Z - 1);
                             let hi = Self::idx(ix, iy, iz);
-                            if grid.opacity[hi] >= 0.5 {
+                            if grid.opacity[hi] >= 0.55 {
                                 let inv_dir = -dir;
                                 let mut hit_rad = Vec3::ZERO;
                                 let mut w_sum = 0.0_f32;
@@ -912,16 +949,24 @@ impl VoxelGiGrid {
         }
 
         // 4. GoyGI-grade L1 Spherical Harmonics (E/pi = A + B.n) Air-Probe Volume
-        //    - Every air voxel probes the full sphere with 18 jittered Fibonacci directions,
-        //      reading ONLY the opposing face of hit solid voxels (cur_face_rad[hi][hf]) so
-        //      outdoor lights/sky behind thin doors or ceilings NEVER bleed into interior air!
-        //    - Solid voxels never probe from inside geometry; they copy open interior air neighbors.
-        //    - One edge-aware 6-neighbor denoise pass removes all discrete ray variance without crossing walls.
-        const FIB_N: usize = 18;
+        //    - Every open air voxel probes the full sphere with a deterministic 32-ray Fibonacci
+        //      sphere (zero spatial hash noise / zero ceiling blotches), reading ONLY the opposing
+        //      face of hit solid voxels (`opacity >= 0.55`, `cur_face_rad[hi][hf]`) so outdoor
+        //      lights/sky behind thin doors or ceilings NEVER bleed into interior air, while thin
+        //      fractional mullions (`opacity < 0.55`) stay open to window light!
+        //    - Two passes of edge-aware 6-neighbor denoise produce silky-smooth studio gradients.
+        const FIB_N: usize = 32;
         let inv_n = 1.0 / (FIB_N as f32);
-        let probe_max_dist = (max_diag * 0.65).clamp(4.0, 24.0);
-        let probe_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.90).max(0.08);
-        let probe_max_steps = ((probe_max_dist / probe_step).ceil() as usize).clamp(8, 56);
+        let mut fib_dirs = [Vec3::Y; FIB_N];
+        for (k, slot) in fib_dirs.iter_mut().enumerate() {
+            let zk = 1.0 - 2.0 * (k as f32 + 0.5) * inv_n;
+            let rk = (1.0 - zk * zk).max(0.0).sqrt();
+            let phi = 2.399_963_2 * (k as f32);
+            *slot = Vec3::new(rk * phi.cos(), zk, rk * phi.sin());
+        }
+        let probe_max_dist = (max_diag * 0.70).clamp(4.0, 26.0);
+        let probe_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.85).max(0.07);
+        let probe_max_steps = ((probe_max_dist / probe_step).ceil() as usize).clamp(8, 64);
         let inv_pi = std::f32::consts::FRAC_1_PI;
         let sky_scale = gi.sky_strength.clamp(0.0, 2.0) * 0.16 * inv_pi;
 
@@ -934,28 +979,17 @@ impl VoxelGiGrid {
             for y in 0..VOXEL_DIM_Y {
                 for x in 0..VOXEL_DIM_X {
                     let i = Self::idx(x, y, z);
-                    if grid.opacity[i] >= 0.5 {
+                    if grid.opacity[i] >= 0.55 {
                         continue;
                     }
                     let pos = grid.voxel_center(x, y, z);
-                    // Low-discrepancy per-voxel Fibonacci sphere rotation (golden ratio hash)
-                    let h = ((x as u32).wrapping_mul(73856093)
-                        ^ (y as u32).wrapping_mul(19349663)
-                        ^ (z as u32).wrapping_mul(83492791)) as f32;
-                    let u_jit = (h * 0.618_034).fract();
-                    let rot = (h * 0.754_877_7).fract() * std::f32::consts::TAU;
 
                     let mut sh_r = [0.0f32; 4];
                     let mut sh_g = [0.0f32; 4];
                     let mut sh_b = [0.0f32; 4];
                     let mut sky_hits = 0.0f32;
 
-                    for k in 0..FIB_N {
-                        let zk = 1.0 - 2.0 * (k as f32 + u_jit) * inv_n;
-                        let rk = (1.0 - zk * zk).max(0.0).sqrt();
-                        let phi = 2.399_963_2 * (k as f32) + rot;
-                        let dir = Vec3::new(rk * phi.cos(), zk, rk * phi.sin());
-
+                    for &dir in &fib_dirs {
                         let mut t = probe_step * 0.65;
                         let mut hit = false;
                         let mut rad = Vec3::ZERO;
@@ -978,7 +1012,7 @@ impl VoxelGiGrid {
                             let iy = (g.y as usize).min(VOXEL_DIM_Y - 1);
                             let iz = (g.z as usize).min(VOXEL_DIM_Z - 1);
                             let hi = Self::idx(ix, iy, iz);
-                            if grid.opacity[hi] >= 0.5 {
+                            if grid.opacity[hi] >= 0.55 {
                                 hit = true;
                                 let inv_dir = -dir;
                                 let mut h_rad = Vec3::ZERO;
@@ -1031,55 +1065,68 @@ impl VoxelGiGrid {
             }
         }
 
-        // Edge-aware 6-neighbor spatial denoise over air voxels (never crosses solid walls)
-        for z in 0..VOXEL_DIM_Z {
-            for y in 0..VOXEL_DIM_Y {
-                for x in 0..VOXEL_DIM_X {
-                    let i = Self::idx(x, y, z);
-                    if grid.opacity[i] >= 0.5 {
-                        continue;
-                    }
-                    let mut sr = raw_r[i];
-                    let mut sg = raw_g[i];
-                    let mut sb = raw_b[i];
-                    let mut w_tot = 1.0f32;
-                    let self_enclosed = air_sky_vis[i] < 0.18;
-                    for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
-                        let nx = x as isize + dx;
-                        let ny = y as isize + dy;
-                        let nz = z as isize + dz;
-                        if nx < 0
-                            || ny < 0
-                            || nz < 0
-                            || nx >= VOXEL_DIM_X as isize
-                            || ny >= VOXEL_DIM_Y as isize
-                            || nz >= VOXEL_DIM_Z as isize
-                        {
+        // Two passes of edge-aware 6-neighbor spatial denoise over air voxels (never crosses solid walls)
+        for pass in 0..2 {
+            let (src_r, src_g, src_b) = if pass == 0 {
+                (&raw_r, &raw_g, &raw_b)
+            } else {
+                (&grid.sh_l1_r, &grid.sh_l1_g, &grid.sh_l1_b)
+            };
+            let mut dst_r = vec![[0.0f32; 4]; VOXEL_COUNT];
+            let mut dst_g = vec![[0.0f32; 4]; VOXEL_COUNT];
+            let mut dst_b = vec![[0.0f32; 4]; VOXEL_COUNT];
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    for x in 0..VOXEL_DIM_X {
+                        let i = Self::idx(x, y, z);
+                        if grid.opacity[i] >= 0.55 {
                             continue;
                         }
-                        let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                        if grid.opacity[ni] >= 0.5 {
-                            continue;
+                        let mut sr = src_r[i];
+                        let mut sg = src_g[i];
+                        let mut sb = src_b[i];
+                        let mut w_tot = 1.0f32;
+                        let self_enclosed = air_sky_vis[i] < 0.18;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0
+                                || ny < 0
+                                || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
+                            {
+                                continue;
+                            }
+                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                            if grid.opacity[ni] >= 0.55 {
+                                continue;
+                            }
+                            if self_enclosed && air_sky_vis[ni] > 0.35 {
+                                continue;
+                            }
+                            let w = 0.45f32;
+                            for c in 0..4 {
+                                sr[c] += src_r[ni][c] * w;
+                                sg[c] += src_g[ni][c] * w;
+                                sb[c] += src_b[ni][c] * w;
+                            }
+                            w_tot += w;
                         }
-                        if self_enclosed && air_sky_vis[ni] > 0.35 {
-                            continue;
-                        }
-                        let w = 0.38f32;
+                        let inv_w = 1.0 / w_tot;
                         for c in 0..4 {
-                            sr[c] += raw_r[ni][c] * w;
-                            sg[c] += raw_g[ni][c] * w;
-                            sb[c] += raw_b[ni][c] * w;
+                            dst_r[i][c] = sr[c] * inv_w;
+                            dst_g[i][c] = sg[c] * inv_w;
+                            dst_b[i][c] = sb[c] * inv_w;
                         }
-                        w_tot += w;
-                    }
-                    let inv_w = 1.0 / w_tot;
-                    for c in 0..4 {
-                        grid.sh_l1_r[i][c] = sr[c] * inv_w;
-                        grid.sh_l1_g[i][c] = sg[c] * inv_w;
-                        grid.sh_l1_b[i][c] = sb[c] * inv_w;
                     }
                 }
             }
+            grid.sh_l1_r = dst_r;
+            grid.sh_l1_g = dst_g;
+            grid.sh_l1_b = dst_b;
         }
 
         // Solid voxels copy their open air neighbors (preferring enclosed interior air neighbors
@@ -1088,7 +1135,7 @@ impl VoxelGiGrid {
             for y in 0..VOXEL_DIM_Y {
                 for x in 0..VOXEL_DIM_X {
                     let i = Self::idx(x, y, z);
-                    if grid.opacity[i] < 0.5 {
+                    if grid.opacity[i] < 0.55 {
                         continue;
                     }
                     let mut has_enclosed_air = false;
@@ -1106,7 +1153,7 @@ impl VoxelGiGrid {
                             continue;
                         }
                         let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                        if grid.opacity[ni] < 0.5 && air_sky_vis[ni] < 0.18 {
+                        if grid.opacity[ni] < 0.55 && air_sky_vis[ni] < 0.18 {
                             has_enclosed_air = true;
                             break;
                         }
@@ -1129,7 +1176,7 @@ impl VoxelGiGrid {
                             continue;
                         }
                         let ni = Self::idx(nx as usize, ny as usize, nz as usize);
-                        if grid.opacity[ni] >= 0.5 {
+                        if grid.opacity[ni] >= 0.55 {
                             continue;
                         }
                         if has_enclosed_air && air_sky_vis[ni] > 0.30 {
@@ -2043,6 +2090,7 @@ mod tests {
             aabb_max: Vec3::new(3.0, 4.0, 3.0),
             albedo: Vec3::splat(0.82),
             emissive: Vec3::ZERO,
+            cast_shadows: true,
         };
         let lights = vec![GiLightSample::point(
             Vec3::new(0.0, 2.0, 0.0),
@@ -2117,6 +2165,7 @@ mod tests {
             aabb_max: Vec3::new(-2.0, 3.0, 1.5),
             albedo: Vec3::splat(0.1),
             emissive: Vec3::new(0.0, 6.0, 0.0),
+            cast_shadows: true,
         };
         let inst_off = GiMeshInstance {
             emissive: Vec3::ZERO,
@@ -2262,6 +2311,86 @@ mod tests {
         assert!(
             near_b.x > old_a.x * 1.5 && near_b.x > near_b.z * 2.0,
             "moving torch should shift warm bounce smoothly to new position: new={near_b:?} old={old_a:?}"
+        );
+    }
+
+    #[test]
+    fn thin_window_mullions_transmit_light_while_solid_wall_blocks() {
+        let gi = LiveGlobalIlluminationParams {
+            enabled: true,
+            intensity: 1.5,
+            bounce_strength: 1.2,
+            multi_bounce: true,
+            sky_strength: 0.0,
+            sun_bounce: 0.0,
+            ground_factor: 0.0,
+            bounce_albedo: 0.85,
+            ambient: 0.0,
+            ..Default::default()
+        };
+        let sky = ShL2::zero();
+
+        // A single thin 2cm vertical mullion bar at z = 0 (like a window muntin)
+        let mullion_mesh = std::sync::Arc::new(crate::CpuMesh {
+            positions: vec![
+                [-0.01, 0.0, 0.0],
+                [0.01, 0.0, 0.0],
+                [0.01, 2.0, 0.0],
+                [-0.01, 2.0, 0.0],
+            ],
+            normals: vec![[0.0, 0.0, 1.0]; 4],
+            uvs: vec![[0.0, 0.0]; 4],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            colors: vec![],
+            skin_joints: vec![],
+            skin_weights: vec![],
+            bind_positions: vec![],
+            bind_normals: vec![],
+        });
+        let mullion_inst = GiMeshInstance {
+            mesh: mullion_mesh,
+            world_matrix: bbe_core::Mat4::IDENTITY,
+            aabb_min: Vec3::new(-0.01, 0.0, -0.01),
+            aabb_max: Vec3::new(0.01, 2.0, 0.01),
+            albedo: Vec3::splat(0.85),
+            emissive: Vec3::ZERO,
+            cast_shadows: true,
+        };
+        // Solid wall at x = 2.0 (4m x 2m)
+        let solid_wall = GiSurfaceSample {
+            position: Vec3::new(2.0, 1.0, 0.0),
+            half_extents: Vec3::new(0.5, 1.0, 0.15),
+            albedo: Vec3::splat(0.8),
+            emissive: Vec3::ZERO,
+        };
+        let floor = GiSurfaceSample {
+            position: Vec3::new(0.0, -0.1, 0.0),
+            half_extents: Vec3::new(4.0, 0.1, 4.0),
+            albedo: Vec3::splat(0.8),
+            emissive: Vec3::ZERO,
+        };
+        let grid = VoxelGiGrid::build_from_scene_with_meshes(
+            &gi,
+            &sky,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::Y,
+            Vec3::ZERO,
+            &[solid_wall, floor],
+            &[mullion_inst],
+            &[],
+        );
+
+        // Shadow ray straight through the thin 2cm mullion should transmit most light (> 0.65)
+        let vis_mullion = grid.trace_shadow_ray(Vec3::new(0.0, 1.0, 1.0), Vec3::NEG_Z, 2.0);
+        // Shadow ray straight through the solid wall at x = 2.0 should be completely blocked (0.0)
+        let vis_wall = grid.trace_shadow_ray(Vec3::new(2.0, 1.0, 1.0), Vec3::NEG_Z, 2.0);
+        assert!(
+            vis_mullion > 0.65,
+            "thin window mullion must transmit dawn/window light, got vis={vis_mullion}"
+        );
+        assert!(
+            vis_wall < 0.01,
+            "solid wall must block 100% of direct light, got vis={vis_wall}"
         );
     }
 }

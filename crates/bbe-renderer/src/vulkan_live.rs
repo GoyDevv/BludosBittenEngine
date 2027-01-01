@@ -13226,6 +13226,7 @@ fn build_uniforms_with_local_shadows_into(
                         aabb_max: world_center + world_he,
                         albedo,
                         emissive,
+                        cast_shadows: obj.cast_shadows,
                     });
                 } else {
                     gi_surfs.push(crate::gi::GiSurfaceSample {
