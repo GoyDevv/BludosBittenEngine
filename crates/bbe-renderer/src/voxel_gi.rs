@@ -605,7 +605,7 @@ impl VoxelGiGrid {
                         if ndl > 0.01 {
                             let vis = grid.trace_shadow_ray(air_pos, sun_dir_n, max_diag);
                             if vis > 0.01 {
-                                direct_rad += alb * sun_energy * (ndl * vis * 0.20);
+                                direct_rad += alb * sun_energy * (ndl * vis * 0.14);
                             }
                         }
                     }
