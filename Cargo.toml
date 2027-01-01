@@ -15,6 +15,7 @@ members = [
     "crates/bbe-engine",
     "crates/bbe-editor-ui",
     "crates/bbe-android",
+    "crates/bbe-desktop",
 ]
 
 [workspace.package]
@@ -45,6 +46,7 @@ bbe-input = { path = "crates/bbe-input" }
 bbe-net = { path = "crates/bbe-net" }
 bbe-engine = { path = "crates/bbe-engine" }
 bbe-editor-ui = { path = "crates/bbe-editor-ui" }
+bbe-android = { path = "crates/bbe-android" }
 
 [profile.release]
 opt-level = 3

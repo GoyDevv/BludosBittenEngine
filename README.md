@@ -4,7 +4,7 @@
 
 # BludosBittenEngine (BBE)
 
-**A mobile-first 3D/2D/UI game engine and on-device editor written in pure Rust for Android.**
+**A 3D/2D/UI game engine and editor written in pure Rust for Android, Linux, and desktop hosts.**
 
 [![Platform](https://img.shields.io/badge/Android-11%20to%2017%20(API%2030–37)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com)
 [![Core](https://img.shields.io/badge/Core-Pure%20Rust-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
@@ -67,6 +67,20 @@ See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCH
 ```bash
 cargo test --workspace
 ```
+
+### Linux Desktop
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  libvulkan1 mesa-vulkan-drivers libvulkan-dev \
+  libx11-dev libxkbcommon-dev libwayland-dev \
+  libasound2-dev libudev-dev pkg-config
+
+cargo build --release -p bbe-desktop --bins
+./target/release/bbe-studio
+./target/release/bbe-game path/to/game.bbpak
+```
+
+Projects, settings, and crash logs live under XDG directories (`~/.local/share/BludosBittenEngine`, `~/.config/BludosBittenEngine`, `~/.cache/BludosBittenEngine`).
 
 ### Android Native Libraries & Signed Release APK
 ```bash
