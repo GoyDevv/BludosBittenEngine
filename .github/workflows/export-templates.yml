@@ -2,11 +2,8 @@ name: Build Export Templates
 
 on:
   push:
-    branches: ["main", "cursor/**", "feat/**", "perf/**"]
     tags:
       - "v*"
-  pull_request:
-    branches: ["main"]
   workflow_dispatch:
 
 permissions:
@@ -102,29 +99,10 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  linux-template:
-    name: Linux Export Template Binary
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Linux player template binary
-        run: |
-          cargo build --release -p bbe-engine --bin bbe-player
-          cp target/release/bbe-player "${RUNNER_TEMP}/bbe-linux-template"
-          chmod +x "${RUNNER_TEMP}/bbe-linux-template"
-      - name: Upload Linux export template artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: bbe-linux-template
-          path: ${{ runner.temp }}/bbe-linux-template
-          retention-days: 90
-          if-no-files-found: error
-
   publish-templates-release:
     name: Publish Export Templates to GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [android-template, windows-template, linux-template]
+    needs: [android-template, windows-template]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -140,13 +118,11 @@ jobs:
             gh release upload "${TAG}" \
               "${RUNNER_TEMP}/templates/bbe-android-template.apk" \
               "${RUNNER_TEMP}/templates/bbe-windows-template.exe" \
-              "${RUNNER_TEMP}/templates/bbe-linux-template" \
               --clobber
           else
             gh release create "${TAG}" \
               "${RUNNER_TEMP}/templates/bbe-android-template.apk" \
               "${RUNNER_TEMP}/templates/bbe-windows-template.exe" \
-              "${RUNNER_TEMP}/templates/bbe-linux-template" \
               --title "BBE ${TAG} Export Templates" \
-              --notes "Prebuilt Android (16 KB aligned), Windows, and Linux export templates for BludosBittenEngine Studio."
+              --notes "Prebuilt Android (16 KB aligned) and Windows export templates for BludosBittenEngine Studio."
           fi

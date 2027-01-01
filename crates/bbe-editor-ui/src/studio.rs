@@ -40,7 +40,6 @@ use std::path::PathBuf;
 pub enum ExportGameTarget {
     AndroidApk,
     WindowsExe,
-    LinuxBin,
     BbpakArchive,
 }
 
@@ -3469,6 +3468,7 @@ impl BbeStudioUi {
             ambient: egi.ambient.clamp(0.0, 1.5),
             ambient_color: egi.ambient_color,
             probe_range: egi.probe_range.clamp(6.0, 64.0),
+            fast_live: egi.preset_id == 6,
         };
         params.lens_distortion = if pp.lens_distortion_enabled {
             pp.lens_distortion.clamp(-1.0, 1.0)
@@ -7650,7 +7650,6 @@ impl BbeStudioUi {
             let templates_dir = self.storage.templates_dir();
             let default_android_tpl = templates_dir.join("bbe-android-template.apk");
             let default_windows_tpl = templates_dir.join("bbe-windows-template.exe");
-            let default_linux_tpl = templates_dir.join("bbe-linux-template");
 
             let resolved_android_tpl = if !self.project_settings.android_template_path.trim().is_empty() {
                 PathBuf::from(self.project_settings.android_template_path.trim())
@@ -7665,11 +7664,6 @@ impl BbeStudioUi {
                 default_windows_tpl.clone()
             } else {
                 PathBuf::from(self.project_settings.windows_template_path.trim())
-            };
-            let resolved_linux_tpl = if self.project_settings.linux_template_path.trim().is_empty() {
-                default_linux_tpl.clone()
-            } else {
-                PathBuf::from(self.project_settings.linux_template_path.trim())
             };
 
             let active_proj = self
@@ -7697,7 +7691,6 @@ impl BbeStudioUi {
                     }
                 }
                 ExportGameTarget::WindowsExe => exports_dir.join(format!("{safe_app}-win64")),
-                ExportGameTarget::LinuxBin => exports_dir.join(format!("{safe_app}-linux64")),
                 ExportGameTarget::BbpakArchive => exports_dir.join(format!("{safe_app}-v{ver_tag}.bbpak")),
             };
 
@@ -7727,7 +7720,6 @@ impl BbeStudioUi {
                         for (tgt, label) in [
                             (ExportGameTarget::AndroidApk, "Android (.apk)"),
                             (ExportGameTarget::WindowsExe, "Windows (.exe)"),
-                            (ExportGameTarget::LinuxBin, "Linux"),
                             (ExportGameTarget::BbpakArchive, "BBE Pak (.bbpak)"),
                         ] {
                             let sel = self.export_selected_target == tgt;
@@ -8082,37 +8074,6 @@ impl BbeStudioUi {
                                 {
                                     settings_changed = true;
                                 }
-                            } else if self.export_selected_target == ExportGameTarget::LinuxBin {
-                                ui.add_space(8.0);
-                                let exists = resolved_linux_tpl.is_file();
-                                ui.label(
-                                    RichText::new(if exists {
-                                        format!("Template ready: {}", resolved_linux_tpl.display())
-                                    } else {
-                                        format!(
-                                            "Template missing: place bbe-linux-template at {}",
-                                            resolved_linux_tpl.display()
-                                        )
-                                    })
-                                    .size(9.5)
-                                    .color(if exists {
-                                        Palette::SUCCESS
-                                    } else {
-                                        Palette::WARNING
-                                    }),
-                                );
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.project_settings.linux_template_path,
-                                        )
-                                        .desired_width(f32::INFINITY)
-                                        .hint_text("Optional custom bbe-linux-template path..."),
-                                    )
-                                    .changed()
-                                {
-                                    settings_changed = true;
-                                }
                             }
 
                             ui.add_space(8.0);
@@ -8221,7 +8182,6 @@ impl BbeStudioUi {
                 let tpl_path = match self.export_selected_target {
                     ExportGameTarget::AndroidApk => resolved_android_tpl,
                     ExportGameTarget::WindowsExe => resolved_windows_tpl,
-                    ExportGameTarget::LinuxBin => resolved_linux_tpl,
                     ExportGameTarget::BbpakArchive => PathBuf::new(),
                 };
                 actions.push(StudioAction::ExportGame {

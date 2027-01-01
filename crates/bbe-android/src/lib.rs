@@ -2317,6 +2317,7 @@ impl SharedEditorScene {
                     self.params.env_gi.bounce_albedo = st.bounce_albedo;
                     self.params.env_gi.ambient = st.ambient;
                     self.params.env_gi.probe_range = st.probe_range;
+                    self.params.env_gi.fast_live = preset.eq_ignore_ascii_case("performance");
                 }
                 HostCommand::CameraShake {
                     intensity,

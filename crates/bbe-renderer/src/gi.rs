@@ -490,6 +490,7 @@ pub struct LiveGlobalIlluminationParams {
     pub ambient: f32,
     pub ambient_color: [f32; 3],
     pub probe_range: f32,
+    pub fast_live: bool,
 }
 
 impl Default for LiveGlobalIlluminationParams {
@@ -506,6 +507,7 @@ impl Default for LiveGlobalIlluminationParams {
             ambient: 0.12,
             ambient_color: [0.55, 0.62, 0.75],
             probe_range: 24.0,
+            fast_live: false,
         }
     }
 }
@@ -1313,6 +1315,9 @@ pub struct GiVolumeCache {
     inflight_job_id: u64,
     last_focus: Vec3,
     gpu_dirty: bool,
+    fast_live: bool,
+    pack_skip: u8,
+    quality_refined: bool,
 }
 
 impl Default for GiVolumeCache {
@@ -1335,6 +1340,9 @@ impl Default for GiVolumeCache {
             inflight_job_id: 0,
             last_focus: Vec3::ZERO,
             gpu_dirty: false,
+            fast_live: false,
+            pack_skip: 0,
+            quality_refined: false,
         }
     }
 }
@@ -1736,6 +1744,7 @@ impl GiVolumeCache {
         lights: &[GiLightSample],
         dt: f32,
     ) -> (&crate::voxel_gi::VoxelGiVolumeGpu, bool) {
+        self.fast_live = gi.fast_live;
         let geo_hash = Self::compute_geo_hash_no_camera(gi, surfaces, meshes, custom_meshes_version);
         let light_hash = Self::compute_light_hash(gi, sky_sh, sun_dir, sun_color, lights);
         let camera_needs_slide = self.current_grid.as_ref().is_some_and(|grid| {
@@ -1782,6 +1791,7 @@ impl GiVolumeCache {
                     light_hash,
                 });
                 self.last_hash = light_hash;
+                self.quality_refined = !gi.fast_live;
                 if !geo_dirty {
                     self.last_geo_hash = geo_hash;
                 }
@@ -1842,6 +1852,37 @@ impl GiVolumeCache {
             }
         }
 
+        if self.fast_live
+            && self.async_updates
+            && self.temporal_settled
+            && !self.quality_refined
+            && self.inflight_job_id == 0
+            && self.current_grid.is_some()
+        {
+            if self.worker.is_none() {
+                self.worker = Some(GiAsyncWorker::spawn());
+            }
+            let mut refine_gi = *gi;
+            refine_gi.fast_live = false;
+            let id = self.next_job_id;
+            self.next_job_id = self.next_job_id.wrapping_add(1).max(1);
+            self.submit_async_job(GiSolveRequest {
+                id,
+                relight: true,
+                gi: refine_gi,
+                sky_sh: *sky_sh,
+                focus_center,
+                sun_dir,
+                sun_color,
+                surfaces: surfaces.to_vec(),
+                meshes: meshes.to_vec(),
+                lights: lights.to_vec(),
+                geo_hash,
+                light_hash,
+            });
+            self.quality_refined = true;
+        }
+
         if !self.temporal_settled {
             if let Some(grid) = self.current_grid.as_mut() {
                 let max_delta = grid.step_temporal_radiance_and_sh(
@@ -1874,6 +1915,12 @@ impl GiVolumeCache {
         }
 
         if self.gpu_dirty || self.cached_voxel_gpu.is_none() {
+            if self.fast_live && !self.temporal_settled && self.cached_voxel_gpu.is_some() {
+                self.pack_skip = self.pack_skip.wrapping_add(1);
+                if self.pack_skip % 2 == 1 {
+                    return (self.cached_voxel_gpu.as_ref().unwrap(), false);
+                }
+            }
             let grid = self.current_grid.as_ref().unwrap();
             if let Some(vgpu) = self.cached_voxel_gpu.as_mut() {
                 grid.write_gpu_volume_into(vgpu);

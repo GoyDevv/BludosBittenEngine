@@ -24,6 +24,7 @@ fn indoor_preset() -> LiveGlobalIlluminationParams {
         ambient: 0.05,
         ambient_color: [0.55, 0.62, 0.75],
         probe_range: 14.0,
+        fast_live: false,
     }
 }
 
@@ -40,6 +41,7 @@ fn cinematic_preset() -> LiveGlobalIlluminationParams {
         ambient: 0.03,
         ambient_color: [0.55, 0.62, 0.75],
         probe_range: 18.0,
+        fast_live: false,
     }
 }
 
@@ -56,6 +58,7 @@ fn torchlight_preset() -> LiveGlobalIlluminationParams {
         ambient: 0.02,
         ambient_color: [0.55, 0.62, 0.75],
         probe_range: 12.0,
+        fast_live: false,
     }
 }
 
@@ -72,6 +75,7 @@ fn studio_preset() -> LiveGlobalIlluminationParams {
         ambient: 0.08,
         ambient_color: [0.55, 0.62, 0.75],
         probe_range: 14.0,
+        fast_live: false,
     }
 }
 
@@ -88,6 +92,7 @@ fn outdoor_preset() -> LiveGlobalIlluminationParams {
         ambient: 0.10,
         ambient_color: [0.55, 0.62, 0.75],
         probe_range: 24.0,
+        fast_live: false,
     }
 }
 
@@ -232,7 +237,14 @@ fn main() {
         Preset { name: "indoor", gi: indoor_preset() },
         Preset { name: "torchlight", gi: torchlight_preset() },
         Preset { name: "cinematic", gi: cinematic_preset() },
-        Preset { name: "performance", gi: indoor_preset() },
+        Preset {
+            name: "performance",
+            gi: {
+                let mut gi = indoor_preset();
+                gi.fast_live = true;
+                gi
+            },
+        },
     ];
 
     println!("preset,stage,ms");
@@ -254,6 +266,12 @@ fn main() {
         grid.relight_in_place(&p.gi, &sky, sun_dir, sun_color, &lights_on());
         let relight_ms = t1.elapsed().as_secs_f32() * 1000.0;
         println!("{},relight,{:.3}", p.name, relight_ms);
+
+        let t1b = Instant::now();
+        grid.relight_in_place(&p.gi, &sky, sun_dir, sun_color, &lights_off());
+        let partial_ms = t1b.elapsed().as_secs_f32() * 1000.0;
+        println!("{},partial_relight,{:.3}", p.name, partial_ms);
+        grid.relight_in_place(&p.gi, &sky, sun_dir, sun_color, &lights_on());
 
         let target = grid.radiance.clone();
         let t2 = Instant::now();

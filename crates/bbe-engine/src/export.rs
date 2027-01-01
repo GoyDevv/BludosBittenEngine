@@ -381,7 +381,6 @@ fn escape_json_string(input: &str) -> String {
 pub enum ExportTarget {
     AndroidApk,
     WindowsExe,
-    LinuxBin,
     BbpakArchive,
 }
 
@@ -1641,61 +1640,6 @@ android {{
     })
 }
 
-pub fn export_linux_bundle_from_template(
-    template_bin_path: &std::path::Path,
-    pak_bytes: &[u8],
-    spec: &ExportBuildSpec,
-    output_dir: &std::path::Path,
-) -> Result<PlatformExportReport, String> {
-    if !template_bin_path.is_file() {
-        return Err(format!(
-            "Linux export template not found at '{}'. Place bbe-linux-template next to the editor templates folder.",
-            template_bin_path.display()
-        ));
-    }
-    std::fs::create_dir_all(output_dir)
-        .map_err(|e| format!("failed to create Linux export dir: {e}"))?;
-    let safe_name: String = spec
-        .app_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        .collect();
-    let bin_name = if safe_name.is_empty() {
-        "BbeGame".to_owned()
-    } else {
-        safe_name
-    };
-    let dst_bin = output_dir.join(&bin_name);
-    let bin_bytes = std::fs::copy(template_bin_path, &dst_bin)
-        .map_err(|e| format!("failed to copy Linux template binary: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&dst_bin)
-            .map_err(|e| format!("failed to stat Linux export binary: {e}"))?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&dst_bin, perms)
-            .map_err(|e| format!("failed to mark Linux export binary executable: {e}"))?;
-    }
-    std::fs::write(output_dir.join("game.bbpak"), pak_bytes)
-        .map_err(|e| format!("failed to write game.bbpak: {e}"))?;
-    let meta_json = serde_json::to_string_pretty(spec)
-        .map_err(|e| format!("failed to serialize export metadata: {e}"))?;
-    std::fs::write(output_dir.join("bbe_export_meta.json"), &meta_json)
-        .map_err(|e| format!("failed to write bbe_export_meta.json: {e}"))?;
-
-    Ok(PlatformExportReport {
-        target: ExportTarget::LinuxBin,
-        output_path: dst_bin,
-        pak_bytes: pak_bytes.len(),
-        total_bytes: bin_bytes + pak_bytes.len() as u64 + meta_json.len() as u64,
-        entries_written: 3,
-        signing_fingerprint: None,
-        signing_key_vault_path: None,
-    })
-}
-
 /// Fast Windows desktop exporter: copies `bbe-windows-template.exe` + `game.bbpak` + metadata
 /// into `<output_dir>/<safe_name>.exe`.
 pub fn export_windows_bundle_from_template(
@@ -1992,14 +1936,6 @@ mod tests {
             .expect("export Windows bundle");
         assert!(win_rep.output_path.is_file());
         assert!(win_out.join("game.bbpak").is_file());
-
-        let tpl_linux = root.join("bbe-linux-template");
-        std::fs::write(&tpl_linux, b"\x7fELF_DUMMY_LINUX").unwrap();
-        let linux_out = root.join("exports/HotelHorror-linux64");
-        let linux_rep = export_linux_bundle_from_template(&tpl_linux, pak_bytes, &spec, &linux_out)
-            .expect("export Linux bundle");
-        assert!(linux_rep.output_path.is_file());
-        assert!(linux_out.join("game.bbpak").is_file());
 
         // Test Gradle scaffold exporter
         let gradle_out = root.join("exports/HotelHorror-gradle");

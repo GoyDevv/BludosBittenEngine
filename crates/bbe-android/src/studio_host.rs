@@ -17,7 +17,7 @@ use bbe_editor_ui::{
 use bbe_engine::export::{
     ExportBuildSpec, ExportManifestOptions, ExtraPakAsset,
     export_android_apk_from_template_signed, export_android_gradle_project,
-    export_linux_bundle_from_template, export_windows_bundle_from_template,
+    export_windows_bundle_from_template,
 };
 use bbe_engine::signing::{
     default_external_key_vault_dir, inspect_project_key, rotate_project_signing_key,
@@ -4849,6 +4849,7 @@ impl StudioHost {
             ambient: egi.ambient.clamp(0.0, 1.5),
             ambient_color: egi.ambient_color,
             probe_range: egi.probe_range.clamp(6.0, 64.0),
+            fast_live: egi.preset_id == 6,
         };
         params.lens_distortion = if pp.lens_distortion_enabled {
             pp.lens_distortion.clamp(-1.0, 1.0)
@@ -7376,14 +7377,6 @@ impl StudioHost {
                         }
                         bbe_editor_ui::ExportGameTarget::WindowsExe => {
                             export_windows_bundle_from_template(
-                                &template_path,
-                                &pak_bytes,
-                                &spec,
-                                &out_path,
-                            )
-                        }
-                        bbe_editor_ui::ExportGameTarget::LinuxBin => {
-                            export_linux_bundle_from_template(
                                 &template_path,
                                 &pak_bytes,
                                 &spec,

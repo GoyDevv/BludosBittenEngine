@@ -31,11 +31,14 @@ fn indoor_gi() -> LiveGlobalIlluminationParams {
         ambient: 0.05,
         ambient_color: [0.55, 0.62, 0.75],
         probe_range: 14.0,
+        fast_live: false,
     }
 }
 
 fn performance_gi() -> LiveGlobalIlluminationParams {
-    indoor_gi()
+    let mut gi = indoor_gi();
+    gi.fast_live = true;
+    gi
 }
 
 fn make_scene(gi: LiveGlobalIlluminationParams, lights_on: bool) -> LiveSceneParams {
@@ -47,7 +50,7 @@ fn make_scene(gi: LiveGlobalIlluminationParams, lights_on: bool) -> LiveScenePar
     p.time_of_day_hours = 22.0;
     p.camera_target = [0.0, 1.4, 0.0];
     p.camera_dist = 6.5;
-    p.camera_yaw = 0.55;
+    p.camera_yaw = 0.98;
     p.camera_pitch = 0.18;
     p.exposure = 1.05;
     p.auto_exposure_enabled = false;

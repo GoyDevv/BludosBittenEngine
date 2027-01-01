@@ -4415,8 +4415,6 @@ pub struct ProjectSettings {
     #[serde(default)]
     pub windows_template_path: String,
     #[serde(default)]
-    pub linux_template_path: String,
-    #[serde(default)]
     pub custom_icon_path: String,
 }
 
@@ -4538,7 +4536,6 @@ impl Default for ProjectSettings {
             export_use_gradle: false,
             android_template_path: String::new(),
             windows_template_path: String::new(),
-            linux_template_path: String::new(),
             custom_icon_path: String::new(),
         }
     }
