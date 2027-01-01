@@ -1102,12 +1102,12 @@ impl VoxelGiGrid {
             let rem = i / VOXEL_DIM_X;
             let sy = rem % VOXEL_DIM_Y;
             let sz = rem / VOXEL_DIM_Y;
-            let x0 = sx.saturating_sub(2);
-            let x1 = (sx + 2).min(VOXEL_DIM_X - 1);
-            let y0 = sy.saturating_sub(2);
-            let y1 = (sy + 2).min(VOXEL_DIM_Y - 1);
-            let z0 = sz.saturating_sub(2);
-            let z1 = (sz + 2).min(VOXEL_DIM_Z - 1);
+            let x0 = sx.saturating_sub(3);
+            let x1 = (sx + 3).min(VOXEL_DIM_X - 1);
+            let y0 = sy.saturating_sub(3);
+            let y1 = (sy + 3).min(VOXEL_DIM_Y - 1);
+            let z0 = sz.saturating_sub(3);
+            let z1 = (sz + 3).min(VOXEL_DIM_Z - 1);
             for zz in z0..=z1 {
                 for yy in y0..=y1 {
                     let row = (zz * VOXEL_DIM_Y + yy) * VOXEL_DIM_X;
@@ -1118,8 +1118,43 @@ impl VoxelGiGrid {
             }
         }
 
+        // Pre-smooth surface face radiance across immediate solid neighbors (cone-width filter
+        // for far air-probe hits so discrete rays never produce pin-hole ceiling blotches).
+        let mut smooth_face_rad = cur_face_rad.clone();
+        for &(i, _pos, active_mask) in &surface_voxels {
+            let sx = i % VOXEL_DIM_X;
+            let rem = i / VOXEL_DIM_X;
+            let sy = rem % VOXEL_DIM_Y;
+            let sz = rem / VOXEL_DIM_Y;
+            for f in 0..6 {
+                if (active_mask & (1u8 << f)) == 0 {
+                    continue;
+                }
+                let mut sum = cur_face_rad[i][f] * 2.0;
+                let mut w_tot = 2.0_f32;
+                for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                    let nx = sx as isize + dx;
+                    let ny = sy as isize + dy;
+                    let nz = sz as isize + dz;
+                    if nx < 0 || ny < 0 || nz < 0
+                        || nx >= VOXEL_DIM_X as isize
+                        || ny >= VOXEL_DIM_Y as isize
+                        || nz >= VOXEL_DIM_Z as isize
+                    {
+                        continue;
+                    }
+                    let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                    if grid.opacity[ni] >= 0.55 {
+                        sum += cur_face_rad[ni][f];
+                        w_tot += 1.0;
+                    }
+                }
+                smooth_face_rad[i][f] = sum / w_tot;
+            }
+        }
+
         let is_cold = grid.probe_frame_index == 0;
-        let fib_n: usize = if is_cold { 32 } else { 20 };
+        let fib_n: usize = if is_cold { 48 } else { 32 };
         let phi_offset = (grid.probe_frame_index as f32) * 2.399_963_2;
         let inv_n = 1.0 / (fib_n as f32);
         let probe_max_dist = (max_diag * 0.70).clamp(4.0, 26.0);
@@ -1175,6 +1210,7 @@ impl VoxelGiGrid {
         let opacity_ref = &grid.opacity;
         let near_ref = &near_surface;
         let cur_ref = &cur_face_rad;
+        let smooth_ref = &smooth_face_rad;
         let rays_ref = &fib_rays;
 
         std::thread::scope(|s| {
@@ -1237,7 +1273,7 @@ impl VoxelGiGrid {
                                     let mut hit = false;
                                     let mut rad = Vec3::ZERO;
 
-                                    for _ in 0..76 {
+                                    for step_idx in 0..76 {
                                         if t >= probe_max_dist
                                             || gx < 0.0
                                             || gy < 0.0
@@ -1253,9 +1289,14 @@ impl VoxelGiGrid {
                                             + (gx as usize);
                                         if opacity_ref[hi] >= 0.55 {
                                             hit = true;
-                                            rad = cur_ref[hi][ray.fx] * ray.wx
-                                                + cur_ref[hi][ray.fy] * ray.wy
-                                                + cur_ref[hi][ray.fz] * ray.wz;
+                                            let src_faces = if step_idx >= 3 {
+                                                &smooth_ref[hi]
+                                            } else {
+                                                &cur_ref[hi]
+                                            };
+                                            rad = src_faces[ray.fx] * ray.wx
+                                                + src_faces[ray.fy] * ray.wy
+                                                + src_faces[ray.fz] * ray.wz;
                                             break;
                                         }
                                         gx += ray.dgx;
@@ -1377,7 +1418,7 @@ impl VoxelGiGrid {
                 1 => VOXEL_DIM_X,
                 _ => VOXEL_DIM_X * VOXEL_DIM_Y,
             };
-            const W_NEIGHBOR: f32 = 0.90;
+            const W_NEIGHBOR: f32 = 0.94;
             for z in 0..VOXEL_DIM_Z {
                 for y in 0..VOXEL_DIM_Y {
                     let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
@@ -1439,7 +1480,7 @@ impl VoxelGiGrid {
 
         // 5 passes x 3 axes = 15 odd-count 1D steps: buf -> sh_l1 -> buf -> sh_l1 ... ends in sh_l1!
         let mut src_is_buf = true;
-        for _ in 0..9 {
+        for _ in 0..17 {
             for axis in 0..3 {
                 if src_is_buf {
                     diffuse_1d(
@@ -1467,7 +1508,7 @@ impl VoxelGiGrid {
         // as zero-allocation ping-pong scratch buffers.
         let mut valid_sh: Vec<bool> = (0..VOXEL_COUNT).map(|i| grid.opacity[i] < 0.55).collect();
         let mut next_valid = valid_sh.clone();
-        for _dilate in 0..4 {
+        for _dilate in 0..5 {
             buf_r.copy_from_slice(&grid.sh_l1_r);
             buf_g.copy_from_slice(&grid.sh_l1_g);
             buf_b.copy_from_slice(&grid.sh_l1_b);
