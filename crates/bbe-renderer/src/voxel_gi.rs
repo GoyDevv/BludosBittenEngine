@@ -1289,7 +1289,7 @@ impl VoxelGiGrid {
                                             + (gx as usize);
                                         if opacity_ref[hi] >= 0.55 {
                                             hit = true;
-                                            let src_faces = if step_idx >= 3 {
+                                            let src_faces = if step_idx >= 1 {
                                                 &smooth_ref[hi]
                                             } else {
                                                 &cur_ref[hi]
@@ -1581,6 +1581,79 @@ impl VoxelGiGrid {
                 }
             }
             std::mem::swap(&mut valid_sh, &mut next_valid);
+        }
+
+        // Smooth dilated solid boundary voxels across same-side valid neighbors (2 passes)
+        // so ceiling slabs, beams, and fixtures never bleed dark spots during trilinear sampling.
+        for _smooth_solid in 0..2 {
+            buf_r.copy_from_slice(&grid.sh_l1_r);
+            buf_g.copy_from_slice(&grid.sh_l1_g);
+            buf_b.copy_from_slice(&grid.sh_l1_b);
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                    for x in 0..VOXEL_DIM_X {
+                        let i = row + x;
+                        if grid.opacity[i] < 0.55 || !valid_sh[i] {
+                            continue;
+                        }
+                        let mut has_enclosed = false;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0 || ny < 0 || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
+                            {
+                                continue;
+                            }
+                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                            if valid_sh[ni] && air_sky_vis[ni] < 0.18 {
+                                has_enclosed = true;
+                                break;
+                            }
+                        }
+                        let mut sr = buf_r[i];
+                        let mut sg = buf_g[i];
+                        let mut sb = buf_b[i];
+                        let mut w_tot = 1.0_f32;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0 || ny < 0 || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
+                            {
+                                continue;
+                            }
+                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                            if !valid_sh[ni] {
+                                continue;
+                            }
+                            if has_enclosed && air_sky_vis[ni] > 0.30 {
+                                continue;
+                            }
+                            let w = if grid.opacity[ni] < 0.55 { 1.5_f32 } else { 0.85_f32 };
+                            for c in 0..4 {
+                                sr[c] += buf_r[ni][c] * w;
+                                sg[c] += buf_g[ni][c] * w;
+                                sb[c] += buf_b[ni][c] * w;
+                            }
+                            w_tot += w;
+                        }
+                        let inv_w = 1.0 / w_tot;
+                        for c in 0..4 {
+                            grid.sh_l1_r[i][c] = sr[c] * inv_w;
+                            grid.sh_l1_g[i][c] = sg[c] * inv_w;
+                            grid.sh_l1_b[i][c] = sb[c] * inv_w;
+                        }
+                    }
+                }
+            }
         }
 
         grid.probe_frame_index = grid.probe_frame_index.wrapping_add(1);

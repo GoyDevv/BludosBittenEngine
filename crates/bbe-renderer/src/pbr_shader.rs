@@ -1455,7 +1455,7 @@ fn eval_vxgi_specular(
 
     let start_pos = world_pos + normal * (voxel_size * 1.15);
     let aperture = clamp(rough * 0.45 + 0.16, 0.16, 0.65);
-    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 1.05, 0.65);
+    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 0.0, 0.25);
     return vec4<f32>(c.radiance * (bounce_strength * intensity), c.alpha);
 }
 
@@ -3103,7 +3103,7 @@ fn eval_vxgi_specular(
 
     let start_pos = world_pos + normal * (voxel_size * 1.15);
     let aperture = clamp(rough * 0.45 + 0.16, 0.16, 0.65);
-    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 1.05, 0.65);
+    let c = trace_voxel_cone(start_pos, r_dir, aperture, max_dist, 0.0, 0.25);
     return vec4<f32>(c.radiance * (bounce_strength * intensity), c.alpha);
 }
 
