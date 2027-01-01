@@ -12,7 +12,8 @@ use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
     CollisionEvent, CollisionEventFlags, ContactForceEvent, FixedJointBuilder, GenericJoint, Group,
     ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxis, LockedAxes, PrismaticJointBuilder,
-    QueryFilter, Ray, RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, SharedShape,
+    QueryFilter, Ray, RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, RigidBodyType,
+    SharedShape,
     SphericalJointBuilder, SpringJointBuilder,
 };
 use std::collections::{HashMap, HashSet};
@@ -895,6 +896,91 @@ impl PhysicsWorld {
         let body = self.add_body(body_desc);
         let collider = self.add_collider(body, collider_desc);
         (body, collider)
+    }
+
+    pub fn replace_body_collider(&mut self, body: BodyHandle, desc: ColliderDesc) -> Option<ColliderId> {
+        let rb = self.inner.bodies.get(body.0)?;
+        let owned: Vec<ColliderHandle> = rb.colliders().to_vec();
+        for col in owned {
+            let _ = self.inner.colliders.remove(
+                col,
+                &mut self.inner.islands,
+                &mut self.inner.bodies,
+                &mut self.inner.soft_bodies,
+                true,
+            );
+            self.collider_to_body.remove(&col);
+            self.sensor_colliders.remove(&col);
+        }
+        let id = self.add_collider(body, desc);
+        self.queries_dirty = true;
+        Some(id)
+    }
+
+    pub fn set_body_runtime_params(
+        &mut self,
+        body: BodyHandle,
+        body_type: BodyType,
+        gravity_scale: f32,
+        linear_damping: f32,
+        angular_damping: f32,
+        ccd_enabled: bool,
+        lock_rotations: bool,
+        freeze_position: [bool; 3],
+        freeze_rotation: [bool; 3],
+        can_sleep: bool,
+        dominance_group: i8,
+    ) -> bool {
+        let Some(rb) = self.inner.bodies.get_mut(body.0) else {
+            return false;
+        };
+        let rapier_ty = match body_type {
+            BodyType::Dynamic => RigidBodyType::Dynamic,
+            BodyType::Fixed => RigidBodyType::Fixed,
+            BodyType::KinematicPositionBased => RigidBodyType::KinematicPositionBased,
+            BodyType::KinematicVelocityBased => RigidBodyType::KinematicVelocityBased,
+        };
+        rb.set_body_type(rapier_ty, true);
+        rb.set_gravity_scale(gravity_scale, true);
+        rb.set_linear_damping(linear_damping);
+        rb.set_angular_damping(angular_damping);
+        rb.enable_ccd(ccd_enabled);
+        let mut locked = LockedAxes::empty();
+        if lock_rotations {
+            locked |= LockedAxes::ROTATION_LOCKED;
+        }
+        if freeze_position[0] {
+            locked |= LockedAxes::TRANSLATION_LOCKED_X;
+        }
+        if freeze_position[1] {
+            locked |= LockedAxes::TRANSLATION_LOCKED_Y;
+        }
+        if freeze_position[2] {
+            locked |= LockedAxes::TRANSLATION_LOCKED_Z;
+        }
+        if freeze_rotation[0] {
+            locked |= LockedAxes::ROTATION_LOCKED_X;
+        }
+        if freeze_rotation[1] {
+            locked |= LockedAxes::ROTATION_LOCKED_Y;
+        }
+        if freeze_rotation[2] {
+            locked |= LockedAxes::ROTATION_LOCKED_Z;
+        }
+        rb.set_locked_axes(locked, true);
+        if can_sleep {
+            if rb.activation_mut().normalized_linear_threshold < 0.0 {
+                rb.activation_mut().normalized_linear_threshold = 0.4;
+            }
+        } else {
+            rb.activation_mut().normalized_linear_threshold = -1.0;
+        }
+        rb.set_dominance_group(dominance_group);
+        if matches!(body_type, BodyType::Dynamic) {
+            rb.wake_up(true);
+        }
+        self.queries_dirty = true;
+        true
     }
 
     pub fn remove_body(&mut self, body: BodyHandle) -> bool {

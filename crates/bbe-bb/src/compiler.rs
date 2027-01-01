@@ -1,6 +1,7 @@
 use crate::ast::{BinOp, Expr, ExprKind, FnDecl, Item, Program, Stmt, StmtKind, UnaryOp};
 use crate::bytecode::{
-    CompiledModule, FunctionProto, HostFn, Op, encode_abc, encode_abx, encode_asbx,
+    CompiledModule, FunctionProto, GlobalSlot, HostFn, Op, StructProto, encode_abc, encode_abx,
+    encode_asbx,
 };
 use crate::lexer::lex;
 use crate::parser::parse;
@@ -27,11 +28,17 @@ fn line_for_offset(line_starts: &[u32], offset: u32) -> u32 {
 }
 
 pub fn compile_source(src: &str) -> Result<CompiledModule, Vec<Diagnostic>> {
+    compile_source_named(src, "<script>")
+}
+
+pub fn compile_source_named(src: &str, source_name: &str) -> Result<CompiledModule, Vec<Diagnostic>> {
     let tokens = lex(src);
     let program = parse(src, &tokens)?;
     let typed = check(&program)?;
     let line_starts = compute_line_starts(src);
-    compile_program(&program, &typed, &line_starts)
+    let mut module = compile_program(&program, &typed, &line_starts)?;
+    module.source_name = source_name.to_string();
+    Ok(module)
 }
 
 fn compile_program(
@@ -43,29 +50,166 @@ fn compile_program(
     let mut string_constants = Vec::new();
     let mut fn_lookup = HashMap::new();
     let mut fn_decls = Vec::new();
+    let mut globals = Vec::new();
+    let mut global_lookup = HashMap::new();
+    let mut structs = Vec::new();
+    let mut struct_lookup = HashMap::new();
+    let mut global_inits = Vec::new();
 
     for item in &program.items {
-        if let Item::Fn(f) = item {
-            let id = u16::try_from(fn_decls.len())
-                .map_err(|_| vec![Diagnostic::error(f.span, "too many functions in module")])?;
-            fn_lookup.insert(f.name.clone(), id);
-            fn_decls.push(f);
+        match item {
+            Item::Fn(f) => {
+                let id = u16::try_from(fn_decls.len())
+                    .map_err(|_| vec![Diagnostic::error(f.span, "too many functions in module")])?;
+                fn_lookup.insert(f.name.clone(), id);
+                fn_decls.push(f);
+            }
+            Item::Struct(s) => {
+                let id = u16::try_from(structs.len())
+                    .map_err(|_| vec![Diagnostic::error(s.span, "too many shapes in module")])?;
+                struct_lookup.insert(s.name.clone(), id);
+                structs.push(StructProto {
+                    name: s.name.clone(),
+                    fields: Vec::new(),
+                    parent: None,
+                    methods: HashMap::new(),
+                });
+            }
+            Item::Global(g) => {
+                let idx = u16::try_from(globals.len())
+                    .map_err(|_| vec![Diagnostic::error(g.span, "too many globals in module")])?;
+                global_lookup.insert(g.name.clone(), idx);
+                globals.push(GlobalSlot {
+                    name: g.name.clone(),
+                    mutable: g.mutable,
+                    exported: g.exported,
+                });
+                global_inits.push((idx, g.init.clone(), g.span));
+            }
+            Item::Enum(e) => {
+                for (variant, value) in &e.variants {
+                    for key in [variant.clone(), format!("{}.{}", e.name, variant)] {
+                        if global_lookup.contains_key(&key) {
+                            continue;
+                        }
+                        let idx = u16::try_from(globals.len()).map_err(|_| {
+                            vec![Diagnostic::error(e.span, "too many globals in module")]
+                        })?;
+                        global_lookup.insert(key.clone(), idx);
+                        globals.push(GlobalSlot {
+                            name: key,
+                            mutable: false,
+                            exported: false,
+                        });
+                        global_inits.push((
+                            idx,
+                            crate::ast::Expr {
+                                kind: crate::ast::ExprKind::Int(*value),
+                                span: e.span,
+                            },
+                            e.span,
+                        ));
+                    }
+                }
+            }
         }
     }
 
-    let mut functions = Vec::with_capacity(fn_decls.len());
+    for _ in 0..program.items.len().saturating_add(1) {
+        for item in &program.items {
+            if let Item::Struct(s) = item {
+                let id = *struct_lookup.get(&s.name).unwrap();
+                let parent = s
+                    .parent
+                    .as_ref()
+                    .and_then(|p| struct_lookup.get(p).copied());
+                if s.parent.is_some() && parent.is_none() {
+                    return Err(vec![Diagnostic::error(
+                        s.span,
+                        format!("unknown parent shape `{}`", s.parent.as_deref().unwrap_or("")),
+                    )]);
+                }
+                let mut fields = Vec::new();
+                if let Some(pid) = parent {
+                    fields.extend(structs[pid as usize].fields.clone());
+                }
+                for f in &s.fields {
+                    if let Some(pos) = fields.iter().position(|n| n == &f.name) {
+                        fields[pos] = f.name.clone();
+                    } else {
+                        fields.push(f.name.clone());
+                    }
+                }
+                structs[id as usize].fields = fields;
+                structs[id as usize].parent = parent;
+            }
+        }
+    }
+
+    let mut method_decls = Vec::new();
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            for m in &s.methods {
+                let mut method = m.clone();
+                method.params.insert(
+                    0,
+                    crate::ast::Param {
+                        name: "self".into(),
+                        ty: crate::ast::TypeAnn::Named(s.name.clone()),
+                        span: m.span,
+                    },
+                );
+                method.name = format!("{}.{}", s.name, m.name);
+                let id = u16::try_from(fn_decls.len() + method_decls.len()).map_err(|_| {
+                    vec![Diagnostic::error(m.span, "too many functions in module")]
+                })?;
+                fn_lookup.insert(method.name.clone(), id);
+                if let Some(sid) = struct_lookup.get(&s.name) {
+                    structs[*sid as usize].methods.insert(m.name.clone(), id);
+                }
+                method_decls.push(method);
+            }
+        }
+    }
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            let sid = *struct_lookup.get(&s.name).unwrap();
+            let mut cursor = structs[sid as usize].parent;
+            while let Some(pid) = cursor {
+                let inherited: Vec<(String, u16)> = structs[pid as usize]
+                    .methods
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for (name, fid) in inherited {
+                    structs[sid as usize].methods.entry(name).or_insert(fid);
+                }
+                cursor = structs[pid as usize].parent;
+            }
+        }
+    }
+
+    let init_id = u16::try_from(fn_decls.len() + method_decls.len())
+        .map_err(|_| vec![Diagnostic::error(Span::new(0, 0), "too many functions in module")])?;
+    fn_lookup.insert("__bb_init_globals".into(), init_id);
+
+    let mut functions = Vec::with_capacity(fn_decls.len() + 1);
     for f in fn_decls {
         let mut fc = FnCompiler {
             typed,
             constants: &mut constants,
             string_constants: &mut string_constants,
             fn_lookup: &fn_lookup,
+            global_lookup: &global_lookup,
+            struct_lookup: &struct_lookup,
+            structs: &structs,
             line_starts,
             code: Vec::new(),
             lines: Vec::new(),
             scopes: vec![HashMap::new()],
             next_reg: 0,
             max_reg: 0,
+            current_shape: None,
         };
         fc.compile_fn(f).map_err(|d| vec![d])?;
         let arity = u8::try_from(f.params.len())
@@ -85,12 +229,79 @@ fn compile_program(
             lines: fc.lines,
         });
     }
+    for f in &method_decls {
+        let mut fc = FnCompiler {
+            typed,
+            constants: &mut constants,
+            string_constants: &mut string_constants,
+            fn_lookup: &fn_lookup,
+            global_lookup: &global_lookup,
+            struct_lookup: &struct_lookup,
+            structs: &structs,
+            line_starts,
+            code: Vec::new(),
+            lines: Vec::new(),
+            scopes: vec![HashMap::new()],
+            next_reg: 0,
+            max_reg: 0,
+            current_shape: f.name.split('.').next().map(|s| s.to_string()),
+        };
+        fc.compile_fn(f).map_err(|d| vec![d])?;
+        let arity = u8::try_from(f.params.len())
+            .map_err(|_| vec![Diagnostic::error(f.span, "too many function parameters")])?;
+        fc.sync_lines(f.span);
+        functions.push(FunctionProto {
+            name: f.name.clone(),
+            arity,
+            max_regs: fc.max_reg.max(arity.saturating_add(1)),
+            code: fc.code,
+            lines: fc.lines,
+        });
+    }
+
+    let mut init_fc = FnCompiler {
+        typed,
+        constants: &mut constants,
+        string_constants: &mut string_constants,
+        fn_lookup: &fn_lookup,
+        global_lookup: &global_lookup,
+        struct_lookup: &struct_lookup,
+        structs: &structs,
+        line_starts,
+        code: Vec::new(),
+        lines: Vec::new(),
+        scopes: vec![HashMap::new()],
+        next_reg: 0,
+        max_reg: 0,
+        current_shape: None,
+    };
+    for (idx, init, span) in &global_inits {
+        let dst = init_fc.alloc_reg(*span).map_err(|d| vec![d])?;
+        init_fc.compile_expr_into(init, dst).map_err(|d| vec![d])?;
+        init_fc
+            .code
+            .push(encode_abx(Op::StoreGlobal, dst, *idx));
+        init_fc.sync_lines(*span);
+        init_fc.next_reg = 0;
+    }
+    init_fc.code.push(encode_abc(Op::RetVoid, 0, 0, 0));
+    init_fc.sync_lines(Span::new(0, 0));
+    functions.push(FunctionProto {
+        name: "__bb_init_globals".into(),
+        arity: 0,
+        max_regs: init_fc.max_reg.max(1),
+        code: init_fc.code,
+        lines: init_fc.lines,
+    });
 
     Ok(CompiledModule {
         constants,
         string_constants,
         functions,
         fn_lookup,
+        globals,
+        structs,
+        source_name: "<script>".into(),
         version: 1,
     })
 }
@@ -100,12 +311,16 @@ struct FnCompiler<'a> {
     constants: &'a mut Vec<Value>,
     string_constants: &'a mut Vec<String>,
     fn_lookup: &'a HashMap<String, u16>,
+    global_lookup: &'a HashMap<String, u16>,
+    struct_lookup: &'a HashMap<String, u16>,
+    structs: &'a [StructProto],
     line_starts: &'a [u32],
     code: Vec<u32>,
     lines: Vec<u32>,
     scopes: Vec<HashMap<String, u8>>,
     next_reg: u8,
     max_reg: u8,
+    current_shape: Option<String>,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -149,6 +364,31 @@ impl<'a> FnCompiler<'a> {
             }
         }
         None
+    }
+
+    fn is_simd_ty(ty: &Ty) -> bool {
+        matches!(ty, Ty::Vec2 | Ty::Vec3 | Ty::Color)
+    }
+
+    fn struct_field_index(&self, object: &Expr, field: &str, span: Span) -> Result<u8, Diagnostic> {
+        match self.expr_ty(object)? {
+            Ty::Struct(name) => {
+                let proto = self
+                    .struct_lookup
+                    .get(name)
+                    .and_then(|id| self.structs.get(*id as usize))
+                    .ok_or_else(|| Diagnostic::error(span, format!("unknown shape `{name}`")))?;
+                proto
+                    .fields
+                    .iter()
+                    .position(|f| f == field)
+                    .and_then(|i| u8::try_from(i).ok())
+                    .ok_or_else(|| {
+                        Diagnostic::error(span, format!("unknown field `{field}` on `{name}`"))
+                    })
+            }
+            _ => Err(Diagnostic::error(span, "field assignment requires a shape instance")),
+        }
     }
 
     fn add_const(&mut self, v: Value, span: Span) -> Result<u16, Diagnostic> {
@@ -433,17 +673,38 @@ impl<'a> FnCompiler<'a> {
             }
             StmtKind::Assign { target, value } => match &target.kind {
                 ExprKind::Ident(name) => {
-                    let dst = self.lookup(name).ok_or_else(|| {
-                        Diagnostic::error(target.span, format!("undefined variable `{name}`"))
-                    })?;
-                    self.compile_expr_into(value, dst)?;
+                    if let Some(dst) = self.lookup(name) {
+                        self.compile_expr_into(value, dst)?;
+                    } else if let Some(&g) = self.global_lookup.get(name) {
+                        let saved = self.next_reg;
+                        let src = self.compile_expr_temp(value)?;
+                        self.code.push(encode_abx(Op::StoreGlobal, src, g));
+                        self.next_reg = saved;
+                    } else {
+                        return Err(Diagnostic::error(
+                            target.span,
+                            format!("undefined variable `{name}`"),
+                        ));
+                    }
                 }
                 ExprKind::Index { object, index } => {
                     let saved = self.next_reg;
                     let obj_r = self.compile_expr_temp(object)?;
                     let idx_r = self.compile_expr_temp(index)?;
                     let val_r = self.compile_expr_temp(value)?;
-                    self.code.push(encode_abc(Op::ListSet, obj_r, idx_r, val_r));
+                    if matches!(self.expr_ty(object)?, Ty::Map) {
+                        self.code.push(encode_abc(Op::MapSet, obj_r, idx_r, val_r));
+                    } else {
+                        self.code.push(encode_abc(Op::ListSet, obj_r, idx_r, val_r));
+                    }
+                    self.next_reg = saved;
+                }
+                ExprKind::Field { object, field } => {
+                    let saved = self.next_reg;
+                    let obj_r = self.compile_expr_temp(object)?;
+                    let val_r = self.compile_expr_temp(value)?;
+                    let slot = self.struct_field_index(object, field, target.span)?;
+                    self.code.push(encode_abc(Op::StructSet, obj_r, slot, val_r));
                     self.next_reg = saved;
                 }
                 _ => {
@@ -576,7 +837,7 @@ impl<'a> FnCompiler<'a> {
                 if let Some(e) = opt {
                     let saved = self.next_reg;
                     let r = self.compile_expr_temp(e)?;
-                    let is_vec3 = u8::from(matches!(self.expr_ty(e)?, Ty::Vec3));
+                    let is_vec3 = u8::from(Self::is_simd_ty(self.expr_ty(e)?));
                     self.code.push(encode_abc(Op::Ret, r, is_vec3, 0));
                     self.next_reg = saved;
                 } else {
@@ -629,12 +890,18 @@ impl<'a> FnCompiler<'a> {
                 self.code.push(encode_abx(Op::LoadStr, dst, idx));
             }
             ExprKind::Ident(name) => {
-                let src = self.lookup(name).ok_or_else(|| {
-                    Diagnostic::error(expr.span, format!("undefined variable `{name}`"))
-                })?;
-                if src != dst {
-                    let is_vec3 = u8::from(matches!(self.expr_ty(expr)?, Ty::Vec3));
-                    self.code.push(encode_abc(Op::Move, dst, src, is_vec3));
+                if let Some(src) = self.lookup(name) {
+                    if src != dst {
+                        let is_vec3 = u8::from(Self::is_simd_ty(self.expr_ty(expr)?));
+                        self.code.push(encode_abc(Op::Move, dst, src, is_vec3));
+                    }
+                } else if let Some(&g) = self.global_lookup.get(name) {
+                    self.code.push(encode_abx(Op::LoadGlobal, dst, g));
+                } else {
+                    return Err(Diagnostic::error(
+                        expr.span,
+                        format!("undefined variable `{name}`"),
+                    ));
                 }
             }
             ExprKind::Unary { op, expr: inner } => {
@@ -739,14 +1006,25 @@ impl<'a> FnCompiler<'a> {
 
                 let lr = self.compile_expr_temp(left)?;
                 let rr = self.compile_expr_temp(right)?;
+                let lt = if matches!((&lt, &rt), (Ty::I32, Ty::F64) | (Ty::F64, Ty::I32)) {
+                    Ty::F64
+                } else {
+                    lt
+                };
                 match (op, &lt, &rt) {
-                    (BinOp::Add, Ty::Vec3, Ty::Vec3) => {
+                    (BinOp::Add, Ty::Vec3, Ty::Vec3)
+                    | (BinOp::Add, Ty::Vec2, Ty::Vec2)
+                    | (BinOp::Add, Ty::Color, Ty::Color) => {
                         self.code.push(encode_abc(Op::Vec3Add, dst, lr, rr));
                     }
-                    (BinOp::Sub, Ty::Vec3, Ty::Vec3) => {
+                    (BinOp::Sub, Ty::Vec3, Ty::Vec3)
+                    | (BinOp::Sub, Ty::Vec2, Ty::Vec2)
+                    | (BinOp::Sub, Ty::Color, Ty::Color) => {
                         self.code.push(encode_abc(Op::Vec3Sub, dst, lr, rr));
                     }
-                    (BinOp::Mul, Ty::Vec3, Ty::F64) => {
+                    (BinOp::Mul, Ty::Vec3, Ty::F64)
+                    | (BinOp::Mul, Ty::Vec2, Ty::F64)
+                    | (BinOp::Mul, Ty::Color, Ty::F64) => {
                         self.code.push(encode_abc(Op::Vec3MulS, dst, lr, rr));
                     }
                     (BinOp::Gt, Ty::I32, Ty::I32) => {
@@ -813,6 +1091,38 @@ impl<'a> FnCompiler<'a> {
                 self.next_reg = saved;
             }
             ExprKind::Call { callee, args } => {
+                if let ExprKind::Field { object, field } = &callee.kind {
+                    let saved = self.next_reg;
+                    let from_super = matches!(&object.kind, ExprKind::Ident(n) if n == "super");
+                    let obj_r = if from_super {
+                        if self.current_shape.is_none() {
+                            return Err(Diagnostic::error(
+                                object.span,
+                                "`super` is only valid inside a shape method",
+                            ));
+                        }
+                        *self.scopes.iter().rev().find_map(|s| s.get("self")).ok_or_else(|| {
+                            Diagnostic::error(object.span, "`super` is only valid inside a shape method")
+                        })?
+                    } else {
+                        self.compile_expr_temp(object)?
+                    };
+                    let base = self.next_reg;
+                    for a in args {
+                        let r = self.alloc_reg(a.span)?;
+                        self.compile_expr_into(a, r)?;
+                    }
+                    let argc = u8::try_from(args.len()).map_err(|_| {
+                        Diagnostic::error(expr.span, "too many method arguments")
+                    })?;
+                    let name_idx = self.add_string_const(field, expr.span)?;
+                    let op = if from_super { Op::CallSuper } else { Op::CallMethod };
+                    self.code.push(encode_abc(op, dst, obj_r, argc));
+                    self.code.push(u32::from(name_idx));
+                    self.code.push(u32::from(base));
+                    self.next_reg = saved;
+                    return Ok(());
+                }
                 let ExprKind::Ident(name) = &callee.kind else {
                     return Err(Diagnostic::error(
                         callee.span,
@@ -820,6 +1130,46 @@ impl<'a> FnCompiler<'a> {
                     ));
                 };
                 let saved = self.next_reg;
+                if let Some(api) = crate::fields::lookup_field_api(name) {
+                    match api.kind {
+                        crate::fields::FieldApiKind::GetNum | crate::fields::FieldApiKind::GetText => {
+                            if args.len() != 1 {
+                                return Err(Diagnostic::error(
+                                    expr.span,
+                                    format!("`{name}` expects 1 argument"),
+                                ));
+                            }
+                        }
+                        crate::fields::FieldApiKind::SetNum | crate::fields::FieldApiKind::SetText => {
+                            if args.len() != 2 {
+                                return Err(Diagnostic::error(
+                                    expr.span,
+                                    format!("`{name}` expects 2 arguments"),
+                                ));
+                            }
+                        }
+                    }
+                    let base = self.next_reg;
+                    let id_reg = self.alloc_reg(args[0].span)?;
+                    self.compile_expr_into(&args[0], id_reg)?;
+                    let key_reg = self.alloc_reg(expr.span)?;
+                    let key_idx = self.add_string_const(api.key, expr.span)?;
+                    self.code.push(encode_abx(Op::LoadStr, key_reg, key_idx));
+                    if args.len() == 2 {
+                        let value_reg = self.alloc_reg(args[1].span)?;
+                        self.compile_expr_into(&args[1], value_reg)?;
+                    }
+                    let host = match api.kind {
+                        crate::fields::FieldApiKind::GetNum => HostFn::GetPropNum,
+                        crate::fields::FieldApiKind::SetNum => HostFn::SetPropNum,
+                        crate::fields::FieldApiKind::GetText => HostFn::GetPropText,
+                        crate::fields::FieldApiKind::SetText => HostFn::SetPropText,
+                    };
+                    self.code
+                        .push(encode_abc(Op::HostCall, dst, base, host as u8));
+                    self.next_reg = saved;
+                    return Ok(());
+                }
                 match name.as_str() {
                     "sqrt" => {
                         let arg0 = args.first().ok_or_else(|| {
@@ -922,7 +1272,20 @@ impl<'a> FnCompiler<'a> {
                     | "set_var" | "get_var"
                     | "get_up_x" | "get_up_y" | "get_up_z"
                     | "get_scale_x" | "get_scale_y" | "get_scale_z"
-                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" | "nav_move_to" | "nav_stop" | "nav_remaining" | "physics_explosion" | "joint_set_motor" | "hotel_generate" | "coop_place_prop" | "coop_snap_photo" | "quality_set_preset" | "set_light_enabled" | "set_light_intensity" | "set_light_color" | "set_light_range" | "restart_scene" | "stop_sound" | "play_sound_3d" | "grab_prop" | "update_held_prop" | "release_prop" | "ai_register" | "ai_notify_sound" | "ai_set_peek" | "ai_get_state" | "is_action_down" | "is_action_just_pressed" | "action_strength" | "is_key_down" | "is_key_just_pressed" | "nav_add_link" | "save_var" | "load_var" | "has_save_var" | "delete_save_var" | "save_str" | "load_str" | "tween_pos" | "tween_rot" | "tween_scale" | "stop_tweens" | "anim_create" | "anim_add_key_pos" | "anim_add_key_rot" | "anim_add_key_scale" | "anim_play_scripted" | "spawn_primitive" | "clone_node" | "destroy_node" | "set_parent" | "get_child_count" | "get_child" | "set_material_color" | "set_material_pbr" | "set_emissive" | "set_fog" | "set_postfx_param" | "set_sky_exposure" | "to_str" | "str_contains" | "rand_range" | "timer_set" | "timer_left" | "timer_done" | "emit_signal" | "has_signal" | "get_signal" | "camera_shake" | "vibrate" | "get_dt" | "get_ui_progress" | "get_ui_checked" | "set_ui_checked" | "play_ui_anim" | "stop_ui_anim" | "set_gi_enabled" | "get_gi_enabled" | "set_gi_preset" | "set_gi_intensity" | "get_gi_intensity" | "set_gi_bounce" | "get_gi_bounce" | "set_gi_multi_bounce" | "get_gi_multi_bounce" | "set_gi_sky" | "get_gi_sky" | "set_gi_sun_bounce" | "get_gi_sun_bounce" | "set_gi_ground" | "get_gi_ground" | "set_gi_albedo" | "get_gi_albedo" | "set_gi_ambient" | "get_gi_ambient" | "set_gi_range" | "get_gi_range" => {
+                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" | "nav_move_to" | "nav_stop" | "nav_remaining" | "physics_explosion" | "joint_set_motor" | "hotel_generate" | "coop_place_prop" | "coop_snap_photo" | "quality_set_preset" | "set_light_enabled" | "set_light_intensity" | "set_light_color" | "set_light_range" | "restart_scene" | "stop_sound" | "play_sound_3d" | "grab_prop" | "update_held_prop" | "release_prop" | "ai_register" | "ai_notify_sound" | "ai_set_peek" | "ai_get_state" | "is_action_down" | "is_action_just_pressed" | "action_strength" | "is_key_down" | "is_key_just_pressed" | "nav_add_link" | "save_var" | "load_var" | "has_save_var" | "delete_save_var" | "save_str" | "load_str" | "tween_pos" | "tween_rot" | "tween_scale" | "stop_tweens" | "anim_create" | "anim_add_key_pos" | "anim_add_key_rot" | "anim_add_key_scale" | "anim_play_scripted" | "spawn_primitive" | "clone_node" | "destroy_node" | "set_parent" | "get_child_count" | "get_child" | "set_material_color" | "set_material_pbr" | "set_emissive" | "set_fog" | "set_postfx_param" | "set_sky_exposure" | "to_str" | "str_contains" | "rand_range" | "timer_set" | "timer_left" | "timer_done" | "emit_signal" | "has_signal" | "get_signal" | "camera_shake" | "vibrate" | "get_dt" | "get_ui_progress" | "get_ui_checked" | "set_ui_checked" | "play_ui_anim" | "stop_ui_anim" | "set_gi_enabled" | "get_gi_enabled" | "set_gi_preset" | "set_gi_intensity" | "get_gi_intensity" | "set_gi_bounce" | "get_gi_bounce" | "set_gi_multi_bounce" | "get_gi_multi_bounce" | "set_gi_sky" | "get_gi_sky" | "set_gi_sun_bounce" | "get_gi_sun_bounce" | "set_gi_ground" | "get_gi_ground" | "set_gi_albedo" | "get_gi_albedo" | "set_gi_ambient" | "get_gi_ambient" | "set_gi_range" | "get_gi_range"
+                    | "wait" | "mouse_x" | "mouse_y" | "mouse_dx" | "mouse_dy"
+                    | "is_mouse_down" | "is_mouse_just_pressed" | "gamepad_axis_x" | "gamepad_axis_y"
+                    | "is_gamepad_pressed" | "gamepad_connected" | "touch_count" | "touch_x"
+                    | "touch_y" | "touch_down" | "touch_just_pressed" | "overlap_sphere_count"
+                    | "overlap_sphere_node" | "overlap_box_count" | "overlap_box_node"
+                    | "project_get_num" | "project_get_text" | "project_set_num" | "project_set_text"
+                    | "set_bus_volume" | "get_bus_volume" | "set_node_audio_volume" | "get_fov"
+                    | "get_visible" | "get_light_intensity" | "vec3_len" | "load_scene_name"
+                    | "instance_scene" | "rand_int" | "map_len" | "map_keys"
+                    | "get_prop_num" | "set_prop_num" | "get_prop_text" | "set_prop_text"
+                    | "create_node" | "user_data_path" | "get_material_metallic"
+                    | "get_material_roughness" | "get_light_range" | "get_light_enabled"
+                    | "get_audio_volume" | "get_anim_playing" | "connect_signal" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -1104,6 +1467,55 @@ impl<'a> FnCompiler<'a> {
                             "get_gi_ambient" => HostFn::GetGiAmbient,
                             "set_gi_range" => HostFn::SetGiRange,
                             "get_gi_range" => HostFn::GetGiRange,
+                            "wait" => HostFn::Wait,
+                            "mouse_x" => HostFn::MouseX,
+                            "mouse_y" => HostFn::MouseY,
+                            "mouse_dx" => HostFn::MouseDx,
+                            "mouse_dy" => HostFn::MouseDy,
+                            "is_mouse_down" => HostFn::IsMouseDown,
+                            "is_mouse_just_pressed" => HostFn::IsMouseJustPressed,
+                            "gamepad_axis_x" => HostFn::GamepadAxisX,
+                            "gamepad_axis_y" => HostFn::GamepadAxisY,
+                            "is_gamepad_pressed" => HostFn::IsGamepadPressed,
+                            "gamepad_connected" => HostFn::GamepadConnected,
+                            "touch_count" => HostFn::TouchCount,
+                            "touch_x" => HostFn::TouchX,
+                            "touch_y" => HostFn::TouchY,
+                            "touch_down" => HostFn::TouchDown,
+                            "touch_just_pressed" => HostFn::TouchJustPressed,
+                            "overlap_sphere_count" => HostFn::OverlapSphereCount,
+                            "overlap_sphere_node" => HostFn::OverlapSphereNode,
+                            "overlap_box_count" => HostFn::OverlapBoxCount,
+                            "overlap_box_node" => HostFn::OverlapBoxNode,
+                            "project_get_num" => HostFn::ProjectGetNum,
+                            "project_get_text" => HostFn::ProjectGetText,
+                            "project_set_num" => HostFn::ProjectSetNum,
+                            "project_set_text" => HostFn::ProjectSetText,
+                            "set_bus_volume" => HostFn::SetBusVolume,
+                            "get_bus_volume" => HostFn::GetBusVolume,
+                            "set_node_audio_volume" => HostFn::SetNodeAudioVolume,
+                            "get_fov" => HostFn::GetFov,
+                            "get_visible" => HostFn::GetVisible,
+                            "get_light_intensity" => HostFn::GetLightIntensity,
+                            "vec3_len" => HostFn::Vec3Len,
+                            "load_scene_name" => HostFn::LoadSceneName,
+                            "instance_scene" => HostFn::InstanceScene,
+                            "rand_int" => HostFn::RandInt,
+                            "map_len" => HostFn::MapLen,
+                            "map_keys" => HostFn::MapKeys,
+                            "get_prop_num" => HostFn::GetPropNum,
+                            "set_prop_num" => HostFn::SetPropNum,
+                            "get_prop_text" => HostFn::GetPropText,
+                            "set_prop_text" => HostFn::SetPropText,
+                            "create_node" => HostFn::CreateNode,
+                            "user_data_path" => HostFn::UserDataPath,
+                            "get_material_metallic" => HostFn::GetMaterialMetallic,
+                            "get_material_roughness" => HostFn::GetMaterialRoughness,
+                            "get_light_range" => HostFn::GetLightRange,
+                            "get_light_enabled" => HostFn::GetLightEnabled,
+                            "get_audio_volume" => HostFn::GetAudioVolume,
+                            "get_anim_playing" => HostFn::GetAnimPlaying,
+                            "connect_signal" => HostFn::ConnectSignal,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,
@@ -1118,6 +1530,24 @@ impl<'a> FnCompiler<'a> {
                         }
                         self.code
                             .push(encode_abc(Op::HostCall, dst, base, host_fn as u8));
+                    }
+                    "map" => {
+                        self.code.push(encode_abc(Op::NewMap, dst, 0, 0));
+                    }
+                    _ if self.struct_lookup.contains_key(name) => {
+                        let proto = *self.struct_lookup.get(name).unwrap();
+                        let proto_u8 = u8::try_from(proto).map_err(|_| {
+                            Diagnostic::error(expr.span, "shape index exceeds bytecode limit")
+                        })?;
+                        let saved = self.next_reg;
+                        let base = self.next_reg;
+                        for a in args {
+                            let r = self.alloc_reg(a.span)?;
+                            self.compile_expr_into(a, r)?;
+                        }
+                        self.code
+                            .push(encode_abc(Op::NewStruct, dst, base, proto_u8));
+                        self.next_reg = saved;
                     }
                     _ => {
                         let fn_id = *self.fn_lookup.get(name).ok_or_else(|| {
@@ -1156,7 +1586,11 @@ impl<'a> FnCompiler<'a> {
                 let saved = self.next_reg;
                 let obj_r = self.compile_expr_temp(object)?;
                 let idx_r = self.compile_expr_temp(index)?;
-                self.code.push(encode_abc(Op::ListGet, dst, obj_r, idx_r));
+                if matches!(self.expr_ty(object)?, Ty::Map) {
+                    self.code.push(encode_abc(Op::MapGet, dst, obj_r, idx_r));
+                } else {
+                    self.code.push(encode_abc(Op::ListGet, dst, obj_r, idx_r));
+                }
                 self.next_reg = saved;
             }
             ExprKind::Vec3Lit { x, y, z } => {
@@ -1170,21 +1604,78 @@ impl<'a> FnCompiler<'a> {
                 self.code.push(encode_abc(Op::Vec3New, dst, base, 0));
                 self.next_reg = saved;
             }
+            ExprKind::Vec2Lit { x, y } => {
+                let saved = self.next_reg;
+                let base = self.alloc_reg(x.span)?;
+                let ry = self.alloc_reg(y.span)?;
+                self.compile_expr_into(x, base)?;
+                self.compile_expr_into(y, ry)?;
+                self.code.push(encode_abc(Op::Vec2New, dst, base, 0));
+                self.next_reg = saved;
+            }
+            ExprKind::ColorLit { r, g, b, a } => {
+                let saved = self.next_reg;
+                let base = self.alloc_reg(r.span)?;
+                let rg = self.alloc_reg(g.span)?;
+                let rb = self.alloc_reg(b.span)?;
+                let ra = self.alloc_reg(a.span)?;
+                self.compile_expr_into(r, base)?;
+                self.compile_expr_into(g, rg)?;
+                self.compile_expr_into(b, rb)?;
+                self.compile_expr_into(a, ra)?;
+                self.code.push(encode_abc(Op::ColorNew, dst, base, 0));
+                self.next_reg = saved;
+            }
+            ExprKind::MapLit(entries) => {
+                let saved = self.next_reg;
+                self.code.push(encode_abc(Op::NewMap, dst, 0, 0));
+                for (k, v) in entries {
+                    let kr = self.compile_expr_temp(k)?;
+                    let vr = self.compile_expr_temp(v)?;
+                    self.code.push(encode_abc(Op::MapSet, dst, kr, vr));
+                }
+                self.next_reg = saved;
+            }
             ExprKind::Field { object, field } => {
                 let saved = self.next_reg;
+                if let ExprKind::Ident(name) = &object.kind {
+                    if self.typed.enums.get(name).is_some_and(|vs| vs.contains_key(field)) {
+                        let key = format!("{name}.{field}");
+                        if let Some(&g) = self.global_lookup.get(&key) {
+                            self.code.push(encode_abx(Op::LoadGlobal, dst, g));
+                            self.next_reg = saved;
+                            return Ok(());
+                        }
+                    }
+                }
                 let obj_r = self.compile_expr_temp(object)?;
-                let idx = match field.as_str() {
-                    "x" => 0,
-                    "y" => 1,
-                    "z" => 2,
+                match self.expr_ty(object)? {
+                    Ty::Vec2 | Ty::Vec3 | Ty::Color => {
+                        let idx = match field.as_str() {
+                            "x" | "r" => 0,
+                            "y" | "g" => 1,
+                            "z" | "b" => 2,
+                            "a" => 3,
+                            _ => {
+                                return Err(Diagnostic::error(
+                                    expr.span,
+                                    format!("unknown vector field `{field}`"),
+                                ));
+                            }
+                        };
+                        self.code.push(encode_abc(Op::SimdField, dst, obj_r, idx));
+                    }
+                    Ty::Struct(_) => {
+                        let slot = self.struct_field_index(object, field, expr.span)?;
+                        self.code.push(encode_abc(Op::StructGet, dst, obj_r, slot));
+                    }
                     _ => {
                         return Err(Diagnostic::error(
                             expr.span,
-                            format!("unknown vector field `{field}`"),
+                            format!("unknown field `{field}`"),
                         ));
                     }
-                };
-                self.code.push(encode_abc(Op::Vec3Field, dst, obj_r, idx));
+                }
                 self.next_reg = saved;
             }
         }

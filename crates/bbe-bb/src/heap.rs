@@ -12,6 +12,8 @@ enum Color {
 pub enum ObjKind {
     String(String),
     List(Vec<Value>),
+    Map(Vec<(Value, Value)>),
+    Struct { proto: u16, fields: Vec<Value> },
 }
 
 struct Slot {
@@ -80,6 +82,14 @@ impl Heap {
         self.alloc_raw(ObjKind::List(items))
     }
 
+    pub fn alloc_map(&mut self, entries: Vec<(Value, Value)>) -> ObjHandle {
+        self.alloc_raw(ObjKind::Map(entries))
+    }
+
+    pub fn alloc_struct(&mut self, proto: u16, fields: Vec<Value>) -> ObjHandle {
+        self.alloc_raw(ObjKind::Struct { proto, fields })
+    }
+
     fn alloc_raw(&mut self, kind: ObjKind) -> ObjHandle {
         self.live_count += 1;
         if let Some(idx) = self.free_list.pop() {
@@ -141,6 +151,26 @@ impl Heap {
         None
     }
 
+    pub fn get_map_mut(&mut self, h: ObjHandle) -> Option<&mut Vec<(Value, Value)>> {
+        let slot = self.slots.get_mut(h.index as usize)?;
+        if slot.alive && slot.generation == h.generation {
+            if let Some(ObjKind::Map(entries)) = &mut slot.kind {
+                return Some(entries);
+            }
+        }
+        None
+    }
+
+    pub fn get_struct_mut(&mut self, h: ObjHandle) -> Option<&mut Vec<Value>> {
+        let slot = self.slots.get_mut(h.index as usize)?;
+        if slot.alive && slot.generation == h.generation {
+            if let Some(ObjKind::Struct { fields, .. }) = &mut slot.kind {
+                return Some(fields);
+            }
+        }
+        None
+    }
+
     #[inline]
     pub fn write_barrier(&mut self, parent: ObjHandle, child: Value) {
         if self.phase != GcPhase::Marking {
@@ -193,6 +223,14 @@ impl Heap {
             self.slots[idx as usize].color = Color::Black;
             let children: Vec<ObjHandle> = match &self.slots[idx as usize].kind {
                 Some(ObjKind::List(items)) => items.iter().filter_map(|v| v.as_handle()).collect(),
+                Some(ObjKind::Map(entries)) => entries
+                    .iter()
+                    .flat_map(|(k, v)| [k.as_handle(), v.as_handle()])
+                    .flatten()
+                    .collect(),
+                Some(ObjKind::Struct { fields, .. }) => {
+                    fields.iter().filter_map(|v| v.as_handle()).collect()
+                }
                 _ => Vec::new(),
             };
             for ch in children {

@@ -64,6 +64,30 @@ const OP_LIST_POP: u8 = Op::ListPop as u8;
 const OP_STR_LEN: u8 = Op::StrLen as u8;
 const OP_STR_CONCAT: u8 = Op::StrConcat as u8;
 const OP_EQ_STR: u8 = Op::EqStr as u8;
+const OP_LOAD_GLOBAL: u8 = Op::LoadGlobal as u8;
+const OP_STORE_GLOBAL: u8 = Op::StoreGlobal as u8;
+const OP_NEW_MAP: u8 = Op::NewMap as u8;
+const OP_MAP_GET: u8 = Op::MapGet as u8;
+const OP_MAP_SET: u8 = Op::MapSet as u8;
+const OP_MAP_HAS: u8 = Op::MapHas as u8;
+const OP_NEW_STRUCT: u8 = Op::NewStruct as u8;
+const OP_STRUCT_GET: u8 = Op::StructGet as u8;
+const OP_STRUCT_SET: u8 = Op::StructSet as u8;
+const OP_VEC2_NEW: u8 = Op::Vec2New as u8;
+const OP_COLOR_NEW: u8 = Op::ColorNew as u8;
+const OP_SIMD_FIELD: u8 = Op::SimdField as u8;
+const OP_CALL_METHOD: u8 = Op::CallMethod as u8;
+const OP_CALL_SUPER: u8 = Op::CallSuper as u8;
+
+fn numeric_f64(v: Value) -> f64 {
+    if v.is_f64() {
+        v.as_f64_unchecked()
+    } else if v.is_i32() {
+        f64::from(v.as_i32_unchecked())
+    } else {
+        0.0
+    }
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCommand {
@@ -149,6 +173,14 @@ pub enum HostCommand {
     EmitSignal { name: String, value: f64 },
     CameraShake { intensity: f32, duration: f32 },
     Vibrate { duration_ms: u32, amplitude: f32 },
+    SetBusVolume { bus: String, volume: f32 },
+    SetNodeAudioVolume { node_id: u32, volume: f32 },
+    LoadSceneName { name: String },
+    InstanceScene { name: String, pos: [f32; 3] },
+    ProjectSetNum { key: String, value: f64 },
+    ProjectSetText { key: String, value: String },
+    SetNodePropNum { node_id: u32, key: String, value: f64 },
+    SetNodePropText { node_id: u32, key: String, value: String },
 }
 
 pub type HostRaycastFn<'a> = &'a dyn Fn([f32; 3], [f32; 3], f32, f32) -> Option<(u64, f32)>;
@@ -163,6 +195,7 @@ pub enum VmError {
     InvalidOpcode(u8),
     FuelExhausted,
     CallDepthExceeded,
+    Yielded,
 }
 
 impl std::fmt::Display for VmError {
@@ -174,6 +207,7 @@ impl std::fmt::Display for VmError {
             Self::InvalidOpcode(op) => write!(f, "invalid opcode: {op}"),
             Self::FuelExhausted => write!(f, "instruction fuel exhausted"),
             Self::CallDepthExceeded => write!(f, "maximum call depth exceeded"),
+            Self::Yielded => write!(f, "script yielded"),
         }
     }
 }
@@ -358,6 +392,35 @@ pub struct Vm {
     host_timers_done: std::collections::HashSet<String>,
     host_signals: HashMap<String, f64>,
     last_error_location: Option<(String, u32)>,
+    last_error_stack: Vec<(String, u32)>,
+    host_props_num: HashMap<(u64, String), f64>,
+    host_props_text: HashMap<(u64, String), String>,
+    host_user_data_path: String,
+    host_signal_handlers: HashMap<String, String>,
+    globals: Vec<Value>,
+    globals_simd: Vec<[f32; 4]>,
+    host_mouse: [f32; 4],
+    host_mouse_buttons: u8,
+    host_mouse_just: u8,
+    host_gamepad_axis: [f32; 2],
+    host_gamepad_buttons: std::collections::HashSet<String>,
+    host_gamepad_connected: bool,
+    host_touches: Vec<[f32; 2]>,
+    host_touches_down: Vec<bool>,
+    host_touches_just: Vec<bool>,
+    host_overlap_nodes: Vec<i32>,
+    host_project_nums: HashMap<String, f64>,
+    host_project_texts: HashMap<String, String>,
+    host_bus_volumes: HashMap<String, f32>,
+    host_fov: HashMap<u64, f32>,
+    host_visible: HashMap<u64, bool>,
+    host_light_intensity: HashMap<u64, f32>,
+    wait_remaining: f32,
+    yielded: bool,
+    resume_fn_id: usize,
+    resume_pc: usize,
+    resume_base: usize,
+    resume_sp: usize,
 }
 
 impl Vm {
@@ -372,7 +435,8 @@ impl Vm {
     pub fn new(module: CompiledModule) -> Self {
         let mut heap = Heap::new();
         let string_handles = Self::alloc_module_strings(&mut heap, &module);
-        Self {
+        let global_count = module.globals.len();
+        let mut vm = Self {
             module,
             regs: vec![Value::NIL; 4096],
             simd_regs: vec![[0.0; 4]; 4096],
@@ -419,7 +483,50 @@ impl Vm {
             host_timers_done: std::collections::HashSet::new(),
             host_signals: HashMap::new(),
             last_error_location: None,
+            last_error_stack: Vec::new(),
+            host_props_num: HashMap::new(),
+            host_props_text: HashMap::new(),
+            host_user_data_path: String::new(),
+            host_signal_handlers: HashMap::new(),
+            globals: vec![Value::NIL; global_count],
+            globals_simd: vec![[0.0; 4]; global_count],
+            host_mouse: [0.0; 4],
+            host_mouse_buttons: 0,
+            host_mouse_just: 0,
+            host_gamepad_axis: [0.0; 2],
+            host_gamepad_buttons: std::collections::HashSet::new(),
+            host_gamepad_connected: false,
+            host_touches: Vec::new(),
+            host_touches_down: Vec::new(),
+            host_touches_just: Vec::new(),
+            host_overlap_nodes: Vec::new(),
+            host_project_nums: HashMap::new(),
+            host_project_texts: HashMap::new(),
+            host_bus_volumes: HashMap::from([
+                ("sfx".into(), 1.0),
+                ("music".into(), 1.0),
+                ("ambient".into(), 1.0),
+                ("voice".into(), 1.0),
+            ]),
+            host_fov: HashMap::new(),
+            host_visible: HashMap::new(),
+            host_light_intensity: HashMap::new(),
+            wait_remaining: 0.0,
+            yielded: false,
+            resume_fn_id: 0,
+            resume_pc: 0,
+            resume_base: 0,
+            resume_sp: 0,
+        };
+        let _ = vm.init_globals();
+        vm
+    }
+
+    fn init_globals(&mut self) -> Result<(), VmError> {
+        if self.function_id("__bb_init_globals").is_some() {
+            self.call("__bb_init_globals", &[])?;
         }
+        Ok(())
     }
 
     pub fn set_instruction_limit(&mut self, limit: u64) {
@@ -433,7 +540,24 @@ impl Vm {
     pub fn hot_reload(&mut self, mut new_module: CompiledModule) {
         new_module.version = self.module.version + 1;
         self.string_handles = Self::alloc_module_strings(&mut self.heap, &new_module);
+        let mut preserved = HashMap::new();
+        for (i, slot) in self.module.globals.iter().enumerate() {
+            if let Some(&v) = self.globals.get(i) {
+                preserved.insert(slot.name.clone(), (v, self.globals_simd.get(i).copied().unwrap_or([0.0; 4])));
+            }
+        }
+        self.globals = vec![Value::NIL; new_module.globals.len()];
+        self.globals_simd = vec![[0.0; 4]; new_module.globals.len()];
         self.module = new_module;
+        let _ = self.init_globals();
+        for (i, slot) in self.module.globals.iter().enumerate() {
+            if let Some(&(v, simd)) = preserved.get(&slot.name) {
+                self.globals[i] = v;
+                self.globals_simd[i] = simd;
+            }
+        }
+        self.yielded = false;
+        self.wait_remaining = 0.0;
     }
 
     pub fn module_version(&self) -> u64 {
@@ -456,8 +580,148 @@ impl Vm {
                 .copied()
                 .unwrap_or(0);
             self.last_error_location = Some((proto.name.clone(), line));
+            self.last_error_stack = vec![(proto.name.clone(), line)];
         }
         err
+    }
+
+    pub fn last_error_report(&self, hook: &str) -> String {
+        let file = if self.module.source_name.is_empty() {
+            "<script>"
+        } else {
+            self.module.source_name.as_str()
+        };
+        let mut out = format!("{file}: runtime error in {hook}");
+        if let Some((fn_name, line)) = &self.last_error_location {
+            out.push_str(&format!(" at {file}:{line} in `{fn_name}`"));
+        }
+        if !self.last_error_stack.is_empty() {
+            out.push_str(" stack:");
+            for (name, line) in &self.last_error_stack {
+                out.push_str(&format!(" {name}:{line}"));
+            }
+        }
+        out
+    }
+
+    fn read_node_prop_num(&self, id: u64, key: &str) -> f64 {
+        if let Some(&v) = self.host_props_num.get(&(id, key.to_string())) {
+            return v;
+        }
+        match key {
+            "position.x" => self.host_positions.get(&id).map(|p| f64::from(p[0])).unwrap_or(0.0),
+            "position.y" => self.host_positions.get(&id).map(|p| f64::from(p[1])).unwrap_or(0.0),
+            "position.z" => self.host_positions.get(&id).map(|p| f64::from(p[2])).unwrap_or(0.0),
+            "rotation.x" => self.host_rotations.get(&id).map(|p| f64::from(p[0])).unwrap_or(0.0),
+            "rotation.y" => self.host_rotations.get(&id).map(|p| f64::from(p[1])).unwrap_or(0.0),
+            "rotation.z" => self.host_rotations.get(&id).map(|p| f64::from(p[2])).unwrap_or(0.0),
+            "scale.x" => self.host_scales.get(&id).map(|p| f64::from(p[0])).unwrap_or(1.0),
+            "scale.y" => self.host_scales.get(&id).map(|p| f64::from(p[1])).unwrap_or(1.0),
+            "scale.z" => self.host_scales.get(&id).map(|p| f64::from(p[2])).unwrap_or(1.0),
+            "visible" => {
+                if self.host_visible.get(&id).copied().unwrap_or(true) {
+                    1.0
+                } else {
+                    0.0
+                }
+            }
+            "camera.fov" => f64::from(self.host_fov.get(&id).copied().unwrap_or(60.0)),
+            "light.intensity" => f64::from(self.host_light_intensity.get(&id).copied().unwrap_or(1.0)),
+            other => crate::fields::default_field_num(other),
+        }
+    }
+
+    fn write_node_prop_num(&mut self, id: u64, key: &str, value: f64) {
+        self.host_props_num.insert((id, key.to_string()), value);
+        match key {
+            "position.x" | "position.y" | "position.z" => {
+                let mut pos = self.host_positions.get(&id).copied().unwrap_or([0.0; 3]);
+                match key {
+                    "position.x" => pos[0] = value as f32,
+                    "position.y" => pos[1] = value as f32,
+                    _ => pos[2] = value as f32,
+                }
+                self.host_positions.insert(id, pos);
+                self.host_commands.push(HostCommand::SetPos { id, pos });
+            }
+            "visible" => {
+                self.host_visible.insert(id, value != 0.0);
+                self.host_commands.push(HostCommand::SetVisible {
+                    node_id: id as u32,
+                    visible: value != 0.0,
+                });
+            }
+            "camera.fov" => {
+                self.host_fov.insert(id, value as f32);
+                self.host_commands.push(HostCommand::SetFov {
+                    node_id: id as u32,
+                    fov_deg: value as f32,
+                });
+            }
+            "light.intensity" => {
+                self.host_light_intensity.insert(id, value as f32);
+                self.host_commands.push(HostCommand::SetLightIntensity {
+                    node_id: id as u32,
+                    intensity: value as f32,
+                });
+            }
+            "light.range" => {
+                self.host_commands.push(HostCommand::SetLightRange {
+                    node_id: id as u32,
+                    range: value as f32,
+                });
+            }
+            "audio.volume" => {
+                self.host_commands.push(HostCommand::SetNodeAudioVolume {
+                    node_id: id as u32,
+                    volume: value as f32,
+                });
+            }
+            key if key.starts_with("collider.")
+                || key.starts_with("particle.")
+                || key.starts_with("ui.") =>
+            {
+                self.host_commands.push(HostCommand::SetNodePropNum {
+                    node_id: id as u32,
+                    key: key.to_string(),
+                    value,
+                });
+            }
+            "material.metallic" | "material.roughness" => {
+                let metallic = self
+                    .host_props_num
+                    .get(&(id, "material.metallic".into()))
+                    .copied()
+                    .unwrap_or(0.0) as f32;
+                let roughness = self
+                    .host_props_num
+                    .get(&(id, "material.roughness".into()))
+                    .copied()
+                    .unwrap_or(0.5) as f32;
+                self.host_commands.push(HostCommand::SetMaterialPbr {
+                    node_id: id as u32,
+                    metallic,
+                    roughness,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub fn set_host_user_data_path(&mut self, path: impl Into<String>) {
+        self.host_user_data_path = path.into();
+    }
+
+    pub fn set_host_prop_num(&mut self, id: u64, key: impl Into<String>, value: f64) {
+        self.host_props_num.insert((id, key.into()), value);
+    }
+
+    pub fn set_host_prop_text(&mut self, id: u64, key: impl Into<String>, value: impl Into<String>) {
+        self.host_props_text.insert((id, key.into()), value.into());
+    }
+
+    pub fn host_signal_handler(&self, name: &str) -> Option<&str> {
+        self.host_signal_handlers.get(name).map(|s| s.as_str())
     }
 
     pub fn gc_step(&mut self, budget: Duration) {
@@ -465,6 +729,7 @@ impl Vm {
         self.gc_roots.clear();
         self.gc_roots.extend_from_slice(&self.regs[..top]);
         self.gc_roots.extend_from_slice(&self.string_handles);
+        self.gc_roots.extend_from_slice(&self.globals);
         self.heap.gc_step(&self.gc_roots, budget);
     }
 
@@ -698,6 +963,123 @@ impl Vm {
         self.host_pressed_mask = pressed_mask;
     }
 
+    fn host_string_at(&self, reg: usize) -> String {
+        let v = self.regs.get(reg).copied().unwrap_or(Value::NIL);
+        match v.as_handle().and_then(|h| self.heap.get(h)) {
+            Some(ObjKind::String(s)) => s.clone(),
+            _ => String::new(),
+        }
+    }
+
+    pub fn set_host_mouse(&mut self, x: f32, y: f32, dx: f32, dy: f32, buttons: u8, just: u8) {
+        self.host_mouse = [x, y, dx, dy];
+        self.host_mouse_buttons = buttons;
+        self.host_mouse_just = just;
+    }
+
+    pub fn set_host_gamepad(
+        &mut self,
+        axis_x: f32,
+        axis_y: f32,
+        buttons: std::collections::HashSet<String>,
+        connected: bool,
+    ) {
+        self.host_gamepad_axis = [axis_x, axis_y];
+        self.host_gamepad_buttons = buttons;
+        self.host_gamepad_connected = connected;
+    }
+
+    pub fn set_host_touches(&mut self, touches: Vec<[f32; 2]>, just: Vec<bool>) {
+        self.host_touches_down = vec![true; touches.len()];
+        self.host_touches_just = just;
+        self.host_touches = touches;
+    }
+
+    pub fn set_host_overlap_nodes(&mut self, nodes: Vec<i32>) {
+        self.host_overlap_nodes = nodes;
+    }
+
+    pub fn set_host_project_num(&mut self, key: impl Into<String>, value: f64) {
+        self.host_project_nums.insert(key.into(), value);
+    }
+
+    pub fn set_host_project_text(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.host_project_texts.insert(key.into(), value.into());
+    }
+
+    pub fn set_host_fov(&mut self, id: u64, fov: f32) {
+        self.host_fov.insert(id, fov);
+    }
+
+    pub fn set_host_visible(&mut self, id: u64, visible: bool) {
+        self.host_visible.insert(id, visible);
+    }
+
+    pub fn set_host_light_intensity(&mut self, id: u64, intensity: f32) {
+        self.host_light_intensity.insert(id, intensity);
+    }
+
+    fn overlap_sphere_nodes(&self, cx: f32, cy: f32, cz: f32, radius: f32) -> Vec<i32> {
+        let r2 = radius * radius;
+        let mut out = Vec::new();
+        for &(id, min, max) in &self.host_colliders {
+            let qx = cx.clamp(min[0], max[0]);
+            let qy = cy.clamp(min[1], max[1]);
+            let qz = cz.clamp(min[2], max[2]);
+            let dx = cx - qx;
+            let dy = cy - qy;
+            let dz = cz - qz;
+            if dx * dx + dy * dy + dz * dz <= r2 {
+                out.push(id.min(i32::MAX as u64) as i32);
+            }
+        }
+        out
+    }
+
+    fn overlap_box_nodes(
+        &self,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        hx: f32,
+        hy: f32,
+        hz: f32,
+    ) -> Vec<i32> {
+        let amin = [cx - hx, cy - hy, cz - hz];
+        let amax = [cx + hx, cy + hy, cz + hz];
+        let mut out = Vec::new();
+        for &(id, min, max) in &self.host_colliders {
+            if amin[0] <= max[0]
+                && amax[0] >= min[0]
+                && amin[1] <= max[1]
+                && amax[1] >= min[1]
+                && amin[2] <= max[2]
+                && amax[2] >= min[2]
+            {
+                out.push(id.min(i32::MAX as u64) as i32);
+            }
+        }
+        out
+    }
+
+    pub fn is_yielded(&self) -> bool {
+        self.yielded
+    }
+
+    pub fn resume_function_id(&self) -> u16 {
+        self.resume_fn_id as u16
+    }
+
+    pub fn tick_wait(&mut self, dt: f32) {
+        if self.wait_remaining > 0.0 {
+            self.wait_remaining = (self.wait_remaining - dt.max(0.0)).max(0.0);
+        }
+    }
+
+    pub fn wait_remaining(&self) -> f32 {
+        self.wait_remaining
+    }
+
     pub fn set_host_input_actions(
         &mut self,
         actions_down: HashMap<String, f32>,
@@ -793,7 +1175,9 @@ impl Vm {
         let entry_regs = (self.module.functions[idx].max_regs as usize).max(args.len());
         self.active_reg_top = entry_regs;
         let res = self.run_loop(idx, host_raycast);
-        self.active_reg_top = 0;
+        if !matches!(res, Err(VmError::Yielded)) {
+            self.active_reg_top = 0;
+        }
         res
     }
 
@@ -824,6 +1208,13 @@ impl Vm {
         let mut base: usize = 0;
         let mut pc: usize = 0;
         let mut sp: usize = 0;
+        if self.yielded && self.resume_fn_id == entry_fn_id && self.wait_remaining <= 0.0 {
+            fn_id = self.resume_fn_id;
+            pc = self.resume_pc;
+            base = self.resume_base;
+            sp = self.resume_sp;
+            self.yielded = false;
+        }
         let mut code = unsafe { (*funcs.add(fn_id)).code.as_ptr() };
 
         loop {
@@ -913,23 +1304,23 @@ impl Vm {
                     *regs.add(base + a) = Value::from_i32(v.wrapping_neg());
                 },
                 OP_ADD_FF => unsafe {
-                    let lv = (*regs.add(base + b)).as_f64_unchecked();
-                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    let lv = numeric_f64(*regs.add(base + b));
+                    let rv = numeric_f64(*regs.add(base + c));
                     *regs.add(base + a) = Value::from_f64(lv + rv);
                 },
                 OP_SUB_FF => unsafe {
-                    let lv = (*regs.add(base + b)).as_f64_unchecked();
-                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    let lv = numeric_f64(*regs.add(base + b));
+                    let rv = numeric_f64(*regs.add(base + c));
                     *regs.add(base + a) = Value::from_f64(lv - rv);
                 },
                 OP_MUL_FF => unsafe {
-                    let lv = (*regs.add(base + b)).as_f64_unchecked();
-                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    let lv = numeric_f64(*regs.add(base + b));
+                    let rv = numeric_f64(*regs.add(base + c));
                     *regs.add(base + a) = Value::from_f64(lv * rv);
                 },
                 OP_DIV_FF => unsafe {
-                    let lv = (*regs.add(base + b)).as_f64_unchecked();
-                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    let lv = numeric_f64(*regs.add(base + b));
+                    let rv = numeric_f64(*regs.add(base + c));
                     *regs.add(base + a) = Value::from_f64(lv / rv);
                 },
                 OP_NEG_F => unsafe {
@@ -1078,6 +1469,82 @@ impl Vm {
                             base,
                             ret_reg: base + a,
                         };
+                    }
+                    sp += 1;
+                    fn_id = callee_id;
+                    base = new_base;
+                    pc = 0;
+                    let callee_max = unsafe { (*funcs.add(callee_id)).max_regs as usize };
+                    self.active_reg_top = (new_base + callee_max).min(self.regs.len());
+                    code = unsafe { (*funcs.add(callee_id)).code.as_ptr() };
+                }
+                OP_CALL_METHOD | OP_CALL_SUPER => {
+                    let from_super = decode_op(ins) == OP_CALL_SUPER;
+                    let name_idx = unsafe { *code.add(pc) } as usize;
+                    pc += 1;
+                    let arg_base = unsafe { *code.add(pc) } as usize;
+                    pc += 1;
+                    let obj = unsafe { *regs.add(base + b) };
+                    let Some(handle) = obj.as_handle() else {
+                        return Err(self.record_err(fn_id, pc, VmError::IndexOutOfBounds));
+                    };
+                    let proto = match self.heap.get(handle) {
+                        Some(ObjKind::Struct { proto, .. }) => *proto,
+                        _ => return Err(self.record_err(fn_id, pc, VmError::IndexOutOfBounds)),
+                    };
+                    let method_name = self
+                        .module
+                        .string_constants
+                        .get(name_idx)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut cursor = if from_super {
+                        self.module.structs.get(proto as usize).and_then(|s| s.parent)
+                    } else {
+                        Some(proto)
+                    };
+                    let mut callee_id = None;
+                    while let Some(pid) = cursor {
+                        if let Some(found) = self
+                            .module
+                            .structs
+                            .get(pid as usize)
+                            .and_then(|s| s.methods.get(&method_name).copied())
+                        {
+                            callee_id = Some(found as usize);
+                            break;
+                        }
+                        cursor = self.module.structs.get(pid as usize).and_then(|s| s.parent);
+                    }
+                    let Some(callee_id) = callee_id else {
+                        return Err(self.record_err(
+                            fn_id,
+                            pc,
+                            VmError::FunctionNotFound(method_name),
+                        ));
+                    };
+                    let new_base = base + arg_base;
+                    if new_base + REG_FRAME_GUARD > self.regs.len() {
+                        let new_len = (new_base + REG_FRAME_GUARD).max(self.regs.len() * 2);
+                        self.regs.resize(new_len, Value::NIL);
+                        self.simd_regs.resize(new_len, [0.0; 4]);
+                        regs = self.regs.as_mut_ptr();
+                        simd = self.simd_regs.as_mut_ptr();
+                    }
+                    unsafe {
+                        for i in (0..c).rev() {
+                            *regs.add(new_base + 1 + i) = *regs.add(base + arg_base + i);
+                        }
+                        *regs.add(new_base) = obj;
+                        *frames_ptr.add(sp) = CallFrame {
+                            fn_id,
+                            pc,
+                            base,
+                            ret_reg: base + a,
+                        };
+                    }
+                    if sp >= max_call_depth {
+                        return Err(self.record_err(fn_id, pc, VmError::CallDepthExceeded));
                     }
                     sp += 1;
                     fn_id = callee_id;
@@ -2711,12 +3178,537 @@ impl Vm {
                         x if x == HostFn::GetGiRange as u8 => {
                             *regs.add(base + a) = Value::from_f64(f64::from(self.host_gi.probe_range));
                         }
+                        x if x == HostFn::Wait as u8 => {
+                            self.wait_remaining = f32_at(0).max(0.0);
+                            self.yielded = true;
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::MouseX as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_mouse[0]));
+                        }
+                        x if x == HostFn::MouseY as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_mouse[1]));
+                        }
+                        x if x == HostFn::MouseDx as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_mouse[2]));
+                        }
+                        x if x == HostFn::MouseDy as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_mouse[3]));
+                        }
+                        x if x == HostFn::IsMouseDown as u8 => {
+                            let bit = (id_u64 as u8).min(7);
+                            let down = (self.host_mouse_buttons & (1 << bit)) != 0;
+                            *regs.add(base + a) = Value::from_f64(if down { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::IsMouseJustPressed as u8 => {
+                            let bit = (id_u64 as u8).min(7);
+                            let down = (self.host_mouse_just & (1 << bit)) != 0;
+                            *regs.add(base + a) = Value::from_f64(if down { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::GamepadAxisX as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gamepad_axis[0]));
+                        }
+                        x if x == HostFn::GamepadAxisY as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_gamepad_axis[1]));
+                        }
+                        x if x == HostFn::IsGamepadPressed as u8 => {
+                            let name = self.host_string_at(base + b);
+                            let down = self.host_gamepad_buttons.contains(&name.to_ascii_lowercase());
+                            *regs.add(base + a) = Value::from_f64(if down { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::GamepadConnected as u8 => {
+                            *regs.add(base + a) =
+                                Value::from_f64(if self.host_gamepad_connected { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::TouchCount as u8 => {
+                            *regs.add(base + a) = Value::from_i32(self.host_touches.len() as i32);
+                        }
+                        x if x == HostFn::TouchX as u8 => {
+                            let i = id_u64 as usize;
+                            let v = self.host_touches.get(i).map(|p| p[0]).unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(f64::from(v));
+                        }
+                        x if x == HostFn::TouchY as u8 => {
+                            let i = id_u64 as usize;
+                            let v = self.host_touches.get(i).map(|p| p[1]).unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(f64::from(v));
+                        }
+                        x if x == HostFn::TouchDown as u8 => {
+                            let i = id_u64 as usize;
+                            let down = self.host_touches_down.get(i).copied().unwrap_or(false);
+                            *regs.add(base + a) = Value::from_f64(if down { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::TouchJustPressed as u8 => {
+                            let i = id_u64 as usize;
+                            let down = self.host_touches_just.get(i).copied().unwrap_or(false);
+                            *regs.add(base + a) = Value::from_f64(if down { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::OverlapSphereCount as u8 => {
+                            let hits = self.overlap_sphere_nodes(
+                                f32_at(0),
+                                f32_at(1),
+                                f32_at(2),
+                                f32_at(3).max(0.0),
+                            );
+                            self.host_overlap_nodes = hits;
+                            *regs.add(base + a) =
+                                Value::from_i32(self.host_overlap_nodes.len() as i32);
+                        }
+                        x if x == HostFn::OverlapBoxCount as u8 => {
+                            let hits = self.overlap_box_nodes(
+                                f32_at(0),
+                                f32_at(1),
+                                f32_at(2),
+                                f32_at(3).max(0.0),
+                                f32_at(4).max(0.0),
+                                f32_at(5).max(0.0),
+                            );
+                            self.host_overlap_nodes = hits;
+                            *regs.add(base + a) =
+                                Value::from_i32(self.host_overlap_nodes.len() as i32);
+                        }
+                        x if x == HostFn::OverlapSphereNode as u8 => {
+                            let hits = self.overlap_sphere_nodes(
+                                f32_at(0),
+                                f32_at(1),
+                                f32_at(2),
+                                f32_at(3).max(0.0),
+                            );
+                            self.host_overlap_nodes = hits;
+                            let i = f32_at(4).max(0.0) as usize;
+                            let id = self.host_overlap_nodes.get(i).copied().unwrap_or(-1);
+                            *regs.add(base + a) = Value::from_i32(id);
+                        }
+                        x if x == HostFn::OverlapBoxNode as u8 => {
+                            let hits = self.overlap_box_nodes(
+                                f32_at(0),
+                                f32_at(1),
+                                f32_at(2),
+                                f32_at(3).max(0.0),
+                                f32_at(4).max(0.0),
+                                f32_at(5).max(0.0),
+                            );
+                            self.host_overlap_nodes = hits;
+                            let i = f32_at(6).max(0.0) as usize;
+                            let id = self.host_overlap_nodes.get(i).copied().unwrap_or(-1);
+                            *regs.add(base + a) = Value::from_i32(id);
+                        }
+                        x if x == HostFn::ProjectGetNum as u8 => {
+                            let key = self.host_string_at(base + b);
+                            let v = self.host_project_nums.get(&key).copied().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(v);
+                        }
+                        x if x == HostFn::ProjectGetText as u8 => {
+                            let key = self.host_string_at(base + b);
+                            let v = self
+                                .host_project_texts
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or_default();
+                            let h = self.heap.alloc_string(&v);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == HostFn::ProjectSetNum as u8 => {
+                            let key = self.host_string_at(base + b);
+                            let v = f64_at(1);
+                            self.host_project_nums.insert(key.clone(), v);
+                            self.host_commands
+                                .push(HostCommand::ProjectSetNum { key, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::ProjectSetText as u8 => {
+                            let key = self.host_string_at(base + b);
+                            let v = self.host_string_at(base + b + 1);
+                            self.host_project_texts.insert(key.clone(), v.clone());
+                            self.host_commands
+                                .push(HostCommand::ProjectSetText { key, value: v });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetBusVolume as u8 => {
+                            let bus = self.host_string_at(base + b).to_ascii_lowercase();
+                            let vol = f32_at(1).clamp(0.0, 4.0);
+                            self.host_bus_volumes.insert(bus.clone(), vol);
+                            self.host_commands
+                                .push(HostCommand::SetBusVolume { bus, volume: vol });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetBusVolume as u8 => {
+                            let bus = self.host_string_at(base + b).to_ascii_lowercase();
+                            let v = self.host_bus_volumes.get(&bus).copied().unwrap_or(1.0);
+                            *regs.add(base + a) = Value::from_f64(f64::from(v));
+                        }
+                        x if x == HostFn::SetNodeAudioVolume as u8 => {
+                            let vol = f32_at(1).clamp(0.0, 4.0);
+                            self.host_commands.push(HostCommand::SetNodeAudioVolume {
+                                node_id: id_u64 as u32,
+                                volume: vol,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetFov as u8 => {
+                            let v = self.host_fov.get(&id_u64).copied().unwrap_or(60.0);
+                            *regs.add(base + a) = Value::from_f64(f64::from(v));
+                        }
+                        x if x == HostFn::GetVisible as u8 => {
+                            let v = self.host_visible.get(&id_u64).copied().unwrap_or(true);
+                            *regs.add(base + a) = Value::from_f64(if v { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::GetLightIntensity as u8 => {
+                            let v = self.host_light_intensity.get(&id_u64).copied().unwrap_or(1.0);
+                            *regs.add(base + a) = Value::from_f64(f64::from(v));
+                        }
+                        x if x == HostFn::Vec3Len as u8 => {
+                            let v = *simd.add(base + b);
+                            let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+                            *regs.add(base + a) = Value::from_f64(f64::from(len));
+                        }
+                        x if x == HostFn::LoadSceneName as u8 => {
+                            let name = self.host_string_at(base + b);
+                            self.host_commands.push(HostCommand::LoadSceneName { name });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::InstanceScene as u8 => {
+                            let name = self.host_string_at(base + b);
+                            let pos = [f32_at(1), f32_at(2), f32_at(3)];
+                            let id = self.host_next_spawn_id;
+                            self.host_next_spawn_id = self.host_next_spawn_id.saturating_add(1);
+                            self.host_commands
+                                .push(HostCommand::InstanceScene { name, pos });
+                            *regs.add(base + a) = Value::from_i32(id as i32);
+                        }
+                        x if x == HostFn::RandInt as u8 => {
+                            let lo = f64_at(0) as i32;
+                            let hi = f64_at(1) as i32;
+                            let (a0, b0) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                            self.rng_state = self.rng_state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                            let span = (b0 as i64 - a0 as i64 + 1).max(1) as u64;
+                            let v = a0 + ((self.rng_state >> 33) as u64 % span) as i32;
+                            *regs.add(base + a) = Value::from_i32(v);
+                        }
+                        x if x == HostFn::MapLen as u8 => {
+                            let h = arg0.as_handle();
+                            let n = h
+                                .and_then(|hh| match self.heap.get(hh) {
+                                    Some(ObjKind::Map(e)) => Some(e.len() as i32),
+                                    _ => None,
+                                })
+                                .unwrap_or(0);
+                            *regs.add(base + a) = Value::from_i32(n);
+                        }
+                        x if x == HostFn::GetPropNum as u8 => {
+                            let key = self.host_string_at(base + b + 1);
+                            let v = self.read_node_prop_num(id_u64, &key);
+                            *regs.add(base + a) = Value::from_f64(v);
+                        }
+                        x if x == HostFn::SetPropNum as u8 => {
+                            let key = self.host_string_at(base + b + 1);
+                            let v = f64_at(2);
+                            self.write_node_prop_num(id_u64, &key, v);
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetPropText as u8 => {
+                            let key = self.host_string_at(base + b + 1);
+                            let v = self
+                                .host_props_text
+                                .get(&(id_u64, key))
+                                .cloned()
+                                .unwrap_or_default();
+                            let h = self.heap.alloc_string(&v);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == HostFn::SetPropText as u8 => {
+                            let key = self.host_string_at(base + b + 1);
+                            let v = self.host_string_at(base + b + 2);
+                            self.host_props_text.insert((id_u64, key.clone()), v.clone());
+                            self.host_commands.push(HostCommand::SetNodePropText {
+                                node_id: id_u64 as u32,
+                                key,
+                                value: v,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::CreateNode as u8 => {
+                            let kind = self.host_string_at(base + b);
+                            let name = self.host_string_at(base + b + 1);
+                            let id = self.host_next_spawn_id;
+                            self.host_next_spawn_id = self.host_next_spawn_id.saturating_add(1);
+                            if !name.is_empty() {
+                                self.host_node_names.insert(name, u64::from(id));
+                            }
+                            self.host_commands.push(HostCommand::SpawnPrimitive {
+                                node_id: id,
+                                kind,
+                                pos: [0.0; 3],
+                                scale: [1.0; 3],
+                            });
+                            *regs.add(base + a) = Value::from_i32(id as i32);
+                        }
+                        x if x == HostFn::UserDataPath as u8 => {
+                            let h = self.heap.alloc_string(&self.host_user_data_path);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == HostFn::GetMaterialMetallic as u8 => {
+                            let v = self
+                                .host_props_num
+                                .get(&(id_u64, "material.metallic".into()))
+                                .copied()
+                                .unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(v);
+                        }
+                        x if x == HostFn::GetMaterialRoughness as u8 => {
+                            let v = self
+                                .host_props_num
+                                .get(&(id_u64, "material.roughness".into()))
+                                .copied()
+                                .unwrap_or(0.5);
+                            *regs.add(base + a) = Value::from_f64(v);
+                        }
+                        x if x == HostFn::GetLightRange as u8 => {
+                            let v = self
+                                .host_props_num
+                                .get(&(id_u64, "light.range".into()))
+                                .copied()
+                                .unwrap_or(8.0);
+                            *regs.add(base + a) = Value::from_f64(v);
+                        }
+                        x if x == HostFn::GetLightEnabled as u8 => {
+                            let v = self
+                                .host_props_num
+                                .get(&(id_u64, "light.enabled".into()))
+                                .copied()
+                                .unwrap_or(1.0);
+                            *regs.add(base + a) = Value::from_f64(v);
+                        }
+                        x if x == HostFn::GetAudioVolume as u8 => {
+                            let v = self
+                                .host_props_num
+                                .get(&(id_u64, "audio.volume".into()))
+                                .copied()
+                                .unwrap_or(1.0);
+                            *regs.add(base + a) = Value::from_f64(v);
+                        }
+                        x if x == HostFn::GetAnimPlaying as u8 => {
+                            let v = self
+                                .host_props_num
+                                .get(&(id_u64, "anim.playing".into()))
+                                .copied()
+                                .unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(v);
+                        }
+                        x if x == HostFn::ConnectSignal as u8 => {
+                            let sig = self.host_string_at(base + b);
+                            let handler = self.host_string_at(base + b + 1);
+                            self.host_signal_handlers.insert(sig, handler);
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::MapKeys as u8 => {
+                            let keys: Vec<Value> = arg0
+                                .as_handle()
+                                .and_then(|hh| match self.heap.get(hh) {
+                                    Some(ObjKind::Map(e)) => {
+                                        Some(e.iter().map(|(k, _)| *k).collect())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            let h = self.heap.alloc_list(keys);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
+                    if self.yielded {
+                        self.resume_fn_id = fn_id;
+                        self.resume_pc = pc;
+                        self.resume_base = base;
+                        self.resume_sp = sp;
+                        self.active_reg_top = (base + (*funcs.add(fn_id)).max_regs as usize)
+                            .max(self.active_reg_top);
+                        return Err(VmError::Yielded);
+                    }
+                },
+                OP_LOAD_GLOBAL => {
+                    let idx = decode_bx(ins);
+                    let val = self.globals.get(idx).copied().unwrap_or(Value::NIL);
+                    unsafe {
+                        *regs.add(base + a) = val;
+                        if let Some(simd_v) = self.globals_simd.get(idx) {
+                            *simd.add(base + a) = *simd_v;
+                        }
+                    }
+                }
+                OP_STORE_GLOBAL => {
+                    let idx = decode_bx(ins);
+                    if idx < self.globals.len() {
+                        unsafe {
+                            self.globals[idx] = *regs.add(base + a);
+                            self.globals_simd[idx] = *simd.add(base + a);
+                        }
+                    }
+                }
+                OP_NEW_MAP => {
+                    let h = self.heap.alloc_map(Vec::new());
+                    unsafe {
+                        *regs.add(base + a) = Value::from_handle(h);
+                    }
+                }
+                OP_MAP_GET => {
+                    let h = unsafe { *regs.add(base + b) }
+                        .as_handle()
+                        .ok_or(VmError::IndexOutOfBounds)?;
+                    let key = unsafe { *regs.add(base + c) };
+                    let val = self.map_get(h, key).unwrap_or(Value::NIL);
+                    unsafe {
+                        *regs.add(base + a) = val;
+                    }
+                }
+                OP_MAP_SET => {
+                    let h = unsafe { *regs.add(base + a) }
+                        .as_handle()
+                        .ok_or(VmError::IndexOutOfBounds)?;
+                    let key = unsafe { *regs.add(base + b) };
+                    let val = unsafe { *regs.add(base + c) };
+                    self.heap.write_barrier(h, key);
+                    self.heap.write_barrier(h, val);
+                    self.map_set(h, key, val)?;
+                }
+                OP_MAP_HAS => {
+                    let h = unsafe { *regs.add(base + b) }
+                        .as_handle()
+                        .ok_or(VmError::IndexOutOfBounds)?;
+                    let key = unsafe { *regs.add(base + c) };
+                    let found = self.map_get(h, key).is_some();
+                    unsafe {
+                        *regs.add(base + a) = Value::from_bool(found);
+                    }
+                }
+                OP_NEW_STRUCT => {
+                    let proto = c as u16;
+                    let field_count = self
+                        .module
+                        .structs
+                        .get(proto as usize)
+                        .map(|s| s.fields.len())
+                        .unwrap_or(0);
+                    let mut fields = Vec::with_capacity(field_count);
+                    for i in 0..field_count {
+                        fields.push(unsafe { *regs.add(base + b + i) });
+                    }
+                    let h = self.heap.alloc_struct(proto, fields);
+                    unsafe {
+                        *regs.add(base + a) = Value::from_handle(h);
+                    }
+                }
+                OP_STRUCT_GET => {
+                    let h = unsafe { *regs.add(base + b) }
+                        .as_handle()
+                        .ok_or(VmError::IndexOutOfBounds)?;
+                    let Some(ObjKind::Struct { fields, .. }) = self.heap.get(h) else {
+                        return Err(VmError::IndexOutOfBounds);
+                    };
+                    let val = *fields.get(c).ok_or(VmError::IndexOutOfBounds)?;
+                    unsafe {
+                        *regs.add(base + a) = val;
+                    }
+                }
+                OP_STRUCT_SET => {
+                    let h = unsafe { *regs.add(base + a) }
+                        .as_handle()
+                        .ok_or(VmError::IndexOutOfBounds)?;
+                    let val = unsafe { *regs.add(base + c) };
+                    self.heap.write_barrier(h, val);
+                    let fields = self
+                        .heap
+                        .get_struct_mut(h)
+                        .ok_or(VmError::IndexOutOfBounds)?;
+                    if b >= fields.len() {
+                        return Err(VmError::IndexOutOfBounds);
+                    }
+                    fields[b] = val;
+                }
+                OP_VEC2_NEW => unsafe {
+                    let x = (*regs.add(base + b)).as_f64_unchecked() as f32;
+                    let y = (*regs.add(base + b + 1)).as_f64_unchecked() as f32;
+                    *simd.add(base + a) = [x, y, 0.0, 0.0];
+                    *regs.add(base + a) = Value::from_f64(f64::from(x));
+                },
+                OP_COLOR_NEW => unsafe {
+                    let r = (*regs.add(base + b)).as_f64_unchecked() as f32;
+                    let g = (*regs.add(base + b + 1)).as_f64_unchecked() as f32;
+                    let bl = (*regs.add(base + b + 2)).as_f64_unchecked() as f32;
+                    let al = (*regs.add(base + b + 3)).as_f64_unchecked() as f32;
+                    *simd.add(base + a) = [r, g, bl, al];
+                    *regs.add(base + a) = Value::from_f64(f64::from(r));
+                },
+                OP_SIMD_FIELD => unsafe {
+                    let v = *simd.add(base + b);
+                    let comp = v.get(c).copied().unwrap_or(0.0);
+                    *regs.add(base + a) = Value::from_f64(f64::from(comp));
                 },
                 other => return Err(VmError::InvalidOpcode(other)),
             }
         }
+    }
+
+    fn values_equal_keys(&self, a: Value, b: Value) -> bool {
+        if a == b {
+            return true;
+        }
+        match (a.as_handle(), b.as_handle()) {
+            (Some(ha), Some(hb)) => match (self.heap.get(ha), self.heap.get(hb)) {
+                (Some(ObjKind::String(sa)), Some(ObjKind::String(sb))) => sa == sb,
+                _ => false,
+            },
+            _ => {
+                let af = if a.is_f64() {
+                    Some(a.as_f64_unchecked())
+                } else if a.is_i32() {
+                    Some(f64::from(a.as_i32_unchecked()))
+                } else {
+                    None
+                };
+                let bf = if b.is_f64() {
+                    Some(b.as_f64_unchecked())
+                } else if b.is_i32() {
+                    Some(f64::from(b.as_i32_unchecked()))
+                } else {
+                    None
+                };
+                matches!((af, bf), (Some(x), Some(y)) if (x - y).abs() < 1e-12)
+            }
+        }
+    }
+
+    fn map_get(&self, h: crate::value::ObjHandle, key: Value) -> Option<Value> {
+        let Some(ObjKind::Map(entries)) = self.heap.get(h) else {
+            return None;
+        };
+        entries
+            .iter()
+            .find(|(k, _)| self.values_equal_keys(*k, key))
+            .map(|(_, v)| *v)
+    }
+
+    fn map_set(
+        &mut self,
+        h: crate::value::ObjHandle,
+        key: Value,
+        val: Value,
+    ) -> Result<(), VmError> {
+        let existing = {
+            let Some(ObjKind::Map(entries)) = self.heap.get(h) else {
+                return Err(VmError::IndexOutOfBounds);
+            };
+            entries
+                .iter()
+                .position(|(k, _)| self.values_equal_keys(*k, key))
+        };
+        let entries = self.heap.get_map_mut(h).ok_or(VmError::IndexOutOfBounds)?;
+        if let Some(i) = existing {
+            entries[i].1 = val;
+        } else {
+            entries.push((key, val));
+        }
+        Ok(())
     }
 }
 
@@ -2724,7 +3716,7 @@ impl Vm {
 mod tests {
     use super::Vm;
     use crate::bytecode::{Op, decode_op};
-    use crate::compiler::compile_source;
+    use crate::compiler::{compile_source, compile_source_named};
     use crate::fmt::format_source;
     use crate::span::LineIndex;
     use crate::value::Value;
@@ -3651,5 +4643,128 @@ fn main() -> f64 {
         assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetGiParam { slot: 9, value } if (*value - 16.0).abs() < 1e-5)));
         assert!(!vm.host_gi().multi_bounce);
         assert!((vm.host_gi().probe_range - 16.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn bb_globals_enums_maps_shapes_and_wait() {
+        let src = r#"
+enum Mode {
+    Idle = 0,
+    Run = 1
+}
+shape Actor {
+    hp: num,
+    name: text
+}
+export bite speed: num = 4.5 range(0.0, 10.0)
+bite mode = Mode.Run
+bite bag = { "coins": 3.0 }
+bite hero = Actor(100.0, "Ada")
+
+fn main() -> f64 {
+    bag["coins"] = 7.0
+    hero.hp = hero.hp - 10.0
+    return speed + mode + bag["coins"] + hero.hp
+}
+"#;
+        let module = compile_source(src).expect("compile complete language sample");
+        let mut vm = Vm::new(module);
+        let ret = vm.call("main", &[]).expect("run main").as_f64_unchecked();
+        assert!((ret - (4.5 + 1.0 + 7.0 + 90.0)).abs() < 1e-6, "got {ret}");
+        let vars = crate::extract_editable_script_vars(src);
+        assert!(vars.iter().any(|v| v.name == "speed"));
+        assert!(matches!(
+            vars.iter().find(|v| v.name == "speed").and_then(|v| v.hint.clone()),
+            Some(crate::ExportHint::Range { min, max }) if (min - 0.0).abs() < 1e-9 && (max - 10.0).abs() < 1e-9
+        ));
+    }
+
+    #[test]
+    fn bb_vec2_color_input_project_and_overlap_hosts() {
+        let src = r#"
+fn main() -> f64 {
+    bite p = vec2(3.0, 4.0)
+    bite c = color(0.2, 0.4, 0.6, 1.0)
+    project_set_num("target_fps", 90.0)
+    set_bus_volume("music", 0.5)
+    wait(0.0)
+    return p.x + p.y + c.r + mouse_x() + touch_count() + project_get_num("target_fps") + get_bus_volume("music") + overlap_sphere_count(0.0, 0.0, 0.0, 2.0)
+}
+"#;
+        let module = compile_source(src).expect("compile host sample");
+        let mut vm = Vm::new(module);
+        vm.set_host_mouse(1.5, 2.0, 0.0, 0.0, 0, 0);
+        vm.set_host_project_num("target_fps", 60.0);
+        vm.set_host_colliders(vec![(7, [-1.0, -1.0, -1.0], [1.0, 1.0, 1.0])]);
+        let first = vm.call("main", &[]);
+        assert!(matches!(first, Err(crate::VmError::Yielded)) || first.is_ok());
+        if vm.is_yielded() {
+            vm.tick_wait(0.0);
+            let ret = vm.call("main", &[]).expect("resume").as_f64_unchecked();
+            assert!(ret > 90.0, "got {ret}");
+        } else {
+            let ret = first.unwrap().as_f64_unchecked();
+            assert!(ret > 90.0, "got {ret}");
+        }
+    }
+
+    #[test]
+    fn bb_shape_methods_and_inheritance() {
+        let src = r#"
+shape Entity {
+    hp: num
+    act damage(amount) {
+        self.hp = self.hp - amount
+        give self.hp
+    }
+}
+shape Player : Entity {
+    speed: num
+    act damage(amount) {
+        give super.damage(amount * 0.5)
+    }
+}
+fn main() -> f64 {
+    bite p = Player(100.0, 4.0)
+    bite left = p.damage(20.0)
+    set_prop_num(1, "position.y", 3.5)
+    set_prop_num(1, "light.intensity", 2.0)
+    set_prop_num(1, "camera.fov", 75.0)
+    set_prop_num(1, "audio.volume", 0.4)
+    set_prop_num(1, "material.metallic", 0.8)
+    return left + get_prop_num(1, "position.y") + get_light_intensity(1) + get_fov(1) + get_audio_volume(1) + get_material_metallic(1)
+}
+"#;
+        let module = compile_source_named(src, "player.bb").expect("compile methods");
+        let mut vm = Vm::new(module);
+        vm.set_host_position(1, [0.0, 0.0, 0.0]);
+        let ret = vm.call("main", &[]).expect("run").as_f64_unchecked();
+        assert!((ret - (90.0 + 3.5 + 2.0 + 75.0 + 0.4 + 0.8)).abs() < 1e-4, "got {ret}");
+    }
+
+    #[test]
+    fn bb_dedicated_collider_particle_ui_fields() {
+        let src = r#"
+fn main() -> f64 {
+    set_collider_mass(1, 4.5)
+    set_collider_friction(1, 0.2)
+    set_collider_sensor(1, 1.0)
+    set_particle_emission_rate(1, 40.0)
+    set_particle_playing(1, 0.0)
+    set_particle_flipbook_texture(1, "spark.png")
+    set_ui_opacity(1, 0.5)
+    set_ui_font_size(1, 22.0)
+    set_ui_image_path(1, "icon.png")
+    set_prop_num(1, "ui.width", 200.0)
+    return get_collider_mass(1) + get_collider_friction(1) + get_collider_sensor(1) + get_particle_emission_rate(1) + get_particle_playing(1) + get_ui_opacity(1) + get_ui_font_size(1) + get_prop_num(1, "ui.width")
+}
+"#;
+        let module = compile_source(src).expect("compile dedicated fields");
+        let mut vm = Vm::new(module);
+        let ret = vm.call("main", &[]).expect("run").as_f64_unchecked();
+        assert!((ret - (4.5 + 0.2 + 1.0 + 40.0 + 0.0 + 0.5 + 22.0 + 200.0)).abs() < 1e-4, "got {ret}");
+        let cmds = vm.drain_host_commands();
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetNodePropNum { key, value, .. } if key == "collider.mass" && (*value - 4.5).abs() < 1e-6)));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetNodePropText { key, value, .. } if key == "ui.image_path" && value == "icon.png")));
     }
 }

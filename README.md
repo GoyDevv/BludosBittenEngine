@@ -45,7 +45,7 @@ on trigger(other) {
 }
 ```
 
-See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCHMARKS.md`](BENCHMARKS.md) for measured `.bb` vs. Lua 5.4 Criterion numbers.
+See [`LANGUAGE.md`](LANGUAGE.md) for the language specification, [`docs/BB_API.md`](docs/BB_API.md) for the `.bb` runtime API, and [`BENCHMARKS.md`](BENCHMARKS.md) for measured `.bb` vs. Lua 5.4 Criterion numbers.
 
 ## Workspace Layout
 
@@ -79,6 +79,7 @@ cd android && gradle assembleRelease --no-daemon
 ## Documentation
 
 - [`LANGUAGE.md`](LANGUAGE.md) — BludosBitten (`.bb`) syntax, types, and VM design
+- [`docs/BB_API.md`](docs/BB_API.md) — `.bb` runtime API, input, project settings, and host functions
 - [`ROADMAP.md`](ROADMAP.md) & [`PROGRESS.md`](PROGRESS.md) — Milestone plan and verified build status
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Reproducible VM and renderer timings
 - [`LICENSES.md`](LICENSES.md) — Third-party open-source attributions

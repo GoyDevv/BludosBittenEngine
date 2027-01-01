@@ -27,6 +27,8 @@ pub enum SettingsCategory {
     Editor,
     Project,
     InputMap,
+    Window,
+    Audio,
     Export,
 }
 
@@ -43,8 +45,10 @@ pub const STUDIO_CATEGORIES: &'static [SettingsCategory] = &[
 
 pub const PROJECT_CATEGORIES: &'static [SettingsCategory] = &[
     SettingsCategory::Project,
+    SettingsCategory::Window,
     SettingsCategory::InputMap,
     SettingsCategory::Physics,
+    SettingsCategory::Audio,
     SettingsCategory::Export,
 ];
 
@@ -56,8 +60,10 @@ impl SettingsCategory {
         SettingsCategory::Renderer,
         SettingsCategory::Editor,
         SettingsCategory::Project,
+        SettingsCategory::Window,
         SettingsCategory::InputMap,
         SettingsCategory::Physics,
+        SettingsCategory::Audio,
         SettingsCategory::Export,
     ];
 
@@ -72,6 +78,8 @@ impl SettingsCategory {
             SettingsCategory::Editor => "Editor",
             SettingsCategory::Project => "Project",
             SettingsCategory::InputMap => "Input Map",
+            SettingsCategory::Window => "Window",
+            SettingsCategory::Audio => "Audio",
             SettingsCategory::Export => "Export",
         }
     }
@@ -87,6 +95,8 @@ impl SettingsCategory {
             SettingsCategory::Editor => icons::LAYOUT_DASHBOARD,
             SettingsCategory::Project => icons::FOLDER,
             SettingsCategory::InputMap => icons::GAMEPAD_2,
+            SettingsCategory::Window => icons::MONITOR,
+            SettingsCategory::Audio => icons::SPARKLES,
             SettingsCategory::Export => icons::PACKAGE,
         }
     }
@@ -102,6 +112,8 @@ impl SettingsCategory {
             SettingsCategory::Editor => "Touch gestures, panel motion, and gizmo visual aids",
             SettingsCategory::Project => "Per-project identity, target platforms, and runtime defaults",
             SettingsCategory::InputMap => "Keyboard and controller action bindings for .bb scripts",
+            SettingsCategory::Window => "Window size, display mode, vsync, and GI quality preset",
+            SettingsCategory::Audio => "Per-project audio bus volumes for exported games",
             SettingsCategory::Export => "Package and deploy the active project",
         }
     }
@@ -327,7 +339,11 @@ impl StudioSettings {
                     || self.show_gizmo_labels != d.show_gizmo_labels
                     || self.highlight_selected_outline != d.highlight_selected_outline
             }
-            SettingsCategory::Project | SettingsCategory::InputMap | SettingsCategory::Export => false,
+            SettingsCategory::Project
+            | SettingsCategory::InputMap
+            | SettingsCategory::Export
+            | SettingsCategory::Window
+            | SettingsCategory::Audio => false,
         }
     }
 
@@ -389,7 +405,11 @@ impl StudioSettings {
                 self.show_gizmo_labels = d.show_gizmo_labels;
                 self.highlight_selected_outline = d.highlight_selected_outline;
             }
-            SettingsCategory::Project | SettingsCategory::InputMap | SettingsCategory::Export => return false,
+            SettingsCategory::Project
+            | SettingsCategory::InputMap
+            | SettingsCategory::Export
+            | SettingsCategory::Window
+            | SettingsCategory::Audio => return false,
         }
         true
     }
@@ -438,6 +458,14 @@ pub fn project_category_is_modified(ps: &ProjectSettings, category: SettingsCate
                 || ps.physics_max_substeps != d.physics_max_substeps
         }
         SettingsCategory::InputMap => ps.input_map != d.input_map,
+        SettingsCategory::Window => {
+            ps.window_width != d.window_width
+                || ps.window_height != d.window_height
+                || ps.window_mode != d.window_mode
+                || ps.vsync != d.vsync
+                || ps.gi_quality != d.gi_quality
+        }
+        SettingsCategory::Audio => ps.audio_buses != d.audio_buses,
         SettingsCategory::Physics => {
             f32_differs(ps.gravity_y, d.gravity_y)
                 || ps.solver_iterations != d.solver_iterations
@@ -476,6 +504,16 @@ pub fn reset_project_category(ps: &mut ProjectSettings, category: SettingsCatego
         }
         SettingsCategory::InputMap => {
             ps.input_map = d.input_map;
+        }
+        SettingsCategory::Window => {
+            ps.window_width = d.window_width;
+            ps.window_height = d.window_height;
+            ps.window_mode = d.window_mode;
+            ps.vsync = d.vsync;
+            ps.gi_quality = d.gi_quality;
+        }
+        SettingsCategory::Audio => {
+            ps.audio_buses = d.audio_buses;
         }
         SettingsCategory::Physics => {
             ps.gravity_y = d.gravity_y;
@@ -1216,6 +1254,24 @@ fn render_project_category_content(
                 30..=240,
                 " fps",
             );
+            changed |= setting_text_row(
+                ui,
+                "Main Scene",
+                &mut project_settings.main_scene,
+                "main.scene",
+            );
+            changed |= setting_text_row(
+                ui,
+                "Version",
+                &mut project_settings.version_name,
+                "1.0.0",
+            );
+            changed |= setting_text_row(
+                ui,
+                "Icon Path",
+                &mut project_settings.custom_icon_path,
+                "icon.png",
+            );
             render_section_header(ui, "Shadows");
             changed |= setting_bool_row(
                 ui,
@@ -1720,8 +1776,89 @@ fn render_project_category_content(
                 }
             });
         }
+        SettingsCategory::Window => {
+            render_section_header(ui, "Display");
+            changed |= setting_u32_row(
+                ui,
+                "Window Width",
+                &mut project_settings.window_width,
+                d.window_width,
+                320..=7680,
+                " px",
+            );
+            changed |= setting_u32_row(
+                ui,
+                "Window Height",
+                &mut project_settings.window_height,
+                d.window_height,
+                240..=4320,
+                " px",
+            );
+            changed |= setting_string_combo_row(
+                ui,
+                "bbe_proj_window_mode",
+                "Window Mode",
+                &mut project_settings.window_mode,
+                &d.window_mode,
+                &["Windowed", "Fullscreen", "Borderless"],
+            );
+            changed |= setting_bool_row(
+                ui,
+                "VSync",
+                &mut project_settings.vsync,
+                d.vsync,
+            );
+            changed |= setting_string_combo_row(
+                ui,
+                "bbe_proj_gi_quality",
+                "GI Quality",
+                &mut project_settings.gi_quality,
+                &d.gi_quality,
+                &[
+                    "off",
+                    "performance",
+                    "studio",
+                    "indoor",
+                    "outdoor",
+                    "cinematic",
+                    "torchlight",
+                ],
+            );
+        }
+        SettingsCategory::Audio => {
+            render_section_header(ui, "Buses");
+            if project_settings.audio_buses.is_empty() {
+                project_settings.audio_buses = crate::model::default_audio_buses();
+            }
+            for bus in &mut project_settings.audio_buses {
+                changed |= setting_bool_row(ui, &format!("{} Muted", bus.name), &mut bus.muted, false);
+                let mut vol = bus.volume;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} Volume", bus.name)).size(11.0));
+                    if ui
+                        .add(Slider::new(&mut vol, 0.0..=2.0).show_value(true))
+                        .changed()
+                    {
+                        bus.volume = vol;
+                        changed = true;
+                    }
+                });
+            }
+        }
         SettingsCategory::Export => {
             ui.add_space(4.0);
+            changed |= setting_text_row(
+                ui,
+                "Windows EXE Name",
+                &mut project_settings.windows_exe_name,
+                "Game.exe",
+            );
+            changed |= setting_text_row(
+                ui,
+                "Linux Binary Name",
+                &mut project_settings.linux_binary_name,
+                "game",
+            );
             let display_name = if project_settings.app_name.trim().is_empty() {
                 "Untitled Project"
             } else {

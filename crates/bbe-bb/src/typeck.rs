@@ -8,11 +8,15 @@ pub enum Ty {
     F64,
     Bool,
     Str,
+    Vec2,
     Vec3,
+    Color,
     Void,
     Nil,
     List(Box<Ty>),
+    Map,
     Struct(String),
+    Enum(String),
 }
 
 impl Ty {
@@ -22,9 +26,12 @@ impl Ty {
             TypeAnn::F64 => Ty::F64,
             TypeAnn::Bool => Ty::Bool,
             TypeAnn::Str => Ty::Str,
+            TypeAnn::Vec2 => Ty::Vec2,
             TypeAnn::Vec3 => Ty::Vec3,
+            TypeAnn::Color => Ty::Color,
             TypeAnn::Void | TypeAnn::Inferred => Ty::Void,
             TypeAnn::List(inner) => Ty::List(Box::new(Ty::from_ann(inner))),
+            TypeAnn::Map => Ty::Map,
             TypeAnn::Named(n) => Ty::Struct(n.clone()),
         }
     }
@@ -40,18 +47,27 @@ pub struct FnSig {
 pub struct TypedInfo {
     pub fn_sigs: HashMap<String, FnSig>,
     pub expr_types: HashMap<(u32, u32), Ty>,
+    pub globals: HashMap<String, (Ty, bool)>,
+    pub enums: HashMap<String, HashMap<String, i32>>,
+    pub structs: HashMap<String, Vec<(String, Ty)>>,
 }
 
 pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     let mut checker = Checker {
         fn_sigs: HashMap::new(),
         structs: HashMap::new(),
+        struct_order: HashMap::new(),
+        methods: HashMap::new(),
+        enums: HashMap::new(),
+        globals: HashMap::new(),
         scopes: Vec::new(),
         expr_types: HashMap::new(),
         diags: Vec::new(),
         current_ret: Ty::Void,
         inferring_ret: false,
         inferred_ret: None,
+        current_shape: None,
+        shape_parents: HashMap::new(),
     };
 
     checker.fn_sigs.insert(
@@ -292,15 +308,172 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("get_gi_ambient".into(), FnSig { params: vec![], ret: Ty::F64 });
     checker.fn_sigs.insert("set_gi_range".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("get_gi_range".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("wait".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("mouse_x".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("mouse_y".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("mouse_dx".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("mouse_dy".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_mouse_down".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_mouse_just_pressed".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("gamepad_axis_x".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("gamepad_axis_y".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_gamepad_pressed".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("gamepad_connected".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("touch_count".into(), FnSig { params: vec![], ret: Ty::I32 });
+    checker.fn_sigs.insert("touch_x".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("touch_y".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("touch_down".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("touch_just_pressed".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("overlap_sphere_count".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::I32 });
+    checker.fn_sigs.insert("overlap_sphere_node".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::I32], ret: Ty::I32 });
+    checker.fn_sigs.insert("overlap_box_count".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::I32 });
+    checker.fn_sigs.insert("overlap_box_node".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::I32], ret: Ty::I32 });
+    checker.fn_sigs.insert("project_get_num".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("project_get_text".into(), FnSig { params: vec![Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("project_set_num".into(), FnSig { params: vec![Ty::Str, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("project_set_text".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("set_bus_volume".into(), FnSig { params: vec![Ty::Str, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_bus_volume".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_node_audio_volume".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_fov".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_visible".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_light_intensity".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("vec3_len".into(), FnSig { params: vec![Ty::Vec3], ret: Ty::F64 });
+    checker.fn_sigs.insert("load_scene_name".into(), FnSig { params: vec![Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("instance_scene".into(), FnSig { params: vec![Ty::Str, Ty::F64, Ty::F64, Ty::F64], ret: Ty::I32 });
+    checker.fn_sigs.insert("rand_int".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::I32 });
+    checker.fn_sigs.insert("map_len".into(), FnSig { params: vec![Ty::Map], ret: Ty::I32 });
+    checker.fn_sigs.insert("map_keys".into(), FnSig { params: vec![Ty::Map], ret: Ty::List(Box::new(Ty::Str)) });
+    checker.fn_sigs.insert("map".into(), FnSig { params: vec![], ret: Ty::Map });
+    checker.fn_sigs.insert("get_prop_num".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_prop_num".into(), FnSig { params: vec![Ty::I32, Ty::Str, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_prop_text".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("set_prop_text".into(), FnSig { params: vec![Ty::I32, Ty::Str, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("create_node".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("user_data_path".into(), FnSig { params: vec![], ret: Ty::Str });
+    checker.fn_sigs.insert("get_material_metallic".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_material_roughness".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_light_range".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_light_enabled".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_audio_volume".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_anim_playing".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("connect_signal".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::Void });
+    for api in crate::fields::FIELD_APIS {
+        let sig = match api.kind {
+            crate::fields::FieldApiKind::GetNum => FnSig {
+                params: vec![Ty::I32],
+                ret: Ty::F64,
+            },
+            crate::fields::FieldApiKind::SetNum => FnSig {
+                params: vec![Ty::I32, Ty::F64],
+                ret: Ty::Void,
+            },
+            crate::fields::FieldApiKind::GetText => FnSig {
+                params: vec![Ty::I32],
+                ret: Ty::Str,
+            },
+            crate::fields::FieldApiKind::SetText => FnSig {
+                params: vec![Ty::I32, Ty::Str],
+                ret: Ty::Void,
+            },
+        };
+        checker.fn_sigs.insert(api.name.into(), sig);
+    }
+
+    let mut raw_structs = HashMap::new();
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            raw_structs.insert(s.name.clone(), s);
+            if let Some(parent) = &s.parent {
+                checker.shape_parents.insert(s.name.clone(), parent.clone());
+            }
+        }
+    }
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            let mut order = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            let mut cursor = Some(s.name.clone());
+            let mut chain = Vec::new();
+            while let Some(name) = cursor {
+                if !seen.insert(name.clone()) {
+                    checker.diags.push(Diagnostic::error(
+                        s.span,
+                        format!("cyclic shape inheritance involving `{name}`"),
+                    ));
+                    break;
+                }
+                let Some(decl) = raw_structs.get(&name) else {
+                    checker.diags.push(Diagnostic::error(
+                        s.span,
+                        format!("unknown parent shape `{name}`"),
+                    ));
+                    break;
+                };
+                chain.push(*decl);
+                cursor = decl.parent.clone();
+            }
+            chain.reverse();
+            let mut fields = HashMap::new();
+            for decl in &chain {
+                for f in &decl.fields {
+                    let ty = Ty::from_ann(&f.ty);
+                    fields.insert(f.name.clone(), ty.clone());
+                    if let Some(pos) = order.iter().position(|(n, _)| n == &f.name) {
+                        order[pos] = (f.name.clone(), ty);
+                    } else {
+                        order.push((f.name.clone(), ty));
+                    }
+                }
+            }
+            checker.structs.insert(s.name.clone(), fields);
+            checker.struct_order.insert(s.name.clone(), order.clone());
+            let params = order.iter().map(|(_, t)| t.clone()).collect();
+            checker.fn_sigs.insert(
+                s.name.clone(),
+                FnSig {
+                    params,
+                    ret: Ty::Struct(s.name.clone()),
+                },
+            );
+            for decl in &chain {
+                for m in &decl.methods {
+                    let mut params = vec![Ty::Struct(s.name.clone())];
+                    params.extend(m.params.iter().map(|p| Ty::from_ann(&p.ty)));
+                    checker.fn_sigs.insert(
+                        format!("{}.{}", s.name, m.name),
+                        FnSig {
+                            params,
+                            ret: Ty::from_ann(&m.ret),
+                        },
+                    );
+                    checker
+                        .methods
+                        .insert((s.name.clone(), m.name.clone()), Ty::from_ann(&m.ret));
+                }
+            }
+        }
+    }
 
     for item in &program.items {
         match item {
-            Item::Struct(s) => {
-                let mut fields = HashMap::new();
-                for f in &s.fields {
-                    fields.insert(f.name.clone(), Ty::from_ann(&f.ty));
+            Item::Struct(_) => {}
+            Item::Enum(e) => {
+                let mut variants = HashMap::new();
+                for (name, value) in &e.variants {
+                    variants.insert(name.clone(), *value);
+                    checker.globals.insert(format!("{}.{}", e.name, name), (Ty::I32, false));
+                    checker.globals.insert(name.clone(), (Ty::I32, false));
                 }
-                checker.structs.insert(s.name.clone(), fields);
+                checker.enums.insert(e.name.clone(), variants);
+            }
+            Item::Global(g) => {
+                let ty = g
+                    .ty
+                    .as_ref()
+                    .map(Ty::from_ann)
+                    .unwrap_or(Ty::F64);
+                checker.globals.insert(g.name.clone(), (ty, g.mutable));
             }
             Item::Fn(f) => {
                 let params = f.params.iter().map(|p| Ty::from_ann(&p.ty)).collect();
@@ -320,6 +493,62 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     }
 
     for item in &program.items {
+        if let Item::Struct(s) = item {
+            for m in &s.methods {
+                let mut method = m.clone();
+                method.params.insert(
+                    0,
+                    crate::ast::Param {
+                        name: "self".into(),
+                        ty: TypeAnn::Named(s.name.clone()),
+                        span: m.span,
+                    },
+                );
+                method.name = format!("{}.{}", s.name, m.name);
+                checker.current_shape = Some(s.name.clone());
+                checker.check_fn(&method);
+                checker.current_shape = None;
+            }
+        }
+    }
+    for item in &program.items {
+        if let Item::Struct(s) = item {
+            for m in &s.methods {
+                if let Some(sig) = checker.fn_sigs.get(&format!("{}.{}", s.name, m.name)).cloned() {
+                    for other in &program.items {
+                        if let Item::Struct(child) = other {
+                            let key = format!("{}.{}", child.name, m.name);
+                            if child.name != s.name
+                                && !child.methods.iter().any(|cm| cm.name == m.name)
+                            {
+                                checker.fn_sigs.insert(key, sig.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for item in &program.items {
+        if let Item::Global(g) = item {
+            checker.push_scope();
+            let init_ty = checker.check_expr(&g.init);
+            checker.pop_scope();
+            let final_ty = if let Some(ann) = &g.ty {
+                let expected = Ty::from_ann(ann);
+                if init_ty != expected && !(expected == Ty::F64 && init_ty == Ty::I32) {
+                    checker.diags.push(Diagnostic::error(
+                        g.init.span,
+                        format!("type mismatch: expected {:?}, found {:?}", expected, init_ty),
+                    ));
+                }
+                expected
+            } else {
+                init_ty
+            };
+            checker.globals.insert(g.name.clone(), (final_ty, g.mutable));
+        }
         if let Item::Fn(f) = item {
             checker.check_fn(f);
         }
@@ -329,6 +558,9 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
         Ok(TypedInfo {
             fn_sigs: checker.fn_sigs,
             expr_types: checker.expr_types,
+            globals: checker.globals,
+            enums: checker.enums,
+            structs: checker.struct_order,
         })
     } else {
         Err(checker.diags)
@@ -343,12 +575,18 @@ struct Binding {
 struct Checker {
     fn_sigs: HashMap<String, FnSig>,
     structs: HashMap<String, HashMap<String, Ty>>,
+    struct_order: HashMap<String, Vec<(String, Ty)>>,
+    methods: HashMap<(String, String), Ty>,
+    enums: HashMap<String, HashMap<String, i32>>,
+    globals: HashMap<String, (Ty, bool)>,
     scopes: Vec<HashMap<String, Binding>>,
     expr_types: HashMap<(u32, u32), Ty>,
     diags: Vec<Diagnostic>,
     current_ret: Ty,
     inferring_ret: bool,
     inferred_ret: Option<Ty>,
+    current_shape: Option<String>,
+    shape_parents: HashMap<String, String>,
 }
 
 impl Checker {
@@ -366,13 +604,19 @@ impl Checker {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<&Binding> {
+    fn lookup(&self, name: &str) -> Option<Binding> {
         for scope in self.scopes.iter().rev() {
             if let Some(b) = scope.get(name) {
-                return Some(b);
+                return Some(Binding {
+                    ty: b.ty.clone(),
+                    mutable: b.mutable,
+                });
             }
         }
-        None
+        self.globals.get(name).map(|(ty, mutable)| Binding {
+            ty: ty.clone(),
+            mutable: *mutable,
+        })
     }
 
     fn check_fn(&mut self, f: &FnDecl) {
@@ -448,27 +692,62 @@ impl Checker {
                             ));
                         }
                     }
+                    ExprKind::Field { object, field } => {
+                        let ot = self.check_expr(object);
+                        match ot {
+                            Ty::Struct(ref sname) => {
+                                if let Some(expected) =
+                                    self.structs.get(sname).and_then(|fs| fs.get(field).cloned())
+                                {
+                                    if expected != val_ty {
+                                        self.diags.push(Diagnostic::error(
+                                            value.span,
+                                            format!(
+                                                "type mismatch in field assignment: expected {:?}, found {:?}",
+                                                expected, val_ty
+                                            ),
+                                        ));
+                                    }
+                                } else {
+                                    self.diags.push(Diagnostic::error(
+                                        target.span,
+                                        format!("unknown field `{}` on `{}`", field, sname),
+                                    ));
+                                }
+                            }
+                            _ => {
+                                self.diags.push(Diagnostic::error(
+                                    target.span,
+                                    "field assignment requires a shape instance",
+                                ));
+                            }
+                        }
+                    }
                     ExprKind::Index { object, index } => {
                         let obj_ty = self.check_expr(object);
                         let idx_ty = self.check_expr(index);
-                        if idx_ty != Ty::I32 {
-                            self.diags.push(Diagnostic::error(
-                                index.span,
-                                "list index must be `i32`",
-                            ));
-                        }
-                        if let Ty::List(elem) = obj_ty {
-                            if *elem != val_ty {
+                        match obj_ty {
+                            Ty::List(elem) => {
+                                if idx_ty != Ty::I32 {
+                                    self.diags.push(Diagnostic::error(
+                                        index.span,
+                                        "list index must be `i32`",
+                                    ));
+                                }
+                                if *elem != val_ty {
+                                    self.diags.push(Diagnostic::error(
+                                        value.span,
+                                        format!("expected {:?}, found {:?}", elem, val_ty),
+                                    ));
+                                }
+                            }
+                            Ty::Map => {}
+                            _ => {
                                 self.diags.push(Diagnostic::error(
-                                    value.span,
-                                    format!("expected {:?}, found {:?}", elem, val_ty),
+                                    object.span,
+                                    "index assignment requires a `List<T>` or `map`",
                                 ));
                             }
-                        } else {
-                            self.diags.push(Diagnostic::error(
-                                object.span,
-                                "index assignment requires a `List<T>`",
-                            ));
                         }
                     }
                     _ => {
@@ -600,6 +879,8 @@ impl Checker {
             ExprKind::Ident(name) => {
                 if let Some(b) = self.lookup(name) {
                     b.ty.clone()
+                } else if self.enums.contains_key(name) {
+                    Ty::Enum(name.clone())
                 } else {
                     self.diags.push(Diagnostic::error(
                         expr.span,
@@ -611,7 +892,7 @@ impl Checker {
             ExprKind::Unary { op, expr: inner } => {
                 let t = self.check_expr(inner);
                 match op {
-                    UnaryOp::Neg if matches!(t, Ty::I32 | Ty::F64 | Ty::Vec3) => t,
+                    UnaryOp::Neg if matches!(t, Ty::I32 | Ty::F64 | Ty::Vec2 | Ty::Vec3 | Ty::Color) => t,
                     UnaryOp::Not if t == Ty::Bool => Ty::Bool,
                     _ => {
                         self.diags.push(Diagnostic::error(
@@ -632,10 +913,17 @@ impl Checker {
                             Ty::Vec3
                         } else if lt == Ty::Vec3 && rt == Ty::F64 && matches!(op, BinOp::Mul) {
                             Ty::Vec3
+                        } else if lt == Ty::Vec2 && rt == Ty::Vec2 && matches!(op, BinOp::Add | BinOp::Sub)
+                        {
+                            Ty::Vec2
+                        } else if lt == Ty::Vec2 && rt == Ty::F64 && matches!(op, BinOp::Mul) {
+                            Ty::Vec2
                         } else if lt == Ty::Str && rt == Ty::Str && matches!(op, BinOp::Add) {
                             Ty::Str
                         } else if lt == rt && matches!(lt, Ty::I32 | Ty::F64) {
                             lt
+                        } else if matches!((&lt, &rt), (Ty::I32, Ty::F64) | (Ty::F64, Ty::I32)) {
+                            Ty::F64
                         } else {
                             self.diags.push(Diagnostic::error(
                                 expr.span,
@@ -678,8 +966,62 @@ impl Checker {
                 for a in args {
                     arg_tys.push(self.check_expr(a));
                 }
-                if let ExprKind::Ident(name) = &callee.kind {
-                    if let Some(sig) = self.fn_sigs.get(name).cloned() {
+                if let ExprKind::Field { object, field } = &callee.kind {
+                    let from_super = matches!(&object.kind, ExprKind::Ident(n) if n == "super");
+                    let ot = if from_super {
+                        let Some(shape) = self.current_shape.clone() else {
+                            self.diags.push(Diagnostic::error(
+                                object.span,
+                                "`super` is only valid inside a shape method",
+                            ));
+                            return Ty::Void;
+                        };
+                        let Some(parent) = self.shape_parents.get(&shape).cloned() else {
+                            self.diags.push(Diagnostic::error(
+                                object.span,
+                                format!("shape `{shape}` has no parent for `super`"),
+                            ));
+                            return Ty::Void;
+                        };
+                        Ty::Struct(parent)
+                    } else {
+                        self.check_expr(object)
+                    };
+                    if let Ty::Struct(sname) = ot {
+                        if self.methods.contains_key(&(sname.clone(), field.clone())) {
+                            if let Some(sig) = self.fn_sigs.get(&format!("{sname}.{field}")).cloned() {
+                                if arg_tys.len() != sig.params.len().saturating_sub(1) {
+                                    self.diags.push(Diagnostic::error(
+                                        expr.span,
+                                        format!(
+                                            "method `{field}` expects {} arguments, found {}",
+                                            sig.params.len().saturating_sub(1),
+                                            arg_tys.len()
+                                        ),
+                                    ));
+                                }
+                                sig.ret
+                            } else {
+                                Ty::Void
+                            }
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                expr.span,
+                                format!("unknown method `{field}` on `{sname}`"),
+                            ));
+                            Ty::Void
+                        }
+                    } else {
+                        self.diags.push(Diagnostic::error(
+                            callee.span,
+                            "method call requires a shape instance",
+                        ));
+                        Ty::Void
+                    }
+                } else if let ExprKind::Ident(name) = &callee.kind {
+                    if name == "super" {
+                        Ty::Void
+                    } else if let Some(sig) = self.fn_sigs.get(name).cloned() {
                         if name == "list_len" && arg_tys.len() == 1 {
                             if !matches!(arg_tys[0], Ty::List(_)) {
                                 self.diags.push(Diagnostic::error(
@@ -763,7 +1105,24 @@ impl Checker {
             ExprKind::Field { object, field } => {
                 let ot = self.check_expr(object);
                 match ot {
+                    Ty::Vec2 if matches!(field.as_str(), "x" | "y") => Ty::F64,
                     Ty::Vec3 if matches!(field.as_str(), "x" | "y" | "z") => Ty::F64,
+                    Ty::Color if matches!(field.as_str(), "r" | "g" | "b" | "a") => Ty::F64,
+                    Ty::Enum(ref ename) => {
+                        if self
+                            .enums
+                            .get(ename)
+                            .is_some_and(|vs| vs.contains_key(field))
+                        {
+                            Ty::I32
+                        } else {
+                            self.diags.push(Diagnostic::error(
+                                expr.span,
+                                format!("unknown variant `{}` on enum `{}`", field, ename),
+                            ));
+                            Ty::Void
+                        }
+                    }
                     Ty::Struct(ref sname) => self
                         .structs
                         .get(sname)
@@ -787,16 +1146,20 @@ impl Checker {
             ExprKind::Index { object, index } => {
                 let ot = self.check_expr(object);
                 let it = self.check_expr(index);
-                if it != Ty::I32 {
-                    self.diags
-                        .push(Diagnostic::error(index.span, "index must be `i32`"));
-                }
-                if let Ty::List(elem) = ot {
-                    *elem
-                } else {
-                    self.diags
-                        .push(Diagnostic::error(object.span, "indexing requires `List<T>`"));
-                    Ty::Void
+                match ot {
+                    Ty::List(elem) => {
+                        if it != Ty::I32 {
+                            self.diags
+                                .push(Diagnostic::error(index.span, "index must be `i32`"));
+                        }
+                        *elem
+                    }
+                    Ty::Map => Ty::F64,
+                    _ => {
+                        self.diags
+                            .push(Diagnostic::error(object.span, "indexing requires `List<T>` or `map`"));
+                        Ty::Void
+                    }
                 }
             }
             ExprKind::ListLit(items) => {
@@ -827,6 +1190,37 @@ impl Checker {
                     }
                 }
                 Ty::Vec3
+            }
+            ExprKind::Vec2Lit { x, y } => {
+                for comp in [x, y] {
+                    let t = self.check_expr(comp);
+                    if t != Ty::F64 {
+                        self.diags.push(Diagnostic::error(
+                            comp.span,
+                            "Vec2 components must be `f64`",
+                        ));
+                    }
+                }
+                Ty::Vec2
+            }
+            ExprKind::ColorLit { r, g, b, a } => {
+                for comp in [r, g, b, a] {
+                    let t = self.check_expr(comp);
+                    if t != Ty::F64 {
+                        self.diags.push(Diagnostic::error(
+                            comp.span,
+                            "Color components must be `f64`",
+                        ));
+                    }
+                }
+                Ty::Color
+            }
+            ExprKind::MapLit(entries) => {
+                for (k, v) in entries {
+                    self.check_expr(k);
+                    self.check_expr(v);
+                }
+                Ty::Map
             }
         };
         self.record(expr.span, ty)
