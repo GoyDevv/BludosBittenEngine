@@ -292,6 +292,8 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("get_gi_ambient".into(), FnSig { params: vec![], ret: Ty::F64 });
     checker.fn_sigs.insert("set_gi_range".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("get_gi_range".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_mouse_dx".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_mouse_dy".into(), FnSig { params: vec![], ret: Ty::F64 });
 
     for item in &program.items {
         match item {

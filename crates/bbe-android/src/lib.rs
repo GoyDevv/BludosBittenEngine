@@ -379,6 +379,8 @@ struct SharedEditorScene {
     navmeshes: Vec<bbe_engine::NavMesh>,
     project_action_bindings: Vec<bbe_engine::playtest::ProjectActionBinding>,
     playtest_keys_down: std::collections::HashSet<String>,
+    playtest_mouse_dx: f32,
+    playtest_mouse_dy: f32,
     pending_apk_install_path: Option<String>,
     signing_key_vault_dir: Option<std::path::PathBuf>,
     android_template_apk_path: Option<std::path::PathBuf>,
@@ -453,6 +455,8 @@ impl Default for SharedEditorScene {
             navmeshes: Vec::new(),
             project_action_bindings: Vec::new(),
             playtest_keys_down: std::collections::HashSet::new(),
+            playtest_mouse_dx: 0.0,
+            playtest_mouse_dy: 0.0,
             pending_apk_install_path: None,
             signing_key_vault_dir: None,
             android_template_apk_path: None,
@@ -2500,6 +2504,9 @@ impl SharedEditorScene {
             return None;
         }
         session.set_input(input_x, input_y, input_pressed_mask);
+        session.set_mouse_delta(self.playtest_mouse_dx, self.playtest_mouse_dy);
+        self.playtest_mouse_dx = 0.0;
+        self.playtest_mouse_dy = 0.0;
         if let Some((lp, lf)) = self.audio_listener_pose {
             crate::audio_bridge::set_native_listener(lp[0], lp[1], lp[2], lf[0], lf[1], lf[2]);
         } else if let Some(cam) = self.params.active_camera_override {

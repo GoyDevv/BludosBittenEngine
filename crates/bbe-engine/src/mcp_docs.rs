@@ -137,6 +137,7 @@ pub const DOC_BB_SCRIPT_REFERENCE: &str = r#"# BludosBittenEngine `.bb` Script L
 - `input_x() -> f64`, `input_y() -> f64`, `is_pressed(code: i32) -> f64`
 - `is_action_down(name: str) -> f64`, `is_action_just_pressed(name: str) -> f64`, `action_strength(name: str) -> f64`
 - `is_key_down(key: str) -> f64`, `is_key_just_pressed(key: str) -> f64`
+- `get_mouse_dx() -> f64`, `get_mouse_dy() -> f64` — mouse look delta accumulated since the previous frame
 - `play_sound(id: i32)`, `stop_sound(id: i32)`, `play_sound_3d(id: i32, x, y, z, vol)`, `vibrate(ms: i32, amp: f64)`
 - `nav_move_to(id: i32, x, y, z, speed)`, `nav_stop(id: i32)`, `nav_remaining(id: i32) -> f64`, `nav_add_link(ax, ay, az, bx, by, bz, bidir: i32)`
 - `ai_register(id: i32, sight_range: f64, hear_range: f64)`, `ai_notify_sound(x, y, z, loudness)`, `ai_set_peek(id, x, y, z)`, `ai_get_state(id: i32) -> i32`

@@ -246,6 +246,8 @@ pub enum HostFn {
     GetGiAmbient = 177,
     SetGiRange = 178,
     GetGiRange = 179,
+    GetMouseDx = 180,
+    GetMouseDy = 181,
 }
 
 #[inline]
