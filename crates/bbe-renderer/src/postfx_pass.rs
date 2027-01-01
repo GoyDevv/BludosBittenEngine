@@ -2779,7 +2779,6 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
                     n_gi = -n_gi;
                 }
             }
-            let ign_gi = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
             let gi_radius = clamp(postfx.gi_params_a.y, 0.5, 20.0);
             let gi_steps = i32(clamp(postfx.gi_params_a.z, 4.0, 16.0));
             let gi_sat = clamp(postfx.gi_params_a.w, 0.0, 2.5);
@@ -2789,15 +2788,16 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
                 let max_uv_rad = clamp(gi_radius / max(z_c * proj_xy.y * 2.0, 0.5), 0.03, 0.38);
                 var indirect_accum = vec3<f32>(0.0);
                 var hit_weight = 0.0;
-                for (var d_i = 0; d_i < 6; d_i = d_i + 1) {
-                    let ang = (f32(d_i) + ign_gi) * 1.0471975;
+                // Deterministic 8-direction smooth gather (zero per-pixel IGN cross-hatch noise).
+                for (var d_i = 0; d_i < 8; d_i = d_i + 1) {
+                    let ang = (f32(d_i) + 0.37) * 0.78539816;
                     let r_dir = vec2<f32>(cos(ang), sin(ang));
                     var dir_hit = false;
                     for (var s_i = 1; s_i <= 12; s_i = s_i + 1) {
                         if (s_i > gi_steps) {
                             break;
                         }
-                        let frac = (f32(s_i) - 0.35 + ign_gi * 0.5) / f32(gi_steps);
+                        let frac = (f32(s_i) - 0.25) / f32(gi_steps);
                         let s_local = local_uv + r_dir * (max_uv_rad * frac * frac);
                         if (s_local.x < 0.005 || s_local.x > 0.995 || s_local.y < 0.005 || s_local.y > 0.995) {
                             break;
@@ -2844,7 +2844,7 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
                 hdr = hdr + gi_avg * albedo_est * gi_int * 0.85;
             }
 
-            if (gi_spec_int > 0.001) {
+            if (gi_spec_int > 0.001 && n_gi.y > -0.35) {
                 let refl_v = reflect(-v_dir, n_gi);
                 if (refl_v.z < 0.85) {
                     let step_len = (gi_radius * 0.65) / 14.0;
@@ -2873,9 +2873,17 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
                             let edge = min(min(r_local.x, 1.0 - r_local.x), min(r_local.y, 1.0 - r_local.y));
                             let edge_fade = smoothstep(0.01, 0.14, edge);
                             let ndotv = clamp(dot(n_gi, v_dir), 0.0, 1.0);
-                            let fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);
-                            ssr_col = min(max(textureSampleLevel(t_hdr, s_linear, r_uv, 0.0).rgb, vec3<f32>(0.0)), vec3<f32>(6.0));
-                            ssr_w = edge_fade * fresnel * gi_spec_int * 0.65;
+                            let fresnel = 0.04 + 0.55 * pow(1.0 - ndotv, 5.0);
+                            let ssr_off = tx * 2.0;
+                            let ssr_avg = (
+                                textureSampleLevel(t_hdr, s_linear, r_uv, 0.0).rgb
+                                + textureSampleLevel(t_hdr, s_linear, clamp_vp_uv(r_uv + vec2<f32>(ssr_off.x, 0.0)), 0.0).rgb
+                                + textureSampleLevel(t_hdr, s_linear, clamp_vp_uv(r_uv - vec2<f32>(ssr_off.x, 0.0)), 0.0).rgb
+                                + textureSampleLevel(t_hdr, s_linear, clamp_vp_uv(r_uv + vec2<f32>(0.0, ssr_off.y)), 0.0).rgb
+                                + textureSampleLevel(t_hdr, s_linear, clamp_vp_uv(r_uv - vec2<f32>(0.0, ssr_off.y)), 0.0).rgb
+                            ) * 0.2;
+                            ssr_col = min(max(ssr_avg, vec3<f32>(0.0)), vec3<f32>(4.5));
+                            ssr_w = edge_fade * fresnel * gi_spec_int * 0.45;
                             break;
                         }
                     }

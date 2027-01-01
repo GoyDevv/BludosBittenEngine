@@ -14334,7 +14334,11 @@ fn build_postfx_uniform(
         far_plane,
         pre_transform_mat: [1.0, 0.0, 0.0, 1.0],
         gi_params_a: [
-            params.gi_intensity.clamp(0.0, 4.0),
+            if params.env_gi.enabled {
+                0.0
+            } else {
+                params.gi_intensity.clamp(0.0, 4.0)
+            },
             params.gi_radius.clamp(0.5, 20.0),
             (params.gi_ray_steps.clamp(4, 16)) as f32,
             params.gi_bounce_saturation.clamp(0.0, 2.5),
@@ -14361,7 +14365,11 @@ fn build_postfx_uniform(
                 (ty * asp, ty)
             };
             [
-                params.gi_specular_intensity.clamp(0.0, 2.0),
+                if params.env_gi.enabled {
+                    0.0
+                } else {
+                    params.gi_specular_intensity.clamp(0.0, 2.0)
+                },
                 params.gi_sky_fallback.clamp(0.0, 2.0),
                 px,
                 py,
