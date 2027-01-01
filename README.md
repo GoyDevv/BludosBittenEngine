@@ -80,6 +80,8 @@ cargo build --release -p bbe-desktop --bins
 ./target/release/bbe-game examples/physics_demo.bbpak
 ```
 
+Optional flags: `--width`, `--height`, `--frames N`, `--project NAME`, `--fullscreen`. `F11` or `Alt+Enter` toggles borderless fullscreen. If the default audio device cannot open, the player tries the other output devices and stays silent when none work.
+
 `examples/physics_demo.bbpak` is the built-in 3D physics template (ground, falling crate, and bouncing sphere). To regenerate it from that template:
 
 ```bash

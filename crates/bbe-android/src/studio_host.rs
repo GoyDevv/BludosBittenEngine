@@ -5243,6 +5243,17 @@ impl StudioHost {
             123 => Some(egui::Key::End),
             92 => Some(egui::Key::PageUp),
             93 => Some(egui::Key::PageDown),
+            55 => Some(egui::Key::Comma),
+            56 => Some(egui::Key::Period),
+            68 => Some(egui::Key::Backtick),
+            69 => Some(egui::Key::Minus),
+            70 => Some(egui::Key::Equals),
+            71 => Some(egui::Key::OpenBracket),
+            72 => Some(egui::Key::CloseBracket),
+            73 => Some(egui::Key::Backslash),
+            74 => Some(egui::Key::Semicolon),
+            75 => Some(egui::Key::Quote),
+            76 => Some(egui::Key::Slash),
             _ => None,
         }
     }
@@ -12431,6 +12442,14 @@ pub(crate) fn desktop_push_text(text: String) {
 pub(crate) fn desktop_focus_lost() {
     crate::input_queue::global_input_queue()
         .push(crate::input_queue::QueuedInputEvent::ClearTextFocus);
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_cursor_left() {
+    if let Ok(mut host) = studio_host().lock() {
+        host.mouse_cursor_px = None;
+        host.pending_events.push(egui::Event::PointerGone);
+    }
 }
 
 #[cfg(not(target_os = "android"))]
