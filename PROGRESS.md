@@ -1,6 +1,17 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
+## Current Status: Voxel GI hitch removal and Performance live budget (`TESTED` host)
+
+- `TESTED`: Camera-walk GI CPU cost stays near 0.02 ms after the first async solve.
+- `TESTED`: Converged Indoor stills match `main` at 99 dB PSNR / 1.0 SSIM; the earlier 21 dB gap was unmatched walk/toggle frames.
+- `TESTED`: Performance uses a cheaper live SH/diffusion budget, then refines to Indoor quality; idle GPU walk was 33.5 FPS vs Indoor 26.7 FPS on llvmpipe.
+- `TESTED`: Temporal SH+radiance step is ~1.3–1.9 ms. Full build/relight remain ~1.0–1.8 s off-thread.
+- `TESTED`: Export/template workflow changes were reverted from this branch to avoid colliding with the export-system work.
+- `TESTED`: `cargo test --workspace` green.
+- `UNVERIFIED`: Physical GPU timings. Sandbox numbers are Lavapipe + llvmpipe.
+- Next: on-device GI walk/light-toggle check.
+
+## Previous Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).

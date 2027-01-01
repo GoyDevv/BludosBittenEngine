@@ -4849,6 +4849,7 @@ impl StudioHost {
             ambient: egi.ambient.clamp(0.0, 1.5),
             ambient_color: egi.ambient_color,
             probe_range: egi.probe_range.clamp(6.0, 64.0),
+            fast_live: egi.preset_id == 6,
         };
         params.lens_distortion = if pp.lens_distortion_enabled {
             pp.lens_distortion.clamp(-1.0, 1.0)

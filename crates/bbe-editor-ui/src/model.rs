@@ -3746,6 +3746,8 @@ pub struct GlobalIlluminationSettings {
     pub ambient: f32,
     pub ambient_color: [f32; 3],
     pub probe_range: f32,
+    #[serde(default)]
+    pub preset_id: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3784,6 +3786,15 @@ impl GiPreset {
 
 impl GlobalIlluminationSettings {
     pub fn apply_preset(&mut self, preset: GiPreset) {
+        self.preset_id = match preset {
+            GiPreset::Studio => 1,
+            GiPreset::Outdoor => 2,
+            GiPreset::Indoor => 3,
+            GiPreset::Torchlight => 4,
+            GiPreset::Cinematic => 5,
+            GiPreset::Performance => 6,
+            GiPreset::Custom => 0,
+        };
         match preset {
             GiPreset::Studio => {
                 self.enabled = true;
@@ -3847,22 +3858,52 @@ impl GlobalIlluminationSettings {
             }
             GiPreset::Performance => {
                 self.enabled = true;
-                self.intensity = 1.00;
-                self.bounce_strength = 0.65;
-                self.multi_bounce = false;
-                self.sky_strength = 0.60;
-                self.sun_bounce = 1.80;
-                self.ground_factor = 0.40;
-                self.bounce_albedo = 0.60;
-                self.ambient = 0.10;
-                self.probe_range = 10.0;
+                self.intensity = 1.25;
+                self.bounce_strength = 1.05;
+                self.multi_bounce = true;
+                self.sky_strength = 0.35;
+                self.sun_bounce = 1.60;
+                self.ground_factor = 0.50;
+                self.bounce_albedo = 0.80;
+                self.ambient = 0.05;
+                self.probe_range = 14.0;
             }
             GiPreset::Custom => {}
         }
     }
 
     pub fn detect_preset(&self) -> GiPreset {
+        let tagged = match self.preset_id {
+            1 => Some(GiPreset::Studio),
+            2 => Some(GiPreset::Outdoor),
+            3 => Some(GiPreset::Indoor),
+            4 => Some(GiPreset::Torchlight),
+            5 => Some(GiPreset::Cinematic),
+            6 => Some(GiPreset::Performance),
+            _ => None,
+        };
         let approx = |a: f32, b: f32| (a - b).abs() < 0.015;
+        let matches = |preset: GiPreset| {
+            let mut probe = self.clone();
+            let keep_id = probe.preset_id;
+            probe.apply_preset(preset);
+            probe.preset_id = keep_id;
+            self.enabled == probe.enabled
+                && self.multi_bounce == probe.multi_bounce
+                && approx(self.intensity, probe.intensity)
+                && approx(self.bounce_strength, probe.bounce_strength)
+                && approx(self.sky_strength, probe.sky_strength)
+                && approx(self.sun_bounce, probe.sun_bounce)
+                && approx(self.ground_factor, probe.ground_factor)
+                && approx(self.bounce_albedo, probe.bounce_albedo)
+                && approx(self.ambient, probe.ambient)
+                && approx(self.probe_range, probe.probe_range)
+        };
+        if let Some(p) = tagged {
+            if matches(p) {
+                return p;
+            }
+        }
         for &p in GiPreset::SELECTABLE {
             let mut probe = self.clone();
             probe.apply_preset(p);
@@ -3898,6 +3939,7 @@ impl Default for GlobalIlluminationSettings {
             ambient: 0.12,
             ambient_color: [0.55, 0.62, 0.75],
             probe_range: 24.0,
+            preset_id: 0,
         }
     }
 }
