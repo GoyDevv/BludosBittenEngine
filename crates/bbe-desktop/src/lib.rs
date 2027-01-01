@@ -489,6 +489,7 @@ impl ApplicationHandler for DesktopApp {
         self.boot_engine();
         let attrs = Window::default_attributes()
             .with_title(self.opts.title.clone())
+            .with_visible(false)
             .with_inner_size(LogicalSize::new(
                 self.opts.width as f64,
                 self.opts.height as f64,
@@ -640,6 +641,11 @@ impl ApplicationHandler for DesktopApp {
                 let status = bbe_android::desktop_api::render(nanos);
                 if status < 0 {
                     eprintln!("bbe-desktop: render failed with status {status}");
+                }
+                if let Some(window) = &self.window
+                    && !window.is_visible().unwrap_or(true)
+                {
+                    window.set_visible(true);
                 }
                 if (status & bbe_android::desktop_api::FRAME_STATUS_SHOULD_STOP_AUDIO) != 0 {
                     bbe_android::desktop_api::stop_audio();

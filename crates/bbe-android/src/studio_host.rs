@@ -911,6 +911,7 @@ struct StudioHost {
     mcp_initialized: bool,
     mcp_last_stats_key: (u64, bool, bool, u64, u64),
     standalone_booted: bool,
+    framed_scene_key: Option<(String, String)>,
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
     active_window: usize,
@@ -1002,6 +1003,7 @@ impl StudioHost {
             mcp_initialized: false,
             mcp_last_stats_key: (u64::MAX, false, false, 0, 0),
             standalone_booted: false,
+            framed_scene_key: None,
             renderer: None,
             #[cfg(target_os = "android")]
             active_window: 0,
@@ -4483,6 +4485,62 @@ impl StudioHost {
             self.ui.canvas_2d_zoom = zoom;
             self.ui.canvas_2d_pan = egui::vec2(-cx * zoom, -cy * zoom);
         }
+    }
+
+    /// Frame the editor camera on the opened scene so elevated template meshes
+    /// (the 3D physics crate and sphere) are inside the view, not only their shadows.
+    fn maybe_frame_opened_scene(&mut self, scene: &mut super::SharedEditorScene) {
+        if self.ui.playtest_running
+            || self.ui.standalone_game_mode
+            || self.ui.is_project_loading()
+            || self.ui.workspace_mode == WorkspaceMode::Mode2D
+        {
+            return;
+        }
+        let Some(project) = self.ui.active_project.clone() else {
+            return;
+        };
+        let key = (project, self.ui.active_scene_name.clone());
+        if self.framed_scene_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.framed_scene_key = Some(key);
+
+        let has_subject = self.ui.scene.nodes.iter().any(|node| {
+            node.kind.is_3d_mesh()
+                && node.kind != NodeKind::Plane
+                && self.ui.scene.is_effectively_visible(node.id)
+        });
+        let mut bounds: Option<(Vec3, Vec3)> = None;
+        for node in &self.ui.scene.nodes {
+            if !self.ui.scene.is_effectively_visible(node.id) || !node.kind.is_3d_mesh() {
+                continue;
+            }
+            if has_subject && node.kind == NodeKind::Plane {
+                continue;
+            }
+            self.accumulate_leaf_node_bounds(node.id, &scene.custom_mesh_bounds, &mut bounds);
+        }
+        let Some((bmin, bmax)) = bounds else {
+            return;
+        };
+        if !bmin.is_finite() || !bmax.is_finite() {
+            return;
+        }
+        let center = (bmin + bmax) * 0.5;
+        let radius = ((bmax - bmin).length() * 0.5).max(0.25);
+        if !center.is_finite() || !radius.is_finite() {
+            return;
+        }
+        let dist = scene
+            .params
+            .framing_distance_for_radius(radius, self.viewport_aspect());
+        scene.params.camera_target = center.to_array();
+        scene.params.camera_dist = dist;
+        scene.params.focus_target_goal = None;
+        scene.params.focus_distance_goal = None;
+        self.ui.camera_dist = dist;
+        self.ui.viewport_camera_target = scene.params.camera_target;
     }
 
     fn viewport_aspect(&self) -> f32 {
@@ -10729,6 +10787,7 @@ impl StudioHost {
                 self.viewport_rect_px = None;
                 scene.aspect = screen_w as f32 / screen_h as f32;
             }
+            self.maybe_frame_opened_scene(&mut scene);
             PLAYTEST_RUNNING_ATOMIC.store(
                 self.ui.playtest_running,
                 std::sync::atomic::Ordering::Relaxed,
@@ -12404,7 +12463,7 @@ pub(crate) fn desktop_back() -> bool {
 mod tests {
     use super::StudioHost;
     use crate::SharedEditorScene;
-    use bbe_editor_ui::{NodeKind, StudioAction};
+    use bbe_editor_ui::{NodeKind, SceneDocument, StudioAction};
 
     #[test]
     fn studio_host_handles_events_and_renders_frame() {
@@ -12595,6 +12654,23 @@ mod tests {
             });
         });
         assert!(text_output.platform_output.ime.is_some());
+    }
+
+    #[test]
+    fn opening_physics_scene_frames_elevated_meshes() {
+        let mut host = StudioHost::new();
+        host.ui.active_project = Some("PhysicsDemo".to_string());
+        host.ui.active_scene_name = "Main".to_string();
+        host.ui.scene = SceneDocument::from_template("Main", "3d_physics");
+        let mut scene = SharedEditorScene::default();
+        assert!((scene.params.camera_target[1] - 0.5).abs() < 1e-4);
+        host.maybe_frame_opened_scene(&mut scene);
+        assert!(
+            scene.params.camera_target[1] > 2.0,
+            "physics crate and sphere sit above the default camera target, got {:?}",
+            scene.params.camera_target
+        );
+        assert!(scene.params.camera_dist > 4.6);
     }
 
     #[test]

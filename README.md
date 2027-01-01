@@ -60,7 +60,7 @@ See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCH
 ## Building from Source
 
 ### Prerequisites
-- Rust stable + `cargo-ndk 4.1.2` (`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`)
+- Rust 1.90 or newer (`rust-version` in `Cargo.toml`, pinned by `rust-toolchain.toml`) + `cargo-ndk 4.1.2` (`aarch64-linux-android`, `armv7-linux-androideabi`, `x86_64-linux-android`)
 - JDK 17, Gradle 9.9.4, Android SDK `platforms;android-37.2`, Build-Tools `36.0.0`, NDK `28.2.13676358`
 
 ### Host Tests
@@ -77,7 +77,13 @@ sudo apt-get update && sudo apt-get install -y \
 
 cargo build --release -p bbe-desktop --bins
 ./target/release/bbe-studio
-./target/release/bbe-game path/to/game.bbpak
+./target/release/bbe-game examples/physics_demo.bbpak
+```
+
+`examples/physics_demo.bbpak` is the built-in 3D physics template (ground, falling crate, and bouncing sphere). To regenerate it from that template:
+
+```bash
+cargo run --release -p bbe-desktop --bin bbe-game -- --export-sample examples/physics_demo.bbpak
 ```
 
 Projects, settings, and crash logs live under XDG directories (`~/.local/share/BludosBittenEngine`, `~/.config/BludosBittenEngine`, `~/.cache/BludosBittenEngine`).
