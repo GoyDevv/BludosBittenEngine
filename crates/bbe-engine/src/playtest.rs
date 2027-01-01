@@ -466,6 +466,7 @@ pub struct PlaytestSession {
     save_store: crate::save_system::SaveStore,
     pending_scene_name: Option<String>,
     pending_instances: Vec<(String, [f32; 3], u32)>,
+    node_physics: HashMap<u64, PhysicsBodyConfig>,
     active_camera_id: Option<u64>,
     last_step_dt: f32,
     triggers: Vec<TriggerZoneConfig>,
@@ -554,13 +555,16 @@ impl PlaytestSession {
         let mut node_rotations = HashMap::with_capacity(snapshots.len());
         let mut node_scales = HashMap::with_capacity(snapshots.len());
         let mut node_collision_groups = HashMap::with_capacity(snapshots.len());
+        let mut node_physics = HashMap::with_capacity(snapshots.len());
         for snap in &snapshots {
+            node_physics.insert(snap.id, snap.physics.clone());
             vm.set_host_position(snap.id, snap.position);
             vm.set_host_rotation(snap.id, snap.rotation_deg);
             vm.set_host_scale(snap.id, snap.scale);
             node_positions.insert(snap.id, snap.position);
             node_rotations.insert(snap.id, snap.rotation_deg);
             node_scales.insert(snap.id, snap.scale);
+            seed_physics_props(&mut vm, snap.id, &snap.physics);
             node_collision_groups.insert(
                 snap.id,
                 (
@@ -769,6 +773,7 @@ impl PlaytestSession {
             save_store: crate::save_system::SaveStore::default(),
             pending_scene_name: None,
             pending_instances: Vec::new(),
+            node_physics,
             active_camera_id: None,
             last_step_dt: 1.0 / 60.0,
             triggers: Vec::new(),
@@ -2106,6 +2111,25 @@ impl PlaytestSession {
                         ns.vm.set_host_position(nid, *pos);
                         ns.vm.set_host_node_name(name.clone(), nid);
                         ns.vm.set_host_next_spawn_id(self.next_spawn_id);
+                    }
+                }
+                HostCommand::SetNodePropNum { node_id, key, value } => {
+                    let nid = u64::from(*node_id);
+                    self.vm.set_host_prop_num(nid, key.clone(), *value);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_prop_num(nid, key.clone(), *value);
+                    }
+                    if key.starts_with("collider.") {
+                        if let Some(cfg) = self.node_physics.get_mut(&nid) {
+                            apply_collider_prop(cfg, key, *value);
+                        }
+                    }
+                }
+                HostCommand::SetNodePropText { node_id, key, value } => {
+                    let nid = u64::from(*node_id);
+                    self.vm.set_host_prop_text(nid, key.clone(), value.clone());
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_prop_text(nid, key.clone(), value.clone());
                     }
                 }
                 HostCommand::EmitSignal { name, value } => {
@@ -4168,6 +4192,106 @@ pub fn default_user_data_dir(project_name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join("bbe").join(project_name)
 }
 
+fn seed_physics_props(vm: &mut Vm, id: u64, physics: &PhysicsBodyConfig) {
+    let pairs = [
+        ("collider.enabled", if physics.enabled { 1.0 } else { 0.0 }),
+        ("collider.body_type", f64::from(physics.body_type)),
+        ("collider.mass", f64::from(physics.mass)),
+        ("collider.restitution", f64::from(physics.restitution)),
+        ("collider.gravity_scale", f64::from(physics.gravity_scale)),
+        ("collider.friction", f64::from(physics.friction)),
+        ("collider.linear_damping", f64::from(physics.linear_damping)),
+        ("collider.angular_damping", f64::from(physics.angular_damping)),
+        ("collider.ccd", if physics.ccd_enabled { 1.0 } else { 0.0 }),
+        ("collider.lock_rotation", if physics.lock_rotation { 1.0 } else { 0.0 }),
+        ("collider.freeze_position_x", if physics.freeze_position[0] { 1.0 } else { 0.0 }),
+        ("collider.freeze_position_y", if physics.freeze_position[1] { 1.0 } else { 0.0 }),
+        ("collider.freeze_position_z", if physics.freeze_position[2] { 1.0 } else { 0.0 }),
+        ("collider.freeze_rotation_x", if physics.freeze_rotation[0] { 1.0 } else { 0.0 }),
+        ("collider.freeze_rotation_y", if physics.freeze_rotation[1] { 1.0 } else { 0.0 }),
+        ("collider.freeze_rotation_z", if physics.freeze_rotation[2] { 1.0 } else { 0.0 }),
+        ("collider.can_sleep", if physics.can_sleep { 1.0 } else { 0.0 }),
+        ("collider.dominance", f64::from(physics.dominance_group)),
+        ("collider.shape_enabled", if physics.collider_enabled { 1.0 } else { 0.0 }),
+        ("collider.shape", f64::from(physics.collider_shape)),
+        ("collider.size_x", f64::from(physics.collider_size[0])),
+        ("collider.size_y", f64::from(physics.collider_size[1])),
+        ("collider.size_z", f64::from(physics.collider_size[2])),
+        ("collider.radius", f64::from(physics.collider_radius)),
+        ("collider.height", f64::from(physics.collider_height)),
+        ("collider.offset_x", f64::from(physics.collider_offset[0])),
+        ("collider.offset_y", f64::from(physics.collider_offset[1])),
+        ("collider.offset_z", f64::from(physics.collider_offset[2])),
+        ("collider.layer", f64::from(physics.collision_layer)),
+        ("collider.mask", f64::from(physics.collision_mask)),
+        ("collider.sensor", if physics.is_sensor { 1.0 } else { 0.0 }),
+        ("collider.character", if physics.is_character_body { 1.0 } else { 0.0 }),
+        ("collider.character_shape", f64::from(physics.character_shape)),
+        ("collider.character_radius", f64::from(physics.character_radius)),
+        ("collider.character_height", f64::from(physics.character_height)),
+        ("collider.character_offset_x", f64::from(physics.character_offset[0])),
+        ("collider.character_offset_y", f64::from(physics.character_offset[1])),
+        ("collider.character_offset_z", f64::from(physics.character_offset[2])),
+        ("collider.slope_limit", f64::from(physics.character_slope_limit_deg)),
+        ("collider.step_height", f64::from(physics.character_step_height)),
+        ("collider.snap_distance", f64::from(physics.character_snap_distance)),
+        ("collider.skin_width", f64::from(physics.character_skin_width)),
+        ("collider.push_force", f64::from(physics.character_push_force)),
+    ];
+    for (key, value) in pairs {
+        vm.set_host_prop_num(id, key, value);
+    }
+}
+
+fn apply_collider_prop(cfg: &mut PhysicsBodyConfig, key: &str, value: f64) {
+    match key {
+        "collider.enabled" => cfg.enabled = value != 0.0,
+        "collider.body_type" => cfg.body_type = value as u8,
+        "collider.mass" => cfg.mass = value as f32,
+        "collider.restitution" => cfg.restitution = value as f32,
+        "collider.gravity_scale" => cfg.gravity_scale = value as f32,
+        "collider.friction" => cfg.friction = value as f32,
+        "collider.linear_damping" => cfg.linear_damping = value as f32,
+        "collider.angular_damping" => cfg.angular_damping = value as f32,
+        "collider.ccd" => cfg.ccd_enabled = value != 0.0,
+        "collider.lock_rotation" => cfg.lock_rotation = value != 0.0,
+        "collider.freeze_position_x" => cfg.freeze_position[0] = value != 0.0,
+        "collider.freeze_position_y" => cfg.freeze_position[1] = value != 0.0,
+        "collider.freeze_position_z" => cfg.freeze_position[2] = value != 0.0,
+        "collider.freeze_rotation_x" => cfg.freeze_rotation[0] = value != 0.0,
+        "collider.freeze_rotation_y" => cfg.freeze_rotation[1] = value != 0.0,
+        "collider.freeze_rotation_z" => cfg.freeze_rotation[2] = value != 0.0,
+        "collider.can_sleep" => cfg.can_sleep = value != 0.0,
+        "collider.dominance" => cfg.dominance_group = value as i8,
+        "collider.shape_enabled" => cfg.collider_enabled = value != 0.0,
+        "collider.shape" => cfg.collider_shape = value as u8,
+        "collider.size_x" => cfg.collider_size[0] = value as f32,
+        "collider.size_y" => cfg.collider_size[1] = value as f32,
+        "collider.size_z" => cfg.collider_size[2] = value as f32,
+        "collider.radius" => cfg.collider_radius = value as f32,
+        "collider.height" => cfg.collider_height = value as f32,
+        "collider.offset_x" => cfg.collider_offset[0] = value as f32,
+        "collider.offset_y" => cfg.collider_offset[1] = value as f32,
+        "collider.offset_z" => cfg.collider_offset[2] = value as f32,
+        "collider.layer" => cfg.collision_layer = value as u32,
+        "collider.mask" => cfg.collision_mask = value as u32,
+        "collider.sensor" => cfg.is_sensor = value != 0.0,
+        "collider.character" => cfg.is_character_body = value != 0.0,
+        "collider.character_shape" => cfg.character_shape = value as u8,
+        "collider.character_radius" => cfg.character_radius = value as f32,
+        "collider.character_height" => cfg.character_height = value as f32,
+        "collider.character_offset_x" => cfg.character_offset[0] = value as f32,
+        "collider.character_offset_y" => cfg.character_offset[1] = value as f32,
+        "collider.character_offset_z" => cfg.character_offset[2] = value as f32,
+        "collider.slope_limit" => cfg.character_slope_limit_deg = value as f32,
+        "collider.step_height" => cfg.character_step_height = value as f32,
+        "collider.snap_distance" => cfg.character_snap_distance = value as f32,
+        "collider.skin_width" => cfg.character_skin_width = value as f32,
+        "collider.push_force" => cfg.character_push_force = value as f32,
+        _ => {}
+    }
+}
+
 fn lookup_hook(module: &CompiledModule, name: &str) -> Option<(u16, u8)> {
     let &id = module.fn_lookup.get(name)?;
     Some((id, module.functions[id as usize].arity))
@@ -6188,6 +6312,38 @@ on repeat(dt) {
             err.contains("line") || err.contains(":") || err.contains("on_repeat"),
             "error should include location, got {err}"
         );
+    }
+
+    #[test]
+    fn playtest_dedicated_collider_particle_ui_roundtrip() {
+        let script = r#"
+on ready {
+    set_collider_mass(1, 3.25)
+    set_collider_friction(1, 0.15)
+    set_particle_emission_rate(1, 33.0)
+    set_ui_opacity(1, 0.4)
+    set_ui_text(1, "Hi")
+}
+on update(dt) {
+    set_var("mass", get_collider_mass(1))
+    set_var("friction", get_collider_friction(1))
+    set_var("rate", get_particle_emission_rate(1))
+    set_var("opacity", get_ui_opacity(1))
+}
+"#;
+        let snaps = vec![TransformSnapshot {
+            id: 1,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics: PhysicsBodyConfig::default(),
+        }];
+        let mut session = PlaytestSession::start(script, snaps).expect("start");
+        session.step(1.0 / 60.0).expect("step");
+        assert_eq!(session.script_var("mass"), Some(3.25));
+        assert_eq!(session.script_var("friction"), Some(0.15));
+        assert_eq!(session.script_var("rate"), Some(33.0));
+        assert_eq!(session.script_var("opacity"), Some(0.4));
     }
 
     #[test]

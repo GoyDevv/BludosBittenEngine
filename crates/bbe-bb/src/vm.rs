@@ -77,6 +77,7 @@ const OP_VEC2_NEW: u8 = Op::Vec2New as u8;
 const OP_COLOR_NEW: u8 = Op::ColorNew as u8;
 const OP_SIMD_FIELD: u8 = Op::SimdField as u8;
 const OP_CALL_METHOD: u8 = Op::CallMethod as u8;
+const OP_CALL_SUPER: u8 = Op::CallSuper as u8;
 
 fn numeric_f64(v: Value) -> f64 {
     if v.is_f64() {
@@ -178,6 +179,8 @@ pub enum HostCommand {
     InstanceScene { name: String, pos: [f32; 3] },
     ProjectSetNum { key: String, value: f64 },
     ProjectSetText { key: String, value: String },
+    SetNodePropNum { node_id: u32, key: String, value: f64 },
+    SetNodePropText { node_id: u32, key: String, value: String },
 }
 
 pub type HostRaycastFn<'a> = &'a dyn Fn([f32; 3], [f32; 3], f32, f32) -> Option<(u64, f32)>;
@@ -624,7 +627,7 @@ impl Vm {
             }
             "camera.fov" => f64::from(self.host_fov.get(&id).copied().unwrap_or(60.0)),
             "light.intensity" => f64::from(self.host_light_intensity.get(&id).copied().unwrap_or(1.0)),
-            _ => 0.0,
+            other => crate::fields::default_field_num(other),
         }
     }
 
@@ -674,6 +677,16 @@ impl Vm {
                     volume: value as f32,
                 });
             }
+            key if key.starts_with("collider.")
+                || key.starts_with("particle.")
+                || key.starts_with("ui.") =>
+            {
+                self.host_commands.push(HostCommand::SetNodePropNum {
+                    node_id: id as u32,
+                    key: key.to_string(),
+                    value,
+                });
+            }
             "material.metallic" | "material.roughness" => {
                 let metallic = self
                     .host_props_num
@@ -701,6 +714,10 @@ impl Vm {
 
     pub fn set_host_prop_num(&mut self, id: u64, key: impl Into<String>, value: f64) {
         self.host_props_num.insert((id, key.into()), value);
+    }
+
+    pub fn set_host_prop_text(&mut self, id: u64, key: impl Into<String>, value: impl Into<String>) {
+        self.host_props_text.insert((id, key.into()), value.into());
     }
 
     pub fn host_signal_handler(&self, name: &str) -> Option<&str> {
@@ -1461,7 +1478,8 @@ impl Vm {
                     self.active_reg_top = (new_base + callee_max).min(self.regs.len());
                     code = unsafe { (*funcs.add(callee_id)).code.as_ptr() };
                 }
-                OP_CALL_METHOD => {
+                OP_CALL_METHOD | OP_CALL_SUPER => {
+                    let from_super = decode_op(ins) == OP_CALL_SUPER;
                     let name_idx = unsafe { *code.add(pc) } as usize;
                     pc += 1;
                     let arg_base = unsafe { *code.add(pc) } as usize;
@@ -1480,7 +1498,11 @@ impl Vm {
                         .get(name_idx)
                         .cloned()
                         .unwrap_or_default();
-                    let mut cursor = Some(proto);
+                    let mut cursor = if from_super {
+                        self.module.structs.get(proto as usize).and_then(|s| s.parent)
+                    } else {
+                        Some(proto)
+                    };
                     let mut callee_id = None;
                     while let Some(pid) = cursor {
                         if let Some(found) = self
@@ -3397,7 +3419,12 @@ impl Vm {
                         x if x == HostFn::SetPropText as u8 => {
                             let key = self.host_string_at(base + b + 1);
                             let v = self.host_string_at(base + b + 2);
-                            self.host_props_text.insert((id_u64, key), v);
+                            self.host_props_text.insert((id_u64, key.clone()), v.clone());
+                            self.host_commands.push(HostCommand::SetNodePropText {
+                                node_id: id_u64 as u32,
+                                key,
+                                value: v,
+                            });
                             *regs.add(base + a) = Value::NIL;
                         }
                         x if x == HostFn::CreateNode as u8 => {
@@ -4694,8 +4721,7 @@ shape Entity {
 shape Player : Entity {
     speed: num
     act damage(amount) {
-        self.hp = self.hp - amount * 0.5
-        give self.hp
+        give super.damage(amount * 0.5)
     }
 }
 fn main() -> f64 {
@@ -4714,5 +4740,31 @@ fn main() -> f64 {
         vm.set_host_position(1, [0.0, 0.0, 0.0]);
         let ret = vm.call("main", &[]).expect("run").as_f64_unchecked();
         assert!((ret - (90.0 + 3.5 + 2.0 + 75.0 + 0.4 + 0.8)).abs() < 1e-4, "got {ret}");
+    }
+
+    #[test]
+    fn bb_dedicated_collider_particle_ui_fields() {
+        let src = r#"
+fn main() -> f64 {
+    set_collider_mass(1, 4.5)
+    set_collider_friction(1, 0.2)
+    set_collider_sensor(1, 1.0)
+    set_particle_emission_rate(1, 40.0)
+    set_particle_playing(1, 0.0)
+    set_particle_flipbook_texture(1, "spark.png")
+    set_ui_opacity(1, 0.5)
+    set_ui_font_size(1, 22.0)
+    set_ui_image_path(1, "icon.png")
+    set_prop_num(1, "ui.width", 200.0)
+    return get_collider_mass(1) + get_collider_friction(1) + get_collider_sensor(1) + get_particle_emission_rate(1) + get_particle_playing(1) + get_ui_opacity(1) + get_ui_font_size(1) + get_prop_num(1, "ui.width")
+}
+"#;
+        let module = compile_source(src).expect("compile dedicated fields");
+        let mut vm = Vm::new(module);
+        let ret = vm.call("main", &[]).expect("run").as_f64_unchecked();
+        assert!((ret - (4.5 + 0.2 + 1.0 + 40.0 + 0.0 + 0.5 + 22.0 + 200.0)).abs() < 1e-4, "got {ret}");
+        let cmds = vm.drain_host_commands();
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetNodePropNum { key, value, .. } if key == "collider.mass" && (*value - 4.5).abs() < 1e-6)));
+        assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetNodePropText { key, value, .. } if key == "ui.image_path" && value == "icon.png")));
     }
 }

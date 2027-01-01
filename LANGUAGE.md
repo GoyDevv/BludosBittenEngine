@@ -38,7 +38,7 @@ BludosBitten (`.bb`) is an original, beginner-friendly game scripting language d
 - **Readable Logic**: `and`, `or`, `not`, `is` (`==`), `isnt` (`!=`) with short-circuit evaluation for `and` and `or`.
 - **Compound Assignment**: `+=`, `-=`, `*=`, `/=`.
 - **Data Shapes**: `shape Player { ... }` defines structured data. Construct with `Player(...)` and read/write fields with `p.hp`.
-- **Methods and inheritance**: `shape Player : Entity { act damage(amount) { ... } }` and call `p.damage(10.0)`. Child constructors take parent fields first.
+- **Methods and inheritance**: `shape Player : Entity { act damage(amount) { ... } }` and call `p.damage(10.0)`. Child constructors take parent fields first. Inside a child method, `super.damage(amount)` calls the parent implementation.
 - **Top-level state**: `bite` / `lock` / `export` declarations persist across hooks.
 - **Enums**: `enum Mode { Idle, Walk, Run }` exposes `Mode.Idle` and bare variant names.
 - **Maps**: `{ "coins": 3.0 }` plus `bag["coins"]`, `map_len`, `map_keys`.

@@ -74,6 +74,7 @@ pub enum Op {
     ColorNew = 67,
     SimdField = 68,
     CallMethod = 69,
+    CallSuper = 70,
 }
 
 #[repr(u8)]

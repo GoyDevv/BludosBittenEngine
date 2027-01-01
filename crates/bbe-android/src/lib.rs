@@ -2371,6 +2371,12 @@ impl SharedEditorScene {
                 HostCommand::InstanceScene { ref name, pos } => {
                     self.pending_scene_instances.push((name.clone(), pos));
                 }
+                HostCommand::SetNodePropNum { node_id, ref key, value } => {
+                    let _ = (node_id, key, value);
+                }
+                HostCommand::SetNodePropText { node_id, ref key, ref value } => {
+                    let _ = (node_id, key, value);
+                }
             }
         }
     }

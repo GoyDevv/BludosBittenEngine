@@ -209,6 +209,7 @@ fn compile_program(
             scopes: vec![HashMap::new()],
             next_reg: 0,
             max_reg: 0,
+            current_shape: None,
         };
         fc.compile_fn(f).map_err(|d| vec![d])?;
         let arity = u8::try_from(f.params.len())
@@ -243,6 +244,7 @@ fn compile_program(
             scopes: vec![HashMap::new()],
             next_reg: 0,
             max_reg: 0,
+            current_shape: f.name.split('.').next().map(|s| s.to_string()),
         };
         fc.compile_fn(f).map_err(|d| vec![d])?;
         let arity = u8::try_from(f.params.len())
@@ -271,6 +273,7 @@ fn compile_program(
         scopes: vec![HashMap::new()],
         next_reg: 0,
         max_reg: 0,
+        current_shape: None,
     };
     for (idx, init, span) in &global_inits {
         let dst = init_fc.alloc_reg(*span).map_err(|d| vec![d])?;
@@ -317,6 +320,7 @@ struct FnCompiler<'a> {
     scopes: Vec<HashMap<String, u8>>,
     next_reg: u8,
     max_reg: u8,
+    current_shape: Option<String>,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -1089,7 +1093,20 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Call { callee, args } => {
                 if let ExprKind::Field { object, field } = &callee.kind {
                     let saved = self.next_reg;
-                    let obj_r = self.compile_expr_temp(object)?;
+                    let from_super = matches!(&object.kind, ExprKind::Ident(n) if n == "super");
+                    let obj_r = if from_super {
+                        if self.current_shape.is_none() {
+                            return Err(Diagnostic::error(
+                                object.span,
+                                "`super` is only valid inside a shape method",
+                            ));
+                        }
+                        *self.scopes.iter().rev().find_map(|s| s.get("self")).ok_or_else(|| {
+                            Diagnostic::error(object.span, "`super` is only valid inside a shape method")
+                        })?
+                    } else {
+                        self.compile_expr_temp(object)?
+                    };
                     let base = self.next_reg;
                     for a in args {
                         let r = self.alloc_reg(a.span)?;
@@ -1099,8 +1116,8 @@ impl<'a> FnCompiler<'a> {
                         Diagnostic::error(expr.span, "too many method arguments")
                     })?;
                     let name_idx = self.add_string_const(field, expr.span)?;
-                    self.code
-                        .push(encode_abc(Op::CallMethod, dst, obj_r, argc));
+                    let op = if from_super { Op::CallSuper } else { Op::CallMethod };
+                    self.code.push(encode_abc(op, dst, obj_r, argc));
                     self.code.push(u32::from(name_idx));
                     self.code.push(u32::from(base));
                     self.next_reg = saved;
@@ -1113,6 +1130,46 @@ impl<'a> FnCompiler<'a> {
                     ));
                 };
                 let saved = self.next_reg;
+                if let Some(api) = crate::fields::lookup_field_api(name) {
+                    match api.kind {
+                        crate::fields::FieldApiKind::GetNum | crate::fields::FieldApiKind::GetText => {
+                            if args.len() != 1 {
+                                return Err(Diagnostic::error(
+                                    expr.span,
+                                    format!("`{name}` expects 1 argument"),
+                                ));
+                            }
+                        }
+                        crate::fields::FieldApiKind::SetNum | crate::fields::FieldApiKind::SetText => {
+                            if args.len() != 2 {
+                                return Err(Diagnostic::error(
+                                    expr.span,
+                                    format!("`{name}` expects 2 arguments"),
+                                ));
+                            }
+                        }
+                    }
+                    let base = self.next_reg;
+                    let id_reg = self.alloc_reg(args[0].span)?;
+                    self.compile_expr_into(&args[0], id_reg)?;
+                    let key_reg = self.alloc_reg(expr.span)?;
+                    let key_idx = self.add_string_const(api.key, expr.span)?;
+                    self.code.push(encode_abx(Op::LoadStr, key_reg, key_idx));
+                    if args.len() == 2 {
+                        let value_reg = self.alloc_reg(args[1].span)?;
+                        self.compile_expr_into(&args[1], value_reg)?;
+                    }
+                    let host = match api.kind {
+                        crate::fields::FieldApiKind::GetNum => HostFn::GetPropNum,
+                        crate::fields::FieldApiKind::SetNum => HostFn::SetPropNum,
+                        crate::fields::FieldApiKind::GetText => HostFn::GetPropText,
+                        crate::fields::FieldApiKind::SetText => HostFn::SetPropText,
+                    };
+                    self.code
+                        .push(encode_abc(Op::HostCall, dst, base, host as u8));
+                    self.next_reg = saved;
+                    return Ok(());
+                }
                 match name.as_str() {
                     "sqrt" => {
                         let arg0 = args.first().ok_or_else(|| {

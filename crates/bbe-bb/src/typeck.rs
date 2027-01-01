@@ -66,6 +66,8 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
         current_ret: Ty::Void,
         inferring_ret: false,
         inferred_ret: None,
+        current_shape: None,
+        shape_parents: HashMap::new(),
     };
 
     checker.fn_sigs.insert(
@@ -356,11 +358,35 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("get_audio_volume".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
     checker.fn_sigs.insert("get_anim_playing".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
     checker.fn_sigs.insert("connect_signal".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::Void });
+    for api in crate::fields::FIELD_APIS {
+        let sig = match api.kind {
+            crate::fields::FieldApiKind::GetNum => FnSig {
+                params: vec![Ty::I32],
+                ret: Ty::F64,
+            },
+            crate::fields::FieldApiKind::SetNum => FnSig {
+                params: vec![Ty::I32, Ty::F64],
+                ret: Ty::Void,
+            },
+            crate::fields::FieldApiKind::GetText => FnSig {
+                params: vec![Ty::I32],
+                ret: Ty::Str,
+            },
+            crate::fields::FieldApiKind::SetText => FnSig {
+                params: vec![Ty::I32, Ty::Str],
+                ret: Ty::Void,
+            },
+        };
+        checker.fn_sigs.insert(api.name.into(), sig);
+    }
 
     let mut raw_structs = HashMap::new();
     for item in &program.items {
         if let Item::Struct(s) = item {
             raw_structs.insert(s.name.clone(), s);
+            if let Some(parent) = &s.parent {
+                checker.shape_parents.insert(s.name.clone(), parent.clone());
+            }
         }
     }
     for item in &program.items {
@@ -479,7 +505,9 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
                     },
                 );
                 method.name = format!("{}.{}", s.name, m.name);
+                checker.current_shape = Some(s.name.clone());
                 checker.check_fn(&method);
+                checker.current_shape = None;
             }
         }
     }
@@ -557,6 +585,8 @@ struct Checker {
     current_ret: Ty,
     inferring_ret: bool,
     inferred_ret: Option<Ty>,
+    current_shape: Option<String>,
+    shape_parents: HashMap<String, String>,
 }
 
 impl Checker {
@@ -937,7 +967,26 @@ impl Checker {
                     arg_tys.push(self.check_expr(a));
                 }
                 if let ExprKind::Field { object, field } = &callee.kind {
-                    let ot = self.check_expr(object);
+                    let from_super = matches!(&object.kind, ExprKind::Ident(n) if n == "super");
+                    let ot = if from_super {
+                        let Some(shape) = self.current_shape.clone() else {
+                            self.diags.push(Diagnostic::error(
+                                object.span,
+                                "`super` is only valid inside a shape method",
+                            ));
+                            return Ty::Void;
+                        };
+                        let Some(parent) = self.shape_parents.get(&shape).cloned() else {
+                            self.diags.push(Diagnostic::error(
+                                object.span,
+                                format!("shape `{shape}` has no parent for `super`"),
+                            ));
+                            return Ty::Void;
+                        };
+                        Ty::Struct(parent)
+                    } else {
+                        self.check_expr(object)
+                    };
                     if let Ty::Struct(sname) = ot {
                         if self.methods.contains_key(&(sname.clone(), field.clone())) {
                             if let Some(sig) = self.fn_sigs.get(&format!("{sname}.{field}")).cloned() {

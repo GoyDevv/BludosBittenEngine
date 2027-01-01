@@ -3,6 +3,7 @@
 pub mod ast;
 pub mod bytecode;
 pub mod compiler;
+pub mod fields;
 pub mod fmt;
 pub mod heap;
 pub mod lexer;
