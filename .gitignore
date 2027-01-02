@@ -1,4 +1,6 @@
 /target/
+/dist/
+android/app/src/editor/assets/templates/
 **/*.rs.bk
 *.apk
 *.aab

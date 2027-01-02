@@ -18,7 +18,26 @@ android {
         versionCode = 1
         versionName = "0.1.0"
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            val bbeAbi = (project.findProperty("bbeAbi") as String?)?.trim().orEmpty()
+            if (bbeAbi.isNotEmpty()) {
+                abiFilters.clear()
+                abiFilters += bbeAbi
+            } else {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+            }
+        }
+    }
+
+    flavorDimensions += "role"
+    productFlavors {
+        create("editor") {
+            dimension = "role"
+            applicationId = "com.bludosdev.bbe"
+            isDefault = true
+        }
+        create("player") {
+            dimension = "role"
+            applicationId = "com.bludosdev.bbe.runtime"
         }
     }
 

@@ -16,9 +16,11 @@ use bbe_editor_ui::{
 };
 use bbe_engine::export::{
     ExportBuildSpec, ExportManifestOptions, ExtraPakAsset,
-    export_android_apk_from_template_signed, export_android_gradle_project,
+    export_android_apk_from_template_signed, export_android_apk_from_template_signed_as,
+    export_android_gradle_project, export_linux_bundle_from_template,
     export_windows_bundle_from_template,
 };
+use bbe_engine::game_export::{tar_gz_directory, zip_directory};
 use bbe_engine::signing::{
     default_external_key_vault_dir, inspect_project_key, rotate_project_signing_key,
 };
@@ -7373,6 +7375,7 @@ impl StudioHost {
                         &options,
                     );
                     if !pak_msg.starts_with("OK:") {
+                        self.ui.export_in_progress = false;
                         self.ui.export_last_status = Some(Err(pak_msg.clone()));
                         self.ui.log_error(pak_msg);
                         continue;
@@ -7380,6 +7383,7 @@ impl StudioHost {
 
                     if target == bbe_editor_ui::ExportGameTarget::BbpakArchive {
                         let ok = format!("Exported .bbpak to {}", out_path.display());
+                        self.ui.export_in_progress = false;
                         self.ui.export_last_status = Some(Ok(ok.clone()));
                         self.ui.export_last_apk_path = None;
                         self.ui.log_info(ok);
@@ -7443,34 +7447,152 @@ impl StudioHost {
                             if use_gradle {
                                 export_android_gradle_project(&pak_bytes, &spec, &out_path)
                             } else {
+                                let templates_dir = self.ui.storage.templates_dir();
+                                let _ = bbe_engine::game_export::install_bundled_templates(&templates_dir);
+                                if let Some(self_apk) = &scene.android_template_apk_path {
+                                    let _ = bbe_engine::game_export::extract_android_assets_from_apk(
+                                        self_apk,
+                                        &templates_dir,
+                                    );
+                                }
                                 let effective_tpl = if template_path.is_file() {
                                     template_path.clone()
+                                } else if templates_dir.join("bbe-android-template.apk").is_file() {
+                                    templates_dir.join("bbe-android-template.apk")
                                 } else if let Some(self_apk) = &scene.android_template_apk_path {
                                     self_apk.clone()
                                 } else {
                                     template_path.clone()
                                 };
-                                export_android_apk_from_template_signed(
-                                    &effective_tpl,
-                                    &pak_bytes,
-                                    &spec,
-                                    &out_path,
-                                    &vault_dir,
-                                    true,
-                                )
+                                let signing = self.ui.project_settings.export_signing.trim();
+                                if signing.eq_ignore_ascii_case("keystore") {
+                                    let keystore = {
+                                        let p = self.ui.project_settings.keystore_path.trim();
+                                        if p.is_empty() {
+                                            None
+                                        } else {
+                                            Some(std::path::PathBuf::from(p))
+                                        }
+                                    };
+                                    let alias = {
+                                        let a = self.ui.project_settings.keystore_alias.trim();
+                                        if a.is_empty() {
+                                            None
+                                        } else {
+                                            Some(a.to_string())
+                                        }
+                                    };
+                                    bbe_engine::game_export::sign_with_user_keystore(
+                                        &effective_tpl,
+                                        &pak_bytes,
+                                        &spec,
+                                        &out_path,
+                                        keystore.as_deref(),
+                                        alias.as_deref(),
+                                    )
+                                } else if signing.eq_ignore_ascii_case("project") {
+                                    export_android_apk_from_template_signed(
+                                        &effective_tpl,
+                                        &pak_bytes,
+                                        &spec,
+                                        &out_path,
+                                        &vault_dir,
+                                        true,
+                                    )
+                                } else {
+                                    let debug_vault = vault_dir.join("debug");
+                                    export_android_apk_from_template_signed_as(
+                                        &effective_tpl,
+                                        &pak_bytes,
+                                        &spec,
+                                        &out_path,
+                                        &debug_vault,
+                                        true,
+                                        "com.bludosdev.bbe.debug",
+                                        "BBE Debug",
+                                        Some("bbe-debug-export"),
+                                    )
+                                }
                             }
                         }
                         bbe_editor_ui::ExportGameTarget::WindowsExe => {
-                            export_windows_bundle_from_template(
+                            let staging = if out_path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                            {
+                                out_path.with_extension("win64")
+                            } else {
+                                out_path.clone()
+                            };
+                            match export_windows_bundle_from_template(
                                 &template_path,
                                 &pak_bytes,
                                 &spec,
-                                &out_path,
-                            )
+                                &staging,
+                            ) {
+                                Ok(mut report) => {
+                                    let zip_path = if out_path
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                                    {
+                                        out_path.clone()
+                                    } else {
+                                        std::path::PathBuf::from(format!("{}.zip", staging.display()))
+                                    };
+                                    match zip_directory(&staging, &zip_path) {
+                                        Ok(()) => {
+                                            report.output_path = zip_path;
+                                            Ok(report)
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            }
+                        }
+                        bbe_editor_ui::ExportGameTarget::LinuxTarGz => {
+                            let staging = if out_path.to_string_lossy().ends_with(".tar.gz") {
+                                let stem = out_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("game.tar.gz")
+                                    .trim_end_matches(".tar.gz");
+                                out_path
+                                    .parent()
+                                    .unwrap_or_else(|| std::path::Path::new("."))
+                                    .join(stem)
+                            } else {
+                                out_path.clone()
+                            };
+                            match export_linux_bundle_from_template(
+                                &template_path,
+                                &pak_bytes,
+                                &spec,
+                                &staging,
+                            ) {
+                                Ok(mut report) => {
+                                    let tar_path = if out_path.to_string_lossy().ends_with(".tar.gz") {
+                                        out_path.clone()
+                                    } else {
+                                        std::path::PathBuf::from(format!("{}.tar.gz", staging.display()))
+                                    };
+                                    match tar_gz_directory(&staging, &tar_path) {
+                                        Ok(()) => {
+                                            report.output_path = tar_path;
+                                            Ok(report)
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            }
                         }
                         bbe_editor_ui::ExportGameTarget::BbpakArchive => unreachable!(),
                     };
 
+                    self.ui.export_in_progress = false;
                     match res {
                         Ok(rep) => {
                             let kb = (rep.total_bytes + 1023) / 1024;

@@ -962,6 +962,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
         } catch (_: Throwable) {}
         val root = applyStorageRoot()
+        try {
+            extractBundledExportTemplates(root)
+        } catch (_: Throwable) {}
         CrashHandler.updateContext(this, root.absolutePath, "")
         CrashHandler.checkPreviousUncleanExit(this, root.absolutePath)
         requestAllFilesAccessIfNeeded()
@@ -1798,6 +1801,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 "APK install failed: ${t.message ?: t.javaClass.simpleName}",
                 android.widget.Toast.LENGTH_LONG
             ).show()
+        }
+    }
+
+    private fun extractBundledExportTemplates(storageRoot: File) {
+        val names = try {
+            assets.list("templates") ?: emptyArray()
+        } catch (_: Throwable) {
+            emptyArray()
+        }
+        if (names.isEmpty()) {
+            return
+        }
+        val destDir = File(storageRoot, "templates")
+        destDir.mkdirs()
+        for (name in names) {
+            val outFile = File(destDir, name)
+            if (outFile.isFile && outFile.length() > 0L) {
+                continue
+            }
+            assets.open("templates/$name").use { input ->
+                outFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+        val player = File(destDir, "bbe-android-template.apk")
+        if (player.isFile) {
+            BbeNativeBridge.setAndroidTemplateApkPath(player.absolutePath)
         }
     }
 

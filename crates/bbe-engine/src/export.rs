@@ -381,6 +381,7 @@ fn escape_json_string(input: &str) -> String {
 pub enum ExportTarget {
     AndroidApk,
     WindowsExe,
+    LinuxTarGz,
     BbpakArchive,
 }
 
@@ -1509,13 +1510,37 @@ pub fn export_android_apk_from_template_signed(
     key_vault_dir: &std::path::Path,
     stored_outside_app_data: bool,
 ) -> Result<PlatformExportReport, String> {
+    export_android_apk_from_template_signed_as(
+        template_apk_path,
+        pak_bytes,
+        spec,
+        output_apk_path,
+        key_vault_dir,
+        stored_outside_app_data,
+        &spec.package_id,
+        &spec.app_name,
+        None,
+    )
+}
+
+pub fn export_android_apk_from_template_signed_as(
+    template_apk_path: &std::path::Path,
+    pak_bytes: &[u8],
+    spec: &ExportBuildSpec,
+    output_apk_path: &std::path::Path,
+    key_vault_dir: &std::path::Path,
+    stored_outside_app_data: bool,
+    signing_package_id: &str,
+    signing_app_name: &str,
+    signing_passphrase: Option<&str>,
+) -> Result<PlatformExportReport, String> {
     let (unsigned_apk, entries_written) =
         pack_android_apk_bytes(template_apk_path, pak_bytes, spec)?;
     let (key, _created) = crate::signing::ensure_project_signing_key(
         key_vault_dir,
-        &spec.package_id,
-        &spec.app_name,
-        None,
+        signing_package_id,
+        signing_app_name,
+        signing_passphrase,
         stored_outside_app_data,
     )?;
     let signed_apk = crate::signing::sign_apk_v2(&unsigned_apk, &key)?;
@@ -1681,6 +1706,97 @@ pub fn export_windows_bundle_from_template(
         signing_fingerprint: None,
         signing_key_vault_path: None,
     })
+}
+
+pub fn export_linux_bundle_from_template(
+    template_bin_path: &std::path::Path,
+    pak_bytes: &[u8],
+    spec: &ExportBuildSpec,
+    output_dir: &std::path::Path,
+) -> Result<PlatformExportReport, String> {
+    if !template_bin_path.is_file() {
+        return Err(format!(
+            "Linux export template not found at '{}'. Place bbe-linux-template next to the editor or in the templates folder.",
+            template_bin_path.display()
+        ));
+    }
+    std::fs::create_dir_all(output_dir)
+        .map_err(|e| format!("failed to create Linux export dir: {e}"))?;
+    let safe_bin: String = spec
+        .app_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    let bin_name = if safe_bin.is_empty() {
+        "BbeGame".to_string()
+    } else {
+        safe_bin
+    };
+    let dst_bin = output_dir.join(&bin_name);
+    std::fs::copy(template_bin_path, &dst_bin)
+        .map_err(|e| format!("failed to copy Linux template binary: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&dst_bin)
+            .map_err(|e| format!("failed to stat Linux game binary: {e}"))?
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dst_bin, perms)
+            .map_err(|e| format!("failed to mark Linux game binary executable: {e}"))?;
+    }
+    std::fs::write(output_dir.join("game.bbpak"), pak_bytes)
+        .map_err(|e| format!("failed to write game.bbpak: {e}"))?;
+    let meta_json = serde_json::to_string_pretty(spec)
+        .map_err(|e| format!("failed to serialize export metadata: {e}"))?;
+    std::fs::write(output_dir.join("bbe_export_meta.json"), &meta_json)
+        .map_err(|e| format!("failed to write bbe_export_meta.json: {e}"))?;
+    let readme = format!(
+        "{}\n\nRun ./{} from this folder. Keep game.bbpak next to the executable.\n",
+        spec.app_name, bin_name
+    );
+    std::fs::write(output_dir.join("README.txt"), readme)
+        .map_err(|e| format!("failed to write README.txt: {e}"))?;
+    let total = dir_total_bytes(output_dir)?;
+    Ok(PlatformExportReport {
+        target: ExportTarget::LinuxTarGz,
+        output_path: dst_bin,
+        pak_bytes: pak_bytes.len(),
+        total_bytes: total,
+        entries_written: 4,
+        signing_fingerprint: None,
+        signing_key_vault_path: None,
+    })
+}
+
+fn dir_total_bytes(dir: &std::path::Path) -> Result<u64, String> {
+    let mut total = 0u64;
+    let walker = std::fs::read_dir(dir).map_err(|e| format!("failed to read export dir: {e}"))?;
+    for entry in walker {
+        let entry = entry.map_err(|e| format!("failed to read export dir entry: {e}"))?;
+        let meta = entry
+            .metadata()
+            .map_err(|e| format!("failed to stat export file: {e}"))?;
+        if meta.is_file() {
+            total = total.saturating_add(meta.len());
+        }
+    }
+    Ok(total)
+}
+
+pub(crate) fn zip_store_named_files(
+    files: &[(String, Vec<u8>)],
+) -> Vec<u8> {
+    let entries: Vec<RawZipEntry> = files
+        .iter()
+        .map(|(name, data)| make_stored_zip_entry(name, data.clone()))
+        .collect();
+    write_aligned_zip(&entries)
+}
+
+pub(crate) fn parse_zip_named_entries(zip_bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let entries = parse_zip_entries(zip_bytes)?;
+    Ok(entries.into_iter().map(|e| (e.name, e.data)).collect())
 }
 
 #[cfg(test)]

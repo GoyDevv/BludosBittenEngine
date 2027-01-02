@@ -753,6 +753,8 @@ impl ApplicationHandler for DesktopApp {
             return;
         }
         self.boot_engine();
+        let templates = resolve_desktop_paths().storage_root.join("templates");
+        let _ = bbe_engine::game_export::install_bundled_templates(&templates);
         let mut attrs = Window::default_attributes()
             .with_title(self.opts.title.clone())
             .with_visible(false)

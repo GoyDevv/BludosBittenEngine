@@ -9,6 +9,15 @@
 - Docs: `LANGUAGE.md`, `docs/BB_API.md`, `samples/complete_gameplay.bb`.
 - Next: on-device Playtest of exported vars, touch APIs, and project settings round-trip. `UNVERIFIED` on physical hardware.
 
+## Current Status: Game export pipeline on `cursor/feat-game-export-3fb3` (`TESTED` host + template packaging)
+
+### Game Export (`TESTED` locally)
+- [x] Template export for Android APK, Windows zip, Linux tar.gz, and AppImage from editor and `bbe-studio --export`.
+- [x] Templates bundled beside the desktop editor and inside the Android editor APK; GitHub Release download is the fallback with engine-version matching.
+- [x] CI builds all export templates on every run and publishes them on `v*` tags.
+- [x] User-keystore APK signing verified with `apksigner` (`CN=BBE Export Test`).
+- [x] Release-download fallback verified against a local HTTP server and `--download-dry-run`.
+
 ## Previous Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
