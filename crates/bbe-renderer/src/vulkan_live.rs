@@ -5950,7 +5950,6 @@ impl VulkanLiveRenderer {
             && params.custom_meshes_version == self.params.custom_meshes_version
             && params.objects.len() == self.params.objects.len();
         let playtest_in_place = !fast_reuse
-            && params.scene_revision == 0
             && params.custom_meshes_version == self.params.custom_meshes_version;
         if fast_reuse || playtest_in_place {
             if playtest_in_place {
@@ -5992,8 +5991,8 @@ impl VulkanLiveRenderer {
                 if mats_changed {
                     self.material_state_rev = self.material_state_rev.wrapping_add(1).max(1);
                 }
-                self.params.scene_revision = 0;
-                self.last_scene_revision = 0;
+                self.params.scene_revision = params.scene_revision;
+                self.last_scene_revision = params.scene_revision;
             }
             self.params.time_of_day_hours = params.time_of_day_hours;
             self.params.turbidity = params.turbidity;

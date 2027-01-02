@@ -894,6 +894,7 @@ struct StudioHost {
     last_vol_phase_time: Instant,
     rig_cache: RigRuntimeCache,
     playtest_anim_player_id: Option<u32>,
+    playtest_scene_revision: u64,
     model_import_tx: mpsc::Sender<ModelImportJobResult>,
     model_import_rx: mpsc::Receiver<ModelImportJobResult>,
     last_import_progress_version: u64,
@@ -986,6 +987,7 @@ impl StudioHost {
             last_vol_phase_time: now,
             rig_cache: RigRuntimeCache::new(),
             playtest_anim_player_id: None,
+            playtest_scene_revision: 1,
             model_import_tx,
             model_import_rx,
             last_import_progress_version: super::import_progress_version(),
@@ -9732,9 +9734,17 @@ impl StudioHost {
                             if let Some(obj) =
                                 scene.params.objects.iter_mut().find(|o| o.id == update.id)
                             {
-                                obj.position = update.position;
-                                obj.rotation_deg = update.rotation_deg;
-                                obj.world_matrix = None;
+                                let pos_moved = (obj.position[0] - update.position[0]).abs() > 1e-5
+                                    || (obj.position[1] - update.position[1]).abs() > 1e-5
+                                    || (obj.position[2] - update.position[2]).abs() > 1e-5;
+                                let rot_moved = (obj.rotation_deg[0] - update.rotation_deg[0]).abs() > 1e-4
+                                    || (obj.rotation_deg[1] - update.rotation_deg[1]).abs() > 1e-4
+                                    || (obj.rotation_deg[2] - update.rotation_deg[2]).abs() > 1e-4;
+                                if pos_moved || rot_moved {
+                                    obj.position = update.position;
+                                    obj.rotation_deg = update.rotation_deg;
+                                    obj.world_matrix = None;
+                                }
                             } else if let Some(entry) =
                                 scene.non_mesh_physics_transforms.get_mut(&update.id)
                             {
@@ -11110,7 +11120,7 @@ impl StudioHost {
                     self.last_synced_revision = self.ui.scene_revision;
                     self.last_synced_playtest = false;
                 }
-                if !self.ui.playtest_paused || self.ui.dirty {
+                if self.ui.playtest_paused && self.ui.dirty {
                     self.sync_skin_palettes(&mut scene.params);
                     let _ = self.sync_bone_attached_mesh_transforms(&mut scene.params);
                 }
@@ -11119,8 +11129,19 @@ impl StudioHost {
                 }
                 scene.params.ui_pixels_per_point = ppp;
                 scene.params.gpu_profiler_enabled = self.ui.show_stats;
+                let playtest_geo_changed = !self.cached_render_params_valid
+                    || self.cached_render_params.custom_meshes_version
+                        != scene.params.custom_meshes_version
+                    || self.cached_render_params.objects != scene.params.objects
+                    || self.cached_render_params.object_materials != scene.params.object_materials
+                    || self.cached_render_params.object_overlay_materials
+                        != scene.params.object_overlay_materials;
+                if self.ui.playtest_running && playtest_geo_changed {
+                    self.playtest_scene_revision =
+                        self.playtest_scene_revision.wrapping_add(1).max(1);
+                }
                 scene.params.scene_revision = if self.ui.playtest_running {
-                    0
+                    self.playtest_scene_revision.max(1)
                 } else {
                     self.ui.scene_revision
                 };
@@ -11139,18 +11160,23 @@ impl StudioHost {
                             == scene.params.volumetric_cloud_volumes.len()
                     {
                         self.update_cached_render_params_fast(&scene.params, frame_out.viewport_rect_px);
-                        self.cached_render_params.objects.clone_from(&scene.params.objects);
-                        self.cached_render_params.particles.clone_from(&scene.params.particles);
+                        if playtest_geo_changed {
+                            self.cached_render_params.objects.clone_from(&scene.params.objects);
+                            if self.cached_render_params.object_materials != scene.params.object_materials {
+                                self.cached_render_params
+                                    .object_materials
+                                    .clone_from(&scene.params.object_materials);
+                            }
+                            if self.cached_render_params.object_overlay_materials
+                                != scene.params.object_overlay_materials
+                            {
+                                self.cached_render_params
+                                    .object_overlay_materials
+                                    .clone_from(&scene.params.object_overlay_materials);
+                            }
+                        }
                         self.cached_render_params.scene_revision = scene.params.scene_revision;
                         self.cached_render_params.playtest_foreground = scene.params.playtest_foreground;
-                        self.cached_render_params.skin_palettes_version = scene.params.skin_palettes_version;
-                        if self.cached_render_params.skin_palettes.len() != scene.params.skin_palettes.len()
-                            || scene.params.skin_palettes_version != 0
-                        {
-                            self.cached_render_params
-                                .skin_palettes
-                                .clone_from(&scene.params.skin_palettes);
-                        }
                     } else {
                         self.cached_render_params.clone_from(&scene.params);
                     }
@@ -15398,10 +15424,18 @@ f 5 7 8
             end_y < start_y - 0.15,
             "dynamic capsule must fall under gravity: start_y={start_y}, end_y={end_y}"
         );
-        assert_eq!(
-            host.cached_render_params.scene_revision, 0,
-            "playtest frames must use scene_revision=0 so Vulkan renderer never freezes moving bodies"
+        let rev_after_fall = host.cached_render_params.scene_revision;
+        assert!(
+            rev_after_fall > 1,
+            "playtest frames must bump non-zero scene_revision when bodies move so Vulkan updates transforms without disabling static batching/shadow caching (rev={rev_after_fall})"
         );
+        host.ui.playtest_paused = true;
+        host.render_frame();
+        assert_eq!(
+            host.cached_render_params.scene_revision, rev_after_fall,
+            "static/paused playtest frames must keep scene_revision stable so BVH, shadows, and static batches stay cached"
+        );
+        host.ui.playtest_paused = false;
 
         {
             let mut scene = crate::scene_state().lock().unwrap();
