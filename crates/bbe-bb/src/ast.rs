@@ -130,6 +130,8 @@ pub enum StmtKind {
         count: Expr,
         body: Vec<Stmt>,
     },
+    Break,
+    Continue,
     Return(Option<Expr>),
     Expr(Expr),
 }

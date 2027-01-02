@@ -630,6 +630,26 @@ impl<'a> Parser<'a> {
                     span: start.merge(end),
                 })
             }
+            TokenKind::Break => {
+                let start = self.advance().span;
+                if self.peek_kind() == TokenKind::Semicolon {
+                    self.advance();
+                }
+                Some(Stmt {
+                    kind: StmtKind::Break,
+                    span: start,
+                })
+            }
+            TokenKind::Continue => {
+                let start = self.advance().span;
+                if self.peek_kind() == TokenKind::Semicolon {
+                    self.advance();
+                }
+                Some(Stmt {
+                    kind: StmtKind::Continue,
+                    span: start,
+                })
+            }
             TokenKind::Give | TokenKind::Return => {
                 let start = self.advance().span;
                 let val = if !self.peek().newline_before

@@ -1,3 +1,4 @@
+use crate::bytecode::StdFn;
 use crate::ast::{BinOp, Expr, ExprKind, FnDecl, Item, Program, Stmt, StmtKind, UnaryOp};
 use crate::bytecode::{
     CompiledModule, FunctionProto, GlobalSlot, HostFn, Op, StructProto, encode_abc, encode_abx,
@@ -219,6 +220,7 @@ fn compile_program(
             next_reg: 0,
             max_reg: 0,
             current_shape: None,
+            loop_stack: Vec::new(),
         };
         fc.compile_fn(f).map_err(|d| vec![d])?;
         let arity = u8::try_from(f.params.len())
@@ -254,6 +256,7 @@ fn compile_program(
             next_reg: 0,
             max_reg: 0,
             current_shape: f.name.split('.').next().map(|s| s.to_string()),
+            loop_stack: Vec::new(),
         };
         fc.compile_fn(f).map_err(|d| vec![d])?;
         let arity = u8::try_from(f.params.len())
@@ -283,6 +286,7 @@ fn compile_program(
         next_reg: 0,
         max_reg: 0,
         current_shape: None,
+            loop_stack: Vec::new(),
     };
     for (idx, init, span) in &global_inits {
         let dst = init_fc.alloc_reg(*span).map_err(|d| vec![d])?;
@@ -330,6 +334,12 @@ struct FnCompiler<'a> {
     next_reg: u8,
     max_reg: u8,
     current_shape: Option<String>,
+    loop_stack: Vec<LoopContext>,
+}
+
+struct LoopContext {
+    break_jumps: Vec<usize>,
+    continue_jumps: Vec<usize>,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -750,6 +760,10 @@ impl<'a> FnCompiler<'a> {
                 }
             }
             StmtKind::While { cond, body } => {
+                self.loop_stack.push(LoopContext {
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
                 if self.is_pure_i32_cmp(cond)? {
                     let jmp_exit = self.compile_branch(cond, false)?;
                     let loop_body = self.code.len();
@@ -760,9 +774,19 @@ impl<'a> FnCompiler<'a> {
                     }
                     self.pop_scope();
 
+                    let continue_target = self.code.len();
                     let jmp_back = self.compile_branch(cond, true)?;
                     self.patch_jump(jmp_back, loop_body, stmt.span)?;
-                    self.patch_jump(jmp_exit, self.code.len(), stmt.span)?;
+                    let exit_target = self.code.len();
+                    self.patch_jump(jmp_exit, exit_target, stmt.span)?;
+                    if let Some(ctx) = self.loop_stack.pop() {
+                        for j in ctx.continue_jumps {
+                            self.patch_jump(j, continue_target, stmt.span)?;
+                        }
+                        for j in ctx.break_jumps {
+                            self.patch_jump(j, exit_target, stmt.span)?;
+                        }
+                    }
                 } else {
                     let loop_start = self.code.len();
                     let jmp_exit = self.compile_branch(cond, false)?;
@@ -775,7 +799,16 @@ impl<'a> FnCompiler<'a> {
 
                     let back_offset = Self::jump_offset(self.code.len(), loop_start, stmt.span)?;
                     self.code.push(encode_asbx(Op::Jmp, 0, back_offset));
-                    self.patch_jump(jmp_exit, self.code.len(), stmt.span)?;
+                    let exit_target = self.code.len();
+                    self.patch_jump(jmp_exit, exit_target, stmt.span)?;
+                    if let Some(ctx) = self.loop_stack.pop() {
+                        for j in ctx.continue_jumps {
+                            self.patch_jump(j, loop_start, stmt.span)?;
+                        }
+                        for j in ctx.break_jumps {
+                            self.patch_jump(j, exit_target, stmt.span)?;
+                        }
+                    }
                 }
             }
             StmtKind::ForRange {
@@ -800,6 +833,10 @@ impl<'a> FnCompiler<'a> {
                 self.code.push(encode_asbx(Op::ForPrepI, idx_r, 0));
                 let loop_body = self.code.len();
 
+                self.loop_stack.push(LoopContext {
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
                 self.push_scope();
                 self.define(var.clone(), idx_r);
                 for s in body {
@@ -807,10 +844,20 @@ impl<'a> FnCompiler<'a> {
                 }
                 self.pop_scope();
 
+                let continue_target = self.code.len();
                 let back_offset = Self::jump_offset(self.code.len(), loop_body, stmt.span)?;
                 self.code
                     .push(encode_asbx(Op::ForStepI, idx_r, back_offset));
-                self.patch_jump(prep_idx, self.code.len(), stmt.span)?;
+                let exit_target = self.code.len();
+                self.patch_jump(prep_idx, exit_target, stmt.span)?;
+                if let Some(ctx) = self.loop_stack.pop() {
+                    for j in ctx.continue_jumps {
+                        self.patch_jump(j, continue_target, stmt.span)?;
+                    }
+                    for j in ctx.break_jumps {
+                        self.patch_jump(j, exit_target, stmt.span)?;
+                    }
+                }
                 self.next_reg = saved_for;
             }
             StmtKind::Repeat { count, body } => {
@@ -830,17 +877,55 @@ impl<'a> FnCompiler<'a> {
                 self.code.push(encode_asbx(Op::ForPrepI, idx_r, 0));
                 let loop_body = self.code.len();
 
+                self.loop_stack.push(LoopContext {
+                    break_jumps: Vec::new(),
+                    continue_jumps: Vec::new(),
+                });
                 self.push_scope();
                 for s in body {
                     self.compile_stmt(s)?;
                 }
                 self.pop_scope();
 
+                let continue_target = self.code.len();
                 let back_offset = Self::jump_offset(self.code.len(), loop_body, stmt.span)?;
                 self.code
                     .push(encode_asbx(Op::ForStepI, idx_r, back_offset));
-                self.patch_jump(prep_idx, self.code.len(), stmt.span)?;
+                let exit_target = self.code.len();
+                self.patch_jump(prep_idx, exit_target, stmt.span)?;
+                if let Some(ctx) = self.loop_stack.pop() {
+                    for j in ctx.continue_jumps {
+                        self.patch_jump(j, continue_target, stmt.span)?;
+                    }
+                    for j in ctx.break_jumps {
+                        self.patch_jump(j, exit_target, stmt.span)?;
+                    }
+                }
                 self.next_reg = saved_for;
+            }
+            StmtKind::Break => {
+                let jmp_pc = self.code.len();
+                self.code.push(encode_asbx(Op::Jmp, 0, 0));
+                if let Some(ctx) = self.loop_stack.last_mut() {
+                    ctx.break_jumps.push(jmp_pc);
+                } else {
+                    return Err(Diagnostic::error(
+                        stmt.span,
+                        "`break` can only be used inside a loop",
+                    ));
+                }
+            }
+            StmtKind::Continue => {
+                let jmp_pc = self.code.len();
+                self.code.push(encode_asbx(Op::Jmp, 0, 0));
+                if let Some(ctx) = self.loop_stack.last_mut() {
+                    ctx.continue_jumps.push(jmp_pc);
+                } else {
+                    return Err(Diagnostic::error(
+                        stmt.span,
+                        "`continue` can only be used inside a loop",
+                    ));
+                }
             }
             StmtKind::Return(opt) => {
                 if let Some(e) = opt {
@@ -1562,6 +1647,40 @@ impl<'a> FnCompiler<'a> {
                         }
                         self.code
                             .push(encode_abc(Op::HostCall, dst, base, host_fn as u8));
+                    }
+                    "str_split" | "str_trim" | "str_replace" | "str_lower" | "str_upper"
+                    | "str_starts_with" | "str_ends_with" | "str_sub" | "str_index_of"
+                    | "str_join" | "parse_num" | "parse_int" | "int_to_str" | "map_remove"
+                    | "map_clear" | "lerp_angle" | "move_toward" | "smoothstep" | "unix_time" => {
+                        let std_fn = match name.as_str() {
+                            "str_split" => StdFn::StrSplit,
+                            "str_trim" => StdFn::StrTrim,
+                            "str_replace" => StdFn::StrReplace,
+                            "str_lower" => StdFn::StrLower,
+                            "str_upper" => StdFn::StrUpper,
+                            "str_starts_with" => StdFn::StrStartsWith,
+                            "str_ends_with" => StdFn::StrEndsWith,
+                            "str_sub" => StdFn::StrSub,
+                            "str_index_of" => StdFn::StrIndexOf,
+                            "str_join" => StdFn::StrJoin,
+                            "parse_num" => StdFn::ParseNum,
+                            "parse_int" => StdFn::ParseInt,
+                            "int_to_str" => StdFn::IntToStr,
+                            "map_remove" => StdFn::MapRemove,
+                            "map_clear" => StdFn::MapClear,
+                            "lerp_angle" => StdFn::LerpAngle,
+                            "move_toward" => StdFn::MoveToward,
+                            "smoothstep" => StdFn::Smoothstep,
+                            "unix_time" => StdFn::UnixTime,
+                            _ => unreachable!(),
+                        };
+                        let base = self.next_reg;
+                        for a in args {
+                            let r = self.alloc_reg(a.span)?;
+                            self.compile_expr_into(a, r)?;
+                        }
+                        self.code
+                            .push(encode_abc(Op::StdCall, dst, base, std_fn as u8));
                     }
                     "map" => {
                         self.code.push(encode_abc(Op::NewMap, dst, 0, 0));

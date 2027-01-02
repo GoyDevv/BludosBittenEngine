@@ -63,6 +63,7 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
         scopes: Vec::new(),
         expr_types: HashMap::new(),
         diags: Vec::new(),
+        loop_depth: 0,
         current_ret: Ty::Void,
         inferring_ret: false,
         inferred_ret: None,
@@ -375,6 +376,25 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("get_node_by_tag".into(), FnSig { params: vec![Ty::Str, Ty::I32], ret: Ty::I32 });
     checker.fn_sigs.insert("has_prop".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::I32 });
     checker.fn_sigs.insert("call_node".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("str_split".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::List(Box::new(Ty::Str)) });
+    checker.fn_sigs.insert("str_trim".into(), FnSig { params: vec![Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("str_replace".into(), FnSig { params: vec![Ty::Str, Ty::Str, Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("str_lower".into(), FnSig { params: vec![Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("str_upper".into(), FnSig { params: vec![Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("str_starts_with".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("str_ends_with".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("str_sub".into(), FnSig { params: vec![Ty::Str, Ty::I32, Ty::I32], ret: Ty::Str });
+    checker.fn_sigs.insert("str_index_of".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("str_join".into(), FnSig { params: vec![Ty::List(Box::new(Ty::Str)), Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("parse_num".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("parse_int".into(), FnSig { params: vec![Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("int_to_str".into(), FnSig { params: vec![Ty::I32], ret: Ty::Str });
+    checker.fn_sigs.insert("map_remove".into(), FnSig { params: vec![Ty::Map, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("map_clear".into(), FnSig { params: vec![Ty::Map], ret: Ty::Void });
+    checker.fn_sigs.insert("lerp_angle".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("move_toward".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("smoothstep".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("unix_time".into(), FnSig { params: vec![], ret: Ty::F64 });
     for api in crate::fields::FIELD_APIS {
         let sig = match api.kind {
             crate::fields::FieldApiKind::GetNum => FnSig {
@@ -601,6 +621,7 @@ struct Checker {
     scopes: Vec<HashMap<String, Binding>>,
     expr_types: HashMap<(u32, u32), Ty>,
     diags: Vec<Diagnostic>,
+    loop_depth: usize,
     current_ret: Ty,
     inferring_ret: bool,
     inferred_ret: Option<Ty>,
@@ -809,9 +830,11 @@ impl Checker {
                     ));
                 }
                 self.push_scope();
+                self.loop_depth += 1;
                 for s in body {
                     self.check_stmt(s);
                 }
+                self.loop_depth -= 1;
                 self.pop_scope();
             }
             StmtKind::ForRange {
@@ -830,9 +853,11 @@ impl Checker {
                 }
                 self.push_scope();
                 self.define(var.clone(), Ty::I32, false);
+                self.loop_depth += 1;
                 for s in body {
                     self.check_stmt(s);
                 }
+                self.loop_depth -= 1;
                 self.pop_scope();
             }
             StmtKind::Repeat { count, body } => {
@@ -844,10 +869,28 @@ impl Checker {
                     ));
                 }
                 self.push_scope();
+                self.loop_depth += 1;
                 for s in body {
                     self.check_stmt(s);
                 }
+                self.loop_depth -= 1;
                 self.pop_scope();
+            }
+            StmtKind::Break => {
+                if self.loop_depth == 0 {
+                    self.diags.push(Diagnostic::error(
+                        stmt.span,
+                        "`break` can only be used inside a loop",
+                    ));
+                }
+            }
+            StmtKind::Continue => {
+                if self.loop_depth == 0 {
+                    self.diags.push(Diagnostic::error(
+                        stmt.span,
+                        "`continue` can only be used inside a loop",
+                    ));
+                }
             }
             StmtKind::Return(opt) => {
                 let ret_ty = opt.as_ref().map_or(Ty::Void, |e| self.check_expr(e));

@@ -145,6 +145,12 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
             }
             out.push_str(&format!("{}}}\n", pad));
         }
+        StmtKind::Break => {
+            out.push_str(&format!("{pad}break\n"));
+        }
+        StmtKind::Continue => {
+            out.push_str(&format!("{pad}continue\n"));
+        }
         StmtKind::Return(opt) => {
             if let Some(e) = opt {
                 out.push_str(&format!("{}give {}\n", pad, fmt_expr(e)));

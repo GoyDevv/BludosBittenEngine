@@ -75,6 +75,31 @@ pub enum Op {
     SimdField = 68,
     CallMethod = 69,
     CallSuper = 70,
+    StdCall = 71,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum StdFn {
+    StrSplit = 0,
+    StrTrim = 1,
+    StrReplace = 2,
+    StrLower = 3,
+    StrUpper = 4,
+    StrStartsWith = 5,
+    StrEndsWith = 6,
+    StrSub = 7,
+    StrIndexOf = 8,
+    StrJoin = 9,
+    ParseNum = 10,
+    ParseInt = 11,
+    IntToStr = 12,
+    MapRemove = 13,
+    MapClear = 14,
+    LerpAngle = 15,
+    MoveToward = 16,
+    Smoothstep = 17,
+    UnixTime = 18,
 }
 
 #[repr(u8)]

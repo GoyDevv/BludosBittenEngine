@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use crate::bytecode::HostFn;
+use crate::bytecode::{HostFn, StdFn};
 use crate::bytecode::{
     CompiledModule, Op, decode_a, decode_b, decode_bx, decode_c, decode_op, decode_sbx,
 };
@@ -78,6 +78,7 @@ const OP_COLOR_NEW: u8 = Op::ColorNew as u8;
 const OP_SIMD_FIELD: u8 = Op::SimdField as u8;
 const OP_CALL_METHOD: u8 = Op::CallMethod as u8;
 const OP_CALL_SUPER: u8 = Op::CallSuper as u8;
+const OP_STD_CALL: u8 = Op::StdCall as u8;
 
 fn numeric_f64(v: Value) -> f64 {
     if v.is_f64() {
@@ -1819,6 +1820,210 @@ impl Vm {
                     let v = (*regs.add(base + b)).as_f64_unchecked();
                     *regs.add(base + a) = Value::from_f64(v.cos());
                 },
+                OP_STD_CALL => unsafe {
+                    let a = decode_a(ins);
+                    let b = decode_b(ins);
+                    let c = decode_c(ins);
+                    let f64_at = |offset: usize| -> f64 {
+                        let v = *regs.add(base + b + offset);
+                        if v.is_i32() {
+                            f64::from(v.as_i32_unchecked())
+                        } else if v.is_f64() {
+                            v.as_f64_unchecked()
+                        } else {
+                            0.0
+                        }
+                    };
+                    match c as u8 {
+                        x if x == StdFn::StrSplit as u8 => {
+                            let s = self.host_string_at(base + b);
+                            let sep = self.host_string_at(base + b + 1);
+                            let parts: Vec<String> = if sep.is_empty() {
+                                s.chars().map(|ch| ch.to_string()).collect()
+                            } else {
+                                s.split(&sep).map(|p| p.to_string()).collect()
+                            };
+                            let mut vals = Vec::with_capacity(parts.len());
+                            for part in parts {
+                                let sh = self.heap.alloc_string(&part);
+                                vals.push(Value::from_handle(sh));
+                            }
+                            let lh = self.heap.alloc_list(vals);
+                            *regs.add(base + a) = Value::from_handle(lh);
+                        }
+                        x if x == StdFn::StrTrim as u8 => {
+                            let s = self.host_string_at(base + b);
+                            let h = self.heap.alloc_string(s.trim());
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == StdFn::StrReplace as u8 => {
+                            let s = self.host_string_at(base + b);
+                            let from = self.host_string_at(base + b + 1);
+                            let to = self.host_string_at(base + b + 2);
+                            let out = if from.is_empty() { s } else { s.replace(&from, &to) };
+                            let h = self.heap.alloc_string(&out);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == StdFn::StrLower as u8 => {
+                            let s = self.host_string_at(base + b).to_lowercase();
+                            let h = self.heap.alloc_string(&s);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == StdFn::StrUpper as u8 => {
+                            let s = self.host_string_at(base + b).to_uppercase();
+                            let h = self.heap.alloc_string(&s);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == StdFn::StrStartsWith as u8 => {
+                            let s = self.host_string_at(base + b);
+                            let pref = self.host_string_at(base + b + 1);
+                            *regs.add(base + a) = Value::from_i32(if s.starts_with(&pref) { 1 } else { 0 });
+                        }
+                        x if x == StdFn::StrEndsWith as u8 => {
+                            let s = self.host_string_at(base + b);
+                            let suf = self.host_string_at(base + b + 1);
+                            *regs.add(base + a) = Value::from_i32(if s.ends_with(&suf) { 1 } else { 0 });
+                        }
+                        x if x == StdFn::StrSub as u8 => {
+                            let s = self.host_string_at(base + b);
+                            let start = (f64_at(1) as i32).max(0) as usize;
+                            let len = (f64_at(2) as i32).max(0) as usize;
+                            let out: String = s.chars().skip(start).take(len).collect();
+                            let h = self.heap.alloc_string(&out);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == StdFn::StrIndexOf as u8 => {
+                            let s = self.host_string_at(base + b);
+                            let needle = self.host_string_at(base + b + 1);
+                            let idx = s
+                                .find(&needle)
+                                .map(|byte_idx| s[..byte_idx].chars().count() as i32)
+                                .unwrap_or(-1);
+                            *regs.add(base + a) = Value::from_i32(idx);
+                        }
+                        x if x == StdFn::StrJoin as u8 => {
+                            let list_val = *regs.add(base + b);
+                            let sep = self.host_string_at(base + b + 1);
+                            let items: Vec<Value> = list_val
+                                .as_handle()
+                                .and_then(|hh| match self.heap.get(hh) {
+                                    Some(ObjKind::List(v)) => Some(v.clone()),
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            let mut parts = Vec::with_capacity(items.len());
+                            for item in items {
+                                let part = item
+                                    .as_handle()
+                                    .and_then(|sh| match self.heap.get(sh) {
+                                        Some(ObjKind::String(st)) => Some(st.clone()),
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                parts.push(part);
+                            }
+                            let joined = parts.join(&sep);
+                            let h = self.heap.alloc_string(&joined);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == StdFn::ParseNum as u8 => {
+                            let s = self.host_string_at(base + b);
+                            let v = s.trim().parse::<f64>().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(if v.is_finite() { v } else { 0.0 });
+                        }
+                        x if x == StdFn::ParseInt as u8 => {
+                            let s = self.host_string_at(base + b);
+                            let v = s
+                                .trim()
+                                .parse::<i32>()
+                                .or_else(|_| s.trim().parse::<f64>().map(|f| f as i32))
+                                .unwrap_or(0);
+                            *regs.add(base + a) = Value::from_i32(v);
+                        }
+                        x if x == StdFn::IntToStr as u8 => {
+                            let v = f64_at(0) as i32;
+                            let h = self.heap.alloc_string(&v.to_string());
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == StdFn::MapRemove as u8 => {
+                            let map_val = *regs.add(base + b);
+                            let key = self.host_string_at(base + b + 1);
+                            let mut removed = false;
+                            if let Some(mh) = map_val.as_handle() {
+                                let matching_idx = match self.heap.get(mh) {
+                                    Some(ObjKind::Map(entries)) => entries.iter().position(|(k, _)| {
+                                        k.as_handle()
+                                            .and_then(|kh| match self.heap.get(kh) {
+                                                Some(ObjKind::String(ks)) => Some(ks == &key),
+                                                _ => None,
+                                            })
+                                            .unwrap_or(false)
+                                    }),
+                                    _ => None,
+                                };
+                                if let Some(idx) = matching_idx {
+                                    if let Some(entries) = self.heap.get_map_mut(mh) {
+                                        entries.remove(idx);
+                                        removed = true;
+                                    }
+                                }
+                            }
+                            *regs.add(base + a) = Value::from_i32(if removed { 1 } else { 0 });
+                        }
+                        x if x == StdFn::MapClear as u8 => {
+                            let map_val = *regs.add(base + b);
+                            if let Some(mh) = map_val.as_handle() {
+                                if let Some(entries) = self.heap.get_map_mut(mh) {
+                                    entries.clear();
+                                }
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == StdFn::LerpAngle as u8 => {
+                            let a_deg = f64_at(0);
+                            let b_deg = f64_at(1);
+                            let t = f64_at(2).clamp(0.0, 1.0);
+                            let mut diff = (b_deg - a_deg) % 360.0;
+                            if diff > 180.0 {
+                                diff -= 360.0;
+                            } else if diff < -180.0 {
+                                diff += 360.0;
+                            }
+                            *regs.add(base + a) = Value::from_f64(a_deg + diff * t);
+                        }
+                        x if x == StdFn::MoveToward as u8 => {
+                            let cur = f64_at(0);
+                            let target = f64_at(1);
+                            let max_d = f64_at(2).abs();
+                            let diff = target - cur;
+                            let out = if diff.abs() <= max_d {
+                                target
+                            } else {
+                                cur + diff.signum() * max_d
+                            };
+                            *regs.add(base + a) = Value::from_f64(out);
+                        }
+                        x if x == StdFn::Smoothstep as u8 => {
+                            let e0 = f64_at(0);
+                            let e1 = f64_at(1);
+                            let x_val = f64_at(2);
+                            let t = if (e1 - e0).abs() < 1e-12 {
+                                if x_val < e0 { 0.0 } else { 1.0 }
+                            } else {
+                                ((x_val - e0) / (e1 - e0)).clamp(0.0, 1.0)
+                            };
+                            *regs.add(base + a) = Value::from_f64(t * t * (3.0 - 2.0 * t));
+                        }
+                        x if x == StdFn::UnixTime as u8 => {
+                            let secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs_f64())
+                                .unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(secs);
+                        }
+                        _ => return Err(VmError::InvalidOpcode(OP_STD_CALL)),
+                    }
+                }
                 OP_HOST_CALL => unsafe {
                     let arg0 = *regs.add(base + b);
                     let id_u64 = if arg0.is_i32() {
@@ -5151,6 +5356,92 @@ fn run() -> i32 {
         assert_eq!(res, crate::Value::from_i32(1));
         let cmds = vm.drain_host_commands();
         assert!(cmds.iter().any(|c| matches!(c, crate::HostCommand::CallNodeMethod { node_id: 20, method } if method == "on_alert")));
+    }
+
+
+    #[test]
+    fn bb_break_and_continue_in_while_for_and_repeat() {
+        let src = r#"
+fn run() -> i32 {
+    var sum: i32 = 0
+    for i in 0..10 {
+        if i == 3 {
+            continue
+        }
+        if i == 7 {
+            break
+        }
+        sum = sum + i
+    }
+    var w: i32 = 0
+    while w < 10 {
+        w = w + 1
+        if w == 2 {
+            continue
+        }
+        if w == 5 {
+            break
+        }
+        sum = sum + w
+    }
+    var r: i32 = 0
+    repeat 10 times {
+        r = r + 1
+        if r == 4 {
+            break
+        }
+    }
+    return sum + r
+}
+"#;
+        let module = crate::compile_source(src).expect("compile break/continue");
+        let mut vm = Vm::new(module);
+        let res = vm.call("run", &[]).expect("run break/continue");
+        assert_eq!(res, crate::Value::from_i32(30));
+
+        assert!(crate::compile_source("fn bad() { break }").is_err());
+        assert!(crate::compile_source("fn bad() { continue }").is_err());
+    }
+
+    #[test]
+    fn bb_stdlib_strings_maps_and_math_work() {
+        let src = r#"
+fn run() -> i32 {
+    let raw: str = "  Hello,World,BBE  "
+    let trimmed: str = str_trim(raw)
+    let parts: List<str> = str_split(trimmed, ",")
+    let joined: str = str_join(parts, "-")
+    let rep: str = str_replace(joined, "World", "Engine")
+    let low: str = str_lower(rep)
+    let up: str = str_upper("bbe")
+    let sw: i32 = str_starts_with(low, "hello-")
+    let ew: i32 = str_ends_with(low, "-bbe")
+    let sub: str = str_sub(up, 0, 2)
+    let pos: i32 = str_index_of(low, "engine")
+    let pi: i32 = parse_int("42")
+    let pf: f64 = parse_num("3.5")
+    let s42: str = int_to_str(pi)
+    let m: map = map()
+    m["hp"] = 100.0
+    m["mp"] = 50.0
+    let rem: i32 = map_remove(m, "mp")
+    let ml1: i32 = map_len(m)
+    map_clear(m)
+    let ml2: i32 = map_len(m)
+    let ang: f64 = lerp_angle(350.0, 10.0, 0.5)
+    let mt: f64 = move_toward(2.0, 10.0, 3.0)
+    let sm: f64 = smoothstep(0.0, 10.0, 5.0)
+    let ut: f64 = unix_time()
+    if sw == 1 && ew == 1 && sub == "BB" && pos == 6 && s42 == "42" && pf > 3.4 && rem == 1 && ml1 == 1 && ml2 == 0 && ang > 359.0 && mt == 5.0 && sm == 0.5 && ut > 1000000.0 {
+        return 1
+    }
+    return 0
+}
+"#;
+        let module = crate::compile_source(src).expect("compile stdlib test");
+        let mut vm = Vm::new(module);
+        let res = vm.call("run", &[]).expect("run stdlib test");
+        assert_eq!(res, crate::Value::from_i32(1));
     }
 
 }

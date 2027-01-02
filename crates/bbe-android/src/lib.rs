@@ -430,6 +430,7 @@ struct SharedEditorScene {
     camera_shake_remaining: f32,
     camera_shake_phase: f32,
     pending_haptics: Vec<(u32, f32)>,
+    audio_bus_volumes: HashMap<String, f32>,
 }
 
 impl Default for SharedEditorScene {
@@ -515,6 +516,12 @@ impl Default for SharedEditorScene {
             camera_shake_remaining: 0.0,
             camera_shake_phase: 0.0,
             pending_haptics: Vec::new(),
+            audio_bus_volumes: HashMap::from([
+                ("sfx".to_string(), 1.0),
+                ("music".to_string(), 1.0),
+                ("ambient".to_string(), 1.0),
+                ("voice".to_string(), 1.0),
+            ]),
         }
     }
 }
@@ -1972,10 +1979,11 @@ impl SharedEditorScene {
                         listener_fwd[1],
                         listener_fwd[2],
                     );
+                    let bus_gain = self.audio_bus_volumes.get("sfx").copied().unwrap_or(1.0);
                     if let Some(a) = src.filter(|a| a.has_native_clip) {
                         let _ = crate::audio_bridge::play_native_clip(
                             sound_id as u32,
-                            a.volume.clamp(0.0, 2.0),
+                            (a.volume * bus_gain).clamp(0.0, 2.0),
                             a.pitch.clamp(0.25, 4.0),
                             a.looping,
                             if a.looping { 3 } else { 0 },
@@ -2151,10 +2159,11 @@ impl SharedEditorScene {
                         .get(&(sound_id as u64))
                         .copied()
                         .filter(|a| a.enabled);
+                    let bus_gain = self.audio_bus_volumes.get("sfx").copied().unwrap_or(1.0);
                     if let Some(a) = src.filter(|a| a.has_native_clip) {
                         let _ = crate::audio_bridge::play_native_clip(
                             sound_id as u32,
-                            (base_vol * a.volume).clamp(0.0, 2.0),
+                            (base_vol * a.volume * bus_gain).clamp(0.0, 2.0),
                             a.pitch.clamp(0.25, 4.0),
                             a.looping,
                             0,
@@ -2385,14 +2394,13 @@ impl SharedEditorScene {
                     self.pending_haptics.push((duration_ms, amplitude.clamp(0.0, 1.0)));
                 }
                 HostCommand::SetBusVolume { ref bus, volume } => {
-                    self.pending_console_logs.push(format!(
-                        "[.bb] audio bus '{bus}' volume set to {volume:.2} (runtime mixer sync pending)"
-                    ));
+                    self.audio_bus_volumes
+                        .insert(bus.to_ascii_lowercase(), volume.clamp(0.0, 2.0));
                 }
                 HostCommand::SetNodeAudioVolume { node_id, volume } => {
-                    self.pending_console_logs.push(format!(
-                        "[.bb] node #{node_id} audio volume set to {volume:.2} (runtime mixer sync pending)"
-                    ));
+                    if let Some(src) = self.audio_sources.get_mut(&u64::from(node_id)) {
+                        src.volume = volume.clamp(0.0, 2.0);
+                    }
                 }
                 HostCommand::ProjectSetNum { .. }
                 | HostCommand::ProjectSetText { .. } => {
