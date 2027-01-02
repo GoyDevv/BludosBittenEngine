@@ -9830,6 +9830,66 @@ impl StudioHost {
                 }
             }
         }
+        if let Some(name) = scene.take_pending_scene_name() {
+            if let Some(proj) = self.ui.active_project.clone() {
+                match self.ui.storage.load_scene(&proj, &name) {
+                    Ok(doc) => {
+                        self.ui.scene = doc;
+                        self.ui.active_scene_name = name.clone();
+                        self.revalidate_selected_node();
+                        self.ui.log_info(format!("Loaded scene '{name}'"));
+                        let _ = scene.set_playtest_mode(false, "");
+                        self.sync_scene_metadata_for_playtest(scene);
+                        let script = self.ui.scene.main_script.clone();
+                        let msg = scene.set_playtest_mode(true, &script);
+                        if !msg.starts_with("OK:") {
+                            self.ui.log_error(msg);
+                        }
+                        return;
+                    }
+                    Err(err) => {
+                        self.ui.log_error(format!("Failed to load scene '{name}': {err}"));
+                    }
+                }
+            }
+        }
+        for (name, offset) in scene.drain_scene_instances() {
+            if let Some(proj) = self.ui.active_project.clone() {
+                match self.ui.storage.load_scene(&proj, &name) {
+                    Ok(doc) => {
+                        let mut id_map = std::collections::HashMap::new();
+                        let mut next_id = self
+                            .ui
+                            .scene
+                            .nodes
+                            .iter()
+                            .map(|n| n.id)
+                            .max()
+                            .unwrap_or(0)
+                            + 1;
+                        for n in &doc.nodes {
+                            id_map.insert(n.id, next_id);
+                            next_id += 1;
+                        }
+                        for mut n in doc.nodes {
+                            let is_root = n.parent_id.is_none();
+                            n.id = id_map[&n.id];
+                            n.parent_id = n.parent_id.and_then(|pid| id_map.get(&pid).copied());
+                            if is_root {
+                                n.position[0] += offset[0];
+                                n.position[1] += offset[1];
+                                n.position[2] += offset[2];
+                            }
+                            self.ui.scene.nodes.push(n);
+                        }
+                        self.ui.log_info(format!("Instanced scene '{name}'"));
+                    }
+                    Err(err) => {
+                        self.ui.log_error(format!("Failed to instance scene '{name}': {err}"));
+                    }
+                }
+            }
+        }
         for (&nid, n2) in &scene.nodes_2d {
             if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
                 node.node_2d.position = [n2.pos_x, n2.pos_y];

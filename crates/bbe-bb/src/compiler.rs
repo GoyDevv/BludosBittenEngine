@@ -174,8 +174,17 @@ fn compile_program(
     for item in &program.items {
         if let Item::Struct(s) = item {
             let sid = *struct_lookup.get(&s.name).unwrap();
+            let mut visited = vec![false; structs.len()];
+            visited[sid as usize] = true;
             let mut cursor = structs[sid as usize].parent;
             while let Some(pid) = cursor {
+                if (pid as usize) >= structs.len() || visited[pid as usize] {
+                    return Err(vec![Diagnostic::error(
+                        s.span,
+                        format!("cyclic inheritance detected for shape '{}'", s.name),
+                    )]);
+                }
+                visited[pid as usize] = true;
                 let inherited: Vec<(String, u16)> = structs[pid as usize]
                     .methods
                     .iter()

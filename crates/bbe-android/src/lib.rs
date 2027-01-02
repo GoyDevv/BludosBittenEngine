@@ -1075,6 +1075,14 @@ impl SharedEditorScene {
         std::mem::take(&mut self.pending_scene_loads)
     }
 
+    fn take_pending_scene_name(&mut self) -> Option<String> {
+        self.pending_scene_name.take()
+    }
+
+    fn drain_scene_instances(&mut self) -> Vec<(String, [f32; 3])> {
+        std::mem::take(&mut self.pending_scene_instances)
+    }
+
     fn take_pending_restart_scene(&mut self) -> bool {
         std::mem::take(&mut self.pending_restart_scene)
     }
@@ -1677,6 +1685,8 @@ impl SharedEditorScene {
                     self.pending_ui_updates.clear();
                     self.pending_particle_bursts.clear();
                     self.pending_scene_loads.clear();
+            self.pending_scene_name = None;
+            self.pending_scene_instances.clear();
                     self.pending_restart_scene = false;
                     self.pending_visibility_updates.clear();
                     self.pending_light_updates.clear();
@@ -1796,6 +1806,8 @@ impl SharedEditorScene {
             self.pending_ui_updates.clear();
             self.pending_particle_bursts.clear();
             self.pending_scene_loads.clear();
+            self.pending_scene_name = None;
+            self.pending_scene_instances.clear();
             self.pending_restart_scene = false;
             self.pending_visibility_updates.clear();
             self.pending_light_updates.clear();
@@ -2361,10 +2373,20 @@ impl SharedEditorScene {
                 } => {
                     self.pending_haptics.push((duration_ms, amplitude.clamp(0.0, 1.0)));
                 }
-                HostCommand::SetBusVolume { .. }
-                | HostCommand::SetNodeAudioVolume { .. }
-                | HostCommand::ProjectSetNum { .. }
-                | HostCommand::ProjectSetText { .. } => {}
+                HostCommand::SetBusVolume { ref bus, volume } => {
+                    self.pending_console_logs.push(format!(
+                        "[.bb] audio bus '{bus}' volume set to {volume:.2} (runtime mixer sync pending)"
+                    ));
+                }
+                HostCommand::SetNodeAudioVolume { node_id, volume } => {
+                    self.pending_console_logs.push(format!(
+                        "[.bb] node #{node_id} audio volume set to {volume:.2} (runtime mixer sync pending)"
+                    ));
+                }
+                HostCommand::ProjectSetNum { .. }
+                | HostCommand::ProjectSetText { .. } => {
+                    // Applied directly to PlaytestSession project settings in bbe-engine.
+                }
                 HostCommand::LoadSceneName { ref name } => {
                     self.pending_scene_name = Some(name.clone());
                 }
