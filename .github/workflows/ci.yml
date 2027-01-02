@@ -3,6 +3,8 @@ name: BBE CI
 on:
   push:
     branches: ["main", "feat/**", "cursor/**"]
+    tags:
+      - "v*"
   pull_request:
     branches: ["main", "cursor/**", "feat/**"]
   workflow_dispatch:
@@ -135,7 +137,9 @@ jobs:
             gradle assemblePlayerDebug --no-daemon -PbbeAbi="${ABI}"
             cp app/build/outputs/apk/player/debug/app-player-debug.apk "${GITHUB_WORKSPACE}/dist/templates/bbe-android-template-${ABI}.apk"
           done
-          "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "${GITHUB_WORKSPACE}/dist/templates/bbe-android-template.apk"
+          for APK in bbe-android-template.apk bbe-android-template-arm64-v8a.apk bbe-android-template-armeabi-v7a.apk bbe-android-template-x86_64.apk; do
+            "${ANDROID_HOME}/build-tools/36.0.0/zipalign" -c -P 16 -v 4 "${GITHUB_WORKSPACE}/dist/templates/${APK}"
+          done
       - name: Upload Android export templates
         uses: actions/upload-artifact@v4
         with:
@@ -177,7 +181,10 @@ jobs:
           cp dist/templates/bbe-android-template-x86_64.apk dist/BludosBittenEngine-linux-x86_64/templates/
           python3 - <<'PY'
           import json, os
-          version = "0.1.0"
+          import re
+          with open("Cargo.toml", encoding="utf-8") as cf:
+              m = re.search(r'^version\s*=\s*"([^"]+)"', cf.read(), re.M)
+          version = m.group(1) if m else "0.1.0"
           root = "dist/BludosBittenEngine-linux-x86_64/templates"
           templates = sorted(n for n in os.listdir(root) if n.startswith("bbe-") and n != "bbe-templates.json")
           with open(os.path.join(root, "bbe-templates.json"), "w", encoding="utf-8") as fh:
@@ -269,7 +276,11 @@ jobs:
           root = "android/app/src/editor/assets/templates"
           templates = sorted(n for n in os.listdir(root) if n.startswith("bbe-") and n != "bbe-templates.json")
           with open(os.path.join(root, "bbe-templates.json"), "w", encoding="utf-8") as fh:
-              json.dump({"engine_version": "0.1.0", "templates": templates}, fh, indent=2)
+              import re
+              with open("Cargo.toml", encoding="utf-8") as cf:
+                  m = re.search(r'^version\s*=\s*"([^"]+)"', cf.read(), re.M)
+              ver = m.group(1) if m else "0.1.0"
+              json.dump({"engine_version": ver, "templates": templates}, fh, indent=2)
               fh.write("\n")
           PY
       - name: Setup Gradle
@@ -311,9 +322,36 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
+  windows-release:
+    runs-on: windows-latest
+    needs: [rust-host]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Windows release studio and player
+        shell: pwsh
+        run: cargo build --release -p bbe-desktop --bins
+      - name: Package Windows release zip
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'bbe-windows'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target\release\bbe-studio.exe' (Join-Path $stage 'bbe-studio.exe')
+          Copy-Item 'target\release\bbe-game.exe' (Join-Path $stage 'bbe-game.exe')
+          $zip = 'BludosBittenEngine-windows-x64.zip'
+          if (Test-Path $zip) { Remove-Item $zip }
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zip
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BludosBittenEngine-windows-x64
+          path: BludosBittenEngine-windows-x64.zip
+          retention-days: 30
+          if-no-files-found: error
+
   publish-release-assets:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-release, android-release, linux-template, windows-template, android-templates]
+    needs: [linux-release, windows-release, android-release, linux-template, windows-template, android-templates]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -330,6 +368,7 @@ jobs:
           shopt -s nullglob
           ASSETS=(
             dist/release/BludosBittenEngine-linux-x86_64.tar.gz
+            dist/release/BludosBittenEngine-windows-x64.zip
             dist/release/app-editor-release.apk
             dist/release/bbe-linux-template
             dist/release/bbe-windows-template.exe

@@ -362,13 +362,28 @@ pub fn template_download_urls(file_name: &str) -> Vec<String> {
 pub fn download_template(file_name: &str, dest_dir: &Path) -> Result<PathBuf, String> {
     fs::create_dir_all(dest_dir).map_err(|e| format!("failed to create templates dir: {e}"))?;
     let dest = dest_dir.join(file_name);
+    let tmp = dest_dir.join(format!("{file_name}.part.{}", std::process::id()));
     let urls = template_download_urls(file_name);
     let mut last_err = String::from("no download tool available");
     for url in urls {
-        match download_url(&url, &dest) {
-            Ok(()) if dest.is_file() => return Ok(dest),
-            Ok(()) => last_err = format!("download produced no file for {url}"),
-            Err(err) => last_err = err,
+        let _ = fs::remove_file(&tmp);
+        match download_url(&url, &tmp) {
+            Ok(()) if tmp.is_file() && fs::metadata(&tmp).map(|m| m.len() > 0).unwrap_or(false) => {
+                if let Err(err) = fs::rename(&tmp, &dest) {
+                    let _ = fs::remove_file(&tmp);
+                    last_err = format!("failed to finalize template download: {err}");
+                } else {
+                    return Ok(dest);
+                }
+            }
+            Ok(()) => {
+                let _ = fs::remove_file(&tmp);
+                last_err = format!("download produced an empty file for {url}");
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                last_err = err;
+            }
         }
     }
     Err(format!(
@@ -843,12 +858,13 @@ pub fn sign_with_user_keystore(
         "user keystore signing needs Android build-tools apksigner on PATH or ANDROID_HOME".to_string()
     })?;
     let status = Command::new(&apksigner)
+        .env("BBE_APKSIGNER_KS_PASS", &password)
         .args([
             "sign",
             "--ks",
             &keystore.to_string_lossy(),
             "--ks-pass",
-            &format!("pass:{password}"),
+            "env:BBE_APKSIGNER_KS_PASS",
             "--ks-key-alias",
             alias,
             "--out",
@@ -1167,11 +1183,24 @@ fn append_tar_header(
     typeflag: u8,
     mode: u32,
 ) -> Result<(), String> {
-    if name.len() > 100 {
-        return Err(format!("tar path too long: {name}"));
-    }
     let mut header = [0u8; 512];
-    header[..name.len()].copy_from_slice(name.as_bytes());
+    if name.len() <= 100 {
+        header[..name.len()].copy_from_slice(name.as_bytes());
+    } else {
+        // POSIX USTAR allows splitting at '/' into prefix (<=155 bytes) + name (<=100 bytes).
+        let split_at = name
+            .match_indices('/')
+            .map(|(idx, _)| idx)
+            .find(|&idx| idx <= 155 && name.len() - idx - 1 <= 100);
+        if let Some(idx) = split_at {
+            let prefix = &name[..idx];
+            let short_name = &name[idx + 1..];
+            header[..short_name.len()].copy_from_slice(short_name.as_bytes());
+            header[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes());
+        } else {
+            return Err(format!("tar path too long for USTAR header: {name}"));
+        }
+    }
     write_octal(&mut header[100..108], mode as u64, 7);
     write_octal(&mut header[108..116], 0, 7);
     write_octal(&mut header[116..124], 0, 7);
