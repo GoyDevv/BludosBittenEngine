@@ -318,10 +318,8 @@ fn entry_to_browser_entry(entry: FileEntry) -> FileBrowserEntry {
     }
 }
 
-#[cfg(target_os = "android")]
 struct SendBackend(super::LiveBackend);
 
-#[cfg(target_os = "android")]
 unsafe impl Send for SendBackend {}
 
 fn world_to_local_trs(
@@ -913,7 +911,7 @@ struct StudioHost {
     mcp_initialized: bool,
     mcp_last_stats_key: (u64, bool, bool, u64, u64),
     standalone_booted: bool,
-    #[cfg(target_os = "android")]
+    framed_scene_key: Option<(String, String)>,
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
     active_window: usize,
@@ -1005,7 +1003,7 @@ impl StudioHost {
             mcp_initialized: false,
             mcp_last_stats_key: (u64::MAX, false, false, 0, 0),
             standalone_booted: false,
-            #[cfg(target_os = "android")]
+            framed_scene_key: None,
             renderer: None,
             #[cfg(target_os = "android")]
             active_window: 0,
@@ -1017,6 +1015,13 @@ impl StudioHost {
     fn update_density(&mut self, density: f32) {
         if density.is_finite() && density > 0.0 {
             self.pixels_per_point = (density * 0.85).clamp(1.25, 3.0);
+        }
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn update_desktop_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.pixels_per_point = scale.clamp(1.0, 3.0);
         }
     }
 
@@ -1094,9 +1099,12 @@ impl StudioHost {
         if aggressive {
             self.loaded_custom_meshes.shrink_to_fit();
         }
-        #[cfg(target_os = "android")]
-        if let Some(SendBackend(super::LiveBackend::Vulkan(vk_r))) = self.renderer.as_mut() {
-            vk_r.trim_memory(aggressive);
+        if let Some(SendBackend(backend)) = self.renderer.as_mut() {
+            match backend {
+                super::LiveBackend::Vulkan(vk_r) => vk_r.trim_memory(aggressive),
+                #[cfg(target_os = "android")]
+                super::LiveBackend::Gles(_) => {}
+            }
         }
     }
 
@@ -1130,10 +1138,11 @@ impl StudioHost {
         }
         self.loaded_custom_meshes.clear();
         self.failed_mesh_paths.clear();
-        #[cfg(target_os = "android")]
         if let Some(backend) = self.renderer.as_mut() {
-            if let super::LiveBackend::Vulkan(vk) = &mut backend.0 {
-                vk.reset_material_diag_logs();
+            match &mut backend.0 {
+                super::LiveBackend::Vulkan(vk) => vk.reset_material_diag_logs(),
+                #[cfg(target_os = "android")]
+                super::LiveBackend::Gles(_) => {}
             }
         }
         match self.ui.active_project.clone() {
@@ -1434,16 +1443,17 @@ impl StudioHost {
     }
 
     fn finalize_model_import(&mut self, import: PendingModelImport) {
-        #[cfg(target_os = "android")]
         if let Some(backend) = self.renderer.as_mut() {
-            if let super::LiveBackend::Vulkan(vk) = &mut backend.0 {
-                for abs_tex in &import.newly_written_tex_abs {
-                    vk.invalidate_texture_path(&abs_tex.to_string_lossy());
+            match &mut backend.0 {
+                super::LiveBackend::Vulkan(vk) => {
+                    for abs_tex in &import.newly_written_tex_abs {
+                        vk.invalidate_texture_path(&abs_tex.to_string_lossy());
+                    }
                 }
+                #[cfg(target_os = "android")]
+                super::LiveBackend::Gles(_) => {}
             }
         }
-        #[cfg(not(target_os = "android"))]
-        let _ = &import.newly_written_tex_abs;
 
         for (idx, sub) in import.scene.submeshes.iter().enumerate() {
             if let (Some(mesh), Some(collider)) = (
@@ -4477,6 +4487,62 @@ impl StudioHost {
         }
     }
 
+    /// Frame the editor camera on the opened scene so elevated template meshes
+    /// (the 3D physics crate and sphere) are inside the view, not only their shadows.
+    fn maybe_frame_opened_scene(&mut self, scene: &mut super::SharedEditorScene) {
+        if self.ui.playtest_running
+            || self.ui.standalone_game_mode
+            || self.ui.is_project_loading()
+            || self.ui.workspace_mode == WorkspaceMode::Mode2D
+        {
+            return;
+        }
+        let Some(project) = self.ui.active_project.clone() else {
+            return;
+        };
+        let key = (project, self.ui.active_scene_name.clone());
+        if self.framed_scene_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.framed_scene_key = Some(key);
+
+        let has_subject = self.ui.scene.nodes.iter().any(|node| {
+            node.kind.is_3d_mesh()
+                && node.kind != NodeKind::Plane
+                && self.ui.scene.is_effectively_visible(node.id)
+        });
+        let mut bounds: Option<(Vec3, Vec3)> = None;
+        for node in &self.ui.scene.nodes {
+            if !self.ui.scene.is_effectively_visible(node.id) || !node.kind.is_3d_mesh() {
+                continue;
+            }
+            if has_subject && node.kind == NodeKind::Plane {
+                continue;
+            }
+            self.accumulate_leaf_node_bounds(node.id, &scene.custom_mesh_bounds, &mut bounds);
+        }
+        let Some((bmin, bmax)) = bounds else {
+            return;
+        };
+        if !bmin.is_finite() || !bmax.is_finite() {
+            return;
+        }
+        let center = (bmin + bmax) * 0.5;
+        let radius = ((bmax - bmin).length() * 0.5).max(0.25);
+        if !center.is_finite() || !radius.is_finite() {
+            return;
+        }
+        let dist = scene
+            .params
+            .framing_distance_for_radius(radius, self.viewport_aspect());
+        scene.params.camera_target = center.to_array();
+        scene.params.camera_dist = dist;
+        scene.params.focus_target_goal = None;
+        scene.params.focus_distance_goal = None;
+        self.ui.camera_dist = dist;
+        self.ui.viewport_camera_target = scene.params.camera_target;
+    }
+
     fn viewport_aspect(&self) -> f32 {
         if self.last_viewport_rect_logical.is_finite()
             && self.last_viewport_rect_logical.width() > 1.0
@@ -5185,6 +5251,17 @@ impl StudioHost {
             123 => Some(egui::Key::End),
             92 => Some(egui::Key::PageUp),
             93 => Some(egui::Key::PageDown),
+            55 => Some(egui::Key::Comma),
+            56 => Some(egui::Key::Period),
+            68 => Some(egui::Key::Backtick),
+            69 => Some(egui::Key::Minus),
+            70 => Some(egui::Key::Equals),
+            71 => Some(egui::Key::OpenBracket),
+            72 => Some(egui::Key::CloseBracket),
+            73 => Some(egui::Key::Backslash),
+            74 => Some(egui::Key::Semicolon),
+            75 => Some(egui::Key::Quote),
+            76 => Some(egui::Key::Slash),
             _ => None,
         }
     }
@@ -10790,6 +10867,7 @@ impl StudioHost {
                 self.viewport_rect_px = None;
                 scene.aspect = screen_w as f32 / screen_h as f32;
             }
+            self.maybe_frame_opened_scene(&mut scene);
             PLAYTEST_RUNNING_ATOMIC.store(
                 self.ui.playtest_running,
                 std::sync::atomic::Ordering::Relaxed,
@@ -11117,10 +11195,8 @@ impl StudioHost {
         };
 
         let frame_rendered: bool;
-        #[cfg(target_os = "android")]
         {
-            let mut rendered = false;
-            let _ = super::LiveBackend::render_frame_with_egui_layered;
+            let mut rendered = self.renderer.is_none();
             let mut mat_diag_logs = Vec::new();
             if let Some(backend) = self.renderer.as_mut() {
                 match &mut backend.0 {
@@ -11142,6 +11218,7 @@ impl StudioHost {
                         self.ui.frame_timings = v.last_frame_timings();
                         mat_diag_logs = v.take_material_diag_logs();
                     }
+                    #[cfg(target_os = "android")]
                     super::LiveBackend::Gles(g) => {
                         use bbe_renderer::RenderBackend;
                         match g.render_frame() {
@@ -11157,6 +11234,7 @@ impl StudioHost {
             }
             for line in mat_diag_logs {
                 crate::crash_guard::push_log("MAT_DIAG", &line);
+                #[cfg(target_os = "android")]
                 if let Ok(c_msg) = std::ffi::CString::new(line.as_str()) {
                     unsafe {
                         ndk_sys::__android_log_write(
@@ -11171,16 +11249,6 @@ impl StudioHost {
             let fps_x10 = (self.smoothed_fps * 10.0).round().clamp(0.0, 2400.0) as u32;
             super::RENDER_FPS_X10.store(fps_x10, Ordering::Relaxed);
             frame_rendered = rendered;
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            frame_rendered = true;
-            let _ = (
-                &self.cached_render_params,
-                primitives,
-                fg_split,
-                full_output.textures_delta,
-            );
         }
 
         let joy_allowed = !self.ui.playtest_running
@@ -11478,7 +11546,6 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCha
         if let Ok(mut host) = studio_host().lock() {
             host.screen_px = [w, h];
             host.update_density(density);
-            #[cfg(target_os = "android")]
             if let Some(backend) = host.renderer.as_mut() {
                 backend.0.resize(w, h);
             }
@@ -12247,11 +12314,244 @@ fn parse_node_kind_str(kind: &str) -> Result<NodeKind, String> {
     }
 }
 
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_boot(storage_root: PathBuf, config_dir: PathBuf, crash_dir: PathBuf) {
+    crate::crash_guard::install_panic_hook();
+    crate::crash_guard::set_pending_crash_dir(&crash_dir.to_string_lossy());
+    crate::crash_guard::set_storage_root(&storage_root);
+    let _ = std::fs::create_dir_all(storage_root.join("projects"));
+    let _ = std::fs::create_dir_all(&config_dir);
+    let _ = std::fs::create_dir_all(&crash_dir);
+    studio_set_config_dir(config_dir);
+    if let Ok(mut host) = studio_host().lock() {
+        host.ui.storage_access_granted = true;
+        host.ui.set_storage_root(storage_root);
+        host.pending_storage_root = None;
+        if host.ui.active_project.is_none() {
+            let projects = host.ui.storage.list_projects();
+            if projects.is_empty() {
+                if host
+                    .ui
+                    .storage
+                    .create_project("LinuxPreview", "empty_3d")
+                    .is_ok()
+                {
+                    host.ui.open_project("LinuxPreview");
+                }
+            } else if let Some(first) = projects.first() {
+                host.ui.open_project(first);
+            }
+        }
+        host.ui.refresh_projects_cache();
+    }
+    crate::audio_bridge::init_native_audio(48_000);
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_open_project(name: &str) -> bool {
+    if let Ok(mut host) = studio_host().lock() {
+        host.ui.open_project(name);
+        return host.ui.active_project.as_deref() == Some(name);
+    }
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_start_playtest() -> bool {
+    if let Ok(mut host) = studio_host().lock()
+        && let Ok(mut scene) = super::scene_state().lock()
+    {
+        host.ui.playtest_running = true;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::StartPlaytest]);
+        return host.ui.playtest_running;
+    }
+    false
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_attach_window(
+    display_handle: bbe_renderer::RawDisplayHandle,
+    window_handle: bbe_renderer::RawWindowHandle,
+    width: u32,
+    height: u32,
+    scale: f32,
+) -> Result<(), String> {
+    let w = width.max(1);
+    let h = height.max(1);
+    let initial_params = if let Ok(mut scene) = super::scene_state().lock() {
+        scene.aspect = w as f32 / h as f32;
+        scene.params.clone()
+    } else {
+        LiveSceneParams::default()
+    };
+    let vk = bbe_renderer::VulkanLiveRenderer::new_windowed(
+        display_handle,
+        window_handle,
+        w,
+        h,
+        initial_params,
+    )
+    .map_err(|err| format!("{err:?}"))?;
+    if let Ok(mut host) = studio_host().lock() {
+        host.screen_px = [w, h];
+        host.update_desktop_scale(scale);
+        host.renderer = Some(SendBackend(super::LiveBackend::Vulkan(Box::new(vk))));
+        host.reset_egui_context();
+        super::ACTIVE_BACKEND.store(super::BACKEND_VULKAN, Ordering::Relaxed);
+        return Ok(());
+    }
+    Err("studio host lock poisoned".to_string())
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_resize(width: u32, height: u32, scale: f32) {
+    let w = width.max(1);
+    let h = height.max(1);
+    if let Ok(mut scene) = super::scene_state().lock() {
+        scene.aspect = w as f32 / h as f32;
+    }
+    if let Ok(mut host) = studio_host().lock() {
+        host.screen_px = [w, h];
+        host.update_desktop_scale(scale);
+        if let Some(backend) = host.renderer.as_mut() {
+            backend.0.resize(w, h);
+        }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_detach() {
+    if let Ok(mut host) = studio_host().lock() {
+        if let Some(SendBackend(super::LiveBackend::Vulkan(vk_r))) = host.renderer.as_mut() {
+            vk_r.detach_surface();
+        }
+        host.renderer = None;
+        super::ACTIVE_BACKEND.store(super::BACKEND_NONE, Ordering::Relaxed);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_render(frame_time_nanos: i64) -> i32 {
+    if let Ok(mut host) = studio_host().lock() {
+        return host.render_frame_packed(frame_time_nanos);
+    }
+    -1
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_push_mouse_hover(x_px: f32, y_px: f32, button_state: i32) {
+    crate::input_queue::global_input_queue().push(crate::input_queue::QueuedInputEvent::MouseHover {
+        x_px,
+        y_px,
+        button_state,
+    });
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_push_mouse_button(
+    x_px: f32,
+    y_px: f32,
+    button: i32,
+    pressed: bool,
+    button_state: i32,
+) {
+    crate::input_queue::global_input_queue().push(
+        crate::input_queue::QueuedInputEvent::MouseButton {
+            x_px,
+            y_px,
+            button,
+            pressed,
+            button_state,
+        },
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_push_mouse_relative(dx: f32, dy: f32, button_state: i32) {
+    crate::input_queue::global_input_queue().push(
+        crate::input_queue::QueuedInputEvent::MouseRelative {
+            dx,
+            dy,
+            button_state,
+        },
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_push_mouse_scroll(hscroll: f32, vscroll: f32, x_px: f32, y_px: f32) {
+    crate::input_queue::global_input_queue().push(
+        crate::input_queue::QueuedInputEvent::MouseScroll {
+            hscroll,
+            vscroll,
+            x_px,
+            y_px,
+        },
+    );
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_push_key(android_key_code: i32, pressed: bool, meta_state: i32) {
+    crate::input_queue::global_input_queue().push(crate::input_queue::QueuedInputEvent::KeyWithMeta {
+        key_code: android_key_code,
+        is_down: pressed,
+        meta_state,
+    });
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_push_text(text: String) {
+    if !text.is_empty() {
+        crate::input_queue::global_input_queue()
+            .push(crate::input_queue::QueuedInputEvent::TextInput(text));
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_focus_lost() {
+    crate::input_queue::global_input_queue()
+        .push(crate::input_queue::QueuedInputEvent::ClearTextFocus);
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_cursor_left() {
+    if let Ok(mut host) = studio_host().lock() {
+        host.mouse_cursor_px = None;
+        host.pending_events.push(egui::Event::PointerGone);
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_set_standalone_pak(pak_path: PathBuf) {
+    if let Ok(mut scene) = super::scene_state().lock() {
+        scene.standalone_game_pak_path = Some(pak_path);
+    }
+    if let Ok(mut host) = studio_host().lock() {
+        host.standalone_booted = false;
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+pub(crate) fn desktop_back() -> bool {
+    if let Ok(mut host) = studio_host().lock() {
+        let mut actions = Vec::new();
+        let ctx = host.egui_ctx.clone();
+        let consumed = host.ui.handle_back_pressed(&ctx, &mut actions);
+        if !actions.is_empty()
+            && let Ok(mut scene) = super::scene_state().lock()
+        {
+            host.apply_studio_actions(&mut scene, actions);
+        }
+        return consumed;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::StudioHost;
     use crate::SharedEditorScene;
-    use bbe_editor_ui::{NodeKind, StudioAction};
+    use bbe_editor_ui::{NodeKind, SceneDocument, StudioAction};
 
     #[test]
     fn studio_host_handles_events_and_renders_frame() {
@@ -12442,6 +12742,23 @@ mod tests {
             });
         });
         assert!(text_output.platform_output.ime.is_some());
+    }
+
+    #[test]
+    fn opening_physics_scene_frames_elevated_meshes() {
+        let mut host = StudioHost::new();
+        host.ui.active_project = Some("PhysicsDemo".to_string());
+        host.ui.active_scene_name = "Main".to_string();
+        host.ui.scene = SceneDocument::from_template("Main", "3d_physics");
+        let mut scene = SharedEditorScene::default();
+        assert!((scene.params.camera_target[1] - 0.5).abs() < 1e-4);
+        host.maybe_frame_opened_scene(&mut scene);
+        assert!(
+            scene.params.camera_target[1] > 2.0,
+            "physics crate and sphere sit above the default camera target, got {:?}",
+            scene.params.camera_target
+        );
+        assert!(scene.params.camera_dist > 4.6);
     }
 
     #[test]
