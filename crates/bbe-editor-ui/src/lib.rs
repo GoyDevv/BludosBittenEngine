@@ -1323,8 +1323,10 @@ mod tests {
             settings::PROJECT_CATEGORIES,
             &[
                 settings::SettingsCategory::Project,
+                settings::SettingsCategory::Window,
                 settings::SettingsCategory::InputMap,
                 settings::SettingsCategory::Physics,
+                settings::SettingsCategory::Audio,
                 settings::SettingsCategory::Export,
             ]
         );

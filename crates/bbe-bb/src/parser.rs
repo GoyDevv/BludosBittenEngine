@@ -1,6 +1,6 @@
 use crate::ast::{
-    BinOp, Expr, ExprKind, FnDecl, Item, Param, Program, Stmt, StmtKind, StructDecl, StructField,
-    TypeAnn, UnaryOp,
+    BinOp, EnumDecl, ExportHint, Expr, ExprKind, FnDecl, GlobalDecl, Item, Param, Program, Stmt,
+    StmtKind, StructDecl, StructField, TypeAnn, UnaryOp,
 };
 use crate::lexer::{Token, TokenKind};
 use crate::span::{Diagnostic, Span};
@@ -76,11 +76,29 @@ impl<'a> Parser<'a> {
                         self.sync_item();
                     }
                 }
+                TokenKind::Bite
+                | TokenKind::Lock
+                | TokenKind::Let
+                | TokenKind::Var
+                | TokenKind::Export => {
+                    if let Some(g) = self.parse_global() {
+                        items.push(Item::Global(g));
+                    } else {
+                        self.sync_item();
+                    }
+                }
+                TokenKind::Enum => {
+                    if let Some(e) = self.parse_enum() {
+                        items.push(Item::Enum(e));
+                    } else {
+                        self.sync_item();
+                    }
+                }
                 _ => {
                     let span = self.peek().span;
                     self.diags.push(Diagnostic::error(
                         span,
-                        "expected top-level `on`, `act`, or `shape` declaration",
+                        "expected top-level `on`, `act`, `shape`, `enum`, `export`, or variable declaration",
                     ));
                     self.advance();
                 }
@@ -97,6 +115,12 @@ impl<'a> Parser<'a> {
                 | TokenKind::Fn
                 | TokenKind::Shape
                 | TokenKind::Struct
+                | TokenKind::Bite
+                | TokenKind::Lock
+                | TokenKind::Let
+                | TokenKind::Var
+                | TokenKind::Export
+                | TokenKind::Enum
                 | TokenKind::Eof
         ) {
             self.advance();
@@ -166,15 +190,194 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_struct(&mut self) -> Option<StructDecl> {
+    fn parse_global(&mut self) -> Option<GlobalDecl> {
+        let exported = if self.peek_kind() == TokenKind::Export {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let start = self.advance();
+        let mutable = match start.kind {
+            TokenKind::Bite | TokenKind::Var => {
+                if self.peek_kind() == TokenKind::Mut {
+                    self.advance();
+                }
+                true
+            }
+            TokenKind::Lock => false,
+            TokenKind::Let => {
+                if self.peek_kind() == TokenKind::Mut {
+                    self.advance();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.diags.push(Diagnostic::error(
+                    start.span,
+                    "expected `bite`, `lock`, `let`, or `var` after `export`",
+                ));
+                return None;
+            }
+        };
+        let name_tok = self.expect(TokenKind::Ident, "expected variable name")?;
+        let name = self.slice(name_tok.span).to_string();
+        let ty = if self.peek_kind() == TokenKind::Colon {
+            self.advance();
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect(TokenKind::Eq, "expected `=` in binding")?;
+        let init = self.parse_expr(0)?;
+        let hint = self.parse_export_hint();
+        let span = start.span.merge(init.span);
+        if self.peek_kind() == TokenKind::Semicolon {
+            self.advance();
+        }
+        Some(GlobalDecl {
+            name,
+            mutable,
+            exported,
+            ty,
+            init,
+            hint,
+            span,
+        })
+    }
+
+    fn parse_export_hint(&mut self) -> Option<ExportHint> {
+        if self.peek_kind() == TokenKind::Enum {
+            self.advance();
+            self.expect(TokenKind::LParen, "expected `(` after `enum`")?;
+            let mut names = Vec::new();
+            while self.peek_kind() != TokenKind::RParen && self.peek_kind() != TokenKind::Eof {
+                if self.peek_kind() == TokenKind::Str {
+                    let tok = self.advance();
+                    let raw = self.slice(tok.span);
+                    names.push(raw[1..raw.len().saturating_sub(1)].to_string());
+                } else if self.peek_kind() == TokenKind::Ident {
+                    let tok = self.advance();
+                    names.push(self.slice(tok.span).to_string());
+                } else {
+                    break;
+                }
+                if self.peek_kind() == TokenKind::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(TokenKind::RParen, "expected `)` after enum hint")?;
+            return Some(ExportHint::Enum(names));
+        }
+        if self.peek_kind() != TokenKind::Ident {
+            return None;
+        }
+        let word = self.slice(self.peek().span);
+        match word {
+            "range" => {
+                self.advance();
+                self.expect(TokenKind::LParen, "expected `(` after `range`")?;
+                let min = self.parse_number_literal()?;
+                self.expect(TokenKind::Comma, "expected `,` in range hint")?;
+                let max = self.parse_number_literal()?;
+                self.expect(TokenKind::RParen, "expected `)` after range hint")?;
+                Some(ExportHint::Range { min, max })
+            }
+            "enum" => {
+                self.advance();
+                self.expect(TokenKind::LParen, "expected `(` after `enum`")?;
+                let mut names = Vec::new();
+                while self.peek_kind() != TokenKind::RParen && self.peek_kind() != TokenKind::Eof {
+                    if self.peek_kind() == TokenKind::Str {
+                        let tok = self.advance();
+                        let raw = self.slice(tok.span);
+                        names.push(raw[1..raw.len().saturating_sub(1)].to_string());
+                    } else if self.peek_kind() == TokenKind::Ident {
+                        let tok = self.advance();
+                        names.push(self.slice(tok.span).to_string());
+                    } else {
+                        break;
+                    }
+                    if self.peek_kind() == TokenKind::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RParen, "expected `)` after enum hint")?;
+                Some(ExportHint::Enum(names))
+            }
+            "file" => {
+                self.advance();
+                let ext = if self.peek_kind() == TokenKind::LParen {
+                    self.advance();
+                    let ext = if self.peek_kind() == TokenKind::Str {
+                        let tok = self.advance();
+                        let raw = self.slice(tok.span);
+                        raw[1..raw.len().saturating_sub(1)].to_string()
+                    } else if self.peek_kind() == TokenKind::Ident {
+                        let tok = self.advance();
+                        self.slice(tok.span).to_string()
+                    } else {
+                        String::new()
+                    };
+                    self.expect(TokenKind::RParen, "expected `)` after file hint")?;
+                    ext
+                } else {
+                    String::new()
+                };
+                Some(ExportHint::File { ext })
+            }
+            "color" => {
+                self.advance();
+                Some(ExportHint::Color)
+            }
+            "node" => {
+                self.advance();
+                Some(ExportHint::Node)
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_number_literal(&mut self) -> Option<f64> {
+        let neg = if self.peek_kind() == TokenKind::Minus {
+            self.advance();
+            true
+        } else {
+            false
+        };
+        let tok = self.advance();
+        let raw = self.slice(tok.span);
+        let mut v = match tok.kind {
+            TokenKind::Int => raw.parse::<f64>().ok()?,
+            TokenKind::Float => raw.parse::<f64>().ok()?,
+            _ => {
+                self.diags
+                    .push(Diagnostic::error(tok.span, "expected number"));
+                return None;
+            }
+        };
+        if neg {
+            v = -v;
+        }
+        Some(v)
+    }
+
+    fn parse_enum(&mut self) -> Option<EnumDecl> {
         let start = self.advance().span;
-        let name_tok = self.expect(TokenKind::Ident, "expected shape name")?;
+        let name_tok = self.expect(TokenKind::Ident, "expected enum name")?;
         let name = self.slice(name_tok.span).to_string();
         let uses_braces = self.peek_kind() == TokenKind::LBrace;
         if uses_braces {
             self.advance();
         }
-        let mut fields = Vec::new();
+        let mut variants = Vec::new();
+        let mut next_value = 0i32;
         loop {
             let k = self.peek_kind();
             if k == TokenKind::Eof
@@ -183,7 +386,66 @@ impl<'a> Parser<'a> {
             {
                 break;
             }
-            let f_tok = self.expect(TokenKind::Ident, "expected field name")?;
+            let v_tok = self.expect(TokenKind::Ident, "expected enum variant")?;
+            let v_name = self.slice(v_tok.span).to_string();
+            if self.peek_kind() == TokenKind::Eq {
+                self.advance();
+                if let Some(n) = self.parse_number_literal() {
+                    next_value = n as i32;
+                }
+            }
+            variants.push((v_name, next_value));
+            next_value = next_value.saturating_add(1);
+            if self.peek_kind() == TokenKind::Comma {
+                self.advance();
+            }
+        }
+        let end = if uses_braces {
+            self.expect(TokenKind::RBrace, "expected `}`")?.span
+        } else {
+            self.expect(TokenKind::End, "expected `end` to close enum")?.span
+        };
+        Some(EnumDecl {
+            name,
+            variants,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_struct(&mut self) -> Option<StructDecl> {
+        let start = self.advance().span;
+        let name_tok = self.expect(TokenKind::Ident, "expected shape name")?;
+        let name = self.slice(name_tok.span).to_string();
+        let parent = if self.peek_kind() == TokenKind::Colon {
+            self.advance();
+            let p_tok = self.expect(TokenKind::Ident, "expected parent shape name")?;
+            Some(self.slice(p_tok.span).to_string())
+        } else {
+            None
+        };
+        let uses_braces = self.peek_kind() == TokenKind::LBrace;
+        if uses_braces {
+            self.advance();
+        }
+        let mut fields = Vec::new();
+        let mut methods = Vec::new();
+        loop {
+            let k = self.peek_kind();
+            if k == TokenKind::Eof
+                || (uses_braces && k == TokenKind::RBrace)
+                || (!uses_braces && k == TokenKind::End)
+            {
+                break;
+            }
+            if matches!(k, TokenKind::Act | TokenKind::Fn) {
+                if let Some(m) = self.parse_fn() {
+                    methods.push(m);
+                } else {
+                    self.advance();
+                }
+                continue;
+            }
+            let f_tok = self.expect(TokenKind::Ident, "expected field or method")?;
             let f_name = self.slice(f_tok.span).to_string();
             let ty = if self.peek_kind() == TokenKind::Colon {
                 self.advance();
@@ -207,7 +469,9 @@ impl<'a> Parser<'a> {
         };
         Some(StructDecl {
             name,
+            parent,
             fields,
+            methods,
             span: start.merge(end),
         })
     }
@@ -224,7 +488,10 @@ impl<'a> Parser<'a> {
             "num" | "f64" => Some(TypeAnn::F64),
             "bool" | "flag" => Some(TypeAnn::Bool),
             "text" | "str" => Some(TypeAnn::Str),
+            "vec2" | "Vec2" => Some(TypeAnn::Vec2),
             "vec3" | "Vec3" => Some(TypeAnn::Vec3),
+            "color" | "Color" => Some(TypeAnn::Color),
+            "map" | "Map" => Some(TypeAnn::Map),
             "none" | "void" => Some(TypeAnn::Void),
             "list" | "List" => {
                 self.expect(TokenKind::Lt, "expected `<` after `list`")?;
@@ -690,9 +957,44 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
+            TokenKind::LBrace => {
+                let mut entries = Vec::new();
+                while self.peek_kind() != TokenKind::RBrace && self.peek_kind() != TokenKind::Eof {
+                    let key = self.parse_expr(0)?;
+                    self.expect(TokenKind::Colon, "expected `:` in map literal")?;
+                    let value = self.parse_expr(0)?;
+                    entries.push((key, value));
+                    if self.peek_kind() == TokenKind::Comma {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                let end = self.expect(TokenKind::RBrace, "expected `}` to close map")?.span;
+                Some(Expr {
+                    kind: ExprKind::MapLit(entries),
+                    span: tok.span.merge(end),
+                })
+            }
             TokenKind::Ident => {
                 let name = self.slice(tok.span).to_string();
-                if (name == "Vec3" || name == "vec3")
+                if (name == "Vec2" || name == "vec2")
+                    && self.peek_kind() == TokenKind::LParen
+                    && !self.peek().newline_before
+                {
+                    self.advance();
+                    let x = self.parse_expr(0)?;
+                    self.expect(TokenKind::Comma, "expected `,` in vec2")?;
+                    let y = self.parse_expr(0)?;
+                    let end = self.expect(TokenKind::RParen, "expected `)`")?.span;
+                    Some(Expr {
+                        kind: ExprKind::Vec2Lit {
+                            x: Box::new(x),
+                            y: Box::new(y),
+                        },
+                        span: tok.span.merge(end),
+                    })
+                } else if (name == "Vec3" || name == "vec3")
                     && self.peek_kind() == TokenKind::LParen
                     && !self.peek().newline_before
                 {
@@ -708,6 +1010,35 @@ impl<'a> Parser<'a> {
                             x: Box::new(x),
                             y: Box::new(y),
                             z: Box::new(z),
+                        },
+                        span: tok.span.merge(end),
+                    })
+                } else if (name == "Color" || name == "color")
+                    && self.peek_kind() == TokenKind::LParen
+                    && !self.peek().newline_before
+                {
+                    self.advance();
+                    let r = self.parse_expr(0)?;
+                    self.expect(TokenKind::Comma, "expected `,` in color")?;
+                    let g = self.parse_expr(0)?;
+                    self.expect(TokenKind::Comma, "expected `,` in color")?;
+                    let b = self.parse_expr(0)?;
+                    let a = if self.peek_kind() == TokenKind::Comma {
+                        self.advance();
+                        self.parse_expr(0)?
+                    } else {
+                        Expr {
+                            kind: ExprKind::Float(1.0),
+                            span: tok.span,
+                        }
+                    };
+                    let end = self.expect(TokenKind::RParen, "expected `)`")?.span;
+                    Some(Expr {
+                        kind: ExprKind::ColorLit {
+                            r: Box::new(r),
+                            g: Box::new(g),
+                            b: Box::new(b),
+                            a: Box::new(a),
                         },
                         span: tok.span.merge(end),
                     })

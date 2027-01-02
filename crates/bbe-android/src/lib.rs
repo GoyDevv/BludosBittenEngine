@@ -363,6 +363,8 @@ struct SharedEditorScene {
     pending_ui_updates: Vec<UiUpdateEvent>,
     pending_particle_bursts: Vec<(u32, u32)>,
     pending_scene_loads: Vec<u32>,
+    pending_scene_name: Option<String>,
+    pending_scene_instances: Vec<(String, [f32; 3])>,
     pending_restart_scene: bool,
     pending_visibility_updates: Vec<(u32, bool)>,
     pending_light_updates: Vec<LightUpdateEvent>,
@@ -401,6 +403,13 @@ struct SharedEditorScene {
     physics_gravity_y: f32,
     physics_solver_iterations: u32,
     physics_fixed_timestep_hz: u32,
+    project_app_name: String,
+    project_version_name: String,
+    project_target_fps: u32,
+    project_window_width: u32,
+    project_window_height: u32,
+    project_vsync: bool,
+    project_gi_quality: String,
     custom_mesh_bounds: HashMap<String, ([f32; 3], [f32; 3])>,
     non_mesh_physics_transforms: HashMap<u64, ([f32; 3], [f32; 3], [f32; 3])>,
     saved_playtest_objects: Option<Vec<LiveSceneObject>>,
@@ -437,6 +446,8 @@ impl Default for SharedEditorScene {
             pending_ui_updates: Vec::new(),
             pending_particle_bursts: Vec::new(),
             pending_scene_loads: Vec::new(),
+            pending_scene_name: None,
+            pending_scene_instances: Vec::new(),
             pending_restart_scene: false,
             pending_visibility_updates: Vec::new(),
             pending_light_updates: Vec::new(),
@@ -475,6 +486,13 @@ impl Default for SharedEditorScene {
             physics_gravity_y: -9.81,
             physics_solver_iterations: 8,
             physics_fixed_timestep_hz: 60,
+            project_app_name: String::new(),
+            project_version_name: "1.0.0".to_string(),
+            project_target_fps: 60,
+            project_window_width: 1280,
+            project_window_height: 720,
+            project_vsync: true,
+            project_gi_quality: "studio".to_string(),
             custom_mesh_bounds: HashMap::new(),
             non_mesh_physics_transforms: HashMap::new(),
             saved_playtest_objects: None,
@@ -1569,6 +1587,16 @@ impl SharedEditorScene {
                         self.physics_solver_iterations.max(1) as usize,
                         1.0 / (self.physics_fixed_timestep_hz.max(15) as f32),
                     );
+                    session.apply_project_runtime_settings(
+                        &self.project_app_name,
+                        &self.project_version_name,
+                        self.project_target_fps,
+                        self.physics_gravity_y,
+                        self.project_window_width,
+                        self.project_window_height,
+                        self.project_vsync,
+                        &self.project_gi_quality,
+                    );
                     let triggers: Vec<TriggerZoneConfig> =
                         self.trigger_zones.values().copied().collect();
                     session.set_triggers(triggers);
@@ -2333,6 +2361,22 @@ impl SharedEditorScene {
                 } => {
                     self.pending_haptics.push((duration_ms, amplitude.clamp(0.0, 1.0)));
                 }
+                HostCommand::SetBusVolume { .. }
+                | HostCommand::SetNodeAudioVolume { .. }
+                | HostCommand::ProjectSetNum { .. }
+                | HostCommand::ProjectSetText { .. } => {}
+                HostCommand::LoadSceneName { ref name } => {
+                    self.pending_scene_name = Some(name.clone());
+                }
+                HostCommand::InstanceScene { ref name, pos } => {
+                    self.pending_scene_instances.push((name.clone(), pos));
+                }
+                HostCommand::SetNodePropNum { node_id, ref key, value } => {
+                    let _ = (node_id, key, value);
+                }
+                HostCommand::SetNodePropText { node_id, ref key, ref value } => {
+                    let _ = (node_id, key, value);
+                }
             }
         }
     }
@@ -2800,6 +2844,8 @@ fn format_bb_value(val: Value, vm: &Vm) -> String {
                 let parts: Vec<String> = items.iter().map(|&v| format_bb_value(v, vm)).collect();
                 format!("[{}]", parts.join(", "))
             }
+            Some(ObjKind::Map(entries)) => format!("map(len={})", entries.len()),
+            Some(ObjKind::Struct { fields, .. }) => format!("shape(len={})", fields.len()),
             None => "<dangling>".to_string(),
         }
     } else {

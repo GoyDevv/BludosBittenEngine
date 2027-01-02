@@ -271,6 +271,11 @@ struct NodeScriptRuntime {
     on_toggle_change: Option<(u16, u8)>,
     on_joystick: Option<(u16, u8)>,
     on_collision: Option<(u16, u8)>,
+    on_collision_enter: Option<(u16, u8)>,
+    on_collision_exit: Option<(u16, u8)>,
+    on_destroy: Option<(u16, u8)>,
+    on_input: Option<(u16, u8)>,
+    on_signal: Option<(u16, u8)>,
     faulted: bool,
 }
 
@@ -434,6 +439,11 @@ pub struct PlaytestSession {
     on_trigger: Option<(u16, u8)>,
     on_trigger_stay: Option<(u16, u8)>,
     on_trigger_exit: Option<(u16, u8)>,
+    on_collision_enter: Option<(u16, u8)>,
+    on_collision_exit: Option<(u16, u8)>,
+    on_destroy: Option<(u16, u8)>,
+    on_input: Option<(u16, u8)>,
+    on_signal: Option<(u16, u8)>,
     main_fn: Option<(u16, u8)>,
     start_hooks_ran: bool,
     pending_commands: Vec<HostCommand>,
@@ -454,6 +464,9 @@ pub struct PlaytestSession {
     script_vars: HashMap<String, f64>,
     save_path: Option<std::path::PathBuf>,
     save_store: crate::save_system::SaveStore,
+    pending_scene_name: Option<String>,
+    pending_instances: Vec<(String, [f32; 3], u32)>,
+    node_physics: HashMap<u64, PhysicsBodyConfig>,
     active_camera_id: Option<u64>,
     last_step_dt: f32,
     triggers: Vec<TriggerZoneConfig>,
@@ -517,14 +530,23 @@ impl PlaytestSession {
         let module = compile_source(script_source)
             .map_err(|diags| format_diagnostics(script_source, &diags))?;
 
-        let on_once = lookup_hook(&module, "on_once").or_else(|| lookup_hook(&module, "on_start"));
+        let on_once = lookup_hook(&module, "on_once")
+            .or_else(|| lookup_hook(&module, "on_start"))
+            .or_else(|| lookup_hook(&module, "on_ready"));
         let on_repeat = lookup_hook(&module, "on_repeat");
         let on_update = lookup_hook(&module, "on_update");
-        let on_fixed_update = lookup_hook(&module, "on_fixed_update");
-        let on_trigger = lookup_hook(&module, "on_trigger");
+        let on_fixed_update = lookup_hook(&module, "on_fixed_update")
+            .or_else(|| lookup_hook(&module, "on_physics_update"));
+        let on_trigger = lookup_hook(&module, "on_trigger")
+            .or_else(|| lookup_hook(&module, "on_trigger_enter"));
         let on_trigger_stay = lookup_hook(&module, "on_trigger_stay");
         let on_trigger_exit = lookup_hook(&module, "on_trigger_exit");
         let on_collision = lookup_hook(&module, "on_collision");
+        let on_collision_enter = lookup_hook(&module, "on_collision_enter");
+        let on_collision_exit = lookup_hook(&module, "on_collision_exit");
+        let on_destroy = lookup_hook(&module, "on_destroy");
+        let on_input = lookup_hook(&module, "on_input");
+        let on_signal = lookup_hook(&module, "on_signal");
         let main_fn = lookup_hook(&module, "main");
 
         let mut vm = Vm::new(module.clone());
@@ -533,13 +555,16 @@ impl PlaytestSession {
         let mut node_rotations = HashMap::with_capacity(snapshots.len());
         let mut node_scales = HashMap::with_capacity(snapshots.len());
         let mut node_collision_groups = HashMap::with_capacity(snapshots.len());
+        let mut node_physics = HashMap::with_capacity(snapshots.len());
         for snap in &snapshots {
+            node_physics.insert(snap.id, snap.physics.clone());
             vm.set_host_position(snap.id, snap.position);
             vm.set_host_rotation(snap.id, snap.rotation_deg);
             vm.set_host_scale(snap.id, snap.scale);
             node_positions.insert(snap.id, snap.position);
             node_rotations.insert(snap.id, snap.rotation_deg);
             node_scales.insert(snap.id, snap.scale);
+            seed_physics_props(&mut vm, snap.id, &snap.physics);
             node_collision_groups.insert(
                 snap.id,
                 (
@@ -721,6 +746,11 @@ impl PlaytestSession {
             on_trigger,
             on_trigger_stay,
             on_trigger_exit,
+            on_collision_enter,
+            on_collision_exit,
+            on_destroy,
+            on_input,
+            on_signal,
             main_fn,
             start_hooks_ran: false,
             pending_commands,
@@ -741,6 +771,9 @@ impl PlaytestSession {
             script_vars: HashMap::new(),
             save_path: None,
             save_store: crate::save_system::SaveStore::default(),
+            pending_scene_name: None,
+            pending_instances: Vec::new(),
+            node_physics,
             active_camera_id: None,
             last_step_dt: 1.0 / 60.0,
             triggers: Vec::new(),
@@ -776,6 +809,33 @@ impl PlaytestSession {
         fixed_dt: f32,
     ) {
         self.physics.set_config(gravity_y, solver_iterations, fixed_dt);
+    }
+
+    pub fn apply_project_runtime_settings(
+        &mut self,
+        app_name: &str,
+        version_name: &str,
+        target_fps: u32,
+        gravity_y: f32,
+        window_width: u32,
+        window_height: u32,
+        vsync: bool,
+        gi_quality: &str,
+    ) {
+        let apply = |vm: &mut Vm| {
+            vm.set_host_project_text("app_name", app_name);
+            vm.set_host_project_text("version_name", version_name);
+            vm.set_host_project_num("target_fps", f64::from(target_fps));
+            vm.set_host_project_num("gravity_y", f64::from(gravity_y));
+            vm.set_host_project_num("window_width", f64::from(window_width));
+            vm.set_host_project_num("window_height", f64::from(window_height));
+            vm.set_host_project_num("vsync", if vsync { 1.0 } else { 0.0 });
+            vm.set_host_project_text("gi_quality", gi_quality);
+        };
+        apply(&mut self.vm);
+        for ns in &mut self.node_scripts {
+            apply(&mut ns.vm);
+        }
     }
 
     pub fn set_triggers(&mut self, triggers: Vec<TriggerZoneConfig>) {
@@ -1290,6 +1350,67 @@ impl PlaytestSession {
         if ix != 0.0 || iy != 0.0 || mask != 0 {
             self.set_input(ix, iy, mask);
         }
+        let mouse = self.input.mouse.position;
+        let delta = self.input.mouse.look_delta();
+        let mut buttons = 0u8;
+        let mut just = 0u8;
+        if self.input.mouse.is_pressed(bbe_input::MouseButton::Left) {
+            buttons |= 1;
+        }
+        if self.input.mouse.is_pressed(bbe_input::MouseButton::Right) {
+            buttons |= 2;
+        }
+        if self.input.mouse.is_pressed(bbe_input::MouseButton::Middle) {
+            buttons |= 4;
+        }
+        if self.input.mouse.just_pressed(bbe_input::MouseButton::Left) {
+            just |= 1;
+        }
+        if self.input.mouse.just_pressed(bbe_input::MouseButton::Right) {
+            just |= 2;
+        }
+        if self.input.mouse.just_pressed(bbe_input::MouseButton::Middle) {
+            just |= 4;
+        }
+        let ls = self.input.gamepad.left_stick();
+        let connected = ls.x.abs() > 0.0
+            || ls.y.abs() > 0.0
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::South)
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::East)
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::West)
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::North)
+            || self.input.gamepad.is_pressed(bbe_input::GamepadButton::Start);
+        let mut pad_buttons = std::collections::HashSet::new();
+        let named = [
+            (bbe_input::GamepadButton::South, "south"),
+            (bbe_input::GamepadButton::East, "east"),
+            (bbe_input::GamepadButton::West, "west"),
+            (bbe_input::GamepadButton::North, "north"),
+            (bbe_input::GamepadButton::Start, "start"),
+            (bbe_input::GamepadButton::Select, "select"),
+        ];
+        for (btn, name) in named {
+            if self.input.gamepad.is_pressed(btn) {
+                pad_buttons.insert(name.to_string());
+            }
+        }
+        let mut touches = Vec::new();
+        let mut just_touch = Vec::new();
+        for p in self.input.touches.active_touches() {
+            touches.push([p.position.x, p.position.y]);
+            just_touch.push(matches!(p.phase, bbe_input::TouchPhase::Began));
+        }
+        self.vm.set_host_mouse(mouse.x, mouse.y, delta.x, delta.y, buttons, just);
+        self.vm
+            .set_host_gamepad(ls.x, ls.y, pad_buttons.clone(), connected);
+        self.vm.set_host_touches(touches.clone(), just_touch.clone());
+        for ns in &mut self.node_scripts {
+            ns.vm
+                .set_host_mouse(mouse.x, mouse.y, delta.x, delta.y, buttons, just);
+            ns.vm
+                .set_host_gamepad(ls.x, ls.y, pad_buttons.clone(), connected);
+            ns.vm.set_host_touches(touches.clone(), just_touch.clone());
+        }
     }
 
     /// Hot-reloads the main scene script without restarting physics or resetting node state.
@@ -1297,14 +1418,22 @@ impl PlaytestSession {
         let new_module = compile_source(new_source)
             .map_err(|diags| format_diagnostics(new_source, &diags))?;
         self.on_once = lookup_hook(&new_module, "on_once")
-            .or_else(|| lookup_hook(&new_module, "on_start"));
+            .or_else(|| lookup_hook(&new_module, "on_start"))
+            .or_else(|| lookup_hook(&new_module, "on_ready"));
         self.on_repeat = lookup_hook(&new_module, "on_repeat");
         self.on_update = lookup_hook(&new_module, "on_update");
-        self.on_fixed_update = lookup_hook(&new_module, "on_fixed_update");
-        self.on_trigger = lookup_hook(&new_module, "on_trigger");
+        self.on_fixed_update = lookup_hook(&new_module, "on_fixed_update")
+            .or_else(|| lookup_hook(&new_module, "on_physics_update"));
+        self.on_trigger = lookup_hook(&new_module, "on_trigger")
+            .or_else(|| lookup_hook(&new_module, "on_trigger_enter"));
         self.on_trigger_stay = lookup_hook(&new_module, "on_trigger_stay");
         self.on_trigger_exit = lookup_hook(&new_module, "on_trigger_exit");
         self.on_collision = lookup_hook(&new_module, "on_collision");
+        self.on_collision_enter = lookup_hook(&new_module, "on_collision_enter");
+        self.on_collision_exit = lookup_hook(&new_module, "on_collision_exit");
+        self.on_destroy = lookup_hook(&new_module, "on_destroy");
+        self.on_input = lookup_hook(&new_module, "on_input");
+        self.on_signal = lookup_hook(&new_module, "on_signal");
         self.main_fn = lookup_hook(&new_module, "main");
         self.module = new_module.clone();
         self.vm.hot_reload(new_module);
@@ -1324,8 +1453,10 @@ impl PlaytestSession {
         };
         ns.on_repeat = lookup_hook(&new_module, "on_repeat");
         ns.on_update = lookup_hook(&new_module, "on_update");
-        ns.on_fixed_update = lookup_hook(&new_module, "on_fixed_update");
-        ns.on_trigger = lookup_hook(&new_module, "on_trigger");
+        ns.on_fixed_update = lookup_hook(&new_module, "on_fixed_update")
+            .or_else(|| lookup_hook(&new_module, "on_physics_update"));
+        ns.on_trigger = lookup_hook(&new_module, "on_trigger")
+            .or_else(|| lookup_hook(&new_module, "on_trigger_enter"));
         ns.on_trigger_stay = lookup_hook(&new_module, "on_trigger_stay");
         ns.on_trigger_exit = lookup_hook(&new_module, "on_trigger_exit");
         ns.on_touch_down = lookup_hook(&new_module, "on_touch_down");
@@ -1336,6 +1467,11 @@ impl PlaytestSession {
         ns.on_toggle_change = lookup_hook(&new_module, "on_toggle_change");
         ns.on_joystick = lookup_hook(&new_module, "on_joystick");
         ns.on_collision = lookup_hook(&new_module, "on_collision");
+        ns.on_collision_enter = lookup_hook(&new_module, "on_collision_enter");
+        ns.on_collision_exit = lookup_hook(&new_module, "on_collision_exit");
+        ns.on_destroy = lookup_hook(&new_module, "on_destroy");
+        ns.on_input = lookup_hook(&new_module, "on_input");
+        ns.on_signal = lookup_hook(&new_module, "on_signal");
         ns.faulted = false;
         ns.vm.hot_reload(new_module);
         Ok(ns.vm.module_version())
@@ -1346,8 +1482,33 @@ impl PlaytestSession {
     pub fn set_save_path(&mut self, path: impl Into<std::path::PathBuf>) {
         let p = path.into();
         self.save_store = crate::save_system::SaveStore::load_or_default(&p);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            self.vm.set_host_user_data_path(parent.to_string_lossy().into_owned());
+            for ns in &mut self.node_scripts {
+                ns.vm.set_host_user_data_path(parent.to_string_lossy().into_owned());
+            }
+        }
         self.save_path = Some(p);
         self.sync_save_store_to_vms();
+    }
+
+    pub fn use_default_user_data_dir(&mut self, project_name: &str) {
+        let dir = default_user_data_dir(project_name);
+        let _ = std::fs::create_dir_all(&dir);
+        self.set_save_path(dir.join("save_slot_0.json"));
+    }
+
+    pub fn pending_scene_name(&self) -> Option<&str> {
+        self.pending_scene_name.as_deref()
+    }
+
+    pub fn pending_instances(&self) -> &[(String, [f32; 3], u32)] {
+        &self.pending_instances
+    }
+
+    pub fn script_var(&self, key: &str) -> Option<f64> {
+        self.script_vars.get(key).copied()
     }
 
     pub fn save_store(&self) -> &crate::save_system::SaveStore {
@@ -1381,11 +1542,15 @@ impl PlaytestSession {
             }
             let module = compile_source(&att.source)
                 .map_err(|diags| format!("Node #{}: {}", att.node_id, format_diagnostics(&att.source, &diags)))?;
-            let on_once = lookup_hook(&module, "on_once").or_else(|| lookup_hook(&module, "on_start"));
+            let on_once = lookup_hook(&module, "on_once")
+                .or_else(|| lookup_hook(&module, "on_start"))
+                .or_else(|| lookup_hook(&module, "on_ready"));
             let on_repeat = lookup_hook(&module, "on_repeat");
             let on_update = lookup_hook(&module, "on_update");
-            let on_fixed_update = lookup_hook(&module, "on_fixed_update");
-            let on_trigger = lookup_hook(&module, "on_trigger");
+            let on_fixed_update = lookup_hook(&module, "on_fixed_update")
+                .or_else(|| lookup_hook(&module, "on_physics_update"));
+            let on_trigger = lookup_hook(&module, "on_trigger")
+                .or_else(|| lookup_hook(&module, "on_trigger_enter"));
             let on_trigger_stay = lookup_hook(&module, "on_trigger_stay");
             let on_trigger_exit = lookup_hook(&module, "on_trigger_exit");
             let on_touch_down = lookup_hook(&module, "on_touch_down");
@@ -1396,6 +1561,11 @@ impl PlaytestSession {
             let on_toggle_change = lookup_hook(&module, "on_toggle_change");
             let on_joystick = lookup_hook(&module, "on_joystick");
             let on_collision = lookup_hook(&module, "on_collision");
+            let on_collision_enter = lookup_hook(&module, "on_collision_enter");
+            let on_collision_exit = lookup_hook(&module, "on_collision_exit");
+            let on_destroy = lookup_hook(&module, "on_destroy");
+            let on_input = lookup_hook(&module, "on_input");
+            let on_signal = lookup_hook(&module, "on_signal");
             let mut vm = Vm::new(module);
             vm.set_elapsed_secs(self.elapsed_secs);
             vm.set_host_self_id(att.node_id);
@@ -1449,6 +1619,11 @@ impl PlaytestSession {
                 on_toggle_change,
                 on_joystick,
                 on_collision,
+                on_collision_enter,
+                on_collision_exit,
+                on_destroy,
+                on_input,
+                on_signal,
                 faulted: false,
             });
         }
@@ -1489,6 +1664,264 @@ impl PlaytestSession {
         self.physics_bodies.len()
     }
 
+    pub fn live_body_mass(&self, node_id: u64) -> Option<f32> {
+        let handle = self.physics.body_handle_for_node(node_id)?;
+        self.physics.body_mass(handle)
+    }
+
+    pub fn live_body_is_dynamic(&self, node_id: u64) -> bool {
+        self.physics_bodies.iter().any(|&(id, _)| id == node_id)
+            && self
+                .node_physics
+                .get(&node_id)
+                .is_some_and(|cfg| cfg.effective_body_type() == 0)
+    }
+
+    fn rebuild_node_physics(&mut self, node_id: u64) {
+        let Some(cfg) = self.node_physics.get(&node_id).cloned() else {
+            return;
+        };
+        if let Some(handle) = self.physics.body_handle_for_node(node_id) {
+            if let Some(tf) = self.physics.body_transform(handle) {
+                self.node_positions.insert(node_id, tf.position.to_array());
+            }
+            if !cfg.enabled && !cfg.is_character_body {
+                let _ = self.physics.set_body_enabled(handle, false);
+                self.physics_bodies.retain(|&(id, _)| id != node_id);
+                self.character_bodies.remove(&node_id);
+                self.physics.sync_query_pipeline();
+                return;
+            }
+            let _ = self.physics.set_body_enabled(handle, true);
+            let pos = self
+                .node_positions
+                .get(&node_id)
+                .copied()
+                .unwrap_or([0.0; 3]);
+            let rot_deg = self
+                .node_rotations
+                .get(&node_id)
+                .copied()
+                .unwrap_or([0.0; 3]);
+            let scale = self.node_scales.get(&node_id).copied().unwrap_or([1.0; 3]);
+            let snap = TransformSnapshot {
+                id: node_id,
+                position: pos,
+                rotation_deg: rot_deg,
+                scale,
+                physics: cfg.clone(),
+            };
+            if cfg.is_character_body {
+                let r = cfg.character_radius.abs().max(0.05);
+                let h = cfg.character_height.abs().max(r * 2.0);
+                let hh = ((h - 2.0 * r) * 0.5).max(0.05);
+                let (char_shape, mut col_desc) = match cfg.character_shape {
+                    1 => (CharacterShapeDesc::Sphere { radius: r }, ColliderDesc::sphere(r)),
+                    2 => (
+                        CharacterShapeDesc::Cylinder { height: h, radius: r },
+                        ColliderDesc::cylinder((h * 0.5).max(0.05), r),
+                    ),
+                    _ => (
+                        CharacterShapeDesc::Capsule { height: h, radius: r },
+                        ColliderDesc::capsule_y(hh, r),
+                    ),
+                };
+                let layer_mask = layer_index_to_mask(cfg.collision_layer);
+                col_desc.local_offset = Vec3::from_array(cfg.character_offset);
+                col_desc.collision_layer = layer_mask;
+                col_desc.collision_mask = cfg.collision_mask;
+                let _ = self.physics.replace_body_collider(handle, col_desc);
+                let _ = self.physics.set_body_runtime_params(
+                    handle,
+                    bbe_physics::BodyType::KinematicPositionBased,
+                    1.0,
+                    0.0,
+                    0.0,
+                    false,
+                    false,
+                    [false; 3],
+                    [false; 3],
+                    true,
+                    0,
+                );
+                self.character_bodies.insert(
+                    node_id,
+                    CharacterBodyRuntime {
+                        handle,
+                        config: CharacterMoveConfig {
+                            shape: char_shape,
+                            offset: cfg.character_skin_width.clamp(0.002, 0.2),
+                            max_slope_deg: cfg.character_slope_limit_deg.clamp(5.0, 89.0),
+                            step_height: cfg.character_step_height.max(0.0),
+                            ground_snap: cfg.character_snap_distance > 0.0,
+                            character_mass: cfg.mass.max(1.0),
+                            push_force: cfg.character_push_force.clamp(0.0, 200.0),
+                            collision_layer: layer_mask,
+                            collision_mask: cfg.collision_mask,
+                            autostep_dynamic_bodies: true,
+                        },
+                        on_floor: false,
+                        on_wall: false,
+                        on_ceiling: false,
+                        last_ground_velocity: Vec3::ZERO,
+                    },
+                );
+            } else {
+                self.character_bodies.remove(&node_id);
+                let skip_collider =
+                    !cfg.collider_enabled || cfg.shape_kind == 255 || cfg.collider_shape == 255;
+                if skip_collider {
+                    if let Some(col) = self
+                        .physics
+                        .replace_body_collider(handle, ColliderDesc::sphere(0.05))
+                    {
+                        let _ = self.physics.set_collider_enabled(col, false);
+                    }
+                } else {
+                    let collider = build_collider_desc(&snap);
+                    let _ = self.physics.replace_body_collider(handle, collider);
+                }
+                let body_type = match cfg.effective_body_type() {
+                    1 => bbe_physics::BodyType::Fixed,
+                    2 => bbe_physics::BodyType::KinematicPositionBased,
+                    3 => bbe_physics::BodyType::KinematicVelocityBased,
+                    _ => bbe_physics::BodyType::Dynamic,
+                };
+                let _ = self.physics.set_body_runtime_params(
+                    handle,
+                    body_type,
+                    cfg.gravity_scale.clamp(-5.0, 5.0),
+                    cfg.linear_damping.clamp(0.0, 100.0),
+                    cfg.angular_damping.clamp(0.0, 100.0),
+                    cfg.ccd_enabled,
+                    cfg.lock_rotation,
+                    cfg.freeze_position,
+                    cfg.freeze_rotation,
+                    cfg.can_sleep,
+                    cfg.dominance_group,
+                );
+            }
+            self.physics_bodies.retain(|&(id, _)| id != node_id);
+            if cfg.is_character_body || cfg.effective_body_type() != 1 {
+                self.physics_bodies.push((node_id, handle));
+            }
+            self.physics.sync_query_pipeline();
+            return;
+        }
+        self.physics_bodies.retain(|&(id, _)| id != node_id);
+        self.character_bodies.remove(&node_id);
+        if !cfg.enabled && !cfg.is_character_body {
+            self.physics.sync_query_pipeline();
+            return;
+        }
+        let pos = self
+            .node_positions
+            .get(&node_id)
+            .copied()
+            .unwrap_or([0.0; 3]);
+        let rot_deg = self
+            .node_rotations
+            .get(&node_id)
+            .copied()
+            .unwrap_or([0.0; 3]);
+        let scale = self.node_scales.get(&node_id).copied().unwrap_or([1.0; 3]);
+        let snap = TransformSnapshot {
+            id: node_id,
+            position: pos,
+            rotation_deg: rot_deg,
+            scale,
+            physics: cfg.clone(),
+        };
+        let rot = euler_deg_to_quat(rot_deg);
+        if cfg.is_character_body {
+            let mut body_desc = RigidBodyDesc::kinematic_position(Vec3::from_array(pos));
+            body_desc.rotation = rot;
+            let r = cfg.character_radius.abs().max(0.05);
+            let h = cfg.character_height.abs().max(r * 2.0);
+            let hh = ((h - 2.0 * r) * 0.5).max(0.05);
+            let (char_shape, mut col_desc) = match cfg.character_shape {
+                1 => (CharacterShapeDesc::Sphere { radius: r }, ColliderDesc::sphere(r)),
+                2 => (
+                    CharacterShapeDesc::Cylinder { height: h, radius: r },
+                    ColliderDesc::cylinder((h * 0.5).max(0.05), r),
+                ),
+                _ => (
+                    CharacterShapeDesc::Capsule { height: h, radius: r },
+                    ColliderDesc::capsule_y(hh, r),
+                ),
+            };
+            let layer_mask = layer_index_to_mask(cfg.collision_layer);
+            col_desc.local_offset = Vec3::from_array(cfg.character_offset);
+            col_desc.collision_layer = layer_mask;
+            col_desc.collision_mask = cfg.collision_mask;
+            let handle = self.physics.add_body_with_collider(body_desc, col_desc).0;
+            self.physics.bind_node_id(node_id, handle);
+            self.physics_bodies.push((node_id, handle));
+            self.character_bodies.insert(
+                node_id,
+                CharacterBodyRuntime {
+                    handle,
+                    config: CharacterMoveConfig {
+                        shape: char_shape,
+                        offset: cfg.character_skin_width.clamp(0.002, 0.2),
+                        max_slope_deg: cfg.character_slope_limit_deg.clamp(5.0, 89.0),
+                        step_height: cfg.character_step_height.max(0.0),
+                        ground_snap: cfg.character_snap_distance > 0.0,
+                        character_mass: cfg.mass.max(1.0),
+                        push_force: cfg.character_push_force.clamp(0.0, 200.0),
+                        collision_layer: layer_mask,
+                        collision_mask: cfg.collision_mask,
+                        autostep_dynamic_bodies: true,
+                    },
+                    on_floor: false,
+                    on_wall: false,
+                    on_ceiling: false,
+                    last_ground_velocity: Vec3::ZERO,
+                },
+            );
+            self.physics.sync_query_pipeline();
+            return;
+        }
+        let effective_type = cfg.effective_body_type();
+        let mut body_desc = match effective_type {
+            1 => RigidBodyDesc::fixed(Vec3::from_array(pos)),
+            2 => RigidBodyDesc::kinematic_position(Vec3::from_array(pos)),
+            3 => RigidBodyDesc::kinematic_velocity(Vec3::from_array(pos)),
+            _ => {
+                let mut d = RigidBodyDesc::dynamic(Vec3::from_array(pos));
+                d.gravity_scale = cfg.gravity_scale.clamp(-5.0, 5.0);
+                d.linear_damping = cfg.linear_damping.clamp(0.0, 100.0);
+                d.angular_damping = cfg.angular_damping.clamp(0.0, 100.0);
+                d.ccd_enabled = cfg.ccd_enabled;
+                d.lock_rotations = cfg.lock_rotation;
+                d.freeze_position = cfg.freeze_position;
+                d.freeze_rotation = cfg.freeze_rotation;
+                d.can_sleep = cfg.can_sleep;
+                d.dominance_group = cfg.dominance_group;
+                d.linear_velocity = Vec3::ZERO;
+                d.angular_velocity = Vec3::ZERO;
+                d
+            }
+        };
+        body_desc.rotation = rot;
+        let skip_collider =
+            !cfg.collider_enabled || cfg.shape_kind == 255 || cfg.collider_shape == 255;
+        let handle = if !skip_collider {
+            let collider = build_collider_desc(&snap);
+            self.physics.add_body_with_collider(body_desc, collider).0
+        } else {
+            self.physics.add_body(body_desc)
+        };
+        self.physics.bind_node_id(node_id, handle);
+        if effective_type == 0 {
+            self.physics.wake_body(handle);
+        }
+        if effective_type != 1 {
+            self.physics_bodies.push((node_id, handle));
+        }
+        self.physics.sync_query_pipeline();
+    }
+
     pub fn sync_node_position(&mut self, node_id: u64, pos: [f32; 3]) {
         self.node_positions.insert(node_id, pos);
         self.vm.set_host_position(node_id, pos);
@@ -1502,6 +1935,7 @@ impl PlaytestSession {
 
     fn apply_commands_to_state_and_physics(&mut self, commands: &[HostCommand]) {
         let mut pose_changed = false;
+        let mut physics_rebuilds = HashSet::new();
         for cmd in commands {
             match cmd {
                 &HostCommand::SetVelocity { node_id, vx, vy, vz } => {
@@ -1863,6 +2297,12 @@ impl PlaytestSession {
                 }
                 &HostCommand::DestroyNode { node_id } => {
                     let nid = u64::from(node_id);
+                    if let Some(idx) = self.node_scripts.iter().position(|ns| ns.node_id == nid) {
+                        if let Some((id, _)) = self.node_scripts[idx].on_destroy {
+                            let _ = self.node_scripts[idx].vm.call_id(id, &[]);
+                        }
+                        self.node_scripts.remove(idx);
+                    }
                     self.node_positions.remove(&nid);
                     self.node_rotations.remove(&nid);
                     self.node_scales.remove(&nid);
@@ -1906,6 +2346,55 @@ impl PlaytestSession {
                             self.script_timers.clone(),
                             self.script_timers_done.clone(),
                         );
+                    }
+                }
+                HostCommand::LoadScene { scene_index } => {
+                    self.pending_scene_name = Some(format!("scene_{scene_index}"));
+                }
+                HostCommand::LoadSceneName { name } => {
+                    self.pending_scene_name = Some(name.clone());
+                }
+                HostCommand::InstanceScene { name, pos } => {
+                    let id = self.next_spawn_id;
+                    self.next_spawn_id = self.next_spawn_id.saturating_add(1);
+                    let nid = u64::from(id);
+                    self.node_positions.insert(nid, *pos);
+                    self.node_rotations.insert(nid, [0.0; 3]);
+                    self.node_scales.insert(nid, [1.0; 3]);
+                    self.node_names.insert(name.clone(), nid);
+                    self.pending_instances.push((name.clone(), *pos, id));
+                    self.vm.set_host_position(nid, *pos);
+                    self.vm.set_host_node_name(name.clone(), nid);
+                    self.vm.set_host_next_spawn_id(self.next_spawn_id);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_position(nid, *pos);
+                        ns.vm.set_host_node_name(name.clone(), nid);
+                        ns.vm.set_host_next_spawn_id(self.next_spawn_id);
+                    }
+                }
+                HostCommand::SetNodePropNum { node_id, key, value } => {
+                    let nid = u64::from(*node_id);
+                    self.vm.set_host_prop_num(nid, key.clone(), *value);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_prop_num(nid, key.clone(), *value);
+                    }
+                    if key.starts_with("collider.") {
+                        let cfg = self
+                            .node_physics
+                            .entry(nid)
+                            .or_insert_with(PhysicsBodyConfig::default);
+                        apply_collider_prop(cfg, key, *value);
+                        if let Some(snap) = self.snapshots.iter_mut().find(|s| s.id == nid) {
+                            snap.physics = cfg.clone();
+                        }
+                        physics_rebuilds.insert(nid);
+                    }
+                }
+                HostCommand::SetNodePropText { node_id, key, value } => {
+                    let nid = u64::from(*node_id);
+                    self.vm.set_host_prop_text(nid, key.clone(), value.clone());
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_prop_text(nid, key.clone(), value.clone());
                     }
                 }
                 HostCommand::EmitSignal { name, value } => {
@@ -2030,6 +2519,14 @@ impl PlaytestSession {
                 _ => {}
             }
         }
+        if !physics_rebuilds.is_empty() {
+            let mut ids: Vec<u64> = physics_rebuilds.into_iter().collect();
+            ids.sort_unstable();
+            for nid in ids {
+                self.rebuild_node_physics(nid);
+            }
+            pose_changed = true;
+        }
         if pose_changed {
             self.physics.sync_queries();
         }
@@ -2140,6 +2637,35 @@ impl PlaytestSession {
             return Err("playtest session is not running".to_owned());
         }
         self.sync_input_actions_to_vms();
+        let input_x = self.last_input_x;
+        let input_y = self.last_input_y;
+        if let Some((id, arity)) = self.on_input {
+            let _ = match arity {
+                0 => self.vm.call_id(id, &[]),
+                1 => self.vm.call_id(id, &[Value::from_f64(f64::from(input_x))]),
+                _ => self.vm.call_id(
+                    id,
+                    &[
+                        Value::from_f64(f64::from(input_x)),
+                        Value::from_f64(f64::from(input_y)),
+                    ],
+                ),
+            };
+        }
+        for ns in &mut self.node_scripts {
+            if let Some((id, arity)) = ns.on_input {
+                let _ = match arity {
+                    0 => ns.vm.call_id(id, &[]),
+                    _ => ns.vm.call_id(
+                        id,
+                        &[
+                            Value::from_f64(f64::from(input_x)),
+                            Value::from_f64(f64::from(input_y)),
+                        ],
+                    ),
+                };
+            }
+        }
 
         let clamped_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         if clamped_dt > 0.0 {
@@ -2179,6 +2705,46 @@ impl PlaytestSession {
             ns.vm
                 .set_host_timers(self.script_timers.clone(), self.script_timers_done.clone());
             ns.vm.set_host_signals(self.script_signals.clone());
+        }
+        if let Some((id, arity)) = self.on_signal {
+            let pending: Vec<(String, f64)> = self
+                .script_signals
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
+            for (name, value) in pending {
+                let _ = match arity {
+                    0 => self.vm.call_id(id, &[]),
+                    1 => {
+                        let h = self.vm.heap.alloc_string(&name);
+                        self.vm.call_id(id, &[Value::from_handle(h)])
+                    }
+                    _ => {
+                        let h = self.vm.heap.alloc_string(&name);
+                        self.vm
+                            .call_id(id, &[Value::from_handle(h), Value::from_f64(value)])
+                    }
+                };
+            }
+        }
+        for ns in &mut self.node_scripts {
+            if let Some((id, arity)) = ns.on_signal {
+                let pending: Vec<(String, f64)> = self
+                    .script_signals
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                for (name, value) in pending {
+                    let _ = match arity {
+                        0 => ns.vm.call_id(id, &[]),
+                        _ => {
+                            let h = ns.vm.heap.alloc_string(&name);
+                            ns.vm
+                                .call_id(id, &[Value::from_handle(h), Value::from_f64(value)])
+                        }
+                    };
+                }
+            }
         }
 
         self.sync_input_to_vms();
@@ -2372,10 +2938,10 @@ impl PlaytestSession {
         }
 
         let use_rapier_raycast = self.physics.collider_count() > 0;
-        let collider_aabbs: Vec<(u64, [f32; 3], [f32; 3])> = if use_rapier_raycast {
+        if use_rapier_raycast {
             self.physics.sync_query_pipeline();
-            Vec::new()
-        } else {
+        }
+        let collider_aabbs: Vec<(u64, [f32; 3], [f32; 3])> = {
             let mut aabbs = Vec::with_capacity(self.node_positions.len());
             for (&nid, &pos) in &self.node_positions {
                 let sc = self.node_scales.get(&nid).copied().unwrap_or([1.0; 3]);
@@ -2405,10 +2971,24 @@ impl PlaytestSession {
             }
         };
         let call_vm = |vm: &mut Vm, id: u16, args: &[Value]| -> Result<Value, VmError> {
-            if use_rapier_raycast {
+            let res = if vm.is_yielded() {
+                vm.tick_wait(clamped_dt);
+                if vm.wait_remaining() > 0.0 {
+                    return Ok(Value::NIL);
+                }
+                if use_rapier_raycast {
+                    vm.call_id_with_raycast(vm.resume_function_id(), args, &rapier_cast)
+                } else {
+                    vm.call_id(vm.resume_function_id(), args)
+                }
+            } else if use_rapier_raycast {
                 vm.call_id_with_raycast(id, args, &rapier_cast)
             } else {
                 vm.call_id(id, args)
+            };
+            match res {
+                Err(VmError::Yielded) => Ok(Value::NIL),
+                other => other,
             }
         };
 
@@ -2495,6 +3075,28 @@ impl PlaytestSession {
                 };
                 if let Err(err) = res {
                     return Err(format_vm_error_with_loc(&self.vm, "on_collision", err));
+                }
+            }
+        }
+        for &(node_a, other_id, started) in &collision_events {
+            let hook = if started {
+                self.on_collision_enter
+            } else {
+                self.on_collision_exit
+            };
+            if let Some((id, arity)) = hook {
+                let _ = node_a;
+                let res = match arity {
+                    0 => self.vm.call_id(id, &[]),
+                    _ => self.vm.call_id(id, &[Value::from_f64(other_id as f64)]),
+                };
+                if let Err(err) = res {
+                    let name = if started {
+                        "on_collision_enter"
+                    } else {
+                        "on_collision_exit"
+                    };
+                    return Err(format_vm_error_with_loc(&self.vm, name, err));
                 }
             }
         }
@@ -3363,6 +3965,21 @@ impl PlaytestSession {
     }
 
     pub fn stop(mut self) -> Vec<TransformSnapshot> {
+        if let Some((id, _)) = self.on_destroy {
+            let _ = self.vm.call_id(id, &[]);
+        }
+        for ns in &mut self.node_scripts {
+            if let Some((id, _)) = ns.on_destroy {
+                let _ = ns.vm.call_id(id, &[]);
+            }
+        }
+        self.cmd_scratch.clear();
+        self.vm.drain_host_commands_into(&mut self.cmd_scratch);
+        for ns in &mut self.node_scripts {
+            ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
+        }
+        let cmds = self.cmd_scratch.clone();
+        self.apply_commands_to_state_and_physics(&cmds);
         self.state = PlaytestState::Stopped;
         self.snapshots
     }
@@ -3834,19 +4451,138 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
     }
 }
 
+pub fn default_user_data_dir(project_name: &str) -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("BBE_USER_DATA") {
+        return std::path::PathBuf::from(custom).join(project_name);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return std::path::PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("bbe")
+            .join(project_name);
+    }
+    std::env::temp_dir().join("bbe").join(project_name)
+}
+
+fn seed_physics_props(vm: &mut Vm, id: u64, physics: &PhysicsBodyConfig) {
+    let pairs = [
+        ("collider.enabled", if physics.enabled { 1.0 } else { 0.0 }),
+        ("collider.body_type", f64::from(physics.body_type)),
+        ("collider.mass", f64::from(physics.mass)),
+        ("collider.restitution", f64::from(physics.restitution)),
+        ("collider.gravity_scale", f64::from(physics.gravity_scale)),
+        ("collider.friction", f64::from(physics.friction)),
+        ("collider.linear_damping", f64::from(physics.linear_damping)),
+        ("collider.angular_damping", f64::from(physics.angular_damping)),
+        ("collider.ccd", if physics.ccd_enabled { 1.0 } else { 0.0 }),
+        ("collider.lock_rotation", if physics.lock_rotation { 1.0 } else { 0.0 }),
+        ("collider.freeze_position_x", if physics.freeze_position[0] { 1.0 } else { 0.0 }),
+        ("collider.freeze_position_y", if physics.freeze_position[1] { 1.0 } else { 0.0 }),
+        ("collider.freeze_position_z", if physics.freeze_position[2] { 1.0 } else { 0.0 }),
+        ("collider.freeze_rotation_x", if physics.freeze_rotation[0] { 1.0 } else { 0.0 }),
+        ("collider.freeze_rotation_y", if physics.freeze_rotation[1] { 1.0 } else { 0.0 }),
+        ("collider.freeze_rotation_z", if physics.freeze_rotation[2] { 1.0 } else { 0.0 }),
+        ("collider.can_sleep", if physics.can_sleep { 1.0 } else { 0.0 }),
+        ("collider.dominance", f64::from(physics.dominance_group)),
+        ("collider.shape_enabled", if physics.collider_enabled { 1.0 } else { 0.0 }),
+        ("collider.shape", f64::from(physics.collider_shape)),
+        ("collider.size_x", f64::from(physics.collider_size[0])),
+        ("collider.size_y", f64::from(physics.collider_size[1])),
+        ("collider.size_z", f64::from(physics.collider_size[2])),
+        ("collider.radius", f64::from(physics.collider_radius)),
+        ("collider.height", f64::from(physics.collider_height)),
+        ("collider.offset_x", f64::from(physics.collider_offset[0])),
+        ("collider.offset_y", f64::from(physics.collider_offset[1])),
+        ("collider.offset_z", f64::from(physics.collider_offset[2])),
+        ("collider.layer", f64::from(physics.collision_layer)),
+        ("collider.mask", f64::from(physics.collision_mask)),
+        ("collider.sensor", if physics.is_sensor { 1.0 } else { 0.0 }),
+        ("collider.character", if physics.is_character_body { 1.0 } else { 0.0 }),
+        ("collider.character_shape", f64::from(physics.character_shape)),
+        ("collider.character_radius", f64::from(physics.character_radius)),
+        ("collider.character_height", f64::from(physics.character_height)),
+        ("collider.character_offset_x", f64::from(physics.character_offset[0])),
+        ("collider.character_offset_y", f64::from(physics.character_offset[1])),
+        ("collider.character_offset_z", f64::from(physics.character_offset[2])),
+        ("collider.slope_limit", f64::from(physics.character_slope_limit_deg)),
+        ("collider.step_height", f64::from(physics.character_step_height)),
+        ("collider.snap_distance", f64::from(physics.character_snap_distance)),
+        ("collider.skin_width", f64::from(physics.character_skin_width)),
+        ("collider.push_force", f64::from(physics.character_push_force)),
+    ];
+    for (key, value) in pairs {
+        vm.set_host_prop_num(id, key, value);
+    }
+}
+
+fn apply_collider_prop(cfg: &mut PhysicsBodyConfig, key: &str, value: f64) {
+    match key {
+        "collider.enabled" => cfg.enabled = value != 0.0,
+        "collider.body_type" => cfg.body_type = value as u8,
+        "collider.mass" => cfg.mass = value as f32,
+        "collider.restitution" => cfg.restitution = value as f32,
+        "collider.gravity_scale" => cfg.gravity_scale = value as f32,
+        "collider.friction" => cfg.friction = value as f32,
+        "collider.linear_damping" => cfg.linear_damping = value as f32,
+        "collider.angular_damping" => cfg.angular_damping = value as f32,
+        "collider.ccd" => cfg.ccd_enabled = value != 0.0,
+        "collider.lock_rotation" => cfg.lock_rotation = value != 0.0,
+        "collider.freeze_position_x" => cfg.freeze_position[0] = value != 0.0,
+        "collider.freeze_position_y" => cfg.freeze_position[1] = value != 0.0,
+        "collider.freeze_position_z" => cfg.freeze_position[2] = value != 0.0,
+        "collider.freeze_rotation_x" => cfg.freeze_rotation[0] = value != 0.0,
+        "collider.freeze_rotation_y" => cfg.freeze_rotation[1] = value != 0.0,
+        "collider.freeze_rotation_z" => cfg.freeze_rotation[2] = value != 0.0,
+        "collider.can_sleep" => cfg.can_sleep = value != 0.0,
+        "collider.dominance" => cfg.dominance_group = value as i8,
+        "collider.shape_enabled" => cfg.collider_enabled = value != 0.0,
+        "collider.shape" => cfg.collider_shape = value as u8,
+        "collider.size_x" => cfg.collider_size[0] = value as f32,
+        "collider.size_y" => cfg.collider_size[1] = value as f32,
+        "collider.size_z" => cfg.collider_size[2] = value as f32,
+        "collider.radius" => cfg.collider_radius = value as f32,
+        "collider.height" => cfg.collider_height = value as f32,
+        "collider.offset_x" => cfg.collider_offset[0] = value as f32,
+        "collider.offset_y" => cfg.collider_offset[1] = value as f32,
+        "collider.offset_z" => cfg.collider_offset[2] = value as f32,
+        "collider.layer" => cfg.collision_layer = value as u32,
+        "collider.mask" => cfg.collision_mask = value as u32,
+        "collider.sensor" => cfg.is_sensor = value != 0.0,
+        "collider.character" => cfg.is_character_body = value != 0.0,
+        "collider.character_shape" => cfg.character_shape = value as u8,
+        "collider.character_radius" => cfg.character_radius = value as f32,
+        "collider.character_height" => cfg.character_height = value as f32,
+        "collider.character_offset_x" => cfg.character_offset[0] = value as f32,
+        "collider.character_offset_y" => cfg.character_offset[1] = value as f32,
+        "collider.character_offset_z" => cfg.character_offset[2] = value as f32,
+        "collider.slope_limit" => cfg.character_slope_limit_deg = value as f32,
+        "collider.step_height" => cfg.character_step_height = value as f32,
+        "collider.snap_distance" => cfg.character_snap_distance = value as f32,
+        "collider.skin_width" => cfg.character_skin_width = value as f32,
+        "collider.push_force" => cfg.character_push_force = value as f32,
+        _ => {}
+    }
+}
+
 fn lookup_hook(module: &CompiledModule, name: &str) -> Option<(u16, u8)> {
     let &id = module.fn_lookup.get(name)?;
     Some((id, module.functions[id as usize].arity))
 }
 
 fn format_vm_error_with_loc(vm: &Vm, entry: &str, err: VmError) -> String {
+    let report = vm.last_error_report(entry);
     let base = format_vm_error(entry, err);
     if let Some((fn_name, line)) = vm.last_error_location() {
         if line > 0 {
-            return format!("{base} (in `{fn_name}` at line {line})");
+            return format!("{base} (in `{fn_name}` at line {line}); {report}");
         }
     }
-    base
+    if report.contains(" at ") {
+        format!("{base}; {report}")
+    } else {
+        base
+    }
 }
 
 fn format_vm_error(entry: &str, err: VmError) -> String {
@@ -3857,6 +4593,7 @@ fn format_vm_error(entry: &str, err: VmError) -> String {
         VmError::InvalidOpcode(op) => format!("runtime error in {entry}: invalid opcode {op}"),
         VmError::FuelExhausted => format!("runtime error in {entry}: instruction fuel exhausted"),
         VmError::CallDepthExceeded => format!("runtime error in {entry}: call depth exceeded"),
+        VmError::Yielded => format!("runtime yield in {entry}"),
     }
 }
 
@@ -3887,6 +4624,8 @@ fn format_value(vm: &Vm, value: Value) -> Option<String> {
         match vm.heap.get(handle) {
             Some(ObjKind::String(text)) => Some(text.clone()),
             Some(ObjKind::List(items)) => Some(format!("list(len={})", items.len())),
+            Some(ObjKind::Map(entries)) => Some(format!("map(len={})", entries.len())),
+            Some(ObjKind::Struct { fields, .. }) => Some(format!("shape(len={})", fields.len())),
             None => Some("object".to_owned()),
         }
     } else {
@@ -5757,5 +6496,194 @@ fn on_toggle_change(checked: f64) {
 
         let cmds4 = session.set_ui_toggle(41, false).expect("toggle false");
         assert!(cmds4.iter().any(|c| matches!(c, HostCommand::SetUiText { id: 41, text } if text == "OFF")));
+    }
+
+    #[test]
+    fn playtest_hooks_properties_scene_and_user_data_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("bbe-user-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        unsafe { std::env::set_var("BBE_USER_DATA", &dir); }
+        let script = r#"
+bite destroyed = 0.0
+bite inputs = 0.0
+bite signals = 0.0
+on ready {
+    save_var("hp", 42.0)
+    set_prop_num(1, "position.y", 2.5)
+    set_prop_num(1, "light.intensity", 3.0)
+    set_prop_num(1, "camera.fov", 70.0)
+    set_prop_num(1, "audio.volume", 0.25)
+    set_prop_num(1, "material.metallic", 0.6)
+    set_prop_num(1, "material.roughness", 0.2)
+    set_prop_text(1, "ui.text", "Ready")
+    create_node("cube", "Spawned")
+    instance_scene("Enemy", 1.0, 0.0, 2.0)
+    emit_signal("boot", 1.0)
+}
+on input(x, y) {
+    inputs = inputs + 1.0
+}
+on signal(name, value) {
+    signals = signals + value
+}
+on update(dt) {
+    set_var("hp", load_var("hp", 0.0))
+    set_var("y", get_prop_num(1, "position.y"))
+    set_var("light", get_light_intensity(1))
+    set_var("fov", get_fov(1))
+    set_var("vol", get_audio_volume(1))
+    set_var("metal", get_material_metallic(1))
+    set_var("rough", get_material_roughness(1))
+    set_var("text", 1.0)
+    set_var("inputs", inputs)
+    set_var("signals", signals)
+    set_var("path", 1.0)
+}
+on destroy {
+    destroyed = 1.0
+    save_var("destroyed", destroyed)
+}
+"#;
+        let snaps = vec![TransformSnapshot {
+            id: 1,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics: PhysicsBodyConfig::default(),
+        }];
+        let mut session = PlaytestSession::start_deferred(script, snaps).expect("start");
+        session.use_default_user_data_dir("hooktest");
+        session.run_start_hooks().expect("ready");
+        session.step(1.0 / 60.0).expect("step");
+        assert_eq!(session.script_var("hp"), Some(42.0));
+        assert_eq!(session.script_var("y"), Some(2.5));
+        assert_eq!(session.script_var("light"), Some(3.0));
+        assert_eq!(session.script_var("fov"), Some(70.0));
+        assert_eq!(session.script_var("vol"), Some(0.25));
+        assert_eq!(session.script_var("metal"), Some(0.6));
+        assert_eq!(session.script_var("rough"), Some(0.2));
+        assert!(session.script_var("inputs").unwrap_or(0.0) >= 1.0);
+        assert!(session.pending_instances().iter().any(|(n, _, _)| n == "Enemy"));
+        let save_file = dir.join("hooktest").join("save_slot_0.json");
+        assert!(save_file.exists(), "save must land in user data dir");
+        let _ = session.stop();
+        let store = crate::save_system::SaveStore::load_or_default(&save_file);
+        assert_eq!(store.numbers.get("destroyed").copied(), Some(1.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn playtest_runtime_error_includes_file_and_line() {
+        let script = r#"
+on repeat(dt) {
+    bite z = 1 / 0
+}
+"#;
+        let mut session = PlaytestSession::start(script, Vec::new()).expect("start");
+        let err = session.step(1.0 / 60.0).expect_err("division by zero");
+        assert!(
+            err.contains("line") || err.contains(":") || err.contains("on_repeat"),
+            "error should include location, got {err}"
+        );
+    }
+
+    #[test]
+    fn playtest_script_rebuilds_live_rapier_collider_and_body() {
+        let script = r#"
+bite phase = 0.0
+on update(dt) {
+    if phase < 0.5 {
+        set_var("d0", raycast_dist(0.0, 8.0, 0.0, 0.0, -1.0, 0.0, 20.0))
+        set_collider_size_y(1, 4.0)
+        set_collider_mass(1, 9.0)
+        phase = 1.0
+    } elif phase < 1.5 {
+        set_var("d1", raycast_dist(0.0, 8.0, 0.0, 0.0, -1.0, 0.0, 20.0))
+        set_collider_body_type(1, 1.0)
+        phase = 2.0
+    } else {
+        set_var("y", get_pos_y(1))
+    }
+}
+"#;
+        let mut physics = PhysicsBodyConfig::default();
+        physics.enabled = true;
+        physics.body_type = 0;
+        physics.mass = 1.0;
+        physics.gravity_scale = 0.0;
+        physics.collider_shape = 1;
+        physics.collider_size = [1.0, 1.0, 1.0];
+        let snaps = vec![TransformSnapshot {
+            id: 1,
+            position: [0.0, 2.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics,
+        }];
+        let mut session = PlaytestSession::start(script, snaps).expect("start");
+        session.step(1.0 / 60.0).expect("measure");
+        let d0 = session.script_var("d0").expect("d0");
+        session.step(1.0 / 60.0).expect("rebuild");
+        let d1 = session.script_var("d1").expect("d1");
+        assert!(d0 > 5.0 && d0 < 6.0, "initial top hit should be near 5.5, got {d0}");
+        assert!(d1 > 3.5 && d1 < 4.5, "resized top hit should be near 4.0, got {d1}");
+        assert!(
+            (session.live_body_mass(1).unwrap_or(0.0) - 9.0).abs() < 0.05,
+            "live Rapier mass should follow script mass, got {:?}",
+            session.live_body_mass(1)
+        );
+        session.step(1.0 / 60.0).expect("freeze");
+        let y_static = session.node_position(1).expect("pos")[1];
+        for _ in 0..20 {
+            session.step(1.0 / 60.0).expect("hold");
+        }
+        let y_later = session.node_position(1).expect("pos")[1];
+        assert!(
+            (y_later - y_static).abs() < 0.05,
+            "static rebuild must stop falling, y0={y_static} y1={y_later}"
+        );
+        assert!(!session.live_body_is_dynamic(1));
+    }
+
+    #[test]
+    fn playtest_dedicated_collider_particle_ui_roundtrip() {
+        let script = r#"
+on ready {
+    set_collider_mass(1, 3.25)
+    set_collider_friction(1, 0.15)
+    set_particle_emission_rate(1, 33.0)
+    set_ui_opacity(1, 0.4)
+    set_ui_text(1, "Hi")
+}
+on update(dt) {
+    set_var("mass", get_collider_mass(1))
+    set_var("friction", get_collider_friction(1))
+    set_var("rate", get_particle_emission_rate(1))
+    set_var("opacity", get_ui_opacity(1))
+}
+"#;
+        let snaps = vec![TransformSnapshot {
+            id: 1,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics: PhysicsBodyConfig::default(),
+        }];
+        let mut session = PlaytestSession::start(script, snaps).expect("start");
+        session.step(1.0 / 60.0).expect("step");
+        assert_eq!(session.script_var("mass"), Some(3.25));
+        assert_eq!(session.script_var("friction"), Some(0.15));
+        assert_eq!(session.script_var("rate"), Some(33.0));
+        assert_eq!(session.script_var("opacity"), Some(0.4));
+    }
+
+    #[test]
+    fn playtest_headless_complete_gameplay_sample() {
+        let src = include_str!("../../../samples/complete_gameplay.bb");
+        let mut session = PlaytestSession::start(src, Vec::new()).expect("sample compiles");
+        for _ in 0..8 {
+            session.step(1.0 / 60.0).expect("sample step");
+        }
+        assert_eq!(session.state(), PlaytestState::Running);
     }
 }

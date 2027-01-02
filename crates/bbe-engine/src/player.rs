@@ -124,8 +124,14 @@ impl StandalonePlayer {
             }
         }
 
-        let session = PlaytestSession::start(script_source, initial_snapshots)
+        let mut session = PlaytestSession::start(script_source, initial_snapshots)
             .map_err(PlayerError::SessionInit)?;
+        let project = if manifest.app_name.is_empty() {
+            "game"
+        } else {
+            manifest.app_name.as_str()
+        };
+        session.use_default_user_data_dir(project);
 
         Ok(Self {
             manifest,

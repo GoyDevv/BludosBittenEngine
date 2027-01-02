@@ -5954,6 +5954,13 @@ impl StudioHost {
         scene.physics_gravity_y = self.ui.project_settings.gravity_y;
         scene.physics_solver_iterations = self.ui.project_settings.solver_iterations.max(1);
         scene.physics_fixed_timestep_hz = self.ui.project_settings.fixed_timestep_hz.max(15);
+        scene.project_app_name = self.ui.project_settings.app_name.clone();
+        scene.project_version_name = self.ui.project_settings.version_name.clone();
+        scene.project_target_fps = self.ui.project_settings.target_fps.max(1);
+        scene.project_window_width = self.ui.project_settings.window_width.max(320);
+        scene.project_window_height = self.ui.project_settings.window_height.max(240);
+        scene.project_vsync = self.ui.project_settings.vsync;
+        scene.project_gi_quality = self.ui.project_settings.gi_quality.clone();
         scene.physics_configs.clear();
         scene.non_mesh_physics_transforms.clear();
         scene.parent_map.clear();
@@ -6984,13 +6991,7 @@ impl StudioHost {
                             self.ui.active_project.as_deref(),
                             scene.playtest.as_mut(),
                         ) {
-                            let save_path = self
-                                .ui
-                                .storage
-                                .project_dir(proj)
-                                .join("saves")
-                                .join("save_slot_0.json");
-                            session.set_save_path(save_path);
+                            session.use_default_user_data_dir(proj);
                         }
                         for node in &self.ui.scene.nodes {
                             if node.kind.is_ui_node() {
