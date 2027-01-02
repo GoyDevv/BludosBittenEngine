@@ -21,6 +21,9 @@ fn main() {
 
     // StudioHost / LiveSceneParams are large; raise the Windows stack for desktop bins.
     if std::env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("windows") {
-        println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+        match std::env::var("CARGO_CFG_TARGET_ENV").ok().as_deref() {
+            Some("gnu") => println!("cargo:rustc-link-arg-bins=-Wl,--stack,16777216"),
+            _ => println!("cargo:rustc-link-arg-bins=/STACK:16777216"),
+        }
     }
 }
