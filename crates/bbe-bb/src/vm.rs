@@ -391,6 +391,8 @@ pub struct Vm {
     host_timers: HashMap<String, f64>,
     host_timers_done: std::collections::HashSet<String>,
     host_signals: HashMap<String, f64>,
+    host_mouse_dx: f32,
+    host_mouse_dy: f32,
     last_error_location: Option<(String, u32)>,
     last_error_stack: Vec<(String, u32)>,
     host_props_num: HashMap<(u64, String), f64>,
@@ -482,6 +484,8 @@ impl Vm {
             host_timers: HashMap::new(),
             host_timers_done: std::collections::HashSet::new(),
             host_signals: HashMap::new(),
+            host_mouse_dx: 0.0,
+            host_mouse_dy: 0.0,
             last_error_location: None,
             last_error_stack: Vec::new(),
             host_props_num: HashMap::new(),
@@ -1078,6 +1082,11 @@ impl Vm {
 
     pub fn wait_remaining(&self) -> f32 {
         self.wait_remaining
+    }
+
+    pub fn set_host_mouse_delta(&mut self, dx: f32, dy: f32) {
+        self.host_mouse_dx = if dx.is_finite() { dx } else { 0.0 };
+        self.host_mouse_dy = if dy.is_finite() { dy } else { 0.0 };
     }
 
     pub fn set_host_input_actions(

@@ -4637,6 +4637,12 @@ impl StudioHost {
         dst.viewport_rect_px = viewport_rect_px;
         dst.ui_pixels_per_point = src.ui_pixels_per_point;
         dst.gpu_profiler_enabled = src.gpu_profiler_enabled;
+        dst.lights.clone_from(&src.lights);
+        dst.env_gi = src.env_gi;
+        dst.fog_enabled = src.fog_enabled;
+        dst.fog_density = src.fog_density;
+        dst.fog_color = src.fog_color;
+        dst.exposure = src.exposure;
         dst.volumetric_fog = src.volumetric_fog.clone();
         dst.volumetric_clouds = src.volumetric_clouds.clone();
         if !src.volumetric_cloud_volumes.is_empty() || !dst.volumetric_cloud_volumes.is_empty() {
@@ -5325,7 +5331,7 @@ impl StudioHost {
                 modifiers,
             });
         }
-        if matches!(android_key_code, 51 | 47 | 29 | 32 | 19 | 20 | 21 | 22 | 62) {
+        if !Self::android_keycode_to_input_names(android_key_code).is_empty() {
             if !pressed {
                 self.playtest_keys_held.remove(&android_key_code);
             } else if self.ui.playtest_running && !self.ui.playtest_paused && !self.wants_keyboard {
@@ -7828,6 +7834,7 @@ impl StudioHost {
             }
         }
         self.ui.active_project = Some(runtime_proj_name.to_string());
+        self.ensure_file_manager();
         self.ui.active_scene_name = doc.name.clone();
         self.ui.scene = doc;
         self.ui.standalone_game_mode = true;
@@ -9715,6 +9722,9 @@ impl StudioHost {
         if let Some(session) = scene.playtest.as_mut() {
             if !session.is_paused() {
                 session.set_input(input_x, input_y, input_pressed_mask);
+                session.set_mouse_delta(scene.playtest_mouse_dx, scene.playtest_mouse_dy);
+                scene.playtest_mouse_dx = 0.0;
+                scene.playtest_mouse_dy = 0.0;
                 let clamped_step_dt = dt.clamp(1e-4, 0.05);
                 match session.step(clamped_step_dt) {
                     Ok(tick) => {
@@ -9971,20 +9981,32 @@ impl StudioHost {
                     if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
                         node.light.enabled = enabled;
                     }
+                    if !enabled {
+                        scene.params.lights.retain(|l| l.id != u64::from(node_id));
+                    }
                 }
                 super::LightUpdateEvent::Intensity { node_id, intensity } => {
                     if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
                         node.light.intensity = intensity.max(0.0);
+                    }
+                    if let Some(light) = scene.params.lights.iter_mut().find(|l| l.id == u64::from(node_id)) {
+                        light.intensity = intensity.max(0.0);
                     }
                 }
                 super::LightUpdateEvent::Color { node_id, color } => {
                     if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
                         node.light.color = color;
                     }
+                    if let Some(light) = scene.params.lights.iter_mut().find(|l| l.id == u64::from(node_id)) {
+                        light.color = color;
+                    }
                 }
                 super::LightUpdateEvent::Range { node_id, range } => {
                     if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
                         node.light.range = range.max(0.1);
+                    }
+                    if let Some(light) = scene.params.lights.iter_mut().find(|l| l.id == u64::from(node_id)) {
+                        light.range = range.max(0.1);
                     }
                 }
             }
@@ -10461,11 +10483,18 @@ impl StudioHost {
         if !dx.is_finite() || !dy.is_finite() {
             return;
         }
-        if (button_state & 2) != 0 || self.ui.playtest_running {
+        if self.ui.playtest_running && !self.ui.playtest_paused {
+            if let Ok(mut scene) = super::scene_state().lock() {
+                scene.playtest_mouse_dx += dx;
+                scene.playtest_mouse_dy += dy;
+            }
+            return;
+        }
+        if (button_state & 2) != 0 {
             let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0) * 0.005;
             let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
             if let Ok(mut scene) = super::scene_state().lock() {
-                let locked = !self.ui.playtest_running && self.ui.camera_locked_to_selection;
+                let locked = self.ui.camera_locked_to_selection;
                 Self::rotate_editor_camera(
                     &mut scene.params,
                     dx * sens,

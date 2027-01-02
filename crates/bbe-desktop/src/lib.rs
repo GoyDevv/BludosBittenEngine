@@ -7,7 +7,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -627,6 +627,7 @@ struct DesktopApp {
     start: Instant,
     frames: u64,
     cursor: [f32; 2],
+    cursor_seen: bool,
     button_state: i32,
     modifiers: ModifiersState,
     attached: bool,
@@ -634,6 +635,7 @@ struct DesktopApp {
     pointer_captured: bool,
     focused: bool,
     last_size: (u32, u32, u32),
+    cursor_grabbed: bool,
 }
 
 impl DesktopApp {
@@ -647,6 +649,7 @@ impl DesktopApp {
             start: Instant::now(),
             frames: 0,
             cursor: [0.0, 0.0],
+            cursor_seen: false,
             button_state: 0,
             modifiers: ModifiersState::empty(),
             attached: false,
@@ -654,6 +657,7 @@ impl DesktopApp {
             pointer_captured: false,
             focused: true,
             last_size: (0, 0, 0),
+            cursor_grabbed: false,
         }
     }
 
@@ -836,7 +840,16 @@ impl ApplicationHandler for DesktopApp {
                 bbe_android::desktop_api::cursor_left();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor = [position.x as f32, position.y as f32];
+                let next = [position.x as f32, position.y as f32];
+                if self.cursor_seen && !self.cursor_grabbed {
+                    let dx = next[0] - self.cursor[0];
+                    let dy = next[1] - self.cursor[1];
+                    if dx.abs() > 0.0 || dy.abs() > 0.0 {
+                        bbe_android::desktop_api::mouse_relative(dx, dy, self.button_state);
+                    }
+                }
+                self.cursor = next;
+                self.cursor_seen = true;
                 bbe_android::desktop_api::mouse_hover(
                     self.cursor[0],
                     self.cursor[1],
@@ -944,6 +957,22 @@ impl ApplicationHandler for DesktopApp {
                 if reveal && self.fullscreen {
                     self.apply_fullscreen();
                 }
+                let want_grab = (status & bbe_android::desktop_api::FRAME_STATUS_WANTS_POINTER_CAPTURE) != 0
+                    && self.opts.start_playtest;
+                if want_grab != self.cursor_grabbed {
+                    if let Some(window) = &self.window {
+                        if want_grab {
+                            let locked = window.set_cursor_grab(CursorGrabMode::Locked).is_ok()
+                                || window.set_cursor_grab(CursorGrabMode::Confined).is_ok();
+                            window.set_cursor_visible(!locked);
+                            self.cursor_grabbed = locked;
+                        } else {
+                            let _ = window.set_cursor_grab(CursorGrabMode::None);
+                            window.set_cursor_visible(true);
+                            self.cursor_grabbed = false;
+                        }
+                    }
+                }
                 if (status & bbe_android::desktop_api::FRAME_STATUS_SHOULD_STOP_AUDIO) != 0 {
                     bbe_android::desktop_api::stop_audio();
                 }
@@ -962,6 +991,23 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta } = event
+            && self.cursor_grabbed
+        {
+            let dx = delta.0 as f32;
+            let dy = delta.1 as f32;
+            if dx.abs() > 0.0 || dy.abs() > 0.0 {
+                bbe_android::desktop_api::mouse_relative(dx, dy, self.button_state);
+            }
         }
     }
 

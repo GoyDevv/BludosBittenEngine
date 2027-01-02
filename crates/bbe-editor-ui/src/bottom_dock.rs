@@ -1879,6 +1879,8 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "get_gi_ambient"
             | "set_gi_range"
             | "get_gi_range"
+            | "get_mouse_dx"
+            | "get_mouse_dy"
             | "to_str"
             | "str_contains"
             | "rand_range"
@@ -2468,6 +2470,8 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         ("get_gi_ambient()", "get_gi_ambient()", "Read current GI ambient fill"),
         ("set_gi_range(meters)", "set_gi_range(", "Set GI voxel volume probe range in meters (6.0..64.0)"),
         ("get_gi_range()", "get_gi_range()", "Read current GI voxel volume probe range"),
+        ("get_mouse_dx()", "get_mouse_dx()", "Read mouse look delta X for this frame"),
+        ("get_mouse_dy()", "get_mouse_dy()", "Read mouse look delta Y for this frame"),
         ("to_str(val)", "to_str(", "Convert a number to a string"),
         ("str_contains(haystack, needle)", "str_contains(", "1.0 if haystack contains needle substring"),
         ("rand_range(min, max)", "rand_range(", "Random f64 uniformly distributed in [min, max)"),

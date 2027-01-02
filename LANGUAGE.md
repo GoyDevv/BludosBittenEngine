@@ -82,6 +82,7 @@ on repeat(dt) {
 | `rand()` | Generate a pseudo-random number in `[0.0, 1.0)` |
 | `input_x()`, `input_y()` | Read `-1.0`..`1.0` axes from any user-placed `Joystick` in UI Mode |
 | `is_pressed(action_id)` | Returns `1.0` while a user-placed `Button` with `action_id` is held |
+| `get_mouse_dx()`, `get_mouse_dy()` | Read this frame's mouse-look delta in pixels |
 | `set_ui_value(node_id, val)` | Live-updates a `UiLabel` numeric display during Playtest |
 | `set_ui_progress(node_id, 0..1)` | Live-updates a `UiProgressBar` fill during Playtest |
 | `sin(rad)`, `cos(rad)` | Trigonometric helpers |

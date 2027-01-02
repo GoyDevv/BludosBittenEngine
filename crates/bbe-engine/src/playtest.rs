@@ -1258,6 +1258,8 @@ impl PlaytestSession {
             keys_down.clone(),
             keys_just_pressed.clone(),
         );
+        let (mouse_dx, mouse_dy) = self.mouse_look_delta();
+        self.vm.set_host_mouse_delta(mouse_dx, mouse_dy);
         for ns in &mut self.node_scripts {
             ns.vm.set_host_input_actions(
                 actions_down.clone(),
@@ -1265,7 +1267,9 @@ impl PlaytestSession {
                 keys_down.clone(),
                 keys_just_pressed.clone(),
             );
+            ns.vm.set_host_mouse_delta(mouse_dx, mouse_dy);
         }
+        self.input.mouse.begin_frame();
 
         self.prev_raw_keys_down = keys_down;
         self.prev_actions_down = current_action_names;
@@ -6286,6 +6290,30 @@ on repeat(dt) {
         assert_eq!(get_var(&out2.host_commands, "act_jp"), Some(0.0));
         assert_eq!(get_var(&out2.host_commands, "key_down"), Some(1.0));
         assert_eq!(get_var(&out2.host_commands, "key_jp"), Some(0.0));
+    }
+
+    #[test]
+    fn playtest_mouse_look_delta_is_readable_from_bb() {
+        let script = r#"
+on repeat(dt) {
+    set_var("mdx", get_mouse_dx())
+    set_var("mdy", get_mouse_dy())
+}
+"#;
+        let mut session = PlaytestSession::start(script, Vec::new()).expect("start playtest");
+        session.set_mouse_delta(14.0, -6.0);
+        let out = session.step(1.0 / 60.0).expect("step");
+        let get_var = |cmds: &[bbe_bb::HostCommand], name: &str| -> Option<f64> {
+            cmds.iter().rev().find_map(|c| match c {
+                bbe_bb::HostCommand::SetVar { key, value } if key == name => Some(*value),
+                _ => None,
+            })
+        };
+        assert_eq!(get_var(&out.host_commands, "mdx"), Some(14.0));
+        assert_eq!(get_var(&out.host_commands, "mdy"), Some(-6.0));
+        let out2 = session.step(1.0 / 60.0).expect("step 2");
+        assert_eq!(get_var(&out2.host_commands, "mdx"), Some(0.0));
+        assert_eq!(get_var(&out2.host_commands, "mdy"), Some(0.0));
     }
 
 

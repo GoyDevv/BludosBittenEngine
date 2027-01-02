@@ -144,6 +144,7 @@ pub const DOC_BB_SCRIPT_REFERENCE: &str = r#"# BludosBittenEngine `.bb` Script L
 - Project: `project_get_num/text`, `project_set_num/text`
 - Audio buses: `set_bus_volume(name, vol)`, `get_bus_volume(name)`
 - `wait(seconds)` yields the current hook
+- `get_mouse_dx() -> f64`, `get_mouse_dy() -> f64` — mouse look delta accumulated since the previous frame
 - `play_sound(id: i32)`, `stop_sound(id: i32)`, `play_sound_3d(id: i32, x, y, z, vol)`, `vibrate(ms: i32, amp: f64)`
 - `nav_move_to(id: i32, x, y, z, speed)`, `nav_stop(id: i32)`, `nav_remaining(id: i32) -> f64`, `nav_add_link(ax, ay, az, bx, by, bz, bidir: i32)`
 - `ai_register(id: i32, sight_range: f64, hear_range: f64)`, `ai_notify_sound(x, y, z, loudness)`, `ai_set_peek(id, x, y, z)`, `ai_get_state(id: i32) -> i32`

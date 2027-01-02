@@ -1294,7 +1294,7 @@ impl<'a> FnCompiler<'a> {
                     | "get_prop_num" | "set_prop_num" | "get_prop_text" | "set_prop_text"
                     | "create_node" | "user_data_path" | "get_material_metallic"
                     | "get_material_roughness" | "get_light_range" | "get_light_enabled"
-                    | "get_audio_volume" | "get_anim_playing" | "connect_signal" => {
+                    | "get_audio_volume" | "get_anim_playing" | "connect_signal" | "get_mouse_dx" | "get_mouse_dy" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -1525,6 +1525,8 @@ impl<'a> FnCompiler<'a> {
                             "get_audio_volume" => HostFn::GetAudioVolume,
                             "get_anim_playing" => HostFn::GetAnimPlaying,
                             "connect_signal" => HostFn::ConnectSignal,
+                            "get_mouse_dx" => HostFn::MouseDx,
+                            "get_mouse_dy" => HostFn::MouseDy,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,

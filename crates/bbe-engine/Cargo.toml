@@ -6,6 +6,10 @@ license.workspace = true
 authors.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "bbe-pack"
+path = "src/bin/bbe-pack.rs"
+
 [dependencies]
 bbe-core = { workspace = true }
 bbe-ecs = { workspace = true }
