@@ -24,12 +24,12 @@ pub fn resolve_desktop_paths() -> DesktopPaths {
     {
         let roaming = env::var_os("APPDATA")
             .map(PathBuf::from)
-            .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData\Roaming")))
+            .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Roaming")))
             .unwrap_or_else(std::env::temp_dir)
             .join("BludosBittenEngine");
         let local = env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData\Local")))
+            .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData").join("Local")))
             .unwrap_or_else(|| roaming.clone())
             .join("BludosBittenEngine");
         return DesktopPaths {
