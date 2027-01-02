@@ -2904,7 +2904,7 @@ impl BbeStudioUi {
     }
 
     pub fn start_playtest(&mut self, actions: &mut Vec<StudioAction>) {
-        if self.workspace_mode == WorkspaceMode::Mode3D && self.active_camera_3d().is_none() {
+        if !self.scene.ui_only && self.workspace_mode == WorkspaceMode::Mode3D && self.active_camera_3d().is_none() {
             self.missing_camera_modal = true;
             self.log_warn("Playtest requires a Camera3D node in the scene.");
             return;
@@ -9949,6 +9949,7 @@ impl BbeStudioUi {
             let proj_path = self.storage.project_dir(&proj_name);
             let proj_path_str = proj_path.display().to_string();
             let mut export_requested = false;
+            let mut create_splash_requested = false;
             let changed = settings::render_project_settings_modal(
                 ctx,
                 &mut self.project_settings_open,
@@ -9956,6 +9957,7 @@ impl BbeStudioUi {
                 &mut self.project_settings,
                 &proj_path_str,
                 &mut export_requested,
+                &mut create_splash_requested,
             );
             if changed {
                 let target_cast = self.project_settings.shadows_enabled;
@@ -9985,6 +9987,55 @@ impl BbeStudioUi {
                     self.log_error(format!("Failed saving project.json: {e}"));
                 }
                 self.bump_scene_revision();
+            }
+            if create_splash_requested {
+                let splash_name = {
+                    let raw = self
+                        .project_settings
+                        .splash_scene
+                        .trim()
+                        .trim_end_matches(".json")
+                        .trim_end_matches(".scene");
+                    if raw.is_empty() {
+                        "Splash".to_string()
+                    } else {
+                        raw.to_string()
+                    }
+                };
+                if let Some(proj) = self.active_project.clone() {
+                    if self.dirty {
+                        let current_scene = self.active_scene_name.clone();
+                        let _ = self.storage.save_scene(&proj, &current_scene, &self.scene);
+                        self.dirty = false;
+                    }
+                    let mut splash_doc = self
+                        .storage
+                        .load_scene(&proj, &splash_name)
+                        .unwrap_or_else(|_| {
+                            let target_main = self.project_settings.main_scene.clone();
+                            SceneDocument::new_ui_splash_scene(&splash_name, &target_main)
+                        });
+                    splash_doc.ui_only = true;
+                    if let Err(e) = self.storage.save_scene(&proj, &splash_name, &splash_doc) {
+                        self.log_error(format!("Failed saving splash scene '{splash_name}': {e}"));
+                    } else {
+                        self.project_settings.splash_scene = splash_name.clone();
+                        let _ = self
+                            .storage
+                            .save_project_settings(&proj, &self.project_settings);
+                        self.scene = splash_doc;
+                        self.active_scene_name = splash_name.clone();
+                        self.ui_mode_active = true;
+                        self.script_mode_active = false;
+                        self.shader_mode_active = false;
+                        self.dirty = false;
+                        self.bump_scene_revision();
+                        self.log_info(format!(
+                            "Opened UI+Script splash scene '{splash_name}' (3D pass disabled)."
+                        ));
+                    }
+                }
+                self.project_settings_open = false;
             }
             if export_requested {
                 let out_path = proj_path.join(format!("{}.bbpak", self.project_settings.app_name));

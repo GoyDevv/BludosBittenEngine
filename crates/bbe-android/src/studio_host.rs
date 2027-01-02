@@ -6048,6 +6048,13 @@ impl StudioHost {
         scene.project_window_height = self.ui.project_settings.window_height.max(240);
         scene.project_vsync = self.ui.project_settings.vsync;
         scene.project_gi_quality = self.ui.project_settings.gi_quality.clone();
+        for bus in &self.ui.project_settings.audio_buses {
+            let key = bus.name.trim().to_ascii_lowercase();
+            if !key.is_empty() {
+                let vol = if bus.muted { 0.0 } else { bus.volume.clamp(0.0, 2.0) };
+                scene.audio_bus_volumes.insert(key, vol);
+            }
+        }
         scene.physics_configs.clear();
         scene.non_mesh_physics_transforms.clear();
         scene.parent_map.clear();
@@ -6267,7 +6274,7 @@ impl StudioHost {
                         friction: node.collider.friction,
                         linear_damping: node.physics.linear_damping,
                         angular_damping: node.physics.angular_damping,
-                        ccd_enabled: node.physics.ccd_enabled,
+                        ccd_enabled: node.physics.ccd_enabled || self.ui.project_settings.ccd_default,
                         lock_rotation: node.physics.lock_rotation,
                         freeze_position: node.physics.freeze_position,
                         freeze_rotation: node.physics.freeze_rotation,
@@ -6355,7 +6362,7 @@ impl StudioHost {
                         friction: node.collider.friction,
                         linear_damping: node.physics.linear_damping,
                         angular_damping: node.physics.angular_damping,
-                        ccd_enabled: node.physics.ccd_enabled,
+                        ccd_enabled: node.physics.ccd_enabled || self.ui.project_settings.ccd_default,
                         lock_rotation: node.physics.lock_rotation,
                         freeze_position: node.physics.freeze_position,
                         freeze_rotation: node.physics.freeze_rotation,
@@ -7045,7 +7052,8 @@ impl StudioHost {
                     }
                 }
                 StudioAction::StartPlaytest => {
-                    if self.ui.workspace_mode == WorkspaceMode::Mode3D
+                    if !self.ui.scene.ui_only
+                        && self.ui.workspace_mode == WorkspaceMode::Mode3D
                         && self.ui.scene.active_camera_3d().is_none()
                     {
                         self.ui.missing_camera_modal = true;
@@ -7245,6 +7253,17 @@ impl StudioHost {
                             }
                         }
                     }
+                    if let Ok(settings_json) = serde_json::to_vec_pretty(&self.ui.project_settings) {
+                        extra_assets.push(ExtraPakAsset {
+                            path: "project.json".to_string(),
+                            kind: AssetKind::Script,
+                            bytes: settings_json,
+                        });
+                    }
+                    if let Some(proj_name) = self.ui.active_project.as_deref() {
+                        let proj_root = self.ui.storage.project_dir(proj_name);
+                        collect_project_scripts_into_extra_assets(&proj_root, &mut extra_assets);
+                    }
                     let out_str = out_path.to_string_lossy().to_string();
                     let options = ExportManifestOptions {
                         orientation: Some(self.ui.project_settings.orientation.clone()),
@@ -7367,6 +7386,17 @@ impl StudioHost {
                                 bytes: src.into_bytes(),
                             });
                         }
+                    }
+                    if let Ok(settings_json) = serde_json::to_vec_pretty(&self.ui.project_settings) {
+                        extra_assets.push(ExtraPakAsset {
+                            path: "project.json".to_string(),
+                            kind: AssetKind::Script,
+                            bytes: settings_json,
+                        });
+                    }
+                    if let Some(proj_name) = active_proj.as_deref() {
+                        let proj_root = self.ui.storage.project_dir(proj_name);
+                        collect_project_scripts_into_extra_assets(&proj_root, &mut extra_assets);
                     }
                     let options = ExportManifestOptions {
                         orientation: Some(self.ui.project_settings.orientation.clone()),
@@ -7803,6 +7833,7 @@ impl StudioHost {
 
         let mut scene_json_opt: Option<String> = None;
         let mut main_script_opt: Option<String> = None;
+        let mut project_settings_opt: Option<bbe_editor_ui::ProjectSettings> = None;
         for entry in archive.entries() {
             let clean = entry.name.trim_start_matches('/');
             if clean.is_empty() || clean.contains("..") {
@@ -7817,20 +7848,64 @@ impl StudioHost {
                 scene_json_opt = std::str::from_utf8(entry.data).ok().map(|s| s.to_string());
             } else if clean == "scripts/main.bb" {
                 main_script_opt = std::str::from_utf8(entry.data).ok().map(|s| s.to_string());
+            } else if clean == "project.json" {
+                if let Ok(text) = std::str::from_utf8(entry.data) {
+                    if let Ok(ps) = serde_json::from_str::<bbe_editor_ui::ProjectSettings>(text) {
+                        project_settings_opt = Some(ps);
+                    }
+                }
             }
+        }
+
+        if let Some(ps) = project_settings_opt {
+            self.ui.project_settings = ps;
         }
 
         let scene_json = scene_json_opt
             .ok_or_else(|| "game.bbpak missing scenes/main.bbscene".to_string())?;
-        let mut doc: bbe_editor_ui::SceneDocument = serde_json::from_str(&scene_json)
+        let mut main_doc: bbe_editor_ui::SceneDocument = serde_json::from_str(&scene_json)
             .map_err(|e| format!("Failed to parse scenes/main.bbscene: {e}"))?;
         if let Some(script) = main_script_opt {
             if !script.trim().is_empty() {
-                doc.main_script = script;
+                main_doc.main_script = script;
+            }
+        }
+        // Ensure the main scene is also addressable by name (e.g. from a splash scene calling load_scene_name).
+        let main_named_path = proj_dir
+            .join("scenes")
+            .join(format!("{}.json", main_doc.name));
+        if !main_named_path.is_file() {
+            if let Some(parent) = main_named_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(pretty) = main_doc.to_json_pretty() {
+                let _ = std::fs::write(&main_named_path, pretty);
             }
         }
 
-        if doc.active_camera_3d().is_none() {
+        let mut doc = main_doc;
+        let splash_raw = self
+            .ui
+            .project_settings
+            .splash_scene
+            .trim()
+            .trim_end_matches(".json")
+            .trim_end_matches(".scene")
+            .to_string();
+        if !splash_raw.is_empty() {
+            let splash_path = proj_dir.join("scenes").join(format!("{splash_raw}.json"));
+            if let Ok(splash_text) = std::fs::read_to_string(&splash_path) {
+                if let Ok(mut splash_doc) =
+                    serde_json::from_str::<bbe_editor_ui::SceneDocument>(&splash_text)
+                {
+                    // Developer-managed splash scenes always run UI + .bb scripts only (no 3D pass).
+                    splash_doc.ui_only = true;
+                    doc = splash_doc;
+                }
+            }
+        }
+
+        if !doc.ui_only && doc.active_camera_3d().is_none() {
             let cam_id = doc.add_node(NodeKind::Camera, None);
             if let Some(cam) = doc.node_by_id_mut(cam_id) {
                 cam.transform.position = [0.0, 2.5, 7.0];
@@ -10075,9 +10150,27 @@ impl StudioHost {
                 }
             }
         }
-        if let Some(name) = scene.take_pending_scene_name() {
+        if let Some(raw_name) = scene.take_pending_scene_name() {
+            let name = raw_name
+                .trim()
+                .trim_end_matches(".json")
+                .trim_end_matches(".scene")
+                .to_string();
             if let Some(proj) = self.ui.active_project.clone() {
-                match self.ui.storage.load_scene(&proj, &name) {
+                let loaded = self.ui.storage.load_scene(&proj, &name).or_else(|orig_err| {
+                    let bbscene = self.ui.storage.project_dir(&proj).join("scenes/main.bbscene");
+                    if name.eq_ignore_ascii_case("main") && bbscene.is_file() {
+                        std::fs::read_to_string(&bbscene)
+                            .map_err(|e| e.to_string())
+                            .and_then(|s| {
+                                serde_json::from_str::<bbe_editor_ui::SceneDocument>(&s)
+                                    .map_err(|e| e.to_string())
+                            })
+                    } else {
+                        Err(orig_err)
+                    }
+                });
+                match loaded {
                     Ok(doc) => {
                         self.ui.scene = doc;
                         self.ui.active_scene_name = name.clone();
@@ -11026,8 +11119,10 @@ impl StudioHost {
                     }
                 }
             }
-            self.ensure_mcp_initialized(&mut scene);
-            self.drain_mcp_requests(&mut scene);
+            if !self.ui.standalone_game_mode {
+                self.ensure_mcp_initialized(&mut scene);
+                self.drain_mcp_requests(&mut scene);
+            }
             if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
                 if vw > 1.0 && vh > 1.0 {
                     self.last_viewport_rect_logical = egui::Rect::from_min_size(
@@ -12740,6 +12835,51 @@ pub(crate) fn desktop_back() -> bool {
         return consumed;
     }
     false
+}
+
+
+fn collect_project_scripts_into_extra_assets(
+    proj_root: &std::path::Path,
+    extra_assets: &mut Vec<ExtraPakAsset>,
+) {
+    let scripts_root = proj_root.join("scripts");
+    if !scripts_root.is_dir() {
+        return;
+    }
+    let mut stack = vec![scripts_root];
+    let mut existing: std::collections::HashSet<String> = extra_assets
+        .iter()
+        .map(|a| a.path.clone())
+        .collect();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("bb"))
+                .unwrap_or(false)
+            {
+                if let Ok(rel) = path.strip_prefix(proj_root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if existing.insert(rel_str.clone()) {
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            extra_assets.push(ExtraPakAsset {
+                                path: rel_str,
+                                kind: AssetKind::Script,
+                                bytes,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -15887,4 +16027,108 @@ f 5 7 8
         let _ = std::fs::remove_dir_all(&tmp_root);
     }
 
+
+    #[test]
+    fn standalone_game_apk_restores_project_settings_scripts_and_ui_splash_scene() {
+        let mut host = StudioHost::new();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "bbe_standalone_settings_splash_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        host.ui = bbe_editor_ui::BbeStudioUi::new(tmp_root.clone());
+        let _ = host
+            .ui
+            .storage
+            .create_project("SplashSettingsGame", "3d")
+            .expect("create project");
+        host.ui.active_project = Some("SplashSettingsGame".to_string());
+        host.ui.project_settings.gravity_y = -24.5;
+        host.ui.project_settings.solver_iterations = 14;
+        host.ui.project_settings.fixed_timestep_hz = 120;
+        host.ui.project_settings.ccd_default = true;
+        host.ui.project_settings.shadows_enabled = false;
+        host.ui.project_settings.splash_scene = "Splash".to_string();
+        host.ui.project_settings.audio_buses = vec![bbe_editor_ui::AudioBusSetting {
+            name: "SFX".to_string(),
+            volume: 0.42,
+            muted: false,
+        }];
+        host.ui
+            .storage
+            .save_project_settings("SplashSettingsGame", &host.ui.project_settings)
+            .expect("save project.json");
+
+        // Save a UI+Script-only splash scene and an external .bb script
+        let splash_doc = bbe_editor_ui::SceneDocument::new_ui_splash_scene("Splash", "Main");
+        assert!(splash_doc.ui_only);
+        host.ui
+            .storage
+            .save_scene("SplashSettingsGame", "Splash", &splash_doc)
+            .expect("save Splash scene");
+        let scripts_dir = host
+            .ui
+            .storage
+            .project_dir("SplashSettingsGame")
+            .join("scripts");
+        std::fs::create_dir_all(&scripts_dir).unwrap();
+        std::fs::write(scripts_dir.join("player.bb"), "let speed = 9.0
+").unwrap();
+
+        let mut scene = crate::SharedEditorScene::default();
+        let exp = host
+            .execute_mcp_tool(
+                &mut scene,
+                "export_project_apk",
+                &serde_json::json!({ "format": "bbpak" }),
+            )
+            .expect("export bbpak");
+        let pak_path = std::path::PathBuf::from(exp["output_path"].as_str().unwrap());
+        assert!(pak_path.is_file(), "exported .bbpak must exist");
+
+        // Boot a brand-new standalone host from the .bbpak
+        let mut player_host = StudioHost::new();
+        player_host.ui = bbe_editor_ui::BbeStudioUi::new(tmp_root.join("player_runtime"));
+        let mut player_scene = crate::SharedEditorScene::default();
+        player_host
+            .boot_standalone_game_from_bbpak(&mut player_scene, &pak_path)
+            .expect("standalone boot");
+
+        // Verify ALL ProjectSettings were restored and applied to physics + audio
+        assert!((player_host.ui.project_settings.gravity_y - (-24.5)).abs() < 0.01);
+        assert_eq!(player_host.ui.project_settings.solver_iterations, 14);
+        assert_eq!(player_host.ui.project_settings.fixed_timestep_hz, 120);
+        assert!(player_host.ui.project_settings.ccd_default);
+        assert!(!player_host.ui.project_settings.shadows_enabled);
+        assert!((player_scene.physics_gravity_y - (-24.5)).abs() < 0.01);
+        assert_eq!(player_scene.physics_solver_iterations, 14);
+        assert_eq!(player_scene.physics_fixed_timestep_hz, 120);
+        assert!(
+            (player_scene
+                .audio_bus_volumes
+                .get("sfx")
+                .copied()
+                .unwrap_or(-1.0)
+                - 0.42)
+                .abs()
+                < 0.01
+        );
+
+        // Verify the standalone runtime booted into the UI-only splash scene first with no auto 3D camera
+        assert_eq!(player_host.ui.scene.name, "Splash");
+        assert!(player_host.ui.scene.ui_only);
+        assert!(player_host.ui.scene.active_camera_3d().is_none());
+
+        // Verify external project script was unpacked into standalone runtime dir
+        let unpacked_script = player_host
+            .ui
+            .storage
+            .project_dir("_StandaloneGame")
+            .join("scripts/player.bb");
+        assert!(unpacked_script.is_file(), "external scripts/player.bb must be packed and unpacked");
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
 }

@@ -771,6 +771,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private lateinit var surfaceView: StudioSurfaceView
     private var startupOverlay: View? = null
+    private var startupOverlayShownAtMs: Long = 0L
     @Volatile
     private var firstFrameRendered = false
     private lateinit var renderThread: HandlerThread
@@ -1069,19 +1070,25 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 )
             )
         }
-        val overlay = LayoutInflater.from(this).inflate(R.layout.startup_overlay, rootContainer, false)
-        startupOverlay = overlay
-        overlay.findViewById<View>(R.id.startup_card)?.let { card ->
-            card.alpha = 0f
-            card.scaleX = 0.96f
-            card.scaleY = 0.96f
-            card.animate()
-                .alpha(1f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .setDuration(220L)
-                .start()
+        val overlay: View = if (isStandaloneGame) {
+            buildStandaloneSplashOverlay()
+        } else {
+            LayoutInflater.from(this).inflate(R.layout.startup_overlay, rootContainer, false).also { ov ->
+                ov.findViewById<View>(R.id.startup_card)?.let { card ->
+                    card.alpha = 0f
+                    card.scaleX = 0.96f
+                    card.scaleY = 0.96f
+                    card.animate()
+                        .alpha(1f)
+                        .scaleX(1f)
+                        .scaleY(1f)
+                        .setDuration(220L)
+                        .start()
+                }
+            }
         }
+        startupOverlay = overlay
+        startupOverlayShownAtMs = SystemClock.uptimeMillis()
         rootContainer.addView(overlay)
         setContentView(rootContainer)
         enableImmersiveMode()
@@ -1765,6 +1772,95 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
+    private fun buildStandaloneSplashOverlay(): View {
+        val density = resources.displayMetrics.density
+        val dp = { v: Float -> (v * density).toInt() }
+        val interp = android.view.animation.DecelerateInterpolator(2.0f)
+
+        val container = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor("#07080C"))
+            isClickable = true
+            isFocusable = true
+        }
+
+        val stack = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                android.view.Gravity.CENTER
+            )
+        }
+
+        val poweredBy = android.widget.TextView(this).apply {
+            text = "POWERED BY"
+            setTextColor(Color.parseColor("#8A93A6"))
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 11f)
+            letterSpacing = 0.28f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
+            alpha = 0f
+            translationY = 14f * density
+        }
+
+        val engineTitle = android.widget.TextView(this).apply {
+            text = "BludosBittenEngine"
+            setTextColor(Color.parseColor("#F4F6FA"))
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_SP, 26f)
+            letterSpacing = 0.03f
+            typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.BOLD)
+            alpha = 0f
+            translationY = 22f * density
+            layoutParams = android.widget.LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(6f)
+            }
+        }
+
+        val accentBar = View(this).apply {
+            setBackgroundColor(Color.parseColor("#E5E7EB"))
+            alpha = 0f
+            scaleX = 0f
+            layoutParams = android.widget.LinearLayout.LayoutParams(dp(56f), dp(2f)).apply {
+                topMargin = dp(14f)
+            }
+        }
+
+        stack.addView(poweredBy)
+        stack.addView(engineTitle)
+        stack.addView(accentBar)
+        container.addView(stack)
+
+        poweredBy.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setDuration(420L)
+            .setInterpolator(interp)
+            .start()
+        engineTitle.animate()
+            .alpha(1f)
+            .translationY(0f)
+            .setStartDelay(130L)
+            .setDuration(520L)
+            .setInterpolator(interp)
+            .start()
+        accentBar.animate()
+            .alpha(0.75f)
+            .scaleX(1f)
+            .setStartDelay(250L)
+            .setDuration(460L)
+            .setInterpolator(interp)
+            .start()
+
+        return container
+    }
+
     private fun dismissStartupOverlay() {
         val overlay = startupOverlay ?: return
         startupOverlay = null
@@ -1772,16 +1868,33 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             overlay.visibility = View.GONE
             return
         }
-        overlay.animate()
-            .alpha(0f)
-            .scaleX(1.02f)
-            .scaleY(1.02f)
-            .setDuration(200L)
-            .withEndAction {
+        val runFadeOut = {
+            if (isActivityDestroyed) {
                 overlay.visibility = View.GONE
-                (overlay.parent as? ViewGroup)?.removeView(overlay)
+            } else {
+                val fadeMs = if (isStandaloneGame) 360L else 200L
+                overlay.animate()
+                    .alpha(0f)
+                    .scaleX(if (isStandaloneGame) 1.0f else 1.02f)
+                    .scaleY(if (isStandaloneGame) 1.0f else 1.02f)
+                    .setDuration(fadeMs)
+                    .setInterpolator(android.view.animation.DecelerateInterpolator(1.6f))
+                    .withEndAction {
+                        overlay.visibility = View.GONE
+                        (overlay.parent as? ViewGroup)?.removeView(overlay)
+                    }
+                    .start()
             }
-            .start()
+        }
+        if (isStandaloneGame) {
+            val elapsed = SystemClock.uptimeMillis() - startupOverlayShownAtMs
+            val minHoldMs = 950L
+            if (elapsed < minHoldMs) {
+                overlay.postDelayed(runFadeOut, minHoldMs - elapsed)
+                return
+            }
+        }
+        runFadeOut()
     }
 
     private fun enableImmersiveMode() {
@@ -1905,13 +2018,46 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         val destDir = File(storageRoot, "templates")
         destDir.mkdirs()
+        val appStamp = try {
+            val pi = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, android.content.pm.PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            val apkLen = try { File(applicationInfo.sourceDir).length() } catch (_: Throwable) { 0L }
+            "${pi.lastUpdateTime}:$apkLen:${names.sorted().joinToString(",")}"
+        } catch (_: Throwable) {
+            ""
+        }
+        val stampFile = File(destDir, ".bbe_template_stamp")
+        val existingStamp = try {
+            if (stampFile.isFile) stampFile.readText().trim() else ""
+        } catch (_: Throwable) {
+            ""
+        }
+        val needsRefresh = appStamp.isEmpty() || existingStamp != appStamp
         for (name in names) {
             val outFile = File(destDir, name)
-            if (outFile.isFile && outFile.length() > 0L) {
+            if (!needsRefresh && outFile.isFile && outFile.length() > 0L) {
                 continue
             }
+            val tmpFile = File(destDir, "$name.tmp")
             assets.open("templates/$name").use { input ->
-                outFile.outputStream().use { output -> input.copyTo(output) }
+                tmpFile.outputStream().use { output -> input.copyTo(output) }
+            }
+            if (outFile.exists()) {
+                outFile.delete()
+            }
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+        }
+        if (appStamp.isNotEmpty()) {
+            try {
+                stampFile.writeText(appStamp)
+            } catch (_: Throwable) {
             }
         }
         val player = File(destDir, "bbe-android-template.apk")

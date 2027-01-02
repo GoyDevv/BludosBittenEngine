@@ -4390,6 +4390,8 @@ pub struct ProjectSettings {
     pub custom_icon_path: String,
     #[serde(default = "default_main_scene")]
     pub main_scene: String,
+    #[serde(default)]
+    pub splash_scene: String,
     #[serde(default = "default_window_width")]
     pub window_width: u32,
     #[serde(default = "default_window_height")]
@@ -4600,6 +4602,7 @@ impl Default for ProjectSettings {
             linux_template_path: String::new(),
             custom_icon_path: String::new(),
             main_scene: default_main_scene(),
+            splash_scene: String::new(),
             window_width: default_window_width(),
             window_height: default_window_height(),
             window_mode: default_window_mode(),
@@ -4766,6 +4769,8 @@ pub enum PlaytestWindowMode {
 #[serde(default)]
 pub struct SceneDocument {
     pub name: String,
+    #[serde(default)]
+    pub ui_only: bool,
     pub next_node_id: u32,
     pub main_script: String,
     pub environment: EnvironmentSettings,
@@ -4783,6 +4788,7 @@ impl Default for SceneDocument {
     fn default() -> Self {
         Self {
             name: "Main".to_string(),
+            ui_only: false,
             next_node_id: 1,
             main_script: Self::default_main_script(),
             environment: EnvironmentSettings::default(),
@@ -4796,6 +4802,84 @@ impl Default for SceneDocument {
 }
 
 impl SceneDocument {
+    /// Creates a lightweight UI + `.bb` script-only splash scene (no 3D viewport pass).
+    pub fn new_ui_splash_scene(scene_name: &str, main_scene_name: &str) -> Self {
+        let mut doc = Self::default();
+        let clean_name = if scene_name.trim().is_empty() {
+            "Splash"
+        } else {
+            scene_name.trim()
+        };
+        let target_main = {
+            let trimmed = main_scene_name
+                .trim()
+                .trim_end_matches(".json")
+                .trim_end_matches(".scene");
+            if trimmed.is_empty() { "Main" } else { trimmed }
+        };
+        doc.name = clean_name.to_string();
+        doc.ui_only = true;
+        doc.main_script = format!(
+            "// UI + Script Splash Scene (no 3D render pass)
+             let elapsed = 0.0
+             let duration = 2.0
+             let switched = false
+             
+             fn update(dt) {{
+             	if switched {{ return }}
+             	elapsed = elapsed + dt
+             	if elapsed >= duration {{
+             		switched = true
+             		load_scene_name(\"{target_main}\")
+             	}}
+             }}
+"
+        );
+
+        let bg_id = doc.add_node(NodeKind::UiPanel, None);
+        if let Some(bg) = doc.node_by_id_mut(bg_id) {
+            bg.name = "SplashBackground".to_string();
+            bg.ui.anchor_x = 0.5;
+            bg.ui.anchor_y = 0.5;
+            bg.ui.width = 1920.0;
+            bg.ui.height = 1080.0;
+            bg.ui.bg_color = [0.027, 0.031, 0.047, 1.0];
+            bg.ui.stroke_width = 0.0;
+            bg.ui.corner_radius = 0.0;
+            bg.ui.interactive = false;
+        }
+
+        let sub_id = doc.add_node(NodeKind::UiTextView, None);
+        if let Some(sub) = doc.node_by_id_mut(sub_id) {
+            sub.name = "SplashPoweredBy".to_string();
+            sub.ui.anchor_x = 0.5;
+            sub.ui.anchor_y = 0.44;
+            sub.ui.width = 320.0;
+            sub.ui.height = 30.0;
+            sub.ui.text = "POWERED BY".to_string();
+            sub.ui.font_size = 13.0;
+            sub.ui.bg_color = [0.0, 0.0, 0.0, 0.0];
+            sub.ui.text_color = [0.54, 0.58, 0.65, 1.0];
+            sub.ui.interactive = false;
+        }
+
+        let title_id = doc.add_node(NodeKind::UiTextView, None);
+        if let Some(title) = doc.node_by_id_mut(title_id) {
+            title.name = "SplashTitle".to_string();
+            title.ui.anchor_x = 0.5;
+            title.ui.anchor_y = 0.51;
+            title.ui.width = 420.0;
+            title.ui.height = 56.0;
+            title.ui.text = "BludosBittenEngine".to_string();
+            title.ui.font_size = 28.0;
+            title.ui.bg_color = [0.0, 0.0, 0.0, 0.0];
+            title.ui.text_color = [0.96, 0.97, 0.99, 1.0];
+            title.ui.interactive = false;
+        }
+
+        doc
+    }
+
     pub fn generate_unique_anim_id(&mut self) -> String {
         for n in &self.nodes {
             for c in &n.animation_player.clips {
@@ -4934,6 +5018,7 @@ impl SceneDocument {
     pub fn from_template(scene_name: &str, template: &str) -> Self {
         let mut doc = Self {
             name: scene_name.to_string(),
+            ui_only: false,
             next_node_id: 2,
             main_script: Self::default_main_script(),
             environment: EnvironmentSettings::default(),

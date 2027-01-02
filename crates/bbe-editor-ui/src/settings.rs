@@ -1161,6 +1161,7 @@ fn render_project_category_content(
     project_settings: &mut ProjectSettings,
     project_path: &str,
     on_export_requested: &mut bool,
+    on_create_splash_requested: &mut bool,
     close_modal: &mut bool,
 ) -> bool {
     let d = ProjectSettings::default();
@@ -1260,6 +1261,28 @@ fn render_project_category_content(
                 &mut project_settings.main_scene,
                 "main.scene",
             );
+            changed |= setting_text_row(
+                ui,
+                "Splash Scene (UI+Script)",
+                &mut project_settings.splash_scene,
+                "Splash (optional)",
+            );
+            ui.horizontal(|ui| {
+                let btn_label = if project_settings.splash_scene.trim().is_empty() {
+                    "Create UI Splash Scene"
+                } else {
+                    "Edit UI Splash Scene"
+                };
+                if ui.button(RichText::new(btn_label).size(10.5)).clicked() {
+                    *on_create_splash_requested = true;
+                    *close_modal = true;
+                }
+                ui.label(
+                    RichText::new("Runs UI + .bb scripts only (no 3D pass)")
+                        .size(9.5)
+                        .color(Palette::TEXT_MUTED),
+                );
+            });
             changed |= setting_text_row(
                 ui,
                 "Version",
@@ -2171,6 +2194,7 @@ pub fn render_project_settings_modal(
     project_settings: &mut ProjectSettings,
     project_path: &str,
     on_export_requested: &mut bool,
+    on_create_splash_requested: &mut bool,
 ) -> bool {
     let scope_modified = PROJECT_CATEGORIES
         .iter()
@@ -2194,6 +2218,7 @@ pub fn render_project_settings_modal(
                 project_settings,
                 project_path,
                 on_export_requested,
+                on_create_splash_requested,
                 close,
             )
         },
@@ -2350,6 +2375,7 @@ mod tests {
             let mut raw = RawInput::default();
             raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0)));
             let _ = ctx.run(raw, |c| {
+                let mut create_splash_requested = false;
                 let _ = render_project_settings_modal(
                     c,
                     &mut open,
@@ -2357,6 +2383,7 @@ mod tests {
                     &mut project_settings,
                     "/tmp/DemoProject",
                     &mut export_requested,
+                    &mut create_splash_requested,
                 );
             });
             assert!(open);

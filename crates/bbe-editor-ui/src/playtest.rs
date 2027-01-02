@@ -18,7 +18,25 @@ pub fn render_fullscreen_playtest(
         studio.playtest_2d_elapsed += ctx.input(|i| i.stable_dt.clamp(0.0, 0.05));
     }
 
-    let vp_out = match studio.workspace_mode {
+    let vp_out = if studio.scene.ui_only {
+        // UI + Script-only scene (e.g. developer splash screen): skip 3D viewport pass completely.
+        CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(Color32::from_rgb(7, 8, 12))
+                    .inner_margin(Margin::ZERO),
+            )
+            .show(ctx, |ui| {
+                let full_rect = ui.available_rect_before_wrap();
+                if studio.playtest_running {
+                    crate::ui_mode::render_playtest_gui_overlay(studio, ui, full_rect, actions);
+                } else {
+                    crate::ui_mode::render_game_preview_gui_overlay(studio, ui, full_rect);
+                }
+            });
+        Some([0.0, 0.0, 0.0, 0.0])
+    } else {
+        match studio.workspace_mode {
         WorkspaceMode::Mode3D => {
             CentralPanel::default()
                 .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::ZERO))
@@ -40,6 +58,7 @@ pub fn render_fullscreen_playtest(
                     render_2d_canvas(studio, ui, full_rect, studio.playtest_running, actions);
                 });
             Some([0.0, 0.0, 0.0, 0.0])
+        }
         }
     };
 
