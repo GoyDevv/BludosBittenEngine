@@ -47,7 +47,7 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
         ));
     }
 
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    if let Err(err) = replace_file_safely(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(format!(
             "failed to rename temporary file {} to {}: {err}",
@@ -57,6 +57,34 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+
+fn replace_file_safely(from: &Path, to: &Path) -> std::io::Result<()> {
+    match fs::rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            #[cfg(windows)]
+            {
+                if to.exists() {
+                    let backup = to.with_extension("bbe_bak");
+                    let _ = fs::remove_file(&backup);
+                    fs::rename(to, &backup)?;
+                    match fs::rename(from, to) {
+                        Ok(()) => {
+                            let _ = fs::remove_file(&backup);
+                            return Ok(());
+                        }
+                        Err(e2) => {
+                            let _ = fs::rename(&backup, to);
+                            return Err(e2);
+                        }
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 #[cfg(test)]

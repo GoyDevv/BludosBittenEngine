@@ -10,7 +10,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Window, WindowId};
 
 pub struct DesktopPaths {
     pub storage_root: PathBuf,
@@ -20,27 +20,49 @@ pub struct DesktopPaths {
 }
 
 pub fn resolve_desktop_paths() -> DesktopPaths {
-    let home = env::var_os("HOME").map(PathBuf::from);
-    let data = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".local/share")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("BludosBittenEngine");
-    let config = env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".config")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("BludosBittenEngine");
-    let cache = env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home.as_ref().map(|h| h.join(".cache")))
-        .unwrap_or_else(std::env::temp_dir)
-        .join("BludosBittenEngine");
-    DesktopPaths {
-        storage_root: data.clone(),
-        config_dir: config,
-        cache_dir: cache.clone(),
-        crash_dir: data.join("crashes"),
+    #[cfg(windows)]
+    {
+        let roaming = env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData\Roaming")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("BludosBittenEngine");
+        let local = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AppData\Local")))
+            .unwrap_or_else(|| roaming.clone())
+            .join("BludosBittenEngine");
+        return DesktopPaths {
+            storage_root: roaming.clone(),
+            config_dir: roaming.join("config"),
+            cache_dir: local.join("cache"),
+            crash_dir: local.join("crashes"),
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let home = env::var_os("HOME").map(PathBuf::from);
+        let data = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".local/share")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("BludosBittenEngine");
+        let config = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".config")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("BludosBittenEngine");
+        let cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(".cache")))
+            .unwrap_or_else(std::env::temp_dir)
+            .join("BludosBittenEngine");
+        DesktopPaths {
+            storage_root: data.clone(),
+            config_dir: config,
+            cache_dir: cache.clone(),
+            crash_dir: data.join("crashes"),
+        }
     }
 }
 
@@ -609,6 +631,8 @@ struct DesktopApp {
     modifiers: ModifiersState,
     attached: bool,
     fullscreen: bool,
+    pointer_captured: bool,
+    focused: bool,
     last_size: (u32, u32, u32),
 }
 
@@ -627,13 +651,14 @@ impl DesktopApp {
             modifiers: ModifiersState::empty(),
             attached: false,
             fullscreen,
+            pointer_captured: false,
+            focused: true,
             last_size: (0, 0, 0),
         }
     }
 
     fn boot_engine(&self) {
         let paths = resolve_desktop_paths();
-        apply_runtime_env(&paths);
         bbe_android::desktop_api::boot(paths.storage_root, paths.config_dir, paths.crash_dir);
         if let Some(project) = &self.opts.project {
             let _ = bbe_android::desktop_api::open_project(project);
@@ -645,6 +670,30 @@ impl DesktopApp {
 }
 
 impl DesktopApp {
+    fn set_pointer_capture(&mut self, capture: bool) {
+        if self.pointer_captured == capture {
+            return;
+        }
+        if let Some(window) = &self.window {
+            if capture {
+                let grabbed = window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+                    .is_ok();
+                if grabbed {
+                    window.set_cursor_visible(false);
+                    self.pointer_captured = true;
+                }
+            } else {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
+                self.pointer_captured = false;
+            }
+        } else {
+            self.pointer_captured = false;
+        }
+    }
+
     fn apply_window_size(&mut self, width: u32, height: u32, scale: Option<f32>) {
         if width == 0 || height == 0 {
             return;
@@ -861,9 +910,13 @@ impl ApplicationHandler for DesktopApp {
                     }
                 }
             }
-            WindowEvent::Focused(false) => {
-                self.button_state = 0;
-                bbe_android::desktop_api::focus_lost();
+            WindowEvent::Focused(is_focused) => {
+                self.focused = is_focused;
+                if !is_focused {
+                    self.button_state = 0;
+                    self.set_pointer_capture(false);
+                    bbe_android::desktop_api::focus_lost();
+                }
             }
             WindowEvent::RedrawRequested => {
                 if let Some(window) = &self.window {
@@ -892,6 +945,9 @@ impl ApplicationHandler for DesktopApp {
                 if (status & bbe_android::desktop_api::FRAME_STATUS_SHOULD_STOP_AUDIO) != 0 {
                     bbe_android::desktop_api::stop_audio();
                 }
+                let wants_capture = self.focused
+                    && (status & bbe_android::desktop_api::FRAME_STATUS_WANTS_POINTER_CAPTURE) != 0;
+                self.set_pointer_capture(wants_capture);
                 self.frames += 1;
                 if let Some(limit) = self.opts.max_frames
                     && self.frames >= limit
@@ -909,7 +965,10 @@ impl ApplicationHandler for DesktopApp {
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(window) = &self.window {
-            window.request_redraw();
+            let size = window.inner_size();
+            if size.width > 0 && size.height > 0 && !window.is_minimized().unwrap_or(false) {
+                window.request_redraw();
+            }
         }
     }
 
@@ -923,6 +982,9 @@ impl ApplicationHandler for DesktopApp {
 }
 
 pub fn run_desktop(opts: LaunchOptions) -> Result<(), String> {
+    // Configure process-wide env vars before spawning EventLoop or worker threads.
+    let paths = resolve_desktop_paths();
+    apply_runtime_env(&paths);
     let event_loop = EventLoop::new().map_err(|e| e.to_string())?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = DesktopApp::new(opts);

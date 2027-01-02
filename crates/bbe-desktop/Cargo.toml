@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+build = "build.rs"
 rust-version.workspace = true
 
 [dependencies]
@@ -23,3 +24,6 @@ path = "src/bin/bbe-studio.rs"
 [[bin]]
 name = "bbe-game"
 path = "src/bin/bbe-game.rs"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.23"

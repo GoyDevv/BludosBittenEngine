@@ -2703,10 +2703,15 @@ impl VulkanLiveRenderer {
             .enabled_extension_names(&extension_names);
         let instance = unsafe { entry.create_instance(&create_info, None) }
             .map_err(RenderError::Vulkan)?;
-        let surface = unsafe {
+        let surface = match unsafe {
             ash_window::create_surface(&entry, &instance, display_handle, window_handle, None)
-        }
-        .map_err(RenderError::Vulkan)?;
+        } {
+            Ok(s) => s,
+            Err(e) => {
+                unsafe { instance.destroy_instance(None) };
+                return Err(RenderError::Vulkan(e));
+            }
+        };
         let surface_loader = ash::khr::surface::Instance::new(&entry, &instance);
         Self::init_with_surface(
             entry,

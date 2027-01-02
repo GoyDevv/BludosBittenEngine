@@ -12334,10 +12334,10 @@ pub(crate) fn desktop_boot(storage_root: PathBuf, config_dir: PathBuf, crash_dir
                 if host
                     .ui
                     .storage
-                    .create_project("LinuxPreview", "empty_3d")
+                    .create_project("BludosBittenStudio", "empty_3d")
                     .is_ok()
                 {
-                    host.ui.open_project("LinuxPreview");
+                    host.ui.open_project("BludosBittenStudio");
                 }
             } else if let Some(first) = projects.first() {
                 host.ui.open_project(first);

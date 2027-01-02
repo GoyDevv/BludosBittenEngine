@@ -127,6 +127,15 @@ impl MouseState {
         }
     }
 
+    pub fn push_scroll(&mut self, dx: f32, dy: f32) {
+        if dx.is_finite() {
+            self.scroll_delta.x += dx;
+        }
+        if dy.is_finite() {
+            self.scroll_delta.y += dy;
+        }
+    }
+
     pub fn look_delta(&self) -> Vec2 {
         let sens = if self.sensitivity.is_finite() {
             self.sensitivity.max(0.0)
