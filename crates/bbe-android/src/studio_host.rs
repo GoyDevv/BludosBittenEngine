@@ -10097,9 +10097,9 @@ impl StudioHost {
                             n.id = id_map[&n.id];
                             n.parent_id = n.parent_id.and_then(|pid| id_map.get(&pid).copied());
                             if is_root {
-                                n.position[0] += offset[0];
-                                n.position[1] += offset[1];
-                                n.position[2] += offset[2];
+                                n.transform.position[0] += offset[0];
+                                n.transform.position[1] += offset[1];
+                                n.transform.position[2] += offset[2];
                             }
                             self.ui.scene.nodes.push(n);
                         }
