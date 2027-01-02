@@ -28,6 +28,52 @@ use crate::gi::{
     LiveGlobalIlluminationParams, ShL2,
 };
 
+fn light_dirty_aabb(prev: &[GiLightSample], next: &[GiLightSample]) -> Option<(Vec3, Vec3)> {
+    if prev.is_empty() {
+        return None;
+    }
+    let mut changed: Vec<GiLightSample> = Vec::new();
+    let n = prev.len().max(next.len());
+    for i in 0..n {
+        match (prev.get(i), next.get(i)) {
+            (Some(a), Some(b))
+                if (a.position - b.position).length_squared() < 1e-6
+                    && (a.color - b.color).length_squared() < 1e-6
+                    && (a.intensity - b.intensity).abs() < 1e-4
+                    && (a.range - b.range).abs() < 1e-4
+                    && (a.direction - b.direction).length_squared() < 1e-6 => {}
+            (Some(a), Some(b)) => {
+                changed.push(*a);
+                changed.push(*b);
+            }
+            (Some(a), None) => changed.push(*a),
+            (None, Some(b)) => changed.push(*b),
+            (None, None) => {}
+        }
+    }
+    if changed.is_empty() {
+        return None;
+    }
+    let mut mn = Vec3::splat(f32::INFINITY);
+    let mut mx = Vec3::splat(f32::NEG_INFINITY);
+    for l in changed {
+        let r = l.range.max(0.5) + 2.5;
+        mn = mn.min(l.position - Vec3::splat(r));
+        mx = mx.max(l.position + Vec3::splat(r));
+    }
+    Some((mn, mx))
+}
+
+#[inline]
+fn voxel_in_aabb(p: Vec3, aabb: Option<(Vec3, Vec3)>) -> bool {
+    match aabb {
+        Some((mn, mx)) => {
+            p.x >= mn.x && p.y >= mn.y && p.z >= mn.z && p.x <= mx.x && p.y <= mx.y && p.z <= mx.z
+        }
+        None => true,
+    }
+}
+
 const GI_GRID_X: usize = 8;
 const GI_GRID_Y: usize = 4;
 const GI_GRID_Z: usize = 8;
@@ -171,8 +217,16 @@ pub struct VoxelGiGrid {
     pub sh_l1_b: Vec<[f32; 4]>,
     /// Monotonic live relight counter used for golden-angle rotating-sphere Fibonacci probing.
     pub probe_frame_index: u32,
+    /// Mean sky visibility in `[0, 1]`. Enclosed voxels linger slightly longer when lights turn off.
+    pub voxel_sky_vis: Vec<f32>,
+    /// Cached per-face sky visibility so dynamic relights skip redundant sky shadow raymarching.
+    pub face_sky_vis_cache: Vec<[f32; 6]>,
+    pub sky_vis_cached: bool,
     /// Persistent 6-face radiosity surface cache for UE5 Lumen-style infinite-bounce feedback.
     pub persistent_face_rad: Vec<[Vec3; 6]>,
+    /// Previous relight light list + env key for partial dirty-AABB relighting.
+    pub last_relight_lights: Vec<GiLightSample>,
+    pub last_relight_env_key: u64,
 }
 
 impl VoxelGiGrid {
@@ -492,8 +546,13 @@ impl VoxelGiGrid {
             sh_l1_r: vec![[0.0; 4]; VOXEL_COUNT],
             sh_l1_g: vec![[0.0; 4]; VOXEL_COUNT],
             sh_l1_b: vec![[0.0; 4]; VOXEL_COUNT],
+            voxel_sky_vis: vec![1.0; VOXEL_COUNT],
+            face_sky_vis_cache: vec![[0.0; 6]; VOXEL_COUNT],
+            sky_vis_cached: false,
             probe_frame_index: 0,
             persistent_face_rad: vec![[Vec3::ZERO; 6]; VOXEL_COUNT],
+            last_relight_lights: Vec::new(),
+            last_relight_env_key: 0,
         };
 
         // 1. Tight conservative surface voxelization:
@@ -748,6 +807,39 @@ impl VoxelGiGrid {
         sun_color: Vec3,
         lights: &[GiLightSample],
     ) {
+        let env_key = {
+            let mut h: u64 = 0xcbf29ce484222325;
+            let mix = |h: &mut u64, v: u64| {
+                *h ^= v;
+                *h = h.wrapping_mul(0x100000001b3);
+            };
+            let mix_f = |h: &mut u64, f: f32| {
+                mix(h, (f * 1000.0).round() as i64 as u64);
+            };
+            mix(&mut h, gi.multi_bounce as u64);
+            mix_f(&mut h, gi.bounce_strength);
+            mix_f(&mut h, gi.sky_strength);
+            mix_f(&mut h, gi.sun_bounce);
+            mix_f(&mut h, gi.bounce_albedo);
+            mix_f(&mut h, sun_dir.x);
+            mix_f(&mut h, sun_dir.y);
+            mix_f(&mut h, sun_dir.z);
+            mix_f(&mut h, sun_color.x);
+            mix_f(&mut h, sun_color.y);
+            mix_f(&mut h, sun_color.z);
+            mix_f(&mut h, sky_sh.coeffs[0].x);
+            mix_f(&mut h, sky_sh.coeffs[0].y);
+            mix_f(&mut h, sky_sh.coeffs[0].z);
+            h
+        };
+        let dirty_aabb = if self.sky_vis_cached && self.last_relight_env_key == env_key {
+            light_dirty_aabb(&self.last_relight_lights, lights)
+        } else {
+            None
+        };
+        self.last_relight_lights = lights.to_vec();
+        self.last_relight_env_key = env_key;
+
         let grid = self;
         let voxel_size = grid.voxel_size;
         let grid_extent = (grid.grid_max - grid.grid_min).max(Vec3::splat(1.0));
@@ -772,7 +864,18 @@ impl VoxelGiGrid {
         // cancelling opposing normals to +Y and leaking exterior sky or cross-wall light.
         let mut surface_voxels: Vec<(usize, Vec3, u8)> = Vec::with_capacity(VOXEL_COUNT / 6);
         let mut direct_face_rad: Vec<[Vec3; 6]> = vec![[Vec3::ZERO; 6]; VOXEL_COUNT];
-        let mut face_sky_vis: Vec<[f32; 6]> = vec![[0.0; 6]; VOXEL_COUNT];
+        if grid.face_sky_vis_cache.len() != VOXEL_COUNT {
+            grid.face_sky_vis_cache = vec![[0.0; 6]; VOXEL_COUNT];
+        }
+        if grid.voxel_sky_vis.len() != VOXEL_COUNT {
+            grid.voxel_sky_vis = vec![1.0; VOXEL_COUNT];
+        }
+        let reuse_sky_vis = grid.sky_vis_cached;
+        let mut face_sky_vis: Vec<[f32; 6]> = if reuse_sky_vis {
+            grid.face_sky_vis_cache.clone()
+        } else {
+            vec![[0.0; 6]; VOXEL_COUNT]
+        };
 
         for z in 0..VOXEL_DIM_Z {
             for y in 0..VOXEL_DIM_Y {
@@ -889,16 +992,20 @@ impl VoxelGiGrid {
                             }
                         }
 
-                        if sky_up.length_squared() > 1e-6 {
-                            let mut sky_vis = 0.0_f32;
-                            for &sdir in &SKY_VIS_DIRS {
-                                if n.dot(sdir) > 0.05 {
-                                    sky_vis += grid.trace_shadow_ray(air_pos, sdir, max_diag);
+                        if sky_up.length_squared() > 1e-6 || !reuse_sky_vis {
+                            let sky_vis = if reuse_sky_vis {
+                                face_sky_vis[i][f]
+                            } else {
+                                let mut vis = 0.0_f32;
+                                for &sdir in &SKY_VIS_DIRS {
+                                    if n.dot(sdir) > 0.05 {
+                                        vis += grid.trace_shadow_ray(air_pos, sdir, max_diag);
+                                    }
                                 }
-                            }
-                            sky_vis /= SKY_VIS_DIRS.len() as f32;
+                                vis / SKY_VIS_DIRS.len() as f32
+                            };
                             face_sky_vis[i][f] = sky_vis;
-                            if sky_vis > 0.001 {
+                            if sky_vis > 0.001 && sky_up.length_squared() > 1e-6 {
                                 direct_rad += alb * sky_up * sky_vis;
                             }
                         }
@@ -910,8 +1017,21 @@ impl VoxelGiGrid {
                         }
                         direct_face_rad[i][f] = direct_rad;
                     }
+                    let mut sky_acc = 0.0_f32;
+                    let mut sky_n = 0.0_f32;
+                    for f in 0..6 {
+                        if (active_mask & (1u8 << f)) != 0 {
+                            sky_acc += face_sky_vis[i][f];
+                            sky_n += 1.0;
+                        }
+                    }
+                    grid.voxel_sky_vis[i] = if sky_n > 0.0 { sky_acc / sky_n } else { 0.0 };
                 }
             }
+        }
+        if !reuse_sky_vis {
+            grid.face_sky_vis_cache.copy_from_slice(&face_sky_vis);
+            grid.sky_vis_cached = true;
         }
 
         // 3. UE5 Lumen-Style Infinite-Bounce 6-Face Cosine-Weighted Radiosity Surface Cache
@@ -1038,6 +1158,10 @@ impl VoxelGiGrid {
                             s.spawn(move || {
                                 let mut out = Vec::with_capacity(chunk.len());
                                 for &(i, pos, active_mask) in chunk {
+                                    if !voxel_in_aabb(pos, dirty_aabb) {
+                                        out.push((i, cur_ref[i]));
+                                        continue;
+                                    }
                                     let mut fr = [Vec3::ZERO; 6];
                                     let alb = albedo_ref[i];
                                     let rot = (i.wrapping_mul(2654435761) >> 28) & 3;
@@ -1100,6 +1224,10 @@ impl VoxelGiGrid {
             } else {
                 let mut out = Vec::with_capacity(surface_voxels.len());
                 for &(i, pos, active_mask) in &surface_voxels {
+                    if !voxel_in_aabb(pos, dirty_aabb) {
+                        out.push((i, cur_ref[i]));
+                        continue;
+                    }
                     let mut fr = [Vec3::ZERO; 6];
                     let alb = albedo_ref[i];
                     let rot = (i.wrapping_mul(2654435761) >> 28) & 3;
@@ -1933,6 +2061,7 @@ impl VoxelGiGrid {
 
         let opacity = &self.opacity[..n];
         let albedo = &self.albedo[..n];
+        let sky_vis = &self.voxel_sky_vis[..n.min(self.voxel_sky_vis.len())];
         let rad_slice = &mut self.radiance[..n];
         let sh_r_slice = &mut self.sh_l1_r[..n];
         let sh_g_slice = &mut self.sh_l1_g[..n];
@@ -1959,6 +2088,7 @@ impl VoxelGiGrid {
                 let len = rc.len();
                 let op_c = &opacity[offset..offset + len];
                 let alb_c = &albedo[offset..offset + len];
+                let sky_c = &sky_vis[offset..offset + len];
                 let tr_c = &t_rad[offset..offset + len];
                 let tshr_c = &t_r[offset..offset + len];
                 let tshg_c = &t_g[offset..offset + len];
@@ -1973,7 +2103,8 @@ impl VoxelGiGrid {
                             let alb = alb_c[i];
                             let luma = (0.2126 * alb.x + 0.7152 * alb.y + 0.0722 * alb.z)
                                 .clamp(0.0, 1.0);
-                            let tau = 0.34 + 0.32 * luma;
+                            let enclosed = (1.0 - sky_c[i]).clamp(0.0, 1.0);
+                            let tau = 0.28 + 0.22 * luma + 0.20 * enclosed;
                             1.0 - (-dt_clamped / tau).exp()
                         } else {
                             alpha_decay_air

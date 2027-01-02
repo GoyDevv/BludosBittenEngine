@@ -1197,6 +1197,11 @@ enum AsyncGiResult {
         sh_l1_g: Vec<[f32; 4]>,
         sh_l1_b: Vec<[f32; 4]>,
         persistent_face_rad: Vec<[Vec3; 6]>,
+        voxel_sky_vis: Vec<f32>,
+        face_sky_vis_cache: Vec<[f32; 6]>,
+        sky_vis_cached: bool,
+        last_relight_lights: Vec<GiLightSample>,
+        last_relight_env_key: u64,
         probe_frame_index: u32,
     },
     Rebuild {
@@ -1275,6 +1280,11 @@ impl AsyncGiWorker {
                                 sh_l1_g: grid.sh_l1_g,
                                 sh_l1_b: grid.sh_l1_b,
                                 persistent_face_rad: grid.persistent_face_rad,
+                                voxel_sky_vis: grid.voxel_sky_vis,
+                                face_sky_vis_cache: grid.face_sky_vis_cache,
+                                sky_vis_cached: grid.sky_vis_cached,
+                                last_relight_lights: grid.last_relight_lights,
+                                last_relight_env_key: grid.last_relight_env_key,
                                 probe_frame_index: grid.probe_frame_index,
                             }
                         }
@@ -1724,10 +1734,20 @@ impl GiVolumeCache {
                     sh_l1_g,
                     sh_l1_b,
                     persistent_face_rad,
+                    voxel_sky_vis,
+                    face_sky_vis_cache,
+                    sky_vis_cached,
+                    last_relight_lights,
+                    last_relight_env_key,
                     probe_frame_index,
                 } => {
                     if let Some(grid) = self.current_grid.as_mut() {
                         grid.persistent_face_rad = persistent_face_rad;
+                        grid.voxel_sky_vis = voxel_sky_vis;
+                        grid.face_sky_vis_cache = face_sky_vis_cache;
+                        grid.sky_vis_cached = sky_vis_cached;
+                        grid.last_relight_lights = last_relight_lights;
+                        grid.last_relight_env_key = last_relight_env_key;
                         grid.probe_frame_index = probe_frame_index;
                     }
                     self.target_radiance = radiance;
