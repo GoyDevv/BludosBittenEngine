@@ -4028,7 +4028,7 @@ impl BbeStudioUi {
                     params.collider_wireframes.push(DebugWireframeCollider {
                         position: wt.position,
                         rotation_deg: [0.0, 0.0, 0.0],
-                        scale: ex,
+                        scale: [ex[0] * 2.0, ex[1] * 2.0, ex[2] * 2.0],
                         shape: 0,
                         color: [0.75, 0.90, 1.0, 0.75],
                         custom_edges: None,
@@ -4223,41 +4223,95 @@ impl BbeStudioUi {
                         Some(([1.0, 0.88, 0.45, alpha], std::sync::Arc::clone(e)))
                     }
                     NodeKind::SpotLight | NodeKind::SpotLightLite => {
-                        static SPOT_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
-                        let e = SPOT_ICON.get_or_init(|| {
-                            let mut v = Vec::new();
-                            let r = 0.28_f32;
-                            let y = -0.62_f32;
-                            for i in 0..8 {
-                                let a0 = (i as f32) * std::f32::consts::TAU / 8.0;
-                                let a1 = ((i + 1) as f32) * std::f32::consts::TAU / 8.0;
-                                let q0 = [a0.cos() * r, y, a0.sin() * r];
-                                let q1 = [a1.cos() * r, y, a1.sin() * r];
-                                v.push((q0, q1));
+                        let half_rad = (node.light.spot_angle_deg.clamp(1.0, 170.0) * 0.5).to_radians();
+                        let tan_half = half_rad.tan();
+                        let mut v = Vec::with_capacity(if is_sel || params.show_collider_wireframes { 72 } else { 16 });
+                        // Compact emitter icon always reflects actual spot_angle_deg.
+                        let icon_len = 0.62_f32;
+                        let icon_r = (icon_len * tan_half).clamp(0.05, 1.25);
+                        for i in 0..8 {
+                            let a0 = (i as f32) * std::f32::consts::TAU / 8.0;
+                            let a1 = ((i + 1) as f32) * std::f32::consts::TAU / 8.0;
+                            let q0 = [a0.cos() * icon_r, -icon_len, a0.sin() * icon_r];
+                            let q1 = [a1.cos() * icon_r, -icon_len, a1.sin() * icon_r];
+                            v.push((q0, q1));
+                            if i % 2 == 0 {
+                                v.push(([0.0, 0.0, 0.0], q0));
+                            }
+                        }
+                        if is_sel || params.show_collider_wireframes {
+                            let range = node.light.range.clamp(0.25, 250.0);
+                            let far_r = (range * tan_half).min(range * 6.0);
+                            let mid_y = -range * 0.5;
+                            let mid_r = far_r * 0.5;
+                            let segs = 16usize;
+                            for i in 0..segs {
+                                let a0 = (i as f32) * std::f32::consts::TAU / (segs as f32);
+                                let a1 = ((i + 1) as f32) * std::f32::consts::TAU / (segs as f32);
+                                let f0 = [a0.cos() * far_r, -range, a0.sin() * far_r];
+                                let f1 = [a1.cos() * far_r, -range, a1.sin() * far_r];
+                                v.push((f0, f1));
+                                let m0 = [a0.cos() * mid_r, mid_y, a0.sin() * mid_r];
+                                let m1 = [a1.cos() * mid_r, mid_y, a1.sin() * mid_r];
+                                v.push((m0, m1));
                                 if i % 2 == 0 {
-                                    v.push(([0.0, 0.0, 0.0], q0));
+                                    v.push(([0.0, 0.0, 0.0], f0));
                                 }
                             }
-                            std::sync::Arc::new(v)
-                        });
-                        Some(([1.0, 0.80, 0.35, alpha], std::sync::Arc::clone(e)))
+                        }
+                        Some(([1.0, 0.80, 0.35, alpha], std::sync::Arc::new(v)))
                     }
                     NodeKind::AreaLight => {
-                        static AREA_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
-                        let e = AREA_ICON.get_or_init(|| {
-                            let w = 0.32_f32;
-                            let h = 0.22_f32;
-                            std::sync::Arc::new(vec![
-                                ([-w, 0.0, -h], [w, 0.0, -h]),
-                                ([w, 0.0, -h], [w, 0.0, h]),
-                                ([w, 0.0, h], [-w, 0.0, h]),
-                                ([-w, 0.0, h], [-w, 0.0, -h]),
-                                ([0.0, 0.0, 0.0], [0.0, -0.55, 0.0]),
-                                ([0.0, -0.55, 0.0], [0.07, -0.42, 0.0]),
-                                ([0.0, -0.55, 0.0], [-0.07, -0.42, 0.0]),
-                            ])
-                        });
-                        Some(([1.0, 0.90, 0.55, alpha], std::sync::Arc::clone(e)))
+                        let wt_a = self.scene.world_transform(node.id);
+                        let hw = ((node.area_light.width.abs() * wt_a.scale[0].abs()).max(0.1)) * 0.5;
+                        let hh = ((node.area_light.height.abs() * wt_a.scale[2].abs()).max(0.1)) * 0.5;
+                        let mut v = Vec::with_capacity(48);
+                        match node.area_light.shape {
+                            crate::model::AreaLightShape::Disk => {
+                                let segs = 16usize;
+                                for i in 0..segs {
+                                    let a0 = (i as f32) * std::f32::consts::TAU / (segs as f32);
+                                    let a1 = ((i + 1) as f32) * std::f32::consts::TAU / (segs as f32);
+                                    v.push(([a0.cos() * hw, 0.0, a0.sin() * hh], [a1.cos() * hw, 0.0, a1.sin() * hh]));
+                                }
+                            }
+                            crate::model::AreaLightShape::Tube => {
+                                let rad = hh.min(hw).max(0.05);
+                                let half_len = (hw - rad).max(0.0);
+                                v.push(([-half_len, 0.0, -rad], [half_len, 0.0, -rad]));
+                                v.push(([-half_len, 0.0, rad], [half_len, 0.0, rad]));
+                                let segs = 8usize;
+                                for i in 0..segs {
+                                    let a0 = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / (segs as f32);
+                                    let a1 = -std::f32::consts::FRAC_PI_2 + ((i + 1) as f32) * std::f32::consts::PI / (segs as f32);
+                                    v.push(([half_len + a0.cos() * rad, 0.0, a0.sin() * rad], [half_len + a1.cos() * rad, 0.0, a1.sin() * rad]));
+                                    v.push(([-half_len - a0.cos() * rad, 0.0, a0.sin() * rad], [-half_len - a1.cos() * rad, 0.0, a1.sin() * rad]));
+                                }
+                            }
+                            crate::model::AreaLightShape::Rectangle => {
+                                v.push(([-hw, 0.0, -hh], [hw, 0.0, -hh]));
+                                v.push(([hw, 0.0, -hh], [hw, 0.0, hh]));
+                                v.push(([hw, 0.0, hh], [-hw, 0.0, hh]));
+                                v.push(([-hw, 0.0, hh], [-hw, 0.0, -hh]));
+                            }
+                        }
+                        let arrow_len = (hw.max(hh) * 0.65).clamp(0.45, 1.5);
+                        v.push(([0.0, 0.0, 0.0], [0.0, -arrow_len, 0.0]));
+                        v.push(([0.0, -arrow_len, 0.0], [arrow_len * 0.14, -arrow_len * 0.78, 0.0]));
+                        v.push(([0.0, -arrow_len, 0.0], [-arrow_len * 0.14, -arrow_len * 0.78, 0.0]));
+                        if is_sel || params.show_collider_wireframes {
+                            let range = node.light.range.clamp(0.25, 250.0);
+                            let y_far = -range;
+                            v.push(([-hw, y_far, -hh], [hw, y_far, -hh]));
+                            v.push(([hw, y_far, -hh], [hw, y_far, hh]));
+                            v.push(([hw, y_far, hh], [-hw, y_far, hh]));
+                            v.push(([-hw, y_far, hh], [-hw, y_far, -hh]));
+                            v.push(([-hw, 0.0, -hh], [-hw, y_far, -hh]));
+                            v.push(([hw, 0.0, -hh], [hw, y_far, -hh]));
+                            v.push(([hw, 0.0, hh], [hw, y_far, hh]));
+                            v.push(([-hw, 0.0, hh], [-hw, y_far, hh]));
+                        }
+                        Some(([1.0, 0.90, 0.55, alpha], std::sync::Arc::new(v)))
                     }
                     NodeKind::WindZone3D => {
                         static WIND_ICON: std::sync::OnceLock<std::sync::Arc<Vec<([f32; 3], [f32; 3])>>> = std::sync::OnceLock::new();
@@ -4376,6 +4430,85 @@ impl BbeStudioUi {
                         color: col,
                         custom_edges: Some(edges),
                     });
+                    if is_sel || params.show_collider_wireframes {
+                        match node.kind {
+                            NodeKind::PointLight | NodeKind::PointLightLite => {
+                                let range = node.light.range.clamp(0.25, 250.0);
+                                let d = range * 2.0;
+                                params.collider_wireframes.push(DebugWireframeCollider {
+                                    position: wt.position,
+                                    rotation_deg: [0.0, 0.0, 0.0],
+                                    scale: [d, d, d],
+                                    shape: 1,
+                                    color: [1.0, 0.88, 0.45, if is_sel { 0.55 } else { 0.25 }],
+                                    custom_edges: None,
+                                });
+                                if node.light.cast_shadows {
+                                    let sh_d = node.light.shadow_distance.clamp(0.25, range);
+                                    if sh_d < range - 0.05 {
+                                        let sd = sh_d * 2.0;
+                                        params.collider_wireframes.push(DebugWireframeCollider {
+                                            position: wt.position,
+                                            rotation_deg: [0.0, 0.0, 0.0],
+                                            scale: [sd, sd, sd],
+                                            shape: 1,
+                                            color: [1.0, 0.58, 0.24, if is_sel { 0.48 } else { 0.22 }],
+                                            custom_edges: None,
+                                        });
+                                    }
+                                }
+                            }
+                            NodeKind::SpotLight | NodeKind::SpotLightLite => {
+                                if node.light.cast_shadows {
+                                    let range = node.light.range.clamp(0.25, 250.0);
+                                    let sh_d = node.light.shadow_distance.clamp(0.25, range);
+                                    if sh_d < range - 0.05 {
+                                        let half_rad = (node.light.spot_angle_deg.clamp(1.0, 170.0) * 0.5).to_radians();
+                                        let sh_r = (sh_d * half_rad.tan()).min(sh_d * 6.0);
+                                        let mut sv = Vec::with_capacity(16);
+                                        for i in 0..16 {
+                                            let a0 = (i as f32) * std::f32::consts::TAU / 16.0;
+                                            let a1 = ((i + 1) as f32) * std::f32::consts::TAU / 16.0;
+                                            sv.push(([a0.cos() * sh_r, -sh_d, a0.sin() * sh_r], [a1.cos() * sh_r, -sh_d, a1.sin() * sh_r]));
+                                        }
+                                        params.collider_wireframes.push(DebugWireframeCollider {
+                                            position: wt.position,
+                                            rotation_deg: wt.rotation_deg,
+                                            scale: [1.0, 1.0, 1.0],
+                                            shape: 5,
+                                            color: [1.0, 0.55, 0.22, if is_sel { 0.72 } else { 0.35 }],
+                                            custom_edges: Some(std::sync::Arc::new(sv)),
+                                        });
+                                    }
+                                }
+                            }
+                            NodeKind::AudioSource if node.audio.spatial => {
+                                let max_d = node.audio.max_distance.clamp(0.25, 500.0);
+                                let d_max = max_d * 2.0;
+                                params.collider_wireframes.push(DebugWireframeCollider {
+                                    position: wt.position,
+                                    rotation_deg: [0.0, 0.0, 0.0],
+                                    scale: [d_max, d_max, d_max],
+                                    shape: 1,
+                                    color: [0.45, 0.90, 0.58, if is_sel { 0.48 } else { 0.22 }],
+                                    custom_edges: None,
+                                });
+                                let min_d = node.audio.min_distance.clamp(0.1, max_d);
+                                if min_d < max_d - 0.05 {
+                                    let d_min = min_d * 2.0;
+                                    params.collider_wireframes.push(DebugWireframeCollider {
+                                        position: wt.position,
+                                        rotation_deg: [0.0, 0.0, 0.0],
+                                        scale: [d_min, d_min, d_min],
+                                        shape: 1,
+                                        color: [0.65, 1.0, 0.72, if is_sel { 0.72 } else { 0.35 }],
+                                        custom_edges: None,
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
 
@@ -10887,6 +11020,107 @@ mod wave4b_tests {
         assert!(bot.contains(&DockPanelId::Files));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn dynamic_3d_node_wireframes_scale_with_range_angle_shadow_and_extents() {
+        let (mut studio, dir) = make_studio("dynamic_wireframes");
+        let spot_id = studio.scene.add_node(NodeKind::SpotLight, None);
+        if let Some(n) = studio.scene.node_by_id_mut(spot_id) {
+            n.light.range = 40.0;
+            n.light.spot_angle_deg = 70.0;
+            n.light.cast_shadows = true;
+            n.light.shadow_distance = 20.0;
+        }
+        studio.selected_node_id = Some(spot_id);
+        let mut params = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        let max_spot_depth = params
+            .collider_wireframes
+            .iter()
+            .filter_map(|w| w.custom_edges.as_ref())
+            .flat_map(|e| e.iter())
+            .map(|(a, b)| a[1].abs().max(b[1].abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            (max_spot_depth - 40.0).abs() < 0.05,
+            "SpotLight wireframe must reach full range 40.0m, got {max_spot_depth}"
+        );
+        if let Some(n) = studio.scene.node_by_id_mut(spot_id) {
+            n.light.range = 15.0;
+            n.light.spot_angle_deg = 90.0;
+        }
+        let mut params2 = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params2);
+        let max_spot_depth2 = params2
+            .collider_wireframes
+            .iter()
+            .filter_map(|w| w.custom_edges.as_ref())
+            .flat_map(|e| e.iter())
+            .map(|(a, b)| a[1].abs().max(b[1].abs()))
+            .fold(0.0_f32, f32::max);
+        let max_spot_radius2 = params2
+            .collider_wireframes
+            .iter()
+            .filter_map(|w| w.custom_edges.as_ref())
+            .flat_map(|e| e.iter())
+            .map(|(a, b)| (a[0] * a[0] + a[2] * a[2]).sqrt().max((b[0] * b[0] + b[2] * b[2]).sqrt()))
+            .fold(0.0_f32, f32::max);
+        assert!((max_spot_depth2 - 15.0).abs() < 0.05);
+        assert!(
+            (max_spot_radius2 - 15.0).abs() < 0.2,
+            "90-deg SpotLight at 15m range should have ~15m rim radius, got {max_spot_radius2}"
+        );
+
+        let pt_id = studio.scene.add_node(NodeKind::PointLight, None);
+        if let Some(n) = studio.scene.node_by_id_mut(pt_id) {
+            n.light.range = 18.0;
+            n.light.cast_shadows = true;
+            n.light.shadow_distance = 10.0;
+        }
+        studio.selected_node_id = Some(pt_id);
+        let mut params3 = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params3);
+        assert!(
+            params3.collider_wireframes.iter().any(|w| w.shape == 1 && (w.scale[0] - 36.0).abs() < 0.05),
+            "PointLight should emit diameter=36.0 range sphere"
+        );
+        assert!(
+            params3.collider_wireframes.iter().any(|w| w.shape == 1 && (w.scale[0] - 20.0).abs() < 0.05),
+            "PointLight should emit diameter=20.0 shadow sphere"
+        );
+
+        let aud_id = studio.scene.add_node(NodeKind::AudioSource, None);
+        if let Some(n) = studio.scene.node_by_id_mut(aud_id) {
+            n.audio.spatial = true;
+            n.audio.max_distance = 24.0;
+            n.audio.min_distance = 3.0;
+        }
+        studio.selected_node_id = Some(aud_id);
+        let mut params4 = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params4);
+        assert!(
+            params4.collider_wireframes.iter().any(|w| w.shape == 1 && (w.scale[0] - 48.0).abs() < 0.05),
+            "AudioSource should emit max_distance sphere"
+        );
+        assert!(
+            params4.collider_wireframes.iter().any(|w| w.shape == 1 && (w.scale[0] - 6.0).abs() < 0.05),
+            "AudioSource should emit min_distance sphere"
+        );
+
+        let fog_id = studio.scene.add_node(NodeKind::FogVolume3D, None);
+        if let Some(n) = studio.scene.node_by_id_mut(fog_id) {
+            n.fog_volume.extents = [4.0, 2.5, 6.0];
+        }
+        studio.selected_node_id = Some(fog_id);
+        let mut params5 = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params5);
+        assert!(
+            params5.collider_wireframes.iter().any(|w| w.shape == 0 && (w.scale[0] - 8.0).abs() < 0.05 && (w.scale[1] - 5.0).abs() < 0.05 && (w.scale[2] - 12.0).abs() < 0.05),
+            "FogVolume3D wireframe must match full shader box (extents * 2)"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

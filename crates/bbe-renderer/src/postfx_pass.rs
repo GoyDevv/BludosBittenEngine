@@ -649,11 +649,9 @@ fn pack_log_depth(z_lin: f32, near_p: f32, far_p: f32) -> f32 {
 
 fn load_linear_depth_fast(
     c: vec2<i32>,
-    vp_min: vec2<f32>,
-    vp_span: vec2<f32>,
-    lo: vec2<f32>,
-    hi: vec2<f32>,
-    depth_dims: vec2<f32>,
+    ao_to_depth_scale: vec2<f32>,
+    ao_to_depth_bias: vec2<f32>,
+    min_dc: vec2<i32>,
     max_dc: vec2<i32>,
     near_p: f32,
     far_p: f32,
@@ -661,9 +659,7 @@ fn load_linear_depth_fast(
     far_minus_near: f32,
     is_ortho: bool
 ) -> f32 {
-    let local_uv = clamp((vec2<f32>(c) + vec2<f32>(0.5, 0.5)) * ao.ao_texel_size, vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv = clamp(vp_min + vp_span * local_uv, lo, hi);
-    let coord = clamp(vec2<i32>(uv * depth_dims), vec2<i32>(0, 0), max_dc);
+    let coord = clamp(vec2<i32>(vec2<f32>(c) * ao_to_depth_scale + ao_to_depth_bias), min_dc, max_dc);
     let raw_d = clamp(textureLoad(t_depth, coord, 0).r, 0.0, 1.0);
     if (raw_d >= 0.9995) {
         return 1000000.0;
@@ -691,6 +687,10 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
     let half_tx = ao.texel_size * 0.5;
     let lo = vp_min + half_tx;
     let hi = max(vp_max - half_tx, lo);
+    let ao_to_depth_scale = vp_span * ao.ao_texel_size * depth_dims;
+    let ao_to_depth_bias = (vp_min + vp_span * (ao.ao_texel_size * 0.5)) * depth_dims;
+    let min_dc = clamp(vec2<i32>(lo * depth_dims), vec2<i32>(0, 0), max_dc);
+    let hi_dc = clamp(vec2<i32>(hi * depth_dims), min_dc, max_dc);
     let near_p = ao.proj_params.x;
     let far_p = ao.proj_params.y;
     let near_far = near_p * far_p;
@@ -701,7 +701,7 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
     let ao_dims = vec2<i32>(ao_dims_f);
     let max_c = max(ao_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
     let base_c = clamp(vec2<i32>(in.pos.xy), vec2<i32>(0, 0), max_c);
-    let center_z = load_linear_depth_fast(base_c, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
+    let center_z = load_linear_depth_fast(base_c, ao_to_depth_scale, ao_to_depth_bias, min_dc, hi_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
     let p = view_pos_from_coord_fast(base_c, min(center_z, 500000.0), proj_xy, is_ortho);
     let dpx = dpdx(p);
     let dpy = dpdy(p);
@@ -784,7 +784,7 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
 
             let sc_neg = base_c - off_px;
             if (sc_neg.x >= 0 && sc_neg.x <= max_c.x && sc_neg.y >= 0 && sc_neg.y <= max_c.y && (sc_neg.x != base_c.x || sc_neg.y != base_c.y)) {
-                let s_z = load_linear_depth_fast(sc_neg, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
+                let s_z = load_linear_depth_fast(sc_neg, ao_to_depth_scale, ao_to_depth_bias, min_dc, hi_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
                 if (s_z < 500000.0) {
                     let sp = view_pos_from_coord_fast(sc_neg, s_z, proj_xy, is_ortho);
                     let v = sp - p_origin;
@@ -803,7 +803,7 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
 
             let sc_pos = base_c + off_px;
             if (sc_pos.x >= 0 && sc_pos.x <= max_c.x && sc_pos.y >= 0 && sc_pos.y <= max_c.y && (sc_pos.x != base_c.x || sc_pos.y != base_c.y)) {
-                let s_z = load_linear_depth_fast(sc_pos, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
+                let s_z = load_linear_depth_fast(sc_pos, ao_to_depth_scale, ao_to_depth_bias, min_dc, hi_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
                 if (s_z < 500000.0) {
                     let sp = view_pos_from_coord_fast(sc_pos, s_z, proj_xy, is_ortho);
                     let v = sp - p_origin;
@@ -2180,8 +2180,34 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let bloom_int = postfx.post_params_b.z;
+    var bloom_add = vec3<f32>(0.0);
     if (bloom_int > 0.001) {
-        hdr = hdr + max(textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb, vec3<f32>(0.0)) * bloom_int;
+        bloom_add = max(textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb, vec3<f32>(0.0)) * bloom_int;
+        hdr = hdr + bloom_add;
+    }
+
+    let sharpen = postfx.post_params_d.y;
+    if (sharpen > 0.001) {
+        let tx = postfx.texel_size;
+        let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+        let raw_l_c = max(dot(max(hdr, vec3<f32>(0.0)), luma_w), 0.0);
+        let l_c = raw_l_c / (1.0 + raw_l_c);
+        let rn = max(dot(max(textureSampleLevel(t_hdr, s_linear, clamp(tex_uv + vec2<f32>(0.0, -tx.y), lo, hi), 0.0).rgb + bloom_add, vec3<f32>(0.0)), luma_w), 0.0);
+        let rs = max(dot(max(textureSampleLevel(t_hdr, s_linear, clamp(tex_uv + vec2<f32>(0.0, tx.y), lo, hi), 0.0).rgb + bloom_add, vec3<f32>(0.0)), luma_w), 0.0);
+        let re = max(dot(max(textureSampleLevel(t_hdr, s_linear, clamp(tex_uv + vec2<f32>(tx.x, 0.0), lo, hi), 0.0).rgb + bloom_add, vec3<f32>(0.0)), luma_w), 0.0);
+        let rw = max(dot(max(textureSampleLevel(t_hdr, s_linear, clamp(tex_uv + vec2<f32>(-tx.x, 0.0), lo, hi), 0.0).rgb + bloom_add, vec3<f32>(0.0)), luma_w), 0.0);
+        let l_n = rn / (1.0 + rn);
+        let l_s = rs / (1.0 + rs);
+        let l_e = re / (1.0 + re);
+        let l_w = rw / (1.0 + rw);
+        let min_l = min(l_c, min(min(l_n, l_s), min(l_e, l_w)));
+        let max_l = max(l_c, max(max(l_n, l_s), max(l_e, l_w)));
+        let amp = clamp(min(min_l, 1.0 - max_l) / max(max_l, 1e-4), 0.0, 1.0);
+        let lobe = -0.1875 * sqrt(amp) * clamp(sharpen, 0.0, 1.0);
+        let l_sharp = clamp((lobe * (l_n + l_s + l_e + l_w) + l_c) / (4.0 * lobe + 1.0), 0.0, 0.999);
+        let target_raw = l_sharp / max(1.0 - l_sharp, 1e-4);
+        let ratio = clamp(target_raw / max(raw_l_c, 1e-4), 0.5, 2.0);
+        hdr = max(hdr * ratio, vec3<f32>(0.0));
     }
 
     var col = apply_grade_and_tonemap(

@@ -7419,20 +7419,17 @@ impl VulkanLiveRenderer {
             });
         let need_depth_read = run_ao || run_dof || run_volumetric || run_gi || has_active_custom_postfx;
         let run_bloom = self.params.bloom_intensity > 0.005;
+        // POSTFX_FAST_WGSL natively handles tonemap, exposure, contrast, saturation, vibrance,
+        // full shadows/midtones/highlights + lift/gamma/gain color grading, bloom, AO, volumetric
+        // upsample, CAS sharpening, vignette, and film grain. Only switch to the heavy uber-shader
+        // when genuinely full-shader-only effects (DoF, motion blur, chroma, lens distortion,
+        // lens flare, colored vignette, or custom grain size) are active.
         let use_full_postfx = run_dof
             || run_gi
             || self.params.motion_blur_intensity > 0.001
             || self.params.chromatic_intensity > 0.001
-            || self.params.sharpen_strength > 0.001
             || self.params.lens_distortion.abs() > 0.001
             || self.params.flare_intensity > 0.001
-            || self.params.vibrance.abs() > 0.001
-            || self.params.grade_shadows.abs() > 0.001
-            || self.params.grade_midtones.abs() > 0.001
-            || self.params.grade_highlights.abs() > 0.001
-            || self.params.grade_gamma != [1.0, 1.0, 1.0]
-            || self.params.grade_gain != [1.0, 1.0, 1.0]
-            || self.params.grade_offset != [0.0, 0.0, 0.0]
             || self.params.vignette_color != [0.0, 0.0, 0.0]
             || (self.params.grain_size - 1.0).abs() > 0.01;
 
@@ -7926,8 +7923,16 @@ impl VulkanLiveRenderer {
                     h = h.wrapping_mul(0x100000001b3) ^ (v.to_bits() as u64);
                 }
                 if let Some(edges) = wf.custom_edges.as_ref() {
-                    h = h.wrapping_mul(0x100000001b3) ^ (std::sync::Arc::as_ptr(edges) as usize as u64);
                     h = h.wrapping_mul(0x100000001b3) ^ (edges.len() as u64);
+                    if !edges.is_empty() {
+                        let sample_indices = [0usize, edges.len() / 2, edges.len() - 1];
+                        for idx in sample_indices {
+                            let (a, b) = edges[idx];
+                            for v in a.iter().chain(b.iter()) {
+                                h = h.wrapping_mul(0x100000001b3) ^ (v.to_bits() as u64);
+                            }
+                        }
+                    }
                 }
             }
             if h == 0 {

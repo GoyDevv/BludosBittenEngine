@@ -1168,7 +1168,8 @@ pub fn solve_world_gi_volume(
 enum AsyncGiJob {
     Relight {
         hash: u64,
-        grid: crate::voxel_gi::VoxelGiGrid,
+        geo_hash: u64,
+        grid: Option<crate::voxel_gi::VoxelGiGrid>,
         gi: LiveGlobalIlluminationParams,
         sky_sh: ShL2,
         sun_dir: Vec3,
@@ -1196,12 +1197,7 @@ enum AsyncGiResult {
         sh_l1_r: Vec<[f32; 4]>,
         sh_l1_g: Vec<[f32; 4]>,
         sh_l1_b: Vec<[f32; 4]>,
-        persistent_face_rad: Vec<[Vec3; 6]>,
         voxel_sky_vis: Vec<f32>,
-        face_sky_vis_cache: Vec<[f32; 6]>,
-        sky_vis_cached: bool,
-        last_relight_lights: Vec<GiLightSample>,
-        last_relight_env_key: u64,
         probe_frame_index: u32,
     },
     Rebuild {
@@ -1239,6 +1235,7 @@ impl AsyncGiWorker {
             .name("bbe-vxgi-worker".to_string())
             .spawn(move || {
                 let (lock, cv) = &*bg;
+                let mut cached_grid: Option<(u64, crate::voxel_gi::VoxelGiGrid)> = None;
                 loop {
                     let job = {
                         let mut st = match lock.lock() {
@@ -1265,27 +1262,30 @@ impl AsyncGiWorker {
                     let result = match job {
                         AsyncGiJob::Relight {
                             hash,
-                            mut grid,
+                            geo_hash,
+                            grid,
                             gi,
                             sky_sh,
                             sun_dir,
                             sun_color,
                             lights,
                         } => {
-                            grid.relight_in_place(&gi, &sky_sh, sun_dir, sun_color, &lights);
-                            AsyncGiResult::Relight {
-                                hash,
-                                radiance: grid.radiance,
-                                sh_l1_r: grid.sh_l1_r,
-                                sh_l1_g: grid.sh_l1_g,
-                                sh_l1_b: grid.sh_l1_b,
-                                persistent_face_rad: grid.persistent_face_rad,
-                                voxel_sky_vis: grid.voxel_sky_vis,
-                                face_sky_vis_cache: grid.face_sky_vis_cache,
-                                sky_vis_cached: grid.sky_vis_cached,
-                                last_relight_lights: grid.last_relight_lights,
-                                last_relight_env_key: grid.last_relight_env_key,
-                                probe_frame_index: grid.probe_frame_index,
+                            if let Some(g) = grid {
+                                cached_grid = Some((geo_hash, g));
+                            }
+                            if let Some((_, g)) = cached_grid.as_mut().filter(|(gh, _)| *gh == geo_hash) {
+                                g.relight_in_place(&gi, &sky_sh, sun_dir, sun_color, &lights);
+                                Some(AsyncGiResult::Relight {
+                                    hash,
+                                    radiance: g.radiance.clone(),
+                                    sh_l1_r: g.sh_l1_r.clone(),
+                                    sh_l1_g: g.sh_l1_g.clone(),
+                                    sh_l1_b: g.sh_l1_b.clone(),
+                                    voxel_sky_vis: g.voxel_sky_vis.clone(),
+                                    probe_frame_index: g.probe_frame_index,
+                                })
+                            } else {
+                                None
                             }
                         }
                         AsyncGiJob::Rebuild {
@@ -1310,11 +1310,12 @@ impl AsyncGiWorker {
                                 &meshes,
                                 &lights,
                             );
-                            AsyncGiResult::Rebuild {
+                            cached_grid = Some((geo_hash, grid.clone()));
+                            Some(AsyncGiResult::Rebuild {
                                 hash,
                                 geo_hash,
                                 grid,
-                            }
+                            })
                         }
                     };
 
@@ -1322,7 +1323,9 @@ impl AsyncGiWorker {
                         Ok(g) => g,
                         Err(e) => e.into_inner(),
                     };
-                    st.completed = Some(result);
+                    if let Some(res) = result {
+                        st.completed = Some(res);
+                    }
                     st.busy = false;
                     cv.notify_all();
                 }
@@ -1399,6 +1402,7 @@ pub struct GiVolumeCache {
     last_hash: u64,
     last_geo_hash: u64,
     submitted_hash: Option<u64>,
+    worker_has_geo_hash: Option<u64>,
     generation: u64,
     cached: Option<GiProbeVolume>,
     cached_voxel_gpu: Option<crate::voxel_gi::VoxelGiVolumeGpu>,
@@ -1420,6 +1424,7 @@ impl Clone for GiVolumeCache {
             last_hash: self.last_hash,
             last_geo_hash: self.last_geo_hash,
             submitted_hash: None,
+            worker_has_geo_hash: None,
             generation: self.generation,
             cached: self.cached.clone(),
             cached_voxel_gpu: self.cached_voxel_gpu.clone(),
@@ -1733,21 +1738,11 @@ impl GiVolumeCache {
                     sh_l1_r,
                     sh_l1_g,
                     sh_l1_b,
-                    persistent_face_rad,
                     voxel_sky_vis,
-                    face_sky_vis_cache,
-                    sky_vis_cached,
-                    last_relight_lights,
-                    last_relight_env_key,
                     probe_frame_index,
                 } => {
                     if let Some(grid) = self.current_grid.as_mut() {
-                        grid.persistent_face_rad = persistent_face_rad;
                         grid.voxel_sky_vis = voxel_sky_vis;
-                        grid.face_sky_vis_cache = face_sky_vis_cache;
-                        grid.sky_vis_cached = sky_vis_cached;
-                        grid.last_relight_lights = last_relight_lights;
-                        grid.last_relight_env_key = last_relight_env_key;
                         grid.probe_frame_index = probe_frame_index;
                     }
                     self.target_radiance = radiance;
@@ -1783,6 +1778,7 @@ impl GiVolumeCache {
                     self.target_sh_l1_b = t_b;
                     self.last_hash = res_hash;
                     self.last_geo_hash = res_geo_hash;
+                    self.worker_has_geo_hash = Some(res_geo_hash);
                     if self.submitted_hash == Some(res_hash) {
                         self.submitted_hash = None;
                     }
@@ -1868,10 +1864,16 @@ impl GiVolumeCache {
             if use_async {
                 let worker = self.worker.get_or_insert_with(AsyncGiWorker::spawn);
                 if can_fast_relight {
-                    let grid_clone = self.current_grid.as_ref().unwrap().clone();
+                    let seed_grid = if self.worker_has_geo_hash == Some(geo_hash) {
+                        None
+                    } else {
+                        self.worker_has_geo_hash = Some(geo_hash);
+                        Some(self.current_grid.as_ref().unwrap().clone())
+                    };
                     worker.submit(AsyncGiJob::Relight {
                         hash,
-                        grid: grid_clone,
+                        geo_hash,
+                        grid: seed_grid,
                         gi: *gi,
                         sky_sh: *sky_sh,
                         sun_dir,

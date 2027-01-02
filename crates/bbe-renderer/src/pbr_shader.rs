@@ -946,15 +946,16 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
 
     let r_dir = reflect(-v, n);
-    let raw_sky_spec = max(
-        textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
-        vec3<f32>(0.0),
-    );
-    // Smoothly transition rough dielectrics from the sharp skybox horizon band to SH ambient
-    // so vertical walls never show a ghost sky horizon line through opaque geometry.
     let smooth_sky_sh = eval_sh_irradiance(r_dir) * 0.16;
     let rough_horizon_fade = smoothstep(0.10, 0.52, rough) * (1.0 - metal * 0.70);
-    var prefiltered = mix(raw_sky_spec, smooth_sky_sh, rough_horizon_fade);
+    var prefiltered = smooth_sky_sh;
+    if (rough_horizon_fade < 0.999) {
+        let raw_sky_spec = max(
+            textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
+            vec3<f32>(0.0),
+        );
+        prefiltered = mix(raw_sky_spec, smooth_sky_sh, rough_horizon_fade);
+    }
     // Fast opaque path runs exclusively when GI is disabled, avoiding all 3D texture
     // cone-trace register pressure on mobile GPUs for maximum FPS.
     let irradiance = eval_sh_irradiance(n) * 0.16;
@@ -1331,42 +1332,41 @@ fn trace_voxel_cone(
         scene.gi_grid_cell_size_enabled.y,
     );
     let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
-    let ao_dist = voxel_size * 5.0;
+    let inv_voxel_size = 1.0 / voxel_size;
+    let min_step = voxel_size * 0.42;
+    let max_step = voxel_size * 2.2;
+    let max_kernel_w = voxel_size * 16.0;
+    let two_ap = 2.0 * aperture;
+    let uvw_step_dir = dir * inv_extent;
+    let uvw_origin = (origin - grid_min) * inv_extent;
 
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
-    var near_occ = 0.0;
     var t = voxel_size * 0.65;
 
     // 10 exponentially-expanding Nyquist-filtered cone steps across the 5-mip Gaussian pyramid.
-    // Cuts 3D texture fetches by 29% for higher mobile FPS while keeping kernel_width >= 1.75 * diameter (zero banding).
     for (var step: i32 = 0; step < 10; step = step + 1) {
         if (t > max_dist || alpha >= 0.96) {
             break;
         }
-        let diameter = max(voxel_size, 2.0 * aperture * t);
-        let step_len = clamp(diameter * 0.33, voxel_size * 0.42, voxel_size * 2.2);
-        let mip = clamp(log2(diameter / voxel_size) + mip_bias, min_mip, 4.0);
-        let sample_pos = origin + dir * t;
-        let uvw = (sample_pos - grid_min) * inv_extent;
+        let diameter = max(voxel_size, two_ap * t);
+        let step_len = clamp(diameter * 0.33, min_step, max_step);
+        let mip = clamp(log2(diameter * inv_voxel_size) + mip_bias, min_mip, 4.0);
+        let uvw = uvw_origin + uvw_step_dir * t;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
             break;
         }
         let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
         let a_raw = clamp(s.a, 0.0, 1.0);
         if (a_raw > 1e-4) {
-            let kernel_w = voxel_size * exp2(mip);
-            let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
+            let kernel_w = select(voxel_size * exp2(mip), clamp(diameter, voxel_size, max_kernel_w), mip_bias == 0.0 && min_mip == 0.0);
+            let overlap = clamp(step_len / kernel_w, 0.16, 1.0);
             let occ_gain = select(1.65, 3.2, a_raw > 0.35);
             let a_s = 1.0 - pow(1.0 - a_raw, overlap * occ_gain);
             let rad_scale = a_s / a_raw;
             let weight = 1.0 - alpha;
             radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
             alpha = alpha + weight * a_s;
-            if (t < ao_dist) {
-                let falloff = 1.0 - t / ao_dist;
-                near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.55);
-            }
         }
         t = t + step_len;
     }
@@ -1374,7 +1374,7 @@ fn trace_voxel_cone(
     var out: VxgiConeResult;
     out.radiance = radiance;
     out.alpha = clamp(alpha, 0.0, 1.0);
-    out.near_occ = clamp(near_occ, 0.0, 1.0);
+    out.near_occ = 0.0;
     return out;
 }
 
@@ -2153,17 +2153,24 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
     let r_dir = reflect(-v, n_refl);
-    let raw_sky_spec = max(
-        textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
-        vec3<f32>(0.0),
-    );
-    // Smoothly transition rough dielectrics from the sharp skybox horizon band to SH ambient
-    // so vertical walls never show a ghost sky horizon line through opaque geometry.
-    let smooth_sky_sh = eval_sh_irradiance(r_dir) * 0.16;
+    let gi_active = scene.gi_grid_cell_size_enabled.w > 0.5;
     let rough_horizon_fade = smoothstep(0.10, 0.52, rough) * (1.0 - metal * 0.70);
-    var prefiltered = mix(raw_sky_spec, smooth_sky_sh, rough_horizon_fade);
+    let skip_sky_prefilter = gi_active && rough >= 0.65 && metal <= 0.35;
+    var prefiltered = vec3<f32>(0.0);
+    if (!skip_sky_prefilter) {
+        let smooth_sky_sh = eval_sh_irradiance(r_dir) * 0.16;
+        if (rough_horizon_fade < 0.999) {
+            let raw_sky_spec = max(
+                textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
+                vec3<f32>(0.0),
+            );
+            prefiltered = mix(raw_sky_spec, smooth_sky_sh, rough_horizon_fade);
+        } else {
+            prefiltered = smooth_sky_sh;
+        }
+    }
     var irradiance: vec3<f32>;
-    if (scene.gi_grid_cell_size_enabled.w > 0.5) {
+    if (gi_active) {
         let vx_diff = eval_vxgi_diffuse(in.world_pos, n);
         irradiance = vx_diff.rgb;
         // Keep coarse voxel AO inside indirect irradiance only; screen-space GTAO handles fine contact AO cleanly.
@@ -2173,8 +2180,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let vx_spec = eval_vxgi_specular(in.world_pos, n, r_dir, rough);
             let sky_fallback = mix(prefiltered * clamp(scene.gi_grid_dims_intensity.x, 0.0, 1.5), local_gi_rad, smoothstep(0.12, 0.42, rough) * (1.0 - metal * 0.65));
             prefiltered = mix(sky_fallback, vx_spec.rgb, vx_spec.a);
+        } else if (skip_sky_prefilter) {
+            prefiltered = local_gi_rad * 0.55;
         } else {
-            // Semi-glossy and matte surfaces reflect soft local GI radiance rather than a sharp sky horizon stripe.
+            // Semi-glossy surfaces reflect soft local GI radiance rather than a sharp sky horizon stripe.
             prefiltered = mix(local_gi_rad * 0.55, prefiltered * vx_diff.a, 0.25 * (1.0 - smoothstep(0.28, 0.65, rough)));
         }
     } else {
@@ -2975,42 +2984,41 @@ fn trace_voxel_cone(
         scene.gi_grid_cell_size_enabled.y,
     );
     let voxel_size = max(scene.gi_grid_cell_size_enabled.z, 0.05);
-    let ao_dist = voxel_size * 5.0;
+    let inv_voxel_size = 1.0 / voxel_size;
+    let min_step = voxel_size * 0.42;
+    let max_step = voxel_size * 2.2;
+    let max_kernel_w = voxel_size * 16.0;
+    let two_ap = 2.0 * aperture;
+    let uvw_step_dir = dir * inv_extent;
+    let uvw_origin = (origin - grid_min) * inv_extent;
 
     var radiance = vec3<f32>(0.0);
     var alpha = 0.0;
-    var near_occ = 0.0;
     var t = voxel_size * 0.65;
 
     // 10 exponentially-expanding Nyquist-filtered cone steps across the 5-mip Gaussian pyramid.
-    // Cuts 3D texture fetches by 29% for higher mobile FPS while keeping kernel_width >= 1.75 * diameter (zero banding).
     for (var step: i32 = 0; step < 10; step = step + 1) {
         if (t > max_dist || alpha >= 0.96) {
             break;
         }
-        let diameter = max(voxel_size, 2.0 * aperture * t);
-        let step_len = clamp(diameter * 0.33, voxel_size * 0.42, voxel_size * 2.2);
-        let mip = clamp(log2(diameter / voxel_size) + mip_bias, min_mip, 4.0);
-        let sample_pos = origin + dir * t;
-        let uvw = (sample_pos - grid_min) * inv_extent;
+        let diameter = max(voxel_size, two_ap * t);
+        let step_len = clamp(diameter * 0.33, min_step, max_step);
+        let mip = clamp(log2(diameter * inv_voxel_size) + mip_bias, min_mip, 4.0);
+        let uvw = uvw_origin + uvw_step_dir * t;
         if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
             break;
         }
         let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
         let a_raw = clamp(s.a, 0.0, 1.0);
         if (a_raw > 1e-4) {
-            let kernel_w = voxel_size * exp2(mip);
-            let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
+            let kernel_w = select(voxel_size * exp2(mip), clamp(diameter, voxel_size, max_kernel_w), mip_bias == 0.0 && min_mip == 0.0);
+            let overlap = clamp(step_len / kernel_w, 0.16, 1.0);
             let occ_gain = select(1.65, 3.2, a_raw > 0.35);
             let a_s = 1.0 - pow(1.0 - a_raw, overlap * occ_gain);
             let rad_scale = a_s / a_raw;
             let weight = 1.0 - alpha;
             radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
             alpha = alpha + weight * a_s;
-            if (t < ao_dist) {
-                let falloff = 1.0 - t / ao_dist;
-                near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.55);
-            }
         }
         t = t + step_len;
     }
@@ -3018,7 +3026,7 @@ fn trace_voxel_cone(
     var out: VxgiConeResult;
     out.radiance = radiance;
     out.alpha = clamp(alpha, 0.0, 1.0);
-    out.near_occ = clamp(near_occ, 0.0, 1.0);
+    out.near_occ = 0.0;
     return out;
 }
 
@@ -3783,15 +3791,16 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
     let r_dir = reflect(-v, n_refl);
-    let raw_sky_spec = max(
-        textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
-        vec3<f32>(0.0),
-    );
-    // Smoothly transition rough dielectrics from the sharp skybox horizon band to SH ambient
-    // so vertical walls never show a ghost sky horizon line through opaque geometry.
     let smooth_sky_sh = eval_sh_irradiance(r_dir) * 0.16;
     let rough_horizon_fade = smoothstep(0.10, 0.52, rough) * (1.0 - metal * 0.70);
-    var prefiltered = mix(raw_sky_spec, smooth_sky_sh, rough_horizon_fade);
+    var prefiltered = smooth_sky_sh;
+    if (rough_horizon_fade < 0.999) {
+        let raw_sky_spec = max(
+            textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
+            vec3<f32>(0.0),
+        );
+        prefiltered = mix(raw_sky_spec, smooth_sky_sh, rough_horizon_fade);
+    }
     var irradiance: vec3<f32>;
     if (scene.gi_grid_cell_size_enabled.w > 0.5) {
         let vx_diff = eval_vxgi_diffuse(in.world_pos, n);
