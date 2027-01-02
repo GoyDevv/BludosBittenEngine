@@ -1269,7 +1269,6 @@ impl PlaytestSession {
             );
             ns.vm.set_host_mouse_delta(mouse_dx, mouse_dy);
         }
-        self.input.mouse.begin_frame();
 
         self.prev_raw_keys_down = keys_down;
         self.prev_actions_down = current_action_names;
@@ -1415,6 +1414,7 @@ impl PlaytestSession {
                 .set_host_gamepad(ls.x, ls.y, pad_buttons.clone(), connected);
             ns.vm.set_host_touches(touches.clone(), just_touch.clone());
         }
+        self.input.mouse.begin_frame();
     }
 
     /// Hot-reloads the main scene script without restarting physics or resetting node state.
