@@ -2410,6 +2410,11 @@ impl SharedEditorScene {
                 HostCommand::SetNodePropText { node_id, ref key, ref value } => {
                     let _ = (node_id, key, value);
                 }
+                HostCommand::AddNodeTag { .. }
+                | HostCommand::RemoveNodeTag { .. }
+                | HostCommand::CallNodeMethod { .. } => {
+                    // Handled directly inside PlaytestSession.
+                }
             }
         }
     }

@@ -7078,7 +7078,9 @@ impl StudioHost {
                             self.ui.active_project.as_deref(),
                             scene.playtest.as_mut(),
                         ) {
-                            session.use_default_user_data_dir(proj);
+                            session.set_user_data_dir(
+                                self.ui.storage.project_dir(proj).join("user_data"),
+                            );
                         }
                         for node in &self.ui.scene.nodes {
                             if node.kind.is_ui_node() {
@@ -10036,6 +10038,14 @@ impl StudioHost {
             if !msg.starts_with("OK:") {
                 self.ui.log_error(msg);
             } else {
+                if let (Some(proj), Some(session)) = (
+                    self.ui.active_project.as_deref(),
+                    scene.playtest.as_mut(),
+                ) {
+                    session.set_user_data_dir(
+                        self.ui.storage.project_dir(proj).join("user_data"),
+                    );
+                }
                 self.ui.log_info("Restarted current scene".to_string());
             }
             return;
@@ -10055,6 +10065,10 @@ impl StudioHost {
                         let msg = scene.set_playtest_mode(true, &script);
                         if !msg.starts_with("OK:") {
                             self.ui.log_error(msg);
+                        } else if let Some(session) = scene.playtest.as_mut() {
+                            session.set_user_data_dir(
+                                self.ui.storage.project_dir(&proj).join("user_data"),
+                            );
                         }
                         return;
                     }
@@ -10075,6 +10089,10 @@ impl StudioHost {
                         let msg = scene.set_playtest_mode(true, &script);
                         if !msg.starts_with("OK:") {
                             self.ui.log_error(msg);
+                        } else if let Some(session) = scene.playtest.as_mut() {
+                            session.set_user_data_dir(
+                                self.ui.storage.project_dir(&proj).join("user_data"),
+                            );
                         }
                         return;
                     }

@@ -453,6 +453,7 @@ pub struct PlaytestSession {
     node_scales: HashMap<u64, [f32; 3]>,
     node_collision_groups: HashMap<u64, (u32, u32)>,
     node_names: HashMap<String, u64>,
+    node_tags: HashMap<u64, Vec<String>>,
     node_parents: HashMap<u64, u64>,
     character_bodies: HashMap<u64, CharacterBodyRuntime>,
     water_volumes: Vec<WaterVolumeConfig>,
@@ -760,6 +761,7 @@ impl PlaytestSession {
             node_scales,
             node_collision_groups,
             node_names: HashMap::new(),
+            node_tags: HashMap::new(),
             node_parents: HashMap::new(),
             character_bodies,
             water_volumes: Vec::new(),
@@ -1497,10 +1499,15 @@ impl PlaytestSession {
         self.sync_save_store_to_vms();
     }
 
-    pub fn use_default_user_data_dir(&mut self, project_name: &str) {
-        let dir = default_user_data_dir(project_name);
+    pub fn set_user_data_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
+        let dir = dir.into();
         let _ = std::fs::create_dir_all(&dir);
         self.set_save_path(dir.join("save_slot_0.json"));
+    }
+
+    pub fn use_default_user_data_dir(&mut self, project_name: &str) {
+        let dir = default_user_data_dir(project_name);
+        self.set_user_data_dir(dir);
     }
 
     pub fn pending_scene_name(&self) -> Option<&str> {
@@ -1596,6 +1603,14 @@ impl PlaytestSession {
             }
             for (k, v) in &self.save_store.strings {
                 vm.set_host_save_str(k.clone(), v.clone());
+            }
+            if let Some(parent) = self.save_path.as_ref().and_then(|p| p.parent()) {
+                vm.set_host_user_data_path(parent.to_string_lossy().into_owned());
+            }
+            for (&nid, tags) in &self.node_tags {
+                for tag in tags {
+                    vm.add_host_node_tag(nid, tag.clone());
+                }
             }
             if let Some((id, 0)) = on_once {
                 vm.call_id(id, &[])
@@ -2399,6 +2414,46 @@ impl PlaytestSession {
                     self.vm.set_host_prop_text(nid, key.clone(), value.clone());
                     for ns in &mut self.node_scripts {
                         ns.vm.set_host_prop_text(nid, key.clone(), value.clone());
+                    }
+                }
+                HostCommand::AddNodeTag { node_id, tag } => {
+                    let nid = u64::from(*node_id);
+                    let tags = self.node_tags.entry(nid).or_default();
+                    if !tags.iter().any(|t| t == tag) {
+                        tags.push(tag.clone());
+                    }
+                    self.vm.add_host_node_tag(nid, tag.clone());
+                    for ns in &mut self.node_scripts {
+                        ns.vm.add_host_node_tag(nid, tag.clone());
+                    }
+                }
+                HostCommand::RemoveNodeTag { node_id, tag } => {
+                    let nid = u64::from(*node_id);
+                    if let Some(tags) = self.node_tags.get_mut(&nid) {
+                        tags.retain(|t| t != tag);
+                        if tags.is_empty() {
+                            self.node_tags.remove(&nid);
+                        }
+                    }
+                    self.vm.remove_host_node_tag(nid, tag);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.remove_host_node_tag(nid, tag);
+                    }
+                }
+                HostCommand::CallNodeMethod { node_id, method } => {
+                    let nid = u64::from(*node_id);
+                    if nid == 0 {
+                        let _ = self.vm.call(method, &[]);
+                        self.cmd_scratch.clear();
+                        self.vm.drain_host_commands_into(&mut self.cmd_scratch);
+                        self.pending_commands.extend(self.cmd_scratch.drain(..));
+                    } else if let Some(ns) = self.node_scripts.iter_mut().find(|n| n.node_id == nid) {
+                        let _ = ns.vm.call(method, &[]);
+                        self.cmd_scratch.clear();
+                        ns.vm.drain_host_commands_into(&mut self.cmd_scratch);
+                        for sub in self.cmd_scratch.drain(..) {
+                            self.pending_commands.push(retarget_node_cmd(sub, ns.node_id));
+                        }
                     }
                 }
                 HostCommand::EmitSignal { name, value } => {
@@ -4292,6 +4347,14 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::EmitParticles { node_id: 0, count } => HostCommand::EmitParticles {
             node_id: owner_id.min(u32::MAX as u64) as u32,
             count,
+        },
+        HostCommand::AddNodeTag { node_id: 0, tag } => HostCommand::AddNodeTag {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            tag,
+        },
+        HostCommand::RemoveNodeTag { node_id: 0, tag } => HostCommand::RemoveNodeTag {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            tag,
         },
         HostCommand::SetVisible { node_id: 0, visible } => HostCommand::SetVisible {
             node_id: owner_id.min(u32::MAX as u64) as u32,
@@ -6714,4 +6777,62 @@ on update(dt) {
         }
         assert_eq!(session.state(), PlaytestState::Running);
     }
+
+    #[test]
+    fn playtest_sandboxed_file_management_tags_and_cross_node_call() {
+        let dir = std::env::temp_dir().join(format!("bbe_playtest_userdata_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let main_script = r#"
+on once {
+    add_tag(2, "target")
+    call_node(2, "trigger_save")
+}
+"#;
+        let node_script = r#"
+fn trigger_save() {
+    if has_tag(0, "target") == 1 {
+        file_write("progress/note.txt", "hit_ok")
+        if file_exists("progress/note.txt") == 1 {
+            set_var("file_saved", 1.0)
+        }
+    }
+}
+"#;
+        let snaps = vec![
+            TransformSnapshot {
+                id: 1,
+                position: [0.0; 3],
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+                physics: PhysicsBodyConfig::default(),
+            },
+            TransformSnapshot {
+                id: 2,
+                position: [1.0, 0.0, 0.0],
+                rotation_deg: [0.0; 3],
+                scale: [1.0; 3],
+                physics: PhysicsBodyConfig::default(),
+            },
+        ];
+        let mut session = PlaytestSession::start(main_script, snaps).expect("start playtest");
+        session.set_user_data_dir(&dir);
+        session
+            .attach_node_scripts(vec![NodeScriptAttachment {
+                node_id: 2,
+                source: node_script.to_string(),
+            }])
+            .expect("attach node script");
+        // Step 1 dispatches main on_once commands (add_tag + call_node -> queues node's commands).
+        session.step(1.0 / 60.0).expect("step 1");
+        // Step 2 processes commands emitted by the cross-node method call.
+        session.step(1.0 / 60.0).expect("step 2");
+
+        let saved_path = dir.join("progress").join("note.txt");
+        assert!(saved_path.exists(), "expected node script to write sandboxed file");
+        assert_eq!(std::fs::read_to_string(&saved_path).unwrap(), "hit_ok");
+        assert_eq!(session.script_var("file_saved"), Some(1.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

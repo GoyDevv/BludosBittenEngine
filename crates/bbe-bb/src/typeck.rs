@@ -358,6 +358,23 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("get_audio_volume".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
     checker.fn_sigs.insert("get_anim_playing".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
     checker.fn_sigs.insert("connect_signal".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("file_write".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("file_append".into(), FnSig { params: vec![Ty::Str, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("file_read".into(), FnSig { params: vec![Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("file_exists".into(), FnSig { params: vec![Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("file_delete".into(), FnSig { params: vec![Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("dir_create".into(), FnSig { params: vec![Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("dir_list".into(), FnSig { params: vec![Ty::Str], ret: Ty::Str });
+    checker.fn_sigs.insert("node_exists".into(), FnSig { params: vec![Ty::I32], ret: Ty::I32 });
+    checker.fn_sigs.insert("get_node_name".into(), FnSig { params: vec![Ty::I32], ret: Ty::Str });
+    checker.fn_sigs.insert("find_child".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("add_tag".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("remove_tag".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::Void });
+    checker.fn_sigs.insert("has_tag".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("get_tag_count".into(), FnSig { params: vec![Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("get_node_by_tag".into(), FnSig { params: vec![Ty::Str, Ty::I32], ret: Ty::I32 });
+    checker.fn_sigs.insert("has_prop".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::I32 });
+    checker.fn_sigs.insert("call_node".into(), FnSig { params: vec![Ty::I32, Ty::Str], ret: Ty::Void });
     for api in crate::fields::FIELD_APIS {
         let sig = match api.kind {
             crate::fields::FieldApiKind::GetNum => FnSig {

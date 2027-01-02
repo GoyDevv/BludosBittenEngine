@@ -181,6 +181,9 @@ pub enum HostCommand {
     ProjectSetText { key: String, value: String },
     SetNodePropNum { node_id: u32, key: String, value: f64 },
     SetNodePropText { node_id: u32, key: String, value: String },
+    AddNodeTag { node_id: u32, tag: String },
+    RemoveNodeTag { node_id: u32, tag: String },
+    CallNodeMethod { node_id: u32, method: String },
 }
 
 pub type HostRaycastFn<'a> = &'a dyn Fn([f32; 3], [f32; 3], f32, f32) -> Option<(u64, f32)>;
@@ -399,6 +402,7 @@ pub struct Vm {
     host_props_text: HashMap<(u64, String), String>,
     host_user_data_path: String,
     host_signal_handlers: HashMap<String, String>,
+    host_node_tags: HashMap<u64, Vec<String>>,
     globals: Vec<Value>,
     globals_simd: Vec<[f32; 4]>,
     host_mouse: [f32; 4],
@@ -492,6 +496,7 @@ impl Vm {
             host_props_text: HashMap::new(),
             host_user_data_path: String::new(),
             host_signal_handlers: HashMap::new(),
+            host_node_tags: HashMap::new(),
             globals: vec![Value::NIL; global_count],
             globals_simd: vec![[0.0; 4]; global_count],
             host_mouse: [0.0; 4],
@@ -714,6 +719,56 @@ impl Vm {
 
     pub fn set_host_user_data_path(&mut self, path: impl Into<String>) {
         self.host_user_data_path = path.into();
+    }
+
+    pub fn add_host_node_tag(&mut self, id: u64, tag: impl Into<String>) {
+        let tag = tag.into();
+        if tag.is_empty() {
+            return;
+        }
+        let tags = self.host_node_tags.entry(id).or_default();
+        if !tags.iter().any(|t| t == &tag) {
+            tags.push(tag);
+        }
+    }
+
+    pub fn remove_host_node_tag(&mut self, id: u64, tag: &str) {
+        if let Some(tags) = self.host_node_tags.get_mut(&id) {
+            tags.retain(|t| t != tag);
+            if tags.is_empty() {
+                self.host_node_tags.remove(&id);
+            }
+        }
+    }
+
+    pub fn clear_host_node_tags(&mut self) {
+        self.host_node_tags.clear();
+    }
+
+    fn resolve_sandboxed_user_path(&self, rel: &str, allow_root: bool) -> Option<std::path::PathBuf> {
+        if self.host_user_data_path.is_empty() {
+            return None;
+        }
+        let trimmed = rel.trim();
+        if trimmed.contains('\0') || trimmed.contains('\\') || trimmed.contains(':') || trimmed.starts_with('/') {
+            return None;
+        }
+        let mut out = std::path::PathBuf::from(&self.host_user_data_path);
+        let mut depth = 0usize;
+        for part in trimmed.split('/') {
+            if part.is_empty() || part == "." {
+                continue;
+            }
+            if part == ".." {
+                return None;
+            }
+            out.push(part);
+            depth += 1;
+        }
+        if depth == 0 && !allow_root {
+            return None;
+        }
+        Some(out)
     }
 
     pub fn set_host_prop_num(&mut self, id: u64, key: impl Into<String>, value: f64) {
@@ -3510,6 +3565,256 @@ impl Vm {
                             self.host_signal_handlers.insert(sig, handler);
                             *regs.add(base + a) = Value::NIL;
                         }
+                        x if x == HostFn::FileWrite as u8 => {
+                            let rel = self.host_string_at(base + b);
+                            let content = self.host_string_at(base + b + 1);
+                            let ok = if let Some(path) = self.resolve_sandboxed_user_path(&rel, false) {
+                                if let Some(parent) = path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                std::fs::write(&path, content.as_bytes()).is_ok()
+                            } else {
+                                false
+                            };
+                            *regs.add(base + a) = Value::from_i32(if ok { 1 } else { 0 });
+                        }
+                        x if x == HostFn::FileAppend as u8 => {
+                            let rel = self.host_string_at(base + b);
+                            let content = self.host_string_at(base + b + 1);
+                            let ok = if let Some(path) = self.resolve_sandboxed_user_path(&rel, false) {
+                                if let Some(parent) = path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                use std::io::Write;
+                                std::fs::OpenOptions::new()
+                                    .create(true)
+                                    .append(true)
+                                    .open(&path)
+                                    .and_then(|mut f| f.write_all(content.as_bytes()))
+                                    .is_ok()
+                            } else {
+                                false
+                            };
+                            *regs.add(base + a) = Value::from_i32(if ok { 1 } else { 0 });
+                        }
+                        x if x == HostFn::FileRead as u8 => {
+                            let rel = self.host_string_at(base + b);
+                            let text = self
+                                .resolve_sandboxed_user_path(&rel, false)
+                                .and_then(|p| std::fs::read_to_string(p).ok())
+                                .unwrap_or_default();
+                            let h = self.heap.alloc_string(&text);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == HostFn::FileExists as u8 => {
+                            let rel = self.host_string_at(base + b);
+                            let exists = self
+                                .resolve_sandboxed_user_path(&rel, false)
+                                .map(|p| p.exists())
+                                .unwrap_or(false);
+                            *regs.add(base + a) = Value::from_i32(if exists { 1 } else { 0 });
+                        }
+                        x if x == HostFn::FileDelete as u8 => {
+                            let rel = self.host_string_at(base + b);
+                            let ok = if let Some(path) = self.resolve_sandboxed_user_path(&rel, false) {
+                                if path.is_dir() {
+                                    std::fs::remove_dir(&path).is_ok()
+                                } else {
+                                    std::fs::remove_file(&path).is_ok()
+                                }
+                            } else {
+                                false
+                            };
+                            *regs.add(base + a) = Value::from_i32(if ok { 1 } else { 0 });
+                        }
+                        x if x == HostFn::DirCreate as u8 => {
+                            let rel = self.host_string_at(base + b);
+                            let ok = self
+                                .resolve_sandboxed_user_path(&rel, false)
+                                .map(|p| std::fs::create_dir_all(p).is_ok())
+                                .unwrap_or(false);
+                            *regs.add(base + a) = Value::from_i32(if ok { 1 } else { 0 });
+                        }
+                        x if x == HostFn::DirList as u8 => {
+                            let rel = self.host_string_at(base + b);
+                            let listing = if let Some(path) = self.resolve_sandboxed_user_path(&rel, true) {
+                                match std::fs::read_dir(&path) {
+                                    Ok(rd) => {
+                                        let mut names: Vec<String> = rd
+                                            .filter_map(|e| e.ok())
+                                            .map(|e| e.file_name().to_string_lossy().into_owned())
+                                            .collect();
+                                        names.sort();
+                                        names.join("\n")
+                                    }
+                                    Err(_) => String::new(),
+                                }
+                            } else {
+                                String::new()
+                            };
+                            let h = self.heap.alloc_string(&listing);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == HostFn::NodeExists as u8 => {
+                            let nid = if id_u64 == 0 && self.host_self_id != 0 {
+                                self.host_self_id
+                            } else {
+                                id_u64
+                            };
+                            let exists = nid != 0
+                                && (self.host_positions.contains_key(&nid)
+                                    || self.host_node_parents.contains_key(&nid)
+                                    || self.host_node_names.values().any(|&v| v == nid));
+                            *regs.add(base + a) = Value::from_i32(if exists { 1 } else { 0 });
+                        }
+                        x if x == HostFn::GetNodeName as u8 => {
+                            let nid = if id_u64 == 0 && self.host_self_id != 0 {
+                                self.host_self_id
+                            } else {
+                                id_u64
+                            };
+                            let name = self
+                                .host_node_names
+                                .iter()
+                                .find_map(|(k, &v)| if v == nid { Some(k.as_str()) } else { None })
+                                .unwrap_or("");
+                            let h = self.heap.alloc_string(name);
+                            *regs.add(base + a) = Value::from_handle(h);
+                        }
+                        x if x == HostFn::FindChild as u8 => {
+                            let parent_u64 = if id_u64 == 0 && self.host_self_id != 0 {
+                                self.host_self_id
+                            } else {
+                                id_u64
+                            };
+                            let target_name = self.host_string_at(base + b + 1);
+                            let mut found: i32 = -1;
+                            if !target_name.is_empty() {
+                                for (name, &cid) in &self.host_node_names {
+                                    if self.host_node_parents.get(&cid).copied() == Some(parent_u64)
+                                        && name == &target_name
+                                    {
+                                        found = cid as i32;
+                                        break;
+                                    }
+                                }
+                                if found < 0 {
+                                    let lower = target_name.to_ascii_lowercase();
+                                    for (name, &cid) in &self.host_node_names {
+                                        if self.host_node_parents.get(&cid).copied() == Some(parent_u64)
+                                            && name.to_ascii_lowercase() == lower
+                                        {
+                                            found = cid as i32;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            *regs.add(base + a) = Value::from_i32(found);
+                        }
+                        x if x == HostFn::AddTag as u8 => {
+                            let nid = if id_u64 == 0 && self.host_self_id != 0 {
+                                self.host_self_id
+                            } else {
+                                id_u64
+                            };
+                            let tag = self.host_string_at(base + b + 1);
+                            if !tag.is_empty() {
+                                self.add_host_node_tag(nid, tag.clone());
+                                self.host_commands.push(HostCommand::AddNodeTag {
+                                    node_id: nid as u32,
+                                    tag,
+                                });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::RemoveTag as u8 => {
+                            let nid = if id_u64 == 0 && self.host_self_id != 0 {
+                                self.host_self_id
+                            } else {
+                                id_u64
+                            };
+                            let tag = self.host_string_at(base + b + 1);
+                            if !tag.is_empty() {
+                                self.remove_host_node_tag(nid, &tag);
+                                self.host_commands.push(HostCommand::RemoveNodeTag {
+                                    node_id: nid as u32,
+                                    tag,
+                                });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::HasTag as u8 => {
+                            let nid = if id_u64 == 0 && self.host_self_id != 0 {
+                                self.host_self_id
+                            } else {
+                                id_u64
+                            };
+                            let tag = self.host_string_at(base + b + 1);
+                            let has = self
+                                .host_node_tags
+                                .get(&nid)
+                                .map(|tags| tags.iter().any(|t| t == &tag))
+                                .unwrap_or(false);
+                            *regs.add(base + a) = Value::from_i32(if has { 1 } else { 0 });
+                        }
+                        x if x == HostFn::GetTagCount as u8 => {
+                            let tag = self.host_string_at(base + b);
+                            let count = self
+                                .host_node_tags
+                                .values()
+                                .filter(|tags| tags.iter().any(|t| t == &tag))
+                                .count() as i32;
+                            *regs.add(base + a) = Value::from_i32(count);
+                        }
+                        x if x == HostFn::GetNodeByTag as u8 => {
+                            let tag = self.host_string_at(base + b);
+                            let idx = f64_at(1) as i32;
+                            let mut ids: Vec<u64> = self
+                                .host_node_tags
+                                .iter()
+                                .filter_map(|(&nid, tags)| {
+                                    if tags.iter().any(|t| t == &tag) {
+                                        Some(nid)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect();
+                            ids.sort_unstable();
+                            let found = if idx >= 0 {
+                                ids.get(idx as usize).copied().map(|v| v as i32).unwrap_or(-1)
+                            } else {
+                                -1
+                            };
+                            *regs.add(base + a) = Value::from_i32(found);
+                        }
+                        x if x == HostFn::HasProp as u8 => {
+                            let nid = if id_u64 == 0 && self.host_self_id != 0 {
+                                self.host_self_id
+                            } else {
+                                id_u64
+                            };
+                            let key = self.host_string_at(base + b + 1);
+                            let exists = self.host_props_num.contains_key(&(nid, key.clone()))
+                                || self.host_props_text.contains_key(&(nid, key));
+                            *regs.add(base + a) = Value::from_i32(if exists { 1 } else { 0 });
+                        }
+                        x if x == HostFn::CallNode as u8 => {
+                            let nid = if id_u64 == 0 && self.host_self_id != 0 {
+                                self.host_self_id
+                            } else {
+                                id_u64
+                            };
+                            let method = self.host_string_at(base + b + 1);
+                            if !method.is_empty() {
+                                self.host_commands.push(crate::HostCommand::CallNodeMethod {
+                                    node_id: nid as u32,
+                                    method,
+                                });
+                            }
+                            *regs.add(base + a) = Value::NIL;
+                        }
                         x if x == HostFn::MapKeys as u8 => {
                             let keys: Vec<Value> = arg0
                                 .as_handle()
@@ -4776,4 +5081,76 @@ fn main() -> f64 {
         assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetNodePropNum { key, value, .. } if key == "collider.mass" && (*value - 4.5).abs() < 1e-6)));
         assert!(cmds.iter().any(|c| matches!(c, super::HostCommand::SetNodePropText { key, value, .. } if key == "ui.image_path" && value == "icon.png")));
     }
+
+    #[test]
+    fn bb_sandboxed_file_io_and_traversal_blocked() {
+        let dir = std::env::temp_dir().join(format!("bbe_bb_file_io_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let src = r#"
+fn run() -> i32 {
+    let mk: i32 = dir_create("saves/slot1")
+    let w1: i32 = file_write("saves/slot1/hero.txt", "hp=100\n")
+    let a1: i32 = file_append("saves/slot1/hero.txt", "ammo=24")
+    let ex: i32 = file_exists("saves/slot1/hero.txt")
+    let content: str = file_read("saves/slot1/hero.txt")
+    let listing: str = dir_list("saves/slot1")
+    let bad1: i32 = file_write("../escape.txt", "nope")
+    let bad2: i32 = file_write("/abs_escape.txt", "nope")
+    let bad3: i32 = file_write("saves/../../escape.txt", "nope")
+    let del: i32 = file_delete("saves/slot1/hero.txt")
+    let after: i32 = file_exists("saves/slot1/hero.txt")
+    if mk == 1 && w1 == 1 && a1 == 1 && ex == 1 && str_contains(content, "ammo=24") > 0.5 && listing == "hero.txt" && bad1 == 0 && bad2 == 0 && bad3 == 0 && del == 1 && after == 0 {
+        return 1
+    }
+    return 0
+}
+"#;
+        let module = crate::compile_source(src).expect("compile file io script");
+        let mut vm = Vm::new(module);
+        vm.set_host_user_data_path(dir.to_string_lossy().into_owned());
+        let res = vm.call("run", &[]).expect("run file io");
+        assert_eq!(res, crate::Value::from_i32(1));
+        assert!(!dir.parent().unwrap().join("escape.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bb_node_discovery_tags_props_and_call_node() {
+        let src = r#"
+fn run() -> i32 {
+    let e1: i32 = node_exists(10)
+    let e2: i32 = node_exists(999)
+    let nm: str = get_node_name(10)
+    let ch: i32 = find_child(10, "turret")
+    add_tag(10, "enemy")
+    add_tag(20, "enemy")
+    let ht: i32 = has_tag(10, "enemy")
+    let tc: i32 = get_tag_count("enemy")
+    let first: i32 = get_node_by_tag("enemy", 0)
+    let second: i32 = get_node_by_tag("enemy", 1)
+    remove_tag(10, "enemy")
+    let ht_after: i32 = has_tag(10, "enemy")
+    let hp1: i32 = has_prop(10, "hp")
+    let hp2: i32 = has_prop(10, "missing")
+    call_node(20, "on_alert")
+    if e1 == 1 && e2 == 0 && nm == "Boss" && ch == 20 && ht == 1 && tc == 2 && first == 10 && second == 20 && ht_after == 0 && hp1 == 1 && hp2 == 0 {
+        return 1
+    }
+    return 0
+}
+"#;
+        let module = crate::compile_source(src).expect("compile node/tag script");
+        let mut vm = Vm::new(module);
+        vm.set_host_node_name("Boss".into(), 10);
+        vm.set_host_node_name("Turret".into(), 20);
+        vm.set_host_node_parent(20, 10);
+        vm.set_host_prop_num(10, "hp", 250.0);
+        let res = vm.call("run", &[]).expect("run node/tag test");
+        assert_eq!(res, crate::Value::from_i32(1));
+        let cmds = vm.drain_host_commands();
+        assert!(cmds.iter().any(|c| matches!(c, crate::HostCommand::CallNodeMethod { node_id: 20, method } if method == "on_alert")));
+    }
+
 }

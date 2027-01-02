@@ -766,6 +766,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         private const val MAX_IMPORT_BYTES = 64 * 1024 * 1024
         private const val IMPORT_PROGRESS_BYTES_STEP = 256 * 1024
         private const val IMPORT_PROGRESS_INTERVAL_MS = 60L
+        private const val ACTION_APK_INSTALL_STATUS = "com.bludosdev.bbe.ACTION_APK_INSTALL_STATUS"
     }
 
     private lateinit var surfaceView: StudioSurfaceView
@@ -939,21 +940,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         scheduleRenderFrameOnThread()
     }
 
+    private var isStandaloneGame: Boolean = false
+    private var pendingInstallApkPath: String? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        McpRelayClient.start()
-        CrashHandler.install(this)
-        BbeNativeBridge.studioSetPendingCrashDir(CrashHandler.pendingCrashesDir(this).absolutePath)
-        BbeNativeBridge.setSigningKeyVaultDir(SigningKeyStore.resolveVaultDir(this))
-        try {
-            val selfApk = applicationInfo?.sourceDir
-            if (!selfApk.isNullOrBlank()) {
-                BbeNativeBridge.setAndroidTemplateApkPath(selfApk)
-            }
-        } catch (_: Throwable) {}
         try {
             val rootAssets = assets.list("") ?: emptyArray()
             if (rootAssets.contains("game.bbpak")) {
+                isStandaloneGame = true
                 val outPak = java.io.File(filesDir, "standalone_game.bbpak")
                 assets.open("game.bbpak").use { input ->
                     outPak.outputStream().use { output -> input.copyTo(output) }
@@ -961,13 +956,32 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 BbeNativeBridge.setStandaloneGamePakPath(outPak.absolutePath)
             }
         } catch (_: Throwable) {}
+        if (!isStandaloneGame) {
+            McpRelayClient.start()
+        }
+        CrashHandler.install(this)
+        BbeNativeBridge.studioSetPendingCrashDir(CrashHandler.pendingCrashesDir(this).absolutePath)
+        BbeNativeBridge.setSigningKeyVaultDir(SigningKeyStore.resolveVaultDir(this))
+        if (!isStandaloneGame) {
+            try {
+                val selfApk = applicationInfo?.sourceDir
+                if (!selfApk.isNullOrBlank()) {
+                    BbeNativeBridge.setAndroidTemplateApkPath(selfApk)
+                }
+            } catch (_: Throwable) {}
+        }
         val root = applyStorageRoot()
-        try {
-            extractBundledExportTemplates(root)
-        } catch (_: Throwable) {}
+        if (!isStandaloneGame) {
+            try {
+                extractBundledExportTemplates(root)
+            } catch (_: Throwable) {}
+        }
         CrashHandler.updateContext(this, root.absolutePath, "")
         CrashHandler.checkPreviousUncleanExit(this, root.absolutePath)
-        requestAllFilesAccessIfNeeded()
+        if (!isStandaloneGame) {
+            requestAllFilesAccessIfNeeded()
+        }
+        handleApkInstallStatusIntent(intent)
 
         renderThread = HandlerThread("BbeRenderThread").apply { start() }
         renderHandler = Handler(renderThread.looper)
@@ -1121,11 +1135,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         return super.dispatchGenericMotionEvent(ev)
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleApkInstallStatusIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
         applyStorageRoot()
         enableImmersiveMode()
+        val pendingApk = pendingInstallApkPath
+        if (pendingApk != null) {
+            val allowed = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O ||
+                packageManager.canRequestPackageInstalls()
+            if (allowed) {
+                pendingInstallApkPath = null
+                installExportedApk(pendingApk)
+            }
+        }
         renderHandler.post {
             renderResumed = true
             scheduleRenderFrameOnThread()
@@ -1341,6 +1370,15 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun applyStorageRoot(): File {
+        if (isStandaloneGame) {
+            val gameRoot = File(getExternalFilesDir(null) ?: filesDir, "GameData")
+            gameRoot.mkdirs()
+            BbeNativeBridge.studioSetStorageAccessGranted(true)
+            BbeNativeBridge.studioSetStorageRoot(gameRoot.absolutePath)
+            BbeNativeBridge.studioSetConfigDir(filesDir.absolutePath)
+            CrashHandler.updateContext(this, gameRoot.absolutePath, "")
+            return gameRoot
+        }
         val hasAllFilesAccess = Environment.isExternalStorageManager()
         val preferred = if (hasAllFilesAccess) {
             File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "BBE")
@@ -1362,6 +1400,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun requestAllFilesAccessIfNeeded() {
+        if (isStandaloneGame) {
+            return
+        }
         val prefs = getSharedPreferences("bbe_prefs", Context.MODE_PRIVATE)
         val alreadyRequested = prefs.getBoolean("requested_storage_once", false)
         if (!alreadyRequested && !Environment.isExternalStorageManager()) {
@@ -1761,6 +1802,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O &&
                 !packageManager.canRequestPackageInstalls()
             ) {
+                pendingInstallApkPath = apkPath
                 val settingsIntent = android.content.Intent(
                     android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                     android.net.Uri.parse("package:$packageName")
@@ -1768,7 +1810,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 startActivity(settingsIntent)
                 android.widget.Toast.makeText(
                     this,
-                    "Allow installing apps from BludosBittenEngine, then tap Install APK again.",
+                    "Allow installing apps from BludosBittenEngine — installation will start automatically when you return.",
                     android.widget.Toast.LENGTH_LONG
                 ).show()
                 return
@@ -1786,7 +1828,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         session.fsync(output)
                     }
                 }
-                val callbackIntent = android.content.Intent(this, MainActivity::class.java)
+                val callbackIntent = android.content.Intent(this, MainActivity::class.java).apply {
+                    action = ACTION_APK_INSTALL_STATUS
+                    addFlags(android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
                 val flags = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
                     android.app.PendingIntent.FLAG_UPDATE_CURRENT or android.app.PendingIntent.FLAG_MUTABLE
                 } else {
@@ -1801,6 +1846,51 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 "APK install failed: ${t.message ?: t.javaClass.simpleName}",
                 android.widget.Toast.LENGTH_LONG
             ).show()
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleApkInstallStatusIntent(intent: Intent?) {
+        if (intent?.action != ACTION_APK_INSTALL_STATUS) {
+            return
+        }
+        val status = intent.getIntExtra(
+            android.content.pm.PackageInstaller.EXTRA_STATUS,
+            android.content.pm.PackageInstaller.STATUS_FAILURE
+        )
+        when (status) {
+            android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                val confirmIntent = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_INTENT)
+                }
+                if (confirmIntent != null) {
+                    runCatching { startActivity(confirmIntent) }.onFailure { err ->
+                        android.widget.Toast.makeText(
+                            this,
+                            "Could not launch APK installer: ${err.message ?: err.javaClass.simpleName}",
+                            android.widget.Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+            android.content.pm.PackageInstaller.STATUS_SUCCESS -> {
+                android.widget.Toast.makeText(
+                    this,
+                    "APK installed successfully!",
+                    android.widget.Toast.LENGTH_SHORT
+                ).show()
+            }
+            else -> {
+                val msg = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE)
+                    ?: "status=$status"
+                android.widget.Toast.makeText(
+                    this,
+                    "APK install failed: $msg",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 

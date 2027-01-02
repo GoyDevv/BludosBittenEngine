@@ -310,6 +310,23 @@ pub enum HostFn {
     GetAudioVolume = 227,
     GetAnimPlaying = 228,
     ConnectSignal = 229,
+    FileWrite = 230,
+    FileAppend = 231,
+    FileRead = 232,
+    FileExists = 233,
+    FileDelete = 234,
+    DirCreate = 235,
+    DirList = 236,
+    NodeExists = 237,
+    GetNodeName = 238,
+    FindChild = 239,
+    AddTag = 240,
+    RemoveTag = 241,
+    HasTag = 242,
+    GetTagCount = 243,
+    GetNodeByTag = 244,
+    HasProp = 245,
+    CallNode = 246,
 }
 
 #[inline]

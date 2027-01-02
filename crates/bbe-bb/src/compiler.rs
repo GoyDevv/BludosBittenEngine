@@ -1294,7 +1294,11 @@ impl<'a> FnCompiler<'a> {
                     | "get_prop_num" | "set_prop_num" | "get_prop_text" | "set_prop_text"
                     | "create_node" | "user_data_path" | "get_material_metallic"
                     | "get_material_roughness" | "get_light_range" | "get_light_enabled"
-                    | "get_audio_volume" | "get_anim_playing" | "connect_signal" | "get_mouse_dx" | "get_mouse_dy" => {
+                    | "get_audio_volume" | "get_anim_playing" | "connect_signal" | "get_mouse_dx" | "get_mouse_dy"
+                    | "file_write" | "file_append" | "file_read" | "file_exists" | "file_delete"
+                    | "dir_create" | "dir_list" | "node_exists" | "get_node_name" | "find_child"
+                    | "add_tag" | "remove_tag" | "has_tag" | "get_tag_count" | "get_node_by_tag"
+                    | "has_prop" | "call_node" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -1527,6 +1531,23 @@ impl<'a> FnCompiler<'a> {
                             "connect_signal" => HostFn::ConnectSignal,
                             "get_mouse_dx" => HostFn::MouseDx,
                             "get_mouse_dy" => HostFn::MouseDy,
+                            "file_write" => HostFn::FileWrite,
+                            "file_append" => HostFn::FileAppend,
+                            "file_read" => HostFn::FileRead,
+                            "file_exists" => HostFn::FileExists,
+                            "file_delete" => HostFn::FileDelete,
+                            "dir_create" => HostFn::DirCreate,
+                            "dir_list" => HostFn::DirList,
+                            "node_exists" => HostFn::NodeExists,
+                            "get_node_name" => HostFn::GetNodeName,
+                            "find_child" => HostFn::FindChild,
+                            "add_tag" => HostFn::AddTag,
+                            "remove_tag" => HostFn::RemoveTag,
+                            "has_tag" => HostFn::HasTag,
+                            "get_tag_count" => HostFn::GetTagCount,
+                            "get_node_by_tag" => HostFn::GetNodeByTag,
+                            "has_prop" => HostFn::HasProp,
+                            "call_node" => HostFn::CallNode,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,
