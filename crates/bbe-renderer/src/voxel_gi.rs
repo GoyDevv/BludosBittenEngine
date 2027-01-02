@@ -240,6 +240,57 @@ impl VoxelGiGrid {
         (rad, op)
     }
 
+    #[inline]
+    pub fn sample_sh_trilinear(&self, world_pos: Vec3) -> ([f32; 4], [f32; 4], [f32; 4]) {
+        let g = self.world_to_grid(world_pos) - Vec3::splat(0.5);
+        if g.x < -0.5
+            || g.y < -0.5
+            || g.z < -0.5
+            || g.x > (VOXEL_DIM_X as f32 - 0.5)
+            || g.y > (VOXEL_DIM_Y as f32 - 0.5)
+            || g.z > (VOXEL_DIM_Z as f32 - 0.5)
+        {
+            return ([0.0; 4], [0.0; 4], [0.0; 4]);
+        }
+        let x0 = (g.x.floor() as i32).clamp(0, VOXEL_DIM_X as i32 - 1) as usize;
+        let y0 = (g.y.floor() as i32).clamp(0, VOXEL_DIM_Y as i32 - 1) as usize;
+        let z0 = (g.z.floor() as i32).clamp(0, VOXEL_DIM_Z as i32 - 1) as usize;
+        let x1 = (x0 + 1).min(VOXEL_DIM_X - 1);
+        let y1 = (y0 + 1).min(VOXEL_DIM_Y - 1);
+        let z1 = (z0 + 1).min(VOXEL_DIM_Z - 1);
+
+        let fx = (g.x - x0 as f32).clamp(0.0, 1.0);
+        let fy = (g.y - y0 as f32).clamp(0.0, 1.0);
+        let fz = (g.z - z0 as f32).clamp(0.0, 1.0);
+
+        let mut sr = [0.0_f32; 4];
+        let mut sg = [0.0_f32; 4];
+        let mut sb = [0.0_f32; 4];
+        for dz in 0..2 {
+            let wz = if dz == 0 { 1.0 - fz } else { fz };
+            let zz = if dz == 0 { z0 } else { z1 };
+            for dy in 0..2 {
+                let wy = if dy == 0 { 1.0 - fy } else { fy };
+                let yy = if dy == 0 { y0 } else { y1 };
+                for dx in 0..2 {
+                    let wx = if dx == 0 { 1.0 - fx } else { fx };
+                    let xx = if dx == 0 { x0 } else { x1 };
+                    let w = wx * wy * wz;
+                    let i = Self::idx(xx, yy, zz);
+                    let r = self.sh_l1_r[i];
+                    let g_c = self.sh_l1_g[i];
+                    let b = self.sh_l1_b[i];
+                    for c in 0..4 {
+                        sr[c] += r[c] * w;
+                        sg[c] += g_c[c] * w;
+                        sb[c] += b[c] * w;
+                    }
+                }
+            }
+        }
+        (sr, sg, sb)
+    }
+
     /// 3D Amanatides-Woo DDA shadow raymarch through the voxel opacity grid.
     /// Returns visibility in `[0.0, 1.0]` (`0.0` = occluded by a solid wall, `1.0` = clear).
     pub fn trace_shadow_ray(&self, origin: Vec3, dir: Vec3, max_dist: f32) -> f32 {
@@ -1721,8 +1772,9 @@ impl VoxelGiGrid {
         grid.probe_frame_index = grid.probe_frame_index.wrapping_add(1);
     }
 
-    /// Seeds this grid's initial radiance from a previous frame's voxel grid so temporal
-    /// accumulation carries smoothly across light toggles and camera grid-block shifts.
+    /// Seeds this grid's initial radiance AND diffuse L1 SH from a previous frame's voxel grid
+    /// so temporal accumulation carries smoothly across light toggles, geometry edits, and
+    /// camera grid-block shifts with zero visual pop.
     pub fn seed_radiance_from_previous(&mut self, prev: &Self) {
         let same_bounds = (self.grid_min - prev.grid_min).length_squared() < 1e-6
             && (self.grid_max - prev.grid_max).length_squared() < 1e-6;
@@ -1734,35 +1786,79 @@ impl VoxelGiGrid {
                     Vec3::ZERO
                 };
             }
-        } else {
-            for z in 0..VOXEL_DIM_Z {
-                for y in 0..VOXEL_DIM_Y {
-                    for x in 0..VOXEL_DIM_X {
-                        let i = Self::idx(x, y, z);
-                        if self.opacity[i] < 0.5 {
-                            self.radiance[i] = Vec3::ZERO;
-                            continue;
-                        }
-                        let p = self.voxel_center(x, y, z);
-                        let (prev_rad, _) = prev.sample_trilinear(p);
-                        self.radiance[i] = prev_rad;
-                    }
-                }
+            if self.sh_l1_r.len() == prev.sh_l1_r.len() {
+                self.sh_l1_r.copy_from_slice(&prev.sh_l1_r);
+                self.sh_l1_g.copy_from_slice(&prev.sh_l1_g);
+                self.sh_l1_b.copy_from_slice(&prev.sh_l1_b);
             }
+            if self.persistent_face_rad.len() == prev.persistent_face_rad.len() {
+                self.persistent_face_rad.copy_from_slice(&prev.persistent_face_rad);
+            }
+        } else {
+            let num_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .clamp(1, 8);
+            let slice_elems = VOXEL_DIM_X * VOXEL_DIM_Y;
+            let z_chunk = (VOXEL_DIM_Z + num_threads - 1) / num_threads;
+            let grid_min = self.grid_min;
+            let voxel_size = self.voxel_size;
+            let opacity = &self.opacity;
+            let rad_chunks = self.radiance.chunks_mut(z_chunk * slice_elems);
+            let r_chunks = self.sh_l1_r.chunks_mut(z_chunk * slice_elems);
+            let g_chunks = self.sh_l1_g.chunks_mut(z_chunk * slice_elems);
+            let b_chunks = self.sh_l1_b.chunks_mut(z_chunk * slice_elems);
+
+            std::thread::scope(|s| {
+                for (t_idx, (((rc, sh_rc), sh_gc), sh_bc)) in
+                    rad_chunks.zip(r_chunks).zip(g_chunks).zip(b_chunks).enumerate()
+                {
+                    let z_start = t_idx * z_chunk;
+                    let z_end = (z_start + z_chunk).min(VOXEL_DIM_Z);
+                    s.spawn(move || {
+                        for z in z_start..z_end {
+                            let local_z = z - z_start;
+                            for y in 0..VOXEL_DIM_Y {
+                                let local_row = (local_z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                                let global_row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                                for x in 0..VOXEL_DIM_X {
+                                    let li = local_row + x;
+                                    let gi = global_row + x;
+                                    let p = grid_min
+                                        + Vec3::new(
+                                            (x as f32 + 0.5) * voxel_size.x,
+                                            (y as f32 + 0.5) * voxel_size.y,
+                                            (z as f32 + 0.5) * voxel_size.z,
+                                        );
+                                    if opacity[gi] >= 0.5 {
+                                        let (prev_rad, _) = prev.sample_trilinear(p);
+                                        rc[li] = prev_rad;
+                                    } else {
+                                        rc[li] = Vec3::ZERO;
+                                    }
+                                    let (sr, sg, sb) = prev.sample_sh_trilinear(p);
+                                    sh_rc[li] = sr;
+                                    sh_gc[li] = sg;
+                                    sh_bc[li] = sb;
+                                }
+                            }
+                        }
+                    });
+                }
+            });
         }
     }
 
     /// Advances live voxel radiance one frame toward `target` using frame-rate-independent
     /// asymmetric exponential integration:
-    /// - Rising light (`target > cur`, lights turning ON): `tau_rise = 0.22s`
-    /// - Decaying light (`target < cur`, lights turning OFF): `tau_decay = 0.48s`
+    /// - Rising light (`target > cur`, lights turning ON): `tau_rise = 0.14s`
+    /// - Decaying light (`target < cur`, lights turning OFF): `tau_decay = 0.34s..0.66s`
+    ///   (physically scaled by local surface albedo so bright multi-bounce rooms linger longer)
     /// Returns the maximum remaining channel delta across occupied voxels.
     pub fn step_temporal_radiance(&mut self, target: &[Vec3], dt: f32) -> f32 {
         let dt_clamped = dt.clamp(1.0 / 240.0, 0.25);
-        const TAU_RISE: f32 = 0.16;
-        const TAU_DECAY: f32 = 0.38;
+        const TAU_RISE: f32 = 0.14;
         let alpha_rise = 1.0 - (-dt_clamped / TAU_RISE).exp();
-        let alpha_decay = 1.0 - (-dt_clamped / TAU_DECAY).exp();
 
         let mut max_delta = 0.0_f32;
         let n = self.radiance.len().min(target.len());
@@ -1771,6 +1867,11 @@ impl VoxelGiGrid {
                 self.radiance[i] = Vec3::ZERO;
                 continue;
             }
+            let alb = self.albedo[i];
+            let alb_luma = (0.2126 * alb.x + 0.7152 * alb.y + 0.0722 * alb.z).clamp(0.0, 1.0);
+            let tau_decay = 0.34 + 0.32 * alb_luma;
+            let alpha_decay = 1.0 - (-dt_clamped / tau_decay).exp();
+
             let cur = self.radiance[i];
             let dst = target[i];
             let bx = if dst.x >= cur.x { alpha_rise } else { alpha_decay };
@@ -1788,9 +1889,180 @@ impl VoxelGiGrid {
         max_delta
     }
 
-    /// Re-packs the 4-level opacity-weighted `RGBA16F` 3D mipmap pyramid directly into an
-    /// existing `VoxelGiVolumeGpu` buffer with zero heap allocations after warm-up (reusing
-    /// `dst.mips[..].rgba16f` and thread-local float ping-pong scratch buffers).
+    /// Multi-threaded frame-rate-independent temporal light transition for BOTH specular
+    /// voxel radiance AND diffuse L1 Spherical Harmonics (`sh_l1_r/g/b`).
+    ///
+    /// Models real-world multi-bounce decay & visual adaptation:
+    /// - Lights turning ON ramp in smoothly (`tau_rise = 0.14s`).
+    /// - Lights turning OFF decay smoothly (`tau_decay = 0.34s..0.66s`), lingering longer on
+    ///   high-albedo reflective surfaces and bright multi-bounce cavities and faster on dark
+    ///   absorptive materials.
+    /// - Uses a single coherent alpha per L1 SH band so directional lobes never invert or
+    ///   flicker mid-transition.
+    pub fn step_temporal_all(
+        &mut self,
+        target_rad: &[Vec3],
+        target_sh_r: &[[f32; 4]],
+        target_sh_g: &[[f32; 4]],
+        target_sh_b: &[[f32; 4]],
+        dt: f32,
+    ) -> f32 {
+        let dt_clamped = dt.clamp(1.0 / 240.0, 0.25);
+        const TAU_RISE: f32 = 0.14;
+        const TAU_DECAY_AIR: f32 = 0.48;
+        let alpha_rise = 1.0 - (-dt_clamped / TAU_RISE).exp();
+        let alpha_decay_air = 1.0 - (-dt_clamped / TAU_DECAY_AIR).exp();
+
+        let n = self
+            .radiance
+            .len()
+            .min(target_rad.len())
+            .min(self.sh_l1_r.len())
+            .min(target_sh_r.len())
+            .min(target_sh_g.len())
+            .min(target_sh_b.len());
+        if n == 0 {
+            return 0.0;
+        }
+
+        let num_threads = std::thread::available_parallelism()
+            .map(|t| t.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+        let chunk = (n + num_threads - 1) / num_threads;
+
+        let opacity = &self.opacity[..n];
+        let albedo = &self.albedo[..n];
+        let rad_slice = &mut self.radiance[..n];
+        let sh_r_slice = &mut self.sh_l1_r[..n];
+        let sh_g_slice = &mut self.sh_l1_g[..n];
+        let sh_b_slice = &mut self.sh_l1_b[..n];
+        let t_rad = &target_rad[..n];
+        let t_r = &target_sh_r[..n];
+        let t_g = &target_sh_g[..n];
+        let t_b = &target_sh_b[..n];
+
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_threads);
+            let mut rad_iter = rad_slice.chunks_mut(chunk);
+            let mut shr_iter = sh_r_slice.chunks_mut(chunk);
+            let mut shg_iter = sh_g_slice.chunks_mut(chunk);
+            let mut shb_iter = sh_b_slice.chunks_mut(chunk);
+            let mut offset = 0usize;
+
+            while let (Some(rc), Some(src), Some(sgc), Some(sbc)) = (
+                rad_iter.next(),
+                shr_iter.next(),
+                shg_iter.next(),
+                shb_iter.next(),
+            ) {
+                let len = rc.len();
+                let op_c = &opacity[offset..offset + len];
+                let alb_c = &albedo[offset..offset + len];
+                let tr_c = &t_rad[offset..offset + len];
+                let tshr_c = &t_r[offset..offset + len];
+                let tshg_c = &t_g[offset..offset + len];
+                let tshb_c = &t_b[offset..offset + len];
+                offset += len;
+
+                handles.push(s.spawn(move || {
+                    let mut local_max = 0.0_f32;
+                    for i in 0..len {
+                        let is_solid = op_c[i] >= 0.5;
+                        let alpha_decay = if is_solid {
+                            let alb = alb_c[i];
+                            let luma = (0.2126 * alb.x + 0.7152 * alb.y + 0.0722 * alb.z)
+                                .clamp(0.0, 1.0);
+                            let tau = 0.34 + 0.32 * luma;
+                            1.0 - (-dt_clamped / tau).exp()
+                        } else {
+                            alpha_decay_air
+                        };
+
+                        // 1. Specular voxel radiance
+                        if is_solid {
+                            let cur = rc[i];
+                            let dst = tr_c[i];
+                            let bx = if dst.x >= cur.x { alpha_rise } else { alpha_decay };
+                            let by = if dst.y >= cur.y { alpha_rise } else { alpha_decay };
+                            let bz = if dst.z >= cur.z { alpha_rise } else { alpha_decay };
+                            let nx = cur.x + (dst.x - cur.x) * bx;
+                            let ny = cur.y + (dst.y - cur.y) * by;
+                            let nz = cur.z + (dst.z - cur.z) * bz;
+                            rc[i] = Vec3::new(nx, ny, nz);
+                            let rem = (dst.x - nx)
+                                .abs()
+                                .max((dst.y - ny).abs())
+                                .max((dst.z - nz).abs());
+                            if rem > local_max {
+                                local_max = rem;
+                            }
+                        } else {
+                            rc[i] = Vec3::ZERO;
+                        }
+
+                        // 2. Diffuse L1 SH (R, G, B) — coherent per-channel alpha so directional
+                        // lobes remain physically non-negative throughout the fade.
+                        let cr = src[i];
+                        let dr = tshr_c[i];
+                        let ar = if dr[0] >= cr[0] { alpha_rise } else { alpha_decay };
+                        let nr = [
+                            cr[0] + (dr[0] - cr[0]) * ar,
+                            cr[1] + (dr[1] - cr[1]) * ar,
+                            cr[2] + (dr[2] - cr[2]) * ar,
+                            cr[3] + (dr[3] - cr[3]) * ar,
+                        ];
+                        src[i] = nr;
+
+                        let cg = sgc[i];
+                        let dg = tshg_c[i];
+                        let ag = if dg[0] >= cg[0] { alpha_rise } else { alpha_decay };
+                        let ng = [
+                            cg[0] + (dg[0] - cg[0]) * ag,
+                            cg[1] + (dg[1] - cg[1]) * ag,
+                            cg[2] + (dg[2] - cg[2]) * ag,
+                            cg[3] + (dg[3] - cg[3]) * ag,
+                        ];
+                        sgc[i] = ng;
+
+                        let cb = sbc[i];
+                        let db = tshb_c[i];
+                        let ab = if db[0] >= cb[0] { alpha_rise } else { alpha_decay };
+                        let nb = [
+                            cb[0] + (db[0] - cb[0]) * ab,
+                            cb[1] + (db[1] - cb[1]) * ab,
+                            cb[2] + (db[2] - cb[2]) * ab,
+                            cb[3] + (db[3] - cb[3]) * ab,
+                        ];
+                        sbc[i] = nb;
+
+                        let rem_sh = (dr[0] - nr[0])
+                            .abs()
+                            .max((dg[0] - ng[0]).abs())
+                            .max((db[0] - nb[0]).abs());
+                        if rem_sh > local_max {
+                            local_max = rem_sh;
+                        }
+                    }
+                    local_max
+                }));
+            }
+
+            let mut max_delta = 0.0_f32;
+            for h in handles {
+                if let Ok(m) = h.join() {
+                    if m > max_delta {
+                        max_delta = m;
+                    }
+                }
+            }
+            max_delta
+        })
+    }
+
+    /// Re-packs the 5-level opacity-weighted `RGBA16F` 3D mipmap pyramid AND 3-band L1 SH atlas
+    /// directly into an existing `VoxelGiVolumeGpu` buffer with zero heap allocations after
+    /// warm-up, parallelized across CPU cores via `std::thread::scope`.
     pub fn write_gpu_volume_into(&self, dst: &mut VoxelGiVolumeGpu) {
         let grid_extent = (self.grid_max - self.grid_min).max(Vec3::splat(1.0));
         // Use max per-axis voxel size so shader normal offsets always clear the surface voxel on all axes.
@@ -1817,6 +2089,11 @@ impl VoxelGiGrid {
             }
         }
 
+        let num_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .clamp(1, 8);
+
         std::thread_local! {
             static MIP_SCRATCH: std::cell::RefCell<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>)> =
                 std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
@@ -1826,66 +2103,99 @@ impl VoxelGiGrid {
             let mut scratch = cell.borrow_mut();
             let (ref mut prev, ref mut tmp_x, ref mut tmp_y, ref mut cur) = *scratch;
 
-            // Mip 0: direct premultiplied copy of 64×32×64 voxel radiance + opacity
-            prev.clear();
-            if prev.capacity() < VOXEL_COUNT {
-                prev.reserve(VOXEL_COUNT - prev.capacity());
-            }
+            // Mip 0: parallel premultiplied copy of 96x48x96 voxel radiance + opacity
+            prev.resize(VOXEL_COUNT, [0.0_f32; 4]);
             let mip0 = &mut dst.mips[0];
             mip0.width = VOXEL_DIM_X as u32;
             mip0.height = VOXEL_DIM_Y as u32;
             mip0.depth = VOXEL_DIM_Z as u32;
             mip0.rgba16f.resize(VOXEL_COUNT, [0u16; 4]);
-            for i in 0..VOXEL_COUNT {
-                let r = self.radiance[i];
-                let a = self.opacity[i].clamp(0.0, 1.0);
-                // Store premultiplied radiance (rgb * a, a) so hardware 3D trilinear filtering
-                // across all 5 mip levels is energy-conserving with zero air-bleed.
-                let c = [r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a];
-                prev.push(c);
-                mip0.rgba16f[i] = [
-                    f32_to_f16(c[0]),
-                    f32_to_f16(c[1]),
-                    f32_to_f16(c[2]),
-                    f32_to_f16(c[3]),
-                ];
-            }
 
-            // Pack signed L1 SH (R, G, B) into 64x96x64 3-band Y-atlas for 4-fetch GPU diffuse GI.
+            // Pack signed L1 SH (R, G, B) into 96x144x96 3-band Y-atlas in parallel across Z-slices.
             dst.sh_atlas_rgba16f.resize(VOXEL_SH_ATLAS_COUNT, [0u16; 4]);
-            for z in 0..VOXEL_DIM_Z {
-                for y in 0..VOXEL_DIM_Y {
-                    for x in 0..VOXEL_DIM_X {
-                        let i = Self::idx(x, y, z);
-                        let sr = self.sh_l1_r[i];
-                        let sg = self.sh_l1_g[i];
-                        let sb = self.sh_l1_b[i];
-                        let idx_r = (z * VOXEL_SH_ATLAS_HEIGHT + y) * VOXEL_DIM_X + x;
-                        let idx_g = (z * VOXEL_SH_ATLAS_HEIGHT + (y + VOXEL_DIM_Y)) * VOXEL_DIM_X + x;
-                        let idx_b = (z * VOXEL_SH_ATLAS_HEIGHT + (y + VOXEL_DIM_Y * 2)) * VOXEL_DIM_X + x;
-                        dst.sh_atlas_rgba16f[idx_r] = [
-                            f32_to_f16_signed(sr[0]),
-                            f32_to_f16_signed(sr[1]),
-                            f32_to_f16_signed(sr[2]),
-                            f32_to_f16_signed(sr[3]),
-                        ];
-                        dst.sh_atlas_rgba16f[idx_g] = [
-                            f32_to_f16_signed(sg[0]),
-                            f32_to_f16_signed(sg[1]),
-                            f32_to_f16_signed(sg[2]),
-                            f32_to_f16_signed(sg[3]),
-                        ];
-                        dst.sh_atlas_rgba16f[idx_b] = [
-                            f32_to_f16_signed(sb[0]),
-                            f32_to_f16_signed(sb[1]),
-                            f32_to_f16_signed(sb[2]),
-                            f32_to_f16_signed(sb[3]),
-                        ];
-                    }
-                }
-            }
 
-            // Mips 1..4: separable 4-tap [1, 3, 3, 1]/8 cubic B-spline / Gaussian 3D downsampling.
+            let rad_ref = &self.radiance;
+            let op_ref = &self.opacity;
+            let shr_ref = &self.sh_l1_r;
+            let shg_ref = &self.sh_l1_g;
+            let shb_ref = &self.sh_l1_b;
+
+            std::thread::scope(|s| {
+                // Mip 0 parallel packing
+                let mip_chunk = (VOXEL_COUNT + num_threads - 1) / num_threads;
+                let mut prev_it = prev.chunks_mut(mip_chunk);
+                let mut dst0_it = mip0.rgba16f.chunks_mut(mip_chunk);
+                let mut base = 0usize;
+                while let (Some(pc), Some(dc)) = (prev_it.next(), dst0_it.next()) {
+                    let len = pc.len();
+                    let rad_c = &rad_ref[base..base + len];
+                    let op_c = &op_ref[base..base + len];
+                    base += len;
+                    s.spawn(move || {
+                        for i in 0..len {
+                            let r = rad_c[i];
+                            let a = op_c[i].clamp(0.0, 1.0);
+                            let c = [r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a];
+                            pc[i] = c;
+                            dc[i] = [
+                                f32_to_f16(c[0]),
+                                f32_to_f16(c[1]),
+                                f32_to_f16(c[2]),
+                                f32_to_f16(c[3]),
+                            ];
+                        }
+                    });
+                }
+
+                // SH 3-band atlas parallel packing (chunked by Z-slice)
+                let atlas_slice_elems = VOXEL_SH_ATLAS_HEIGHT * VOXEL_DIM_X;
+                let z_chunk = (VOXEL_DIM_Z + num_threads - 1) / num_threads;
+                for (t_idx, atlas_chunk) in dst
+                    .sh_atlas_rgba16f
+                    .chunks_mut(z_chunk * atlas_slice_elems)
+                    .enumerate()
+                {
+                    let z_start = t_idx * z_chunk;
+                    let z_end = (z_start + z_chunk).min(VOXEL_DIM_Z);
+                    s.spawn(move || {
+                        for z in z_start..z_end {
+                            let local_z_base = (z - z_start) * atlas_slice_elems;
+                            for y in 0..VOXEL_DIM_Y {
+                                let src_row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                                let row_r = local_z_base + y * VOXEL_DIM_X;
+                                let row_g = local_z_base + (y + VOXEL_DIM_Y) * VOXEL_DIM_X;
+                                let row_b = local_z_base + (y + VOXEL_DIM_Y * 2) * VOXEL_DIM_X;
+                                for x in 0..VOXEL_DIM_X {
+                                    let i = src_row + x;
+                                    let sr = shr_ref[i];
+                                    let sg = shg_ref[i];
+                                    let sb = shb_ref[i];
+                                    atlas_chunk[row_r + x] = [
+                                        f32_to_f16_signed(sr[0]),
+                                        f32_to_f16_signed(sr[1]),
+                                        f32_to_f16_signed(sr[2]),
+                                        f32_to_f16_signed(sr[3]),
+                                    ];
+                                    atlas_chunk[row_g + x] = [
+                                        f32_to_f16_signed(sg[0]),
+                                        f32_to_f16_signed(sg[1]),
+                                        f32_to_f16_signed(sg[2]),
+                                        f32_to_f16_signed(sg[3]),
+                                    ];
+                                    atlas_chunk[row_b + x] = [
+                                        f32_to_f16_signed(sb[0]),
+                                        f32_to_f16_signed(sb[1]),
+                                        f32_to_f16_signed(sb[2]),
+                                        f32_to_f16_signed(sb[3]),
+                                    ];
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            // Mips 1..4: parallel separable 4-tap [1, 3, 3, 1]/8 cubic B-spline / Gaussian 3D downsampling.
             // Produces a C2-smooth volumetric mip pyramid with zero blocky square voxel halos.
             const K: [f32; 4] = [0.125, 0.375, 0.375, 0.125];
             let mut pw = VOXEL_DIM_X as usize;
@@ -1897,55 +2207,121 @@ impl VoxelGiGrid {
                 let d = (pd / 2).max(1);
 
                 // Pass 1: downsample X (pw -> w)
-                tmp_x.clear();
                 tmp_x.resize(w * ph * pd, [0.0_f32; 4]);
-                for z in 0..pd {
-                    for y in 0..ph {
-                        let row_in = (z * ph + y) * pw;
-                        let row_out = (z * ph + y) * w;
-                        for x in 0..w {
-                            let base = (x * 2) as isize;
-                            let mut acc = [0.0_f32; 4];
-                            for t in 0..4 {
-                                let sx = (base + t as isize - 1).clamp(0, (pw - 1) as isize) as usize;
-                                let s = prev[row_in + sx];
-                                let wt = K[t];
-                                acc[0] += s[0] * wt;
-                                acc[1] += s[1] * wt;
-                                acc[2] += s[2] * wt;
-                                acc[3] += s[3] * wt;
+                let prev_ro: &[[f32; 4]] = prev.as_slice();
+                if pd >= 8 && num_threads > 1 {
+                    let z_chunk = (pd + num_threads - 1) / num_threads;
+                    let slice_out = w * ph;
+                    std::thread::scope(|s| {
+                        for (t_idx, out_c) in tmp_x.chunks_mut(z_chunk * slice_out).enumerate() {
+                            let z_start = t_idx * z_chunk;
+                            let z_end = (z_start + z_chunk).min(pd);
+                            s.spawn(move || {
+                                for z in z_start..z_end {
+                                    let lz = z - z_start;
+                                    for y in 0..ph {
+                                        let row_in = (z * ph + y) * pw;
+                                        let row_out = (lz * ph + y) * w;
+                                        for x in 0..w {
+                                            let base = (x * 2) as isize;
+                                            let mut acc = [0.0_f32; 4];
+                                            for t in 0..4 {
+                                                let sx = (base + t as isize - 1).clamp(0, (pw - 1) as isize) as usize;
+                                                let s_v = prev_ro[row_in + sx];
+                                                let wt = K[t];
+                                                acc[0] += s_v[0] * wt;
+                                                acc[1] += s_v[1] * wt;
+                                                acc[2] += s_v[2] * wt;
+                                                acc[3] += s_v[3] * wt;
+                                            }
+                                            out_c[row_out + x] = acc;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for z in 0..pd {
+                        for y in 0..ph {
+                            let row_in = (z * ph + y) * pw;
+                            let row_out = (z * ph + y) * w;
+                            for x in 0..w {
+                                let base = (x * 2) as isize;
+                                let mut acc = [0.0_f32; 4];
+                                for t in 0..4 {
+                                    let sx = (base + t as isize - 1).clamp(0, (pw - 1) as isize) as usize;
+                                    let s_v = prev_ro[row_in + sx];
+                                    let wt = K[t];
+                                    acc[0] += s_v[0] * wt;
+                                    acc[1] += s_v[1] * wt;
+                                    acc[2] += s_v[2] * wt;
+                                    acc[3] += s_v[3] * wt;
+                                }
+                                tmp_x[row_out + x] = acc;
                             }
-                            tmp_x[row_out + x] = acc;
                         }
                     }
                 }
 
                 // Pass 2: downsample Y (ph -> h)
-                tmp_y.clear();
                 tmp_y.resize(w * h * pd, [0.0_f32; 4]);
-                for z in 0..pd {
-                    for y in 0..h {
-                        let base = (y * 2) as isize;
-                        let row_out = (z * h + y) * w;
-                        for x in 0..w {
-                            let mut acc = [0.0_f32; 4];
-                            for t in 0..4 {
-                                let sy = (base + t as isize - 1).clamp(0, (ph - 1) as isize) as usize;
-                                let s = tmp_x[(z * ph + sy) * w + x];
-                                let wt = K[t];
-                                acc[0] += s[0] * wt;
-                                acc[1] += s[1] * wt;
-                                acc[2] += s[2] * wt;
-                                acc[3] += s[3] * wt;
+                let tmp_x_ro: &[[f32; 4]] = tmp_x.as_slice();
+                if pd >= 8 && num_threads > 1 {
+                    let z_chunk = (pd + num_threads - 1) / num_threads;
+                    let slice_out = w * h;
+                    std::thread::scope(|s| {
+                        for (t_idx, out_c) in tmp_y.chunks_mut(z_chunk * slice_out).enumerate() {
+                            let z_start = t_idx * z_chunk;
+                            let z_end = (z_start + z_chunk).min(pd);
+                            s.spawn(move || {
+                                for z in z_start..z_end {
+                                    let lz = z - z_start;
+                                    for y in 0..h {
+                                        let base = (y * 2) as isize;
+                                        let row_out = (lz * h + y) * w;
+                                        for x in 0..w {
+                                            let mut acc = [0.0_f32; 4];
+                                            for t in 0..4 {
+                                                let sy = (base + t as isize - 1).clamp(0, (ph - 1) as isize) as usize;
+                                                let s_v = tmp_x_ro[(z * ph + sy) * w + x];
+                                                let wt = K[t];
+                                                acc[0] += s_v[0] * wt;
+                                                acc[1] += s_v[1] * wt;
+                                                acc[2] += s_v[2] * wt;
+                                                acc[3] += s_v[3] * wt;
+                                            }
+                                            out_c[row_out + x] = acc;
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for z in 0..pd {
+                        for y in 0..h {
+                            let base = (y * 2) as isize;
+                            let row_out = (z * h + y) * w;
+                            for x in 0..w {
+                                let mut acc = [0.0_f32; 4];
+                                for t in 0..4 {
+                                    let sy = (base + t as isize - 1).clamp(0, (ph - 1) as isize) as usize;
+                                    let s_v = tmp_x_ro[(z * ph + sy) * w + x];
+                                    let wt = K[t];
+                                    acc[0] += s_v[0] * wt;
+                                    acc[1] += s_v[1] * wt;
+                                    acc[2] += s_v[2] * wt;
+                                    acc[3] += s_v[3] * wt;
+                                }
+                                tmp_y[row_out + x] = acc;
                             }
-                            tmp_y[row_out + x] = acc;
                         }
                     }
                 }
 
                 // Pass 3: downsample Z (pd -> d) + surface-area-preserving opacity conservation
                 let count = w * h * d;
-                cur.clear();
                 cur.resize(count, [0.0_f32; 4]);
                 let dst_mip = &mut dst.mips[level];
                 dst_mip.width = w as u32;
@@ -1953,37 +2329,90 @@ impl VoxelGiGrid {
                 dst_mip.depth = d as u32;
                 dst_mip.rgba16f.resize(count, [0u16; 4]);
 
-                for z in 0..d {
-                    let base = (z * 2) as isize;
-                    for y in 0..h {
-                        for x in 0..w {
-                            let mut acc = [0.0_f32; 4];
-                            for t in 0..4 {
-                                let sz = (base + t as isize - 1).clamp(0, (pd - 1) as isize) as usize;
-                                let s = tmp_y[(sz * h + y) * w + x];
-                                let wt = K[t];
-                                acc[0] += s[0] * wt;
-                                acc[1] += s[1] * wt;
-                                acc[2] += s[2] * wt;
-                                acc[3] += s[3] * wt;
+                let tmp_y_ro: &[[f32; 4]] = tmp_y.as_slice();
+                if d >= 8 && num_threads > 1 {
+                    let z_chunk = (d + num_threads - 1) / num_threads;
+                    let slice_out = w * h;
+                    std::thread::scope(|s| {
+                        for (t_idx, (cur_c, f16_c)) in cur
+                            .chunks_mut(z_chunk * slice_out)
+                            .zip(dst_mip.rgba16f.chunks_mut(z_chunk * slice_out))
+                            .enumerate()
+                        {
+                            let z_start = t_idx * z_chunk;
+                            let z_end = (z_start + z_chunk).min(d);
+                            s.spawn(move || {
+                                for z in z_start..z_end {
+                                    let lz = z - z_start;
+                                    let base = (z * 2) as isize;
+                                    for y in 0..h {
+                                        for x in 0..w {
+                                            let mut acc = [0.0_f32; 4];
+                                            for t in 0..4 {
+                                                let sz = (base + t as isize - 1).clamp(0, (pd - 1) as isize) as usize;
+                                                let s_v = tmp_y_ro[(sz * h + y) * w + x];
+                                                let wt = K[t];
+                                                acc[0] += s_v[0] * wt;
+                                                acc[1] += s_v[1] * wt;
+                                                acc[2] += s_v[2] * wt;
+                                                acc[3] += s_v[3] * wt;
+                                            }
+                                            let avg_a = acc[3];
+                                            let out_a = (avg_a * 1.85).clamp(0.0, 1.0);
+                                            let out_rgb = if avg_a > 1e-4 {
+                                                let scale = out_a / avg_a;
+                                                [acc[0] * scale, acc[1] * scale, acc[2] * scale]
+                                            } else {
+                                                [0.0, 0.0, 0.0]
+                                            };
+                                            let out_c = [out_rgb[0], out_rgb[1], out_rgb[2], out_a];
+                                            let idx = (lz * h + y) * w + x;
+                                            cur_c[idx] = out_c;
+                                            f16_c[idx] = [
+                                                f32_to_f16(out_c[0]),
+                                                f32_to_f16(out_c[1]),
+                                                f32_to_f16(out_c[2]),
+                                                f32_to_f16(out_c[3]),
+                                            ];
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    });
+                } else {
+                    for z in 0..d {
+                        let base = (z * 2) as isize;
+                        for y in 0..h {
+                            for x in 0..w {
+                                let mut acc = [0.0_f32; 4];
+                                for t in 0..4 {
+                                    let sz = (base + t as isize - 1).clamp(0, (pd - 1) as isize) as usize;
+                                    let s_v = tmp_y_ro[(sz * h + y) * w + x];
+                                    let wt = K[t];
+                                    acc[0] += s_v[0] * wt;
+                                    acc[1] += s_v[1] * wt;
+                                    acc[2] += s_v[2] * wt;
+                                    acc[3] += s_v[3] * wt;
+                                }
+                                let avg_a = acc[3];
+                                let out_a = (avg_a * 1.85).clamp(0.0, 1.0);
+                                let out_rgb = if avg_a > 1e-4 {
+                                    let scale = out_a / avg_a;
+                                    [acc[0] * scale, acc[1] * scale, acc[2] * scale]
+                                } else {
+                                    [0.0, 0.0, 0.0]
+                                };
+                                let out_c = [out_rgb[0], out_rgb[1], out_rgb[2], out_a];
+                                let idx = (z * h + y) * w + x;
+                                cur[idx] = out_c;
+                                dst_mip.rgba16f[idx] = [
+                                    f32_to_f16(out_c[0]),
+                                    f32_to_f16(out_c[1]),
+                                    f32_to_f16(out_c[2]),
+                                    f32_to_f16(out_c[3]),
+                                ];
                             }
-                            let avg_a = acc[3];
-                            let out_a = (avg_a * 1.85).clamp(0.0, 1.0);
-                            let out_rgb = if avg_a > 1e-4 {
-                                let scale = out_a / avg_a;
-                                [acc[0] * scale, acc[1] * scale, acc[2] * scale]
-                            } else {
-                                [0.0, 0.0, 0.0]
-                            };
-                            let out_c = [out_rgb[0], out_rgb[1], out_rgb[2], out_a];
-                            let idx = (z * h + y) * w + x;
-                            cur[idx] = out_c;
-                            dst_mip.rgba16f[idx] = [
-                                f32_to_f16(out_c[0]),
-                                f32_to_f16(out_c[1]),
-                                f32_to_f16(out_c[2]),
-                                f32_to_f16(out_c[3]),
-                            ];
                         }
                     }
                 }
@@ -3021,5 +3450,180 @@ mod tests {
             vis_wall < 0.01,
             "solid wall must block 100% of direct light, got vis={vis_wall}"
         );
+    }
+
+    #[test]
+    fn voxel_gi_camera_movement_inside_room_triggers_zero_rebuilds() {
+        let gi = LiveGlobalIlluminationParams {
+            enabled: true,
+            intensity: 1.25,
+            bounce_strength: 1.05,
+            multi_bounce: true,
+            sky_strength: 0.0,
+            sun_bounce: 0.0,
+            probe_range: 14.0,
+            ..LiveGlobalIlluminationParams::default()
+        };
+        let sky = ShL2::zero();
+        let surfaces = vec![
+            GiSurfaceSample {
+                position: Vec3::new(0.0, -0.2, 0.0),
+                half_extents: Vec3::new(4.0, 0.2, 4.0),
+                albedo: Vec3::splat(0.75),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 3.2, 0.0),
+                half_extents: Vec3::new(4.0, 0.2, 4.0),
+                albedo: Vec3::splat(0.75),
+                emissive: Vec3::ZERO,
+            },
+        ];
+        let lamp = GiLightSample::point(Vec3::new(0.0, 2.0, 0.0), Vec3::new(1.0, 0.85, 0.65), 14.0, 8.0);
+        let mut cache = crate::gi::GiVolumeCache::new_async();
+
+        let (_, built) = cache.solve_or_reuse_voxel_temporal(
+            &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[lamp], 0.0,
+        );
+        assert!(built);
+        let gen0 = cache.generation();
+
+        // Walk/orbit camera across multiple 4m+ offsets inside the room -> 0 rebuilds!
+        for cam in [
+            Vec3::new(2.5, 1.5, 2.5),
+            Vec3::new(-3.5, 1.8, 3.0),
+            Vec3::new(3.2, 2.2, -3.4),
+            Vec3::new(-2.8, 1.0, -2.9),
+        ] {
+            let (_, rebuilt) = cache.solve_or_reuse_voxel_temporal(
+                &gi, &sky, cam, Vec3::Y, Vec3::ZERO, &surfaces, &[lamp], 1.0 / 60.0,
+            );
+            assert!(!rebuilt, "camera move inside bounded room must not rebuild GI at {cam:?}");
+            assert_eq!(cache.generation(), gen0);
+            assert!(!cache.is_async_job_pending());
+        }
+    }
+
+    #[test]
+    fn voxel_gi_diffuse_sh_smoothly_fades_on_light_off_and_builds_up_on_light_on() {
+        let gi = LiveGlobalIlluminationParams {
+            enabled: true,
+            intensity: 1.35,
+            bounce_strength: 1.1,
+            multi_bounce: true,
+            sky_strength: 0.0,
+            sun_bounce: 0.0,
+            probe_range: 12.0,
+            ..LiveGlobalIlluminationParams::default()
+        };
+        let sky = ShL2::zero();
+        let surfaces = vec![
+            GiSurfaceSample {
+                position: Vec3::new(0.0, -0.2, 0.0),
+                half_extents: Vec3::new(3.0, 0.2, 3.0),
+                albedo: Vec3::splat(0.85),
+                emissive: Vec3::ZERO,
+            },
+            GiSurfaceSample {
+                position: Vec3::new(0.0, 3.2, 0.0),
+                half_extents: Vec3::new(3.0, 0.2, 3.0),
+                albedo: Vec3::splat(0.85),
+                emissive: Vec3::ZERO,
+            },
+        ];
+        let lamp = GiLightSample::point(Vec3::new(0.0, 1.6, 0.0), Vec3::new(1.0, 0.75, 0.45), 18.0, 8.0);
+        let mut cache = crate::gi::GiVolumeCache::default();
+
+        cache.solve_or_reuse_voxel_temporal(
+            &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[lamp], 0.0,
+        );
+        let sh_peak: f32 = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sh_l1_r
+            .iter()
+            .map(|c| c[0])
+            .fold(0.0_f32, f32::max);
+        assert!(sh_peak > 0.1, "expected strong initial diffuse L1 SH, got {sh_peak}");
+
+        // Turn lamp OFF -> diffuse L1 SH must smoothly decay over multiple frames (never snap!)
+        let mut sh_decay = Vec::new();
+        for _ in 0..8 {
+            cache.solve_or_reuse_voxel_temporal(
+                &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[], 0.05,
+            );
+            let cur_sh: f32 = cache
+                .current_voxel_grid()
+                .unwrap()
+                .sh_l1_r
+                .iter()
+                .map(|c| c[0])
+                .fold(0.0_f32, f32::max);
+            sh_decay.push(cur_sh);
+        }
+        assert!(
+            sh_decay[0] > sh_peak * 0.5 && sh_decay[0] < sh_peak * 0.98,
+            "diffuse L1 SH must fade smoothly on frame 1 instead of snapping: peak={sh_peak}, decay={sh_decay:?}"
+        );
+        for w in sh_decay.windows(2) {
+            assert!(w[1] < w[0], "diffuse L1 SH must decay monotonically: {sh_decay:?}");
+        }
+    }
+
+    #[test]
+    fn voxel_gi_async_worker_never_blocks_and_transitions_smoothly() {
+        let gi = LiveGlobalIlluminationParams {
+            enabled: true,
+            intensity: 1.3,
+            bounce_strength: 1.0,
+            multi_bounce: true,
+            sky_strength: 0.0,
+            sun_bounce: 0.0,
+            probe_range: 12.0,
+            ..LiveGlobalIlluminationParams::default()
+        };
+        let sky = ShL2::zero();
+        let surfaces = vec![GiSurfaceSample {
+            position: Vec3::new(0.0, -0.2, 0.0),
+            half_extents: Vec3::new(3.0, 0.2, 3.0),
+            albedo: Vec3::splat(0.8),
+            emissive: Vec3::ZERO,
+        }];
+        let lamp = GiLightSample::point(Vec3::new(0.0, 1.5, 0.0), Vec3::new(1.0, 0.8, 0.5), 16.0, 8.0);
+        let mut cache = crate::gi::GiVolumeCache::new_async();
+
+        // Initial synchronous cold build
+        cache.solve_or_reuse_voxel_temporal(
+            &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[lamp], 0.0,
+        );
+        let peak_sh: f32 = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sh_l1_r
+            .iter()
+            .map(|c| c[0])
+            .fold(0.0_f32, f32::max);
+        assert!(peak_sh > 0.1);
+
+        // Turn lamp OFF in live async mode -> submitting must return quickly without freezing
+        let _ = cache.solve_or_reuse_voxel_temporal(
+            &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[], 1.0 / 60.0,
+        );
+        cache.wait_for_async_idle();
+
+        // Next frame picks up completed async result and smoothly steps diffuse L1 SH
+        let (_, uploaded) = cache.solve_or_reuse_voxel_temporal(
+            &gi, &sky, Vec3::ZERO, Vec3::Y, Vec3::ZERO, &surfaces, &[], 0.05,
+        );
+        assert!(uploaded, "completed async GI result should trigger smooth upload");
+        assert!(!cache.is_temporal_settled(), "async light-off must enter smooth temporal fade");
+        let mid_sh: f32 = cache
+            .current_voxel_grid()
+            .unwrap()
+            .sh_l1_r
+            .iter()
+            .map(|c| c[0])
+            .fold(0.0_f32, f32::max);
+        assert!(mid_sh > 0.05 && mid_sh < peak_sh, "mid-fade SH should be between 0 and peak: mid={mid_sh}, peak={peak_sh}");
     }
 }

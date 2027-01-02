@@ -5546,7 +5546,7 @@ impl VulkanLiveRenderer {
             bone_palette_bufs,
             gi_probe_bufs,
             gi_probes_scratch: Vec::with_capacity(crate::gi::MAX_GI_PROBES),
-            gi_cache: crate::gi::GiVolumeCache::default(),
+            gi_cache: crate::gi::GiVolumeCache::new_async(),
             gi_probe_buf_gen: [0; FRAMES_IN_FLIGHT],
             dynamic_res_scaler: crate::dynamic_res::DynamicResolutionScaler::new(
                 initial_params.dynamic_resolution_target_fps.max(24),
@@ -5742,7 +5742,10 @@ impl VulkanLiveRenderer {
 
     pub fn render_frame_headless(&mut self) -> Result<Vec<u8>, RenderError> {
         let empty_delta = egui::TexturesDelta::default();
-        self.render_frame_internal(1.0, &empty_delta, &[], None)?;
+        self.gi_cache.set_async_enabled(false);
+        let res = self.render_frame_internal(1.0, &empty_delta, &[], None);
+        self.gi_cache.set_async_enabled(true);
+        res?;
         let prev_fi = (self.frame_index + FRAMES_IN_FLIGHT - 1) % FRAMES_IN_FLIGHT;
         let fence = self.in_flight[prev_fi];
         unsafe {
@@ -13404,9 +13407,23 @@ fn build_uniforms_with_local_shadows_into(
         }
         scored_lights.push((i, influence));
     }
-    scored_lights.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     let effective_max_lights = (params.max_lights.clamp(4, MAX_LIGHTS as u32) as usize).min(MAX_LIGHTS);
-    scored_lights.truncate(effective_max_lights);
+    if scored_lights.len() <= effective_max_lights {
+        // Camera-independent priority ordering when all visible lights fit in budget so camera
+        // movement never swaps local shadow atlas tiles or triggers 2048x2048 shadow re-renders.
+        scored_lights.sort_unstable_by(|a, b| {
+            let la = &params.lights[a.0];
+            let lb = &params.lights[b.0];
+            let pa = la.intensity * la.range * la.range * if la.cast_shadows { 4.0 } else { 1.0 };
+            let pb = lb.intensity * lb.range * lb.range * if lb.cast_shadows { 4.0 } else { 1.0 };
+            pb.partial_cmp(&pa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    } else {
+        scored_lights.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        scored_lights.truncate(effective_max_lights);
+    }
 
     partitioned.clear();
     for &(src_idx, _) in scored_lights.iter() {

@@ -4850,6 +4850,14 @@ impl StudioHost {
             ambient_color: egi.ambient_color,
             probe_range: egi.probe_range.clamp(6.0, 64.0),
         };
+        params.render_scale = self.ui.settings.render_scale.clamp(0.5, 1.0);
+        if egi.performance_mode {
+            params.dynamic_resolution_enabled = true;
+            params.dynamic_resolution_target_fps = 55;
+            params.sharpen_strength = params.sharpen_strength.max(0.22);
+        } else {
+            params.dynamic_resolution_enabled = false;
+        }
         params.lens_distortion = if pp.lens_distortion_enabled {
             pp.lens_distortion.clamp(-1.0, 1.0)
         } else {

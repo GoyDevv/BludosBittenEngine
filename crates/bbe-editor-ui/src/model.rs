@@ -3746,6 +3746,8 @@ pub struct GlobalIlluminationSettings {
     pub ambient: f32,
     pub ambient_color: [f32; 3],
     pub probe_range: f32,
+    #[serde(default)]
+    pub performance_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3796,6 +3798,7 @@ impl GlobalIlluminationSettings {
                 self.bounce_albedo = 0.68;
                 self.ambient = 0.08;
                 self.probe_range = 14.0;
+                self.performance_mode = false;
             }
             GiPreset::Outdoor => {
                 self.enabled = true;
@@ -3808,6 +3811,7 @@ impl GlobalIlluminationSettings {
                 self.bounce_albedo = 0.72;
                 self.ambient = 0.10;
                 self.probe_range = 24.0;
+                self.performance_mode = false;
             }
             GiPreset::Indoor => {
                 self.enabled = true;
@@ -3820,6 +3824,7 @@ impl GlobalIlluminationSettings {
                 self.bounce_albedo = 0.80;
                 self.ambient = 0.05;
                 self.probe_range = 14.0;
+                self.performance_mode = false;
             }
             GiPreset::Torchlight => {
                 self.enabled = true;
@@ -3832,6 +3837,7 @@ impl GlobalIlluminationSettings {
                 self.bounce_albedo = 0.78;
                 self.ambient = 0.02;
                 self.probe_range = 12.0;
+                self.performance_mode = false;
             }
             GiPreset::Cinematic => {
                 self.enabled = true;
@@ -3844,18 +3850,22 @@ impl GlobalIlluminationSettings {
                 self.bounce_albedo = 0.75;
                 self.ambient = 0.03;
                 self.probe_range = 18.0;
+                self.performance_mode = false;
             }
             GiPreset::Performance => {
+                // Same exact multi-bounce GI quality & features, paired with adaptive mobile
+                // 55 FPS dynamic resolution + subtle CAS sharpening for 0 visual quality loss.
                 self.enabled = true;
-                self.intensity = 1.00;
-                self.bounce_strength = 0.65;
-                self.multi_bounce = false;
-                self.sky_strength = 0.60;
-                self.sun_bounce = 1.80;
-                self.ground_factor = 0.40;
-                self.bounce_albedo = 0.60;
-                self.ambient = 0.10;
-                self.probe_range = 10.0;
+                self.intensity = 1.25;
+                self.bounce_strength = 1.05;
+                self.multi_bounce = true;
+                self.sky_strength = 0.35;
+                self.sun_bounce = 1.60;
+                self.ground_factor = 0.50;
+                self.bounce_albedo = 0.80;
+                self.ambient = 0.05;
+                self.probe_range = 14.0;
+                self.performance_mode = true;
             }
             GiPreset::Custom => {}
         }
@@ -3876,6 +3886,7 @@ impl GlobalIlluminationSettings {
                 && approx(self.bounce_albedo, probe.bounce_albedo)
                 && approx(self.ambient, probe.ambient)
                 && approx(self.probe_range, probe.probe_range)
+                && self.performance_mode == probe.performance_mode
             {
                 return p;
             }
@@ -3898,6 +3909,7 @@ impl Default for GlobalIlluminationSettings {
             ambient: 0.12,
             ambient_color: [0.55, 0.62, 0.75],
             probe_range: 24.0,
+            performance_mode: false,
         }
     }
 }

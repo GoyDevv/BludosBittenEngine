@@ -1165,22 +1165,309 @@ pub fn solve_world_gi_volume(
 }
 
 
+enum AsyncGiJob {
+    Relight {
+        hash: u64,
+        grid: crate::voxel_gi::VoxelGiGrid,
+        gi: LiveGlobalIlluminationParams,
+        sky_sh: ShL2,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        lights: Vec<GiLightSample>,
+    },
+    Rebuild {
+        hash: u64,
+        geo_hash: u64,
+        gi: LiveGlobalIlluminationParams,
+        sky_sh: ShL2,
+        focus_center: Vec3,
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        surfaces: Vec<GiSurfaceSample>,
+        meshes: Vec<GiMeshInstance>,
+        lights: Vec<GiLightSample>,
+    },
+}
+
+enum AsyncGiResult {
+    Relight {
+        hash: u64,
+        radiance: Vec<Vec3>,
+        sh_l1_r: Vec<[f32; 4]>,
+        sh_l1_g: Vec<[f32; 4]>,
+        sh_l1_b: Vec<[f32; 4]>,
+        persistent_face_rad: Vec<[Vec3; 6]>,
+        probe_frame_index: u32,
+    },
+    Rebuild {
+        hash: u64,
+        geo_hash: u64,
+        grid: crate::voxel_gi::VoxelGiGrid,
+    },
+}
+
+struct AsyncGiState {
+    pending: Option<AsyncGiJob>,
+    completed: Option<AsyncGiResult>,
+    busy: bool,
+    shutdown: bool,
+}
+
+struct AsyncGiWorker {
+    shared: std::sync::Arc<(std::sync::Mutex<AsyncGiState>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AsyncGiWorker {
+    fn spawn() -> Self {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(AsyncGiState {
+                pending: None,
+                completed: None,
+                busy: false,
+                shutdown: false,
+            }),
+            std::sync::Condvar::new(),
+        ));
+        let bg = std::sync::Arc::clone(&shared);
+        let handle = std::thread::Builder::new()
+            .name("bbe-vxgi-worker".to_string())
+            .spawn(move || {
+                let (lock, cv) = &*bg;
+                loop {
+                    let job = {
+                        let mut st = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while st.pending.is_none() && !st.shutdown {
+                            st = match cv.wait(st) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        st.busy = true;
+                        st.pending.take()
+                    };
+
+                    let Some(job) = job else {
+                        continue;
+                    };
+
+                    let result = match job {
+                        AsyncGiJob::Relight {
+                            hash,
+                            mut grid,
+                            gi,
+                            sky_sh,
+                            sun_dir,
+                            sun_color,
+                            lights,
+                        } => {
+                            grid.relight_in_place(&gi, &sky_sh, sun_dir, sun_color, &lights);
+                            AsyncGiResult::Relight {
+                                hash,
+                                radiance: grid.radiance,
+                                sh_l1_r: grid.sh_l1_r,
+                                sh_l1_g: grid.sh_l1_g,
+                                sh_l1_b: grid.sh_l1_b,
+                                persistent_face_rad: grid.persistent_face_rad,
+                                probe_frame_index: grid.probe_frame_index,
+                            }
+                        }
+                        AsyncGiJob::Rebuild {
+                            hash,
+                            geo_hash,
+                            gi,
+                            sky_sh,
+                            focus_center,
+                            sun_dir,
+                            sun_color,
+                            surfaces,
+                            meshes,
+                            lights,
+                        } => {
+                            let grid = crate::voxel_gi::VoxelGiGrid::build_from_scene_with_meshes(
+                                &gi,
+                                &sky_sh,
+                                focus_center,
+                                sun_dir,
+                                sun_color,
+                                &surfaces,
+                                &meshes,
+                                &lights,
+                            );
+                            AsyncGiResult::Rebuild {
+                                hash,
+                                geo_hash,
+                                grid,
+                            }
+                        }
+                    };
+
+                    let mut st = match lock.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    st.completed = Some(result);
+                    st.busy = false;
+                    cv.notify_all();
+                }
+            })
+            .ok();
+        Self { shared, handle }
+    }
+
+    fn submit(&self, job: AsyncGiJob) {
+        let (lock, cv) = &*self.shared;
+        let mut st = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        // Latest-job coalescing: overwrite any unstarted job so rapid drags never queue a backlog.
+        st.pending = Some(job);
+        cv.notify_one();
+    }
+
+    fn try_take_completed(&self) -> Option<AsyncGiResult> {
+        let (lock, _) = &*self.shared;
+        let mut st = lock.try_lock().ok()?;
+        st.completed.take()
+    }
+
+    fn is_pending_or_busy(&self) -> bool {
+        let (lock, _) = &*self.shared;
+        let st = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        st.busy || st.pending.is_some()
+    }
+
+    fn wait_idle(&self) {
+        let (lock, cv) = &*self.shared;
+        let mut st = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        while st.busy || st.pending.is_some() {
+            st = match cv.wait(st) {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+        }
+    }
+}
+
+impl Drop for AsyncGiWorker {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.shared;
+            let mut st = match lock.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            st.shutdown = true;
+            st.pending = None;
+            cv.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Dirty-gated cache for the 3D Voxel GI probe volume so static scenes pay 0.00 ms CPU
-/// per frame and only re-voxelize/re-propagate when GI parameters, sun/sky, lights, or
-/// scene geometry actually change.
-#[derive(Clone, Debug, Default)]
+/// per frame, camera movement inside a room never triggers rebuilds, and dynamic light or
+/// geometry updates run asynchronously off the render thread with smooth real-life temporal
+/// transitions for BOTH diffuse L1 SH and specular radiance.
+#[derive(Default)]
 pub struct GiVolumeCache {
     last_hash: u64,
     last_geo_hash: u64,
+    submitted_hash: Option<u64>,
     generation: u64,
     cached: Option<GiProbeVolume>,
     cached_voxel_gpu: Option<crate::voxel_gi::VoxelGiVolumeGpu>,
     current_grid: Option<crate::voxel_gi::VoxelGiGrid>,
     target_radiance: Vec<Vec3>,
+    target_sh_l1_r: Vec<[f32; 4]>,
+    target_sh_l1_g: Vec<[f32; 4]>,
+    target_sh_l1_b: Vec<[f32; 4]>,
     temporal_settled: bool,
+    temporal_upload_accum: f32,
+    anchor_focus: Option<Vec3>,
+    async_enabled: bool,
+    worker: Option<AsyncGiWorker>,
+}
+
+impl Clone for GiVolumeCache {
+    fn clone(&self) -> Self {
+        Self {
+            last_hash: self.last_hash,
+            last_geo_hash: self.last_geo_hash,
+            submitted_hash: None,
+            generation: self.generation,
+            cached: self.cached.clone(),
+            cached_voxel_gpu: self.cached_voxel_gpu.clone(),
+            current_grid: self.current_grid.clone(),
+            target_radiance: self.target_radiance.clone(),
+            target_sh_l1_r: self.target_sh_l1_r.clone(),
+            target_sh_l1_g: self.target_sh_l1_g.clone(),
+            target_sh_l1_b: self.target_sh_l1_b.clone(),
+            temporal_settled: self.temporal_settled,
+            temporal_upload_accum: self.temporal_upload_accum,
+            anchor_focus: self.anchor_focus,
+            async_enabled: self.async_enabled,
+            worker: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for GiVolumeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GiVolumeCache")
+            .field("last_hash", &self.last_hash)
+            .field("last_geo_hash", &self.last_geo_hash)
+            .field("generation", &self.generation)
+            .field("temporal_settled", &self.temporal_settled)
+            .field("async_enabled", &self.async_enabled)
+            .finish()
+    }
 }
 
 impl GiVolumeCache {
+    /// Creates a cache with non-blocking background GI solving enabled (used by the live
+    /// Vulkan renderer so moving lights, objects, or sliders never stalls the frame loop).
+    pub fn new_async() -> Self {
+        Self {
+            async_enabled: true,
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    pub fn set_async_enabled(&mut self, enabled: bool) {
+        self.async_enabled = enabled;
+    }
+
+    #[inline]
+    pub fn is_async_job_pending(&self) -> bool {
+        self.worker
+            .as_ref()
+            .map_or(false, |w| w.is_pending_or_busy())
+    }
+
+    /// Blocks until any in-flight background GI job completes (useful in tests/exports).
+    pub fn wait_for_async_idle(&self) {
+        if let Some(w) = self.worker.as_ref() {
+            w.wait_idle();
+        }
+    }
+
     #[inline]
     pub fn generation(&self) -> u64 {
         self.generation
@@ -1194,6 +1481,54 @@ impl GiVolumeCache {
     #[inline]
     pub fn current_voxel_grid(&self) -> Option<&crate::voxel_gi::VoxelGiGrid> {
         self.current_grid.as_ref()
+    }
+
+    /// Computes a stable voxel-grid anchor point so moving/orbiting the camera inside a room
+    /// (whose geometry already fits inside `current_grid`) triggers ZERO voxel rebuilds, and
+    /// large open worlds use wide hysteresis (`35%` of `probe_range`) before recentering.
+    fn resolve_stable_focus(
+        &mut self,
+        gi: &LiveGlobalIlluminationParams,
+        focus_center: Vec3,
+        surfaces: &[GiSurfaceSample],
+        meshes: &[GiMeshInstance],
+    ) -> Vec3 {
+        if let (Some(grid), Some(anchor)) = (self.current_grid.as_ref(), self.anchor_focus) {
+            let mut smin = Vec3::splat(f32::INFINITY);
+            let mut smax = Vec3::splat(f32::NEG_INFINITY);
+            let mut has_geo = false;
+            for s in surfaces {
+                smin = smin.min(s.position - s.half_extents);
+                smax = smax.max(s.position + s.half_extents);
+                has_geo = true;
+            }
+            for m in meshes {
+                smin = smin.min(m.aabb_min);
+                smax = smax.max(m.aabb_max);
+                has_geo = true;
+            }
+            // If all scene geometry already lies within the current voxel grid, camera movement
+            // can never discover new geometry—keep the exact same grid anchor indefinitely!
+            if has_geo {
+                let pad = Vec3::splat(0.25);
+                if smin.x >= grid.grid_min.x - pad.x
+                    && smin.y >= grid.grid_min.y - pad.y
+                    && smin.z >= grid.grid_min.z - pad.z
+                    && smax.x <= grid.grid_max.x + pad.x
+                    && smax.y <= grid.grid_max.y + pad.y
+                    && smax.z <= grid.grid_max.z + pad.z
+                {
+                    return anchor;
+                }
+            }
+            // Open-world hysteresis: only recenter when moving > 35% of probe_range away.
+            let hyst = (gi.probe_range.clamp(6.0, 64.0) * 0.35).max(4.0);
+            if (focus_center - anchor).length_squared() < hyst * hyst {
+                return anchor;
+            }
+        }
+        self.anchor_focus = Some(focus_center);
+        focus_center
     }
 
     pub fn compute_hash(
@@ -1321,13 +1656,16 @@ impl GiVolumeCache {
         self.cached_voxel_gpu.as_ref()
     }
 
-    /// Real-time Voxel GI update with physical temporal radiance accumulation & decay.
+    /// Real-time Voxel GI update with non-blocking async solving and physical temporal
+    /// radiance + diffuse L1 SH accumulation & decay.
     ///
     /// - When `dt > 0.0` and a previous grid exists, turning lights ON smoothly builds up
-    ///   indirect bounces (`tau_rise = 0.22s`) and turning lights OFF smoothly decays the
-    ///   indirect radiosity glow (`tau_decay = 0.48s`) instead of snapping in a single frame.
-    /// - When the grid bounds shift (camera moves to a new block), previous voxel radiance is
-    ///   trilinearly reprojected into the new grid so there is no pop.
+    ///   indirect bounces (`tau_rise = 0.14s`) and turning lights OFF smoothly decays BOTH
+    ///   diffuse L1 SH and specular radiosity (`tau_decay = 0.34s..0.66s` scaled by local
+    ///   surface albedo) instead of snapping in a single frame.
+    /// - When `async_enabled` is true (live rendering), relights and geometry rebuilds run on
+    ///   a dedicated background worker thread with latest-job coalescing so the render thread
+    ///   NEVER freezes when moving lights, objects, or sliders.
     /// - Once converged (`max_delta < 1.5e-3`), `temporal_settled` flips to `true` and static
     ///   scenes pay 0.00 ms CPU / 0 GPU uploads until something changes again.
     #[allow(clippy::too_many_arguments)]
@@ -1370,10 +1708,77 @@ impl GiVolumeCache {
         lights: &[GiLightSample],
         dt: f32,
     ) -> (&crate::voxel_gi::VoxelGiVolumeGpu, bool) {
+        let mut force_pack = false;
+
+        // 1. Poll any completed background GI solve without blocking the render thread.
+        if let Some(completed) = self
+            .worker
+            .as_ref()
+            .and_then(|w| w.try_take_completed())
+        {
+            match completed {
+                AsyncGiResult::Relight {
+                    hash: res_hash,
+                    radiance,
+                    sh_l1_r,
+                    sh_l1_g,
+                    sh_l1_b,
+                    persistent_face_rad,
+                    probe_frame_index,
+                } => {
+                    if let Some(grid) = self.current_grid.as_mut() {
+                        grid.persistent_face_rad = persistent_face_rad;
+                        grid.probe_frame_index = probe_frame_index;
+                    }
+                    self.target_radiance = radiance;
+                    self.target_sh_l1_r = sh_l1_r;
+                    self.target_sh_l1_g = sh_l1_g;
+                    self.target_sh_l1_b = sh_l1_b;
+                    self.last_hash = res_hash;
+                    if self.submitted_hash == Some(res_hash) {
+                        self.submitted_hash = None;
+                    }
+                    self.temporal_settled = false;
+                    force_pack = true;
+                }
+                AsyncGiResult::Rebuild {
+                    hash: res_hash,
+                    geo_hash: res_geo_hash,
+                    mut grid,
+                } => {
+                    let t_rad = grid.radiance.clone();
+                    let t_r = grid.sh_l1_r.clone();
+                    let t_g = grid.sh_l1_g.clone();
+                    let t_b = grid.sh_l1_b.clone();
+                    if let Some(prev_grid) = self.current_grid.as_ref() {
+                        grid.seed_radiance_from_previous(prev_grid);
+                        self.temporal_settled = false;
+                    } else {
+                        self.temporal_settled = true;
+                    }
+                    self.current_grid = Some(grid);
+                    self.target_radiance = t_rad;
+                    self.target_sh_l1_r = t_r;
+                    self.target_sh_l1_g = t_g;
+                    self.target_sh_l1_b = t_b;
+                    self.last_hash = res_hash;
+                    self.last_geo_hash = res_geo_hash;
+                    if self.submitted_hash == Some(res_hash) {
+                        self.submitted_hash = None;
+                    }
+                    force_pack = true;
+                }
+            }
+        }
+
+        // 2. Resolve stable focus with scene-bounds & open-world hysteresis so camera movement
+        //    inside a room NEVER triggers a voxel rebuild.
+        let stable_focus = self.resolve_stable_focus(gi, focus_center, surfaces, meshes);
+
         let hash = Self::compute_hash_with_meshes(
             gi,
             sky_sh,
-            focus_center,
+            stable_focus,
             sun_dir,
             sun_color,
             surfaces,
@@ -1391,9 +1796,9 @@ impl GiVolumeCache {
                 mix(h, (f * 1000.0).round() as i64 as u64);
             };
             mix_f(&mut gh, gi.probe_range);
-            mix(&mut gh, (focus_center.x * 0.25).round() as i64 as u64);
-            mix(&mut gh, (focus_center.y * 0.25).round() as i64 as u64);
-            mix(&mut gh, (focus_center.z * 0.25).round() as i64 as u64);
+            mix(&mut gh, (stable_focus.x * 0.25).round() as i64 as u64);
+            mix(&mut gh, (stable_focus.y * 0.25).round() as i64 as u64);
+            mix(&mut gh, (stable_focus.z * 0.25).round() as i64 as u64);
             mix(&mut gh, surfaces.len() as u64);
             for s in surfaces {
                 mix_f(&mut gh, s.position.x);
@@ -1428,32 +1833,78 @@ impl GiVolumeCache {
             }
             gh
         };
-        let scene_dirty = self.current_grid.is_none() || self.last_hash != hash;
-        if !scene_dirty && self.temporal_settled && self.cached_voxel_gpu.is_some() {
+
+        let needs_solve = self.current_grid.is_none()
+            || (self.last_hash != hash && self.submitted_hash != Some(hash));
+
+        if !needs_solve && self.temporal_settled && !force_pack && self.cached_voxel_gpu.is_some() {
             return (self.cached_voxel_gpu.as_ref().unwrap(), false);
         }
 
-        if scene_dirty {
+        if needs_solve {
             let can_fast_relight = self.current_grid.is_some() && self.last_geo_hash == geo_hash;
-            if can_fast_relight {
-                // Fast dynamic-light path (e.g. moving/flickering torches, lamps, sun, GI tweaks):
-                // skips geometry voxelization completely and re-injects lighting in-place.
+            let use_async = self.async_enabled && dt > 1e-5 && self.current_grid.is_some();
+
+            if use_async {
+                let worker = self.worker.get_or_insert_with(AsyncGiWorker::spawn);
+                if can_fast_relight {
+                    let grid_clone = self.current_grid.as_ref().unwrap().clone();
+                    worker.submit(AsyncGiJob::Relight {
+                        hash,
+                        grid: grid_clone,
+                        gi: *gi,
+                        sky_sh: *sky_sh,
+                        sun_dir,
+                        sun_color,
+                        lights: lights.to_vec(),
+                    });
+                } else {
+                    worker.submit(AsyncGiJob::Rebuild {
+                        hash,
+                        geo_hash,
+                        gi: *gi,
+                        sky_sh: *sky_sh,
+                        focus_center: stable_focus,
+                        sun_dir,
+                        sun_color,
+                        surfaces: surfaces.to_vec(),
+                        meshes: meshes.to_vec(),
+                        lights: lights.to_vec(),
+                    });
+                }
+                self.submitted_hash = Some(hash);
+            } else if can_fast_relight {
+                // Synchronous fast dynamic-light path (used for dt == 0 / deterministic tests).
                 let grid = self.current_grid.as_mut().unwrap();
                 let prev_rad = grid.radiance.clone();
+                let prev_r = grid.sh_l1_r.clone();
+                let prev_g = grid.sh_l1_g.clone();
+                let prev_b = grid.sh_l1_b.clone();
                 grid.relight_in_place(gi, sky_sh, sun_dir, sun_color, lights);
                 let target_rad = grid.radiance.clone();
+                let target_r = grid.sh_l1_r.clone();
+                let target_g = grid.sh_l1_g.clone();
+                let target_b = grid.sh_l1_b.clone();
                 if dt > 1e-5 {
                     grid.radiance = prev_rad;
+                    grid.sh_l1_r = prev_r;
+                    grid.sh_l1_g = prev_g;
+                    grid.sh_l1_b = prev_b;
                     self.temporal_settled = false;
                 } else {
                     self.temporal_settled = true;
                 }
                 self.target_radiance = target_rad;
+                self.target_sh_l1_r = target_r;
+                self.target_sh_l1_g = target_g;
+                self.target_sh_l1_b = target_b;
+                self.last_hash = hash;
+                force_pack = true;
             } else {
                 let mut next_grid = crate::voxel_gi::VoxelGiGrid::build_from_scene_with_meshes(
                     gi,
                     sky_sh,
-                    focus_center,
+                    stable_focus,
                     sun_dir,
                     sun_color,
                     surfaces,
@@ -1461,6 +1912,9 @@ impl GiVolumeCache {
                     lights,
                 );
                 let target_rad = next_grid.radiance.clone();
+                let target_r = next_grid.sh_l1_r.clone();
+                let target_g = next_grid.sh_l1_g.clone();
+                let target_b = next_grid.sh_l1_b.clone();
                 if dt > 1e-5 {
                     if let Some(prev_grid) = self.current_grid.as_ref() {
                         next_grid.seed_radiance_from_previous(prev_grid);
@@ -1473,20 +1927,55 @@ impl GiVolumeCache {
                 }
                 self.current_grid = Some(next_grid);
                 self.target_radiance = target_rad;
+                self.target_sh_l1_r = target_r;
+                self.target_sh_l1_g = target_g;
+                self.target_sh_l1_b = target_b;
                 self.last_geo_hash = geo_hash;
+                self.last_hash = hash;
+                force_pack = true;
             }
-            self.last_hash = hash;
         }
 
+        // 3. Advance smooth real-life temporal integration for BOTH diffuse L1 SH and specular.
+        let mut stepped = false;
         if !self.temporal_settled {
             if let Some(grid) = self.current_grid.as_mut() {
-                let max_delta = grid.step_temporal_radiance(&self.target_radiance, dt.max(1.0 / 240.0));
+                let max_delta = grid.step_temporal_all(
+                    &self.target_radiance,
+                    &self.target_sh_l1_r,
+                    &self.target_sh_l1_g,
+                    &self.target_sh_l1_b,
+                    dt.max(1.0 / 240.0),
+                );
+                stepped = true;
                 if max_delta < 1.5e-3 {
                     grid.radiance.copy_from_slice(&self.target_radiance);
+                    grid.sh_l1_r.copy_from_slice(&self.target_sh_l1_r);
+                    grid.sh_l1_g.copy_from_slice(&self.target_sh_l1_g);
+                    grid.sh_l1_b.copy_from_slice(&self.target_sh_l1_b);
                     self.temporal_settled = true;
+                    force_pack = true;
                 }
             }
         }
+
+        if !force_pack && !stepped && self.cached_voxel_gpu.is_some() {
+            return (self.cached_voxel_gpu.as_ref().unwrap(), false);
+        }
+
+        // During live async temporal fade, pace 3D texture re-packs to ~30 Hz (unless settled
+        // or fresh target arrived) to halve GPU upload bandwidth while keeping transitions silky.
+        if self.async_enabled
+            && !force_pack
+            && !self.temporal_settled
+            && self.cached_voxel_gpu.is_some()
+        {
+            self.temporal_upload_accum += dt.max(0.0);
+            if self.temporal_upload_accum < (1.0 / 30.0) {
+                return (self.cached_voxel_gpu.as_ref().unwrap(), false);
+            }
+        }
+        self.temporal_upload_accum = 0.0;
 
         let grid = self.current_grid.as_ref().unwrap();
         if let Some(vgpu) = self.cached_voxel_gpu.as_mut() {

@@ -1354,17 +1354,19 @@ fn trace_voxel_cone(
         }
         let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
         let a_raw = clamp(s.a, 0.0, 1.0);
-        let kernel_w = voxel_size * exp2(mip);
-        let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
-        let occ_gain = select(1.65, 3.2, a_raw > 0.35);
-        let a_s = 1.0 - pow(1.0 - a_raw, overlap * occ_gain);
-        let rad_scale = select(0.0, a_s / max(a_raw, 1e-4), a_raw > 1e-4);
-        let weight = 1.0 - alpha;
-        radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
-        alpha = alpha + weight * a_s;
-        if (t < ao_dist) {
-            let falloff = 1.0 - t / ao_dist;
-            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.55);
+        if (a_raw > 1e-4) {
+            let kernel_w = voxel_size * exp2(mip);
+            let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
+            let occ_gain = select(1.65, 3.2, a_raw > 0.35);
+            let a_s = 1.0 - pow(1.0 - a_raw, overlap * occ_gain);
+            let rad_scale = a_s / a_raw;
+            let weight = 1.0 - alpha;
+            radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
+            alpha = alpha + weight * a_s;
+            if (t < ao_dist) {
+                let falloff = 1.0 - t / ao_dist;
+                near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.55);
+            }
         }
         t = t + step_len;
     }
@@ -1406,36 +1408,29 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (1.0 / 3.0), uvw_c.z), 0.0);
     let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (2.0 / 3.0), uvw_c.z), 0.0);
 
-    // Geomerics analytical non-negative L1 SH irradiance (eliminates Gibbs negative ringing
-    // when a bright window behind/beside a surface would otherwise cancel positive room bounce)
-    let r0_r = max(sh_r.x, 0.0);
+    // Vectorized Geomerics analytical non-negative L1 SH irradiance (eliminates Gibbs negative
+    // ringing with zero scalar sqrt/div overhead on mobile GPUs).
+    let r0 = max(vec3<f32>(sh_r.x, sh_g.x, sh_b.x), vec3<f32>(0.0));
     let r1_r = sh_r.yzw * 0.5;
-    let r1_len_r = length(r1_r);
-    let r_len_r = min(r1_len_r / max(r0_r, 1e-5), 1.0);
-    let q_r = 0.5 * (1.0 + dot(r1_r / max(r1_len_r, 1e-5), normal));
-    let p_r = 1.0 + 2.0 * r_len_r;
-    let a_r = (1.0 - r_len_r) / (1.0 + r_len_r);
-    let f_r = select(0.0, r0_r * (a_r + (1.0 - a_r) * (p_r + 1.0) * pow(max(q_r, 0.0), p_r)), r0_r > 1e-5);
-
-    let r0_g = max(sh_g.x, 0.0);
     let r1_g = sh_g.yzw * 0.5;
-    let r1_len_g = length(r1_g);
-    let r_len_g = min(r1_len_g / max(r0_g, 1e-5), 1.0);
-    let q_g = 0.5 * (1.0 + dot(r1_g / max(r1_len_g, 1e-5), normal));
-    let p_g = 1.0 + 2.0 * r_len_g;
-    let a_g = (1.0 - r_len_g) / (1.0 + r_len_g);
-    let f_g = select(0.0, r0_g * (a_g + (1.0 - a_g) * (p_g + 1.0) * pow(max(q_g, 0.0), p_g)), r0_g > 1e-5);
-
-    let r0_b = max(sh_b.x, 0.0);
     let r1_b = sh_b.yzw * 0.5;
-    let r1_len_b = length(r1_b);
-    let r_len_b = min(r1_len_b / max(r0_b, 1e-5), 1.0);
-    let q_b = 0.5 * (1.0 + dot(r1_b / max(r1_len_b, 1e-5), normal));
-    let p_b = 1.0 + 2.0 * r_len_b;
-    let a_b = (1.0 - r_len_b) / (1.0 + r_len_b);
-    let f_b = select(0.0, r0_b * (a_b + (1.0 - a_b) * (p_b + 1.0) * pow(max(q_b, 0.0), p_b)), r0_b > 1e-5);
-
-    let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength);
+    let r1_len2 = vec3<f32>(dot(r1_r, r1_r), dot(r1_g, r1_g), dot(r1_b, r1_b));
+    let inv_r1_len = inverseSqrt(max(r1_len2, vec3<f32>(1e-10)));
+    let r1_len = r1_len2 * inv_r1_len;
+    let r_len = min(r1_len / max(r0, vec3<f32>(1e-5)), vec3<f32>(1.0));
+    let q = vec3<f32>(
+        dot(r1_r, normal) * inv_r1_len.x,
+        dot(r1_g, normal) * inv_r1_len.y,
+        dot(r1_b, normal) * inv_r1_len.z,
+    ) * 0.5 + vec3<f32>(0.5);
+    let p = vec3<f32>(1.0) + 2.0 * r_len;
+    let a = (vec3<f32>(1.0) - r_len) / (vec3<f32>(1.0) + r_len);
+    let f_rgb = select(
+        vec3<f32>(0.0),
+        r0 * (a + (vec3<f32>(1.0) - a) * (p + vec3<f32>(1.0)) * pow(max(q, vec3<f32>(0.0)), p)),
+        r0 > vec3<f32>(1e-5),
+    );
+    let sh_irr = f_rgb * (3.14159265 * bounce_strength);
 
     let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let irr = mix(sky_fallback, sh_irr, w_bounds) * intensity;
@@ -3003,17 +2998,19 @@ fn trace_voxel_cone(
         }
         let s = textureSampleLevel(voxel_gi_tex, voxel_gi_sampler, uvw, mip);
         let a_raw = clamp(s.a, 0.0, 1.0);
-        let kernel_w = voxel_size * exp2(mip);
-        let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
-        let occ_gain = select(1.65, 3.2, a_raw > 0.35);
-        let a_s = 1.0 - pow(1.0 - a_raw, overlap * occ_gain);
-        let rad_scale = select(0.0, a_s / max(a_raw, 1e-4), a_raw > 1e-4);
-        let weight = 1.0 - alpha;
-        radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
-        alpha = alpha + weight * a_s;
-        if (t < ao_dist) {
-            let falloff = 1.0 - t / ao_dist;
-            near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.55);
+        if (a_raw > 1e-4) {
+            let kernel_w = voxel_size * exp2(mip);
+            let overlap = clamp(step_len / max(kernel_w, voxel_size), 0.16, 1.0);
+            let occ_gain = select(1.65, 3.2, a_raw > 0.35);
+            let a_s = 1.0 - pow(1.0 - a_raw, overlap * occ_gain);
+            let rad_scale = a_s / a_raw;
+            let weight = 1.0 - alpha;
+            radiance = radiance + weight * max(s.rgb, vec3<f32>(0.0)) * rad_scale;
+            alpha = alpha + weight * a_s;
+            if (t < ao_dist) {
+                let falloff = 1.0 - t / ao_dist;
+                near_occ = min(1.0, near_occ + (1.0 - near_occ) * a_raw * falloff * overlap * 1.55);
+            }
         }
         t = t + step_len;
     }
@@ -3055,36 +3052,29 @@ fn eval_vxgi_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec4<f32> {
     let sh_g = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (1.0 / 3.0), uvw_c.z), 0.0);
     let sh_b = textureSampleLevel(voxel_sh_tex, voxel_gi_sampler, vec3<f32>(uvw_c.x, vy + (2.0 / 3.0), uvw_c.z), 0.0);
 
-    // Geomerics analytical non-negative L1 SH irradiance (eliminates Gibbs negative ringing
-    // when a bright window behind/beside a surface would otherwise cancel positive room bounce)
-    let r0_r = max(sh_r.x, 0.0);
+    // Vectorized Geomerics analytical non-negative L1 SH irradiance (eliminates Gibbs negative
+    // ringing with zero scalar sqrt/div overhead on mobile GPUs).
+    let r0 = max(vec3<f32>(sh_r.x, sh_g.x, sh_b.x), vec3<f32>(0.0));
     let r1_r = sh_r.yzw * 0.5;
-    let r1_len_r = length(r1_r);
-    let r_len_r = min(r1_len_r / max(r0_r, 1e-5), 1.0);
-    let q_r = 0.5 * (1.0 + dot(r1_r / max(r1_len_r, 1e-5), normal));
-    let p_r = 1.0 + 2.0 * r_len_r;
-    let a_r = (1.0 - r_len_r) / (1.0 + r_len_r);
-    let f_r = select(0.0, r0_r * (a_r + (1.0 - a_r) * (p_r + 1.0) * pow(max(q_r, 0.0), p_r)), r0_r > 1e-5);
-
-    let r0_g = max(sh_g.x, 0.0);
     let r1_g = sh_g.yzw * 0.5;
-    let r1_len_g = length(r1_g);
-    let r_len_g = min(r1_len_g / max(r0_g, 1e-5), 1.0);
-    let q_g = 0.5 * (1.0 + dot(r1_g / max(r1_len_g, 1e-5), normal));
-    let p_g = 1.0 + 2.0 * r_len_g;
-    let a_g = (1.0 - r_len_g) / (1.0 + r_len_g);
-    let f_g = select(0.0, r0_g * (a_g + (1.0 - a_g) * (p_g + 1.0) * pow(max(q_g, 0.0), p_g)), r0_g > 1e-5);
-
-    let r0_b = max(sh_b.x, 0.0);
     let r1_b = sh_b.yzw * 0.5;
-    let r1_len_b = length(r1_b);
-    let r_len_b = min(r1_len_b / max(r0_b, 1e-5), 1.0);
-    let q_b = 0.5 * (1.0 + dot(r1_b / max(r1_len_b, 1e-5), normal));
-    let p_b = 1.0 + 2.0 * r_len_b;
-    let a_b = (1.0 - r_len_b) / (1.0 + r_len_b);
-    let f_b = select(0.0, r0_b * (a_b + (1.0 - a_b) * (p_b + 1.0) * pow(max(q_b, 0.0), p_b)), r0_b > 1e-5);
-
-    let sh_irr = vec3<f32>(f_r, f_g, f_b) * (3.14159265 * bounce_strength);
+    let r1_len2 = vec3<f32>(dot(r1_r, r1_r), dot(r1_g, r1_g), dot(r1_b, r1_b));
+    let inv_r1_len = inverseSqrt(max(r1_len2, vec3<f32>(1e-10)));
+    let r1_len = r1_len2 * inv_r1_len;
+    let r_len = min(r1_len / max(r0, vec3<f32>(1e-5)), vec3<f32>(1.0));
+    let q = vec3<f32>(
+        dot(r1_r, normal) * inv_r1_len.x,
+        dot(r1_g, normal) * inv_r1_len.y,
+        dot(r1_b, normal) * inv_r1_len.z,
+    ) * 0.5 + vec3<f32>(0.5);
+    let p = vec3<f32>(1.0) + 2.0 * r_len;
+    let a = (vec3<f32>(1.0) - r_len) / (vec3<f32>(1.0) + r_len);
+    let f_rgb = select(
+        vec3<f32>(0.0),
+        r0 * (a + (vec3<f32>(1.0) - a) * (p + vec3<f32>(1.0)) * pow(max(q, vec3<f32>(0.0)), p)),
+        r0 > vec3<f32>(1e-5),
+    );
+    let sh_irr = f_rgb * (3.14159265 * bounce_strength);
 
     let sky_fallback = eval_sh_irradiance(normal) * (0.16 * sky_strength);
     let irr = mix(sky_fallback, sh_irr, w_bounds) * intensity;
