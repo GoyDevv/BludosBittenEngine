@@ -87,6 +87,17 @@ pub const VOXEL_MIP_LEVELS: u32 = 5;
 pub const VOXEL_SH_ATLAS_HEIGHT: usize = VOXEL_DIM_Y * 3;
 pub const VOXEL_SH_ATLAS_COUNT: usize = VOXEL_DIM_X * VOXEL_SH_ATLAS_HEIGHT * VOXEL_DIM_Z;
 
+/// Compute the background thread budget for CPU voxel GI passes.
+/// Always reserves at least half of the system's cores for the main UI / Vulkan
+/// render thread and OS compositor so live GI updates never stutter the app.
+#[inline]
+fn gi_worker_threads() -> usize {
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    (cores / 2).clamp(1, 4)
+}
+
 #[derive(Clone, Debug)]
 pub struct VoxelMipLevel {
     pub width: u32,
@@ -928,10 +939,7 @@ impl VoxelGiGrid {
         }
 
         if !surface_voxels.is_empty() {
-            let direct_threads = std::thread::available_parallelism()
-                .map(|t| t.get())
-                .unwrap_or(1)
-                .clamp(1, 8);
+            let direct_threads = gi_worker_threads();
             let sv_chunk = (surface_voxels.len() + direct_threads - 1) / direct_threads;
             let grid_ref: &Self = &*grid;
             let face_sky_in: &[[f32; 6]] = &face_sky_vis;
@@ -1075,7 +1083,7 @@ impl VoxelGiGrid {
         //    and strict energy conservation (rho <= 0.90 => spectral radius < 1, never explodes).
         let is_cold_bounce = grid.probe_frame_index == 0;
         let bounces = if gi.multi_bounce {
-            if is_cold_bounce { 8 } else { 3 }
+            if is_cold_bounce { 8 } else { 1 }
         } else {
             1
         };
@@ -1093,6 +1101,7 @@ impl VoxelGiGrid {
             dgx: f32,
             dgy: f32,
             dgz: f32,
+            step_world: f32,
             weight: f32,
             fx: usize,
             fy: usize,
@@ -1115,7 +1124,7 @@ impl VoxelGiGrid {
         const BOUNCE_RAYS: usize = 16;
         let inv_br = 1.0 / (BOUNCE_RAYS as f32);
         let mut face_bounce_dirs = [[[PrecompBounceDir {
-            dgx: 0.0, dgy: 0.0, dgz: 0.0, weight: inv_br,
+            dgx: 0.0, dgy: 0.0, dgz: 0.0, step_world: bounce_step, weight: inv_br,
             fx: 0, fy: 2, fz: 4, wx: 0.0, wy: 1.0, wz: 0.0,
         }; BOUNCE_RAYS]; 4]; 6];
         for f in 0..6 {
@@ -1135,10 +1144,17 @@ impl VoxelGiGrid {
                     let dir = (n * z_hemi + t_vec * (r_disk * phi.cos()) + b_vec * (r_disk * phi.sin()))
                         .normalize_or_zero();
                     let (fx, fy, fz, wx, wy, wz) = make_face_weights(dir);
+                    let max_grid_rate = (dir.x * inv_vs.x)
+                        .abs()
+                        .max((dir.y * inv_vs.y).abs())
+                        .max((dir.z * inv_vs.z).abs())
+                        .max(1e-5);
+                    let step_world = (0.95 / max_grid_rate).max(0.08);
                     face_bounce_dirs[f][rot][k] = PrecompBounceDir {
-                        dgx: dir.x * bounce_step * inv_vs.x,
-                        dgy: dir.y * bounce_step * inv_vs.y,
-                        dgz: dir.z * bounce_step * inv_vs.z,
+                        dgx: dir.x * step_world * inv_vs.x,
+                        dgy: dir.y * step_world * inv_vs.y,
+                        dgz: dir.z * step_world * inv_vs.z,
+                        step_world,
                         weight: inv_br,
                         fx, fy, fz, wx, wy, wz,
                     };
@@ -1169,11 +1185,9 @@ impl VoxelGiGrid {
             direct_face_rad.clone()
         };
         let mut next_face_rad = vec![[Vec3::ZERO; 6]; VOXEL_COUNT];
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8);
+        let num_threads = gi_worker_threads();
 
+        let grid_frame_idx = grid.probe_frame_index as usize;
         for _ in 0..bounces {
             let opacity_ref = &grid.opacity;
             let albedo_ref = &grid.albedo;
@@ -1205,12 +1219,17 @@ impl VoxelGiGrid {
                                         let origin = pos + n * (voxel_size * 0.95);
                                         let g0 = (origin - g_min) * inv_vs;
                                         let mut gathered = Vec3::ZERO;
-                                        for bd in &dirs_ref[f][rot] {
+                                        let br_stride = if is_cold_bounce { 1 } else { 2 };
+                                        let br_w_scale = br_stride as f32;
+                                        let mut bk = if is_cold_bounce { 0 } else { grid_frame_idx & 1 };
+                                        while bk < BOUNCE_RAYS {
+                                            let bd = &dirs_ref[f][rot][bk];
+                                            bk += br_stride;
                                             let mut gx = g0.x + bd.dgx * 0.5;
                                             let mut gy = g0.y + bd.dgy * 0.5;
                                             let mut gz = g0.z + bd.dgz * 0.5;
-                                            let mut t = bounce_step * 0.5;
-                                            for step_k in 0..96 {
+                                            let mut t = bd.step_world * 0.5;
+                                            for step_k in 0..72 {
                                                 if t >= bounce_max_dist
                                                     || gx < 0.0
                                                     || gy < 0.0
@@ -1228,14 +1247,14 @@ impl VoxelGiGrid {
                                                     let hit_rad = cur_ref[hi][bd.fx] * bd.wx
                                                         + cur_ref[hi][bd.fy] * bd.wy
                                                         + cur_ref[hi][bd.fz] * bd.wz;
-                                                    gathered += hit_rad * bd.weight;
+                                                    gathered += hit_rad * (bd.weight * br_w_scale);
                                                     break;
                                                 }
-                                                let stride = if step_k < 24 { 1.0 } else { 1.5 };
+                                                let stride = if step_k < 16 { 1.0 } else { 1.5 };
                                                 gx += bd.dgx * stride;
                                                 gy += bd.dgy * stride;
                                                 gz += bd.dgz * stride;
-                                                t += bounce_step * stride;
+                                                t += bd.step_world * stride;
                                             }
                                         }
                                         let bounce_in = alb * gathered * bounce_rho;
@@ -1271,12 +1290,17 @@ impl VoxelGiGrid {
                         let origin = pos + n * (voxel_size * 0.95);
                         let g0 = (origin - g_min) * inv_vs;
                         let mut gathered = Vec3::ZERO;
-                        for bd in &dirs_ref[f][rot] {
+                        let br_stride = if is_cold_bounce { 1 } else { 2 };
+                        let br_w_scale = br_stride as f32;
+                        let mut bk = if is_cold_bounce { 0 } else { grid_frame_idx & 1 };
+                        while bk < BOUNCE_RAYS {
+                            let bd = &dirs_ref[f][rot][bk];
+                            bk += br_stride;
                             let mut gx = g0.x + bd.dgx * 0.5;
                             let mut gy = g0.y + bd.dgy * 0.5;
                             let mut gz = g0.z + bd.dgz * 0.5;
-                            let mut t = bounce_step * 0.5;
-                            for step_k in 0..96 {
+                            let mut t = bd.step_world * 0.5;
+                            for step_k in 0..72 {
                                 if t >= bounce_max_dist
                                     || gx < 0.0
                                     || gy < 0.0
@@ -1294,14 +1318,14 @@ impl VoxelGiGrid {
                                     let hit_rad = cur_ref[hi][bd.fx] * bd.wx
                                         + cur_ref[hi][bd.fy] * bd.wy
                                         + cur_ref[hi][bd.fz] * bd.wz;
-                                    gathered += hit_rad * bd.weight;
+                                    gathered += hit_rad * (bd.weight * br_w_scale);
                                     break;
                                 }
-                                let stride = if step_k < 24 { 1.0 } else { 1.5 };
+                                let stride = if step_k < 16 { 1.0 } else { 1.5 };
                                 gx += bd.dgx * stride;
                                 gy += bd.dgy * stride;
                                 gz += bd.dgz * stride;
-                                t += bounce_step * stride;
+                                t += bd.step_world * stride;
                             }
                         }
                         let bounce_in = alb * gathered * bounce_rho;
@@ -1359,12 +1383,12 @@ impl VoxelGiGrid {
             let rem = i / VOXEL_DIM_X;
             let sy = rem % VOXEL_DIM_Y;
             let sz = rem / VOXEL_DIM_Y;
-            let x0 = sx.saturating_sub(3);
-            let x1 = (sx + 3).min(VOXEL_DIM_X - 1);
-            let y0 = sy.saturating_sub(3);
-            let y1 = (sy + 3).min(VOXEL_DIM_Y - 1);
-            let z0 = sz.saturating_sub(3);
-            let z1 = (sz + 3).min(VOXEL_DIM_Z - 1);
+            let x0 = sx.saturating_sub(1);
+            let x1 = (sx + 1).min(VOXEL_DIM_X - 1);
+            let y0 = sy.saturating_sub(1);
+            let y1 = (sy + 1).min(VOXEL_DIM_Y - 1);
+            let z0 = sz.saturating_sub(1);
+            let z1 = (sz + 1).min(VOXEL_DIM_Z - 1);
             for zz in z0..=z1 {
                 for yy in y0..=y1 {
                     let row = (zz * VOXEL_DIM_Y + yy) * VOXEL_DIM_X;
@@ -1417,11 +1441,10 @@ impl VoxelGiGrid {
         }
 
         let is_cold = grid.probe_frame_index == 0;
-        let fib_n: usize = if is_cold { 48 } else { 32 };
+        let fib_n: usize = if is_cold { 48 } else { 8 };
         let phi_offset = (grid.probe_frame_index as f32) * 2.399_963_2;
         let inv_n = 1.0 / (fib_n as f32);
         let probe_max_dist = (max_diag * 0.70).clamp(4.0, 26.0);
-        let probe_step = (voxel_size.x.min(voxel_size.y).min(voxel_size.z) * 0.90).max(0.07);
         let inv_pi = std::f32::consts::FRAC_1_PI;
         let sky_scale = gi.sky_strength.clamp(0.0, 2.0) * 0.16 * inv_pi;
 
@@ -1431,6 +1454,7 @@ impl VoxelGiGrid {
             dgx: f32,
             dgy: f32,
             dgz: f32,
+            step_world: f32,
             fx: usize,
             fy: usize,
             fz: usize,
@@ -1459,11 +1483,18 @@ impl VoxelGiGrid {
                 } else {
                     Vec3::ZERO
                 };
+                let max_grid_rate = (dir.x * inv_vs.x)
+                    .abs()
+                    .max((dir.y * inv_vs.y).abs())
+                    .max((dir.z * inv_vs.z).abs())
+                    .max(1e-5);
+                let step_world = (0.92 / max_grid_rate).max(0.07);
                 fib_ray_sets[rot].push(PrecompProbeRay {
                     dir,
-                    dgx: dir.x * probe_step * inv_vs.x,
-                    dgy: dir.y * probe_step * inv_vs.y,
-                    dgz: dir.z * probe_step * inv_vs.z,
+                    dgx: dir.x * step_world * inv_vs.x,
+                    dgy: dir.y * step_world * inv_vs.y,
+                    dgz: dir.z * step_world * inv_vs.z,
+                    step_world,
                     fx, fy, fz, wx, wy, wz,
                     sky_rad,
                     is_upper: dir.y > 0.05,
@@ -1519,13 +1550,17 @@ impl VoxelGiGrid {
                                     continue;
                                 }
                                 let is_near = near_ref[i];
-                                if !is_near && ((x | y | z) & 1) != 0 {
+                                if !is_near {
+                                    if ((x | y | z) & 1) != 0 {
+                                        continue;
+                                    }
+                                } else if !is_cold && ((x ^ y ^ z) & 1) != 0 {
                                     continue;
                                 }
                                 let gx0 = x as f32 + 0.5;
                                 let ray_set_idx = (x.wrapping_mul(3) ^ y.wrapping_mul(5) ^ z.wrapping_mul(7)) & 3;
                                 let rays_ref = &ray_sets_ref[ray_set_idx];
-                                let ray_step_stride = if is_near { 1 } else { 2 };
+                                let ray_step_stride = if is_near || !is_cold { 1 } else { 2 };
                                 let used_rays = (rays_ref.len() + ray_step_stride - 1) / ray_step_stride;
                                 let w0 = 1.0 / (used_rays as f32);
                                 let w1 = 2.0 * w0;
@@ -1542,11 +1577,11 @@ impl VoxelGiGrid {
                                     let mut gx = gx0 + ray.dgx * 0.65;
                                     let mut gy = gy0 + ray.dgy * 0.65;
                                     let mut gz = gz0 + ray.dgz * 0.65;
-                                    let mut t = probe_step * 0.65;
+                                    let mut t = ray.step_world * 0.65;
                                     let mut hit = false;
                                     let mut rad = Vec3::ZERO;
 
-                                    for step_idx in 0..76 {
+                                    for step_idx in 0..52 {
                                         if t >= probe_max_dist
                                             || gx < 0.0
                                             || gy < 0.0
@@ -1572,10 +1607,11 @@ impl VoxelGiGrid {
                                                 + src_faces[ray.fz] * ray.wz;
                                             break;
                                         }
-                                        gx += ray.dgx;
-                                        gy += ray.dgy;
-                                        gz += ray.dgz;
-                                        t += probe_step;
+                                        let stride = if step_idx < 12 { 1.0 } else { 1.5 };
+                                        gx += ray.dgx * stride;
+                                        gy += ray.dgy * stride;
+                                        gz += ray.dgz * stride;
+                                        t += ray.step_world * stride;
                                     }
                                     if !hit {
                                         if ray.is_upper {
@@ -1610,6 +1646,65 @@ impl VoxelGiGrid {
                 });
             }
         });
+
+        // On live relight, fill unprobed odd-parity near_surface voxels from their 6 face-adjacent
+        // probed open-air neighbors (zero wall-straddling leaks, followed by edge-aware diffusion).
+        if !is_cold {
+            for z in 0..VOXEL_DIM_Z {
+                for y in 0..VOXEL_DIM_Y {
+                    let row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
+                    for x in 0..VOXEL_DIM_X {
+                        if ((x ^ y ^ z) & 1) == 0 {
+                            continue;
+                        }
+                        let i = row + x;
+                        if !near_surface[i] || grid.opacity[i] >= 0.55 {
+                            continue;
+                        }
+                        let mut sr = [0.0f32; 4];
+                        let mut sg = [0.0f32; 4];
+                        let mut sb = [0.0f32; 4];
+                        let mut sv = 0.0f32;
+                        let mut cnt = 0.0f32;
+                        for &(dx, dy, dz) in &NEIGHBOR_OFFSETS {
+                            let nx = x as isize + dx;
+                            let ny = y as isize + dy;
+                            let nz = z as isize + dz;
+                            if nx < 0 || ny < 0 || nz < 0
+                                || nx >= VOXEL_DIM_X as isize
+                                || ny >= VOXEL_DIM_Y as isize
+                                || nz >= VOXEL_DIM_Z as isize
+                            {
+                                continue;
+                            }
+                            let ni = Self::idx(nx as usize, ny as usize, nz as usize);
+                            if grid.opacity[ni] >= 0.55 {
+                                continue;
+                            }
+                            if !near_surface[ni] && ((nx as usize | ny as usize | nz as usize) & 1) != 0 {
+                                continue;
+                            }
+                            for c in 0..4 {
+                                sr[c] += buf_r[ni][c];
+                                sg[c] += buf_g[ni][c];
+                                sb[c] += buf_b[ni][c];
+                            }
+                            sv += air_sky_vis[ni];
+                            cnt += 1.0;
+                        }
+                        if cnt > 0.0 {
+                            let inv_c = 1.0 / cnt;
+                            for c in 0..4 {
+                                buf_r[i][c] = sr[c] * inv_c;
+                                buf_g[i][c] = sg[c] * inv_c;
+                                buf_b[i][c] = sb[c] * inv_c;
+                            }
+                            air_sky_vis[i] = sv * inv_c;
+                        }
+                    }
+                }
+            }
+        }
 
         // Trilinearly fill odd deep-air voxels (>=3 voxels from every solid surface) from the even lattice.
         for z in 0..VOXEL_DIM_Z {
@@ -1698,10 +1793,7 @@ impl VoxelGiGrid {
                 _ => VOXEL_DIM_Z,
             };
             let slice_vox = VOXEL_DIM_X * VOXEL_DIM_Y;
-            let n_threads = std::thread::available_parallelism()
-                .map(|t| t.get())
-                .unwrap_or(1)
-                .clamp(1, 8);
+            let n_threads = gi_worker_threads();
             let z_per_thread = (VOXEL_DIM_Z + n_threads - 1) / n_threads;
             std::thread::scope(|s| {
                 let mut r_rest = dst_r;
@@ -1781,9 +1873,10 @@ impl VoxelGiGrid {
             });
         };
 
-        // 5 passes x 3 axes = 15 odd-count 1D steps: buf -> sh_l1 -> buf -> sh_l1 ... ends in sh_l1!
+        // 5 passes cold (15 sweeps) / 3 passes live (9 sweeps) — both odd so final output lands in sh_l1!
+        let diffuse_passes = if is_cold { 5 } else { 3 };
         let mut src_is_buf = true;
-        for _ in 0..5 {
+        for _ in 0..diffuse_passes {
             for axis in 0..3 {
                 if src_is_buf {
                     diffuse_1d(
@@ -1811,13 +1904,11 @@ impl VoxelGiGrid {
         // across Z slabs with early exit once no more boundary voxels change).
         let mut valid_sh: Vec<bool> = (0..VOXEL_COUNT).map(|i| grid.opacity[i] < 0.55).collect();
         let mut next_valid = valid_sh.clone();
-        let dilate_threads = std::thread::available_parallelism()
-            .map(|t| t.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
+        let dilate_threads = gi_worker_threads();
         let z_slab = (VOXEL_DIM_Z + dilate_threads - 1) / dilate_threads;
         let slice_vox = VOXEL_DIM_X * VOXEL_DIM_Y;
-        for _dilate in 0..5 {
+        let dilate_passes = if is_cold { 5 } else { 3 };
+        for _dilate in 0..dilate_passes {
             buf_r.copy_from_slice(&grid.sh_l1_r);
             buf_g.copy_from_slice(&grid.sh_l1_g);
             buf_b.copy_from_slice(&grid.sh_l1_b);
@@ -2061,10 +2152,7 @@ impl VoxelGiGrid {
                 self.persistent_face_rad.copy_from_slice(&prev.persistent_face_rad);
             }
         } else {
-            let num_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .clamp(1, 8);
+            let num_threads = gi_worker_threads();
             let slice_elems = VOXEL_DIM_X * VOXEL_DIM_Y;
             let z_chunk = (VOXEL_DIM_Z + num_threads - 1) / num_threads;
             let grid_min = self.grid_min;
@@ -2175,7 +2263,7 @@ impl VoxelGiGrid {
     ) -> f32 {
         let dt_clamped = dt.clamp(1.0 / 240.0, 0.25);
         const TAU_RISE: f32 = 0.06;
-        const TAU_DECAY_AIR: f32 = 0.18;
+        const TAU_DECAY_AIR: f32 = 0.10;
         let alpha_rise = 1.0 - (-dt_clamped / TAU_RISE).exp();
         let alpha_decay_air = 1.0 - (-dt_clamped / TAU_DECAY_AIR).exp();
 
@@ -2191,10 +2279,7 @@ impl VoxelGiGrid {
             return 0.0;
         }
 
-        let num_threads = std::thread::available_parallelism()
-            .map(|t| t.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
+        let num_threads = gi_worker_threads();
         let chunk = (n + num_threads - 1) / num_threads;
 
         let opacity = &self.opacity[..n];
@@ -2242,7 +2327,7 @@ impl VoxelGiGrid {
                             let luma = (0.2126 * alb.x + 0.7152 * alb.y + 0.0722 * alb.z)
                                 .clamp(0.0, 1.0);
                             let enclosed = (1.0 - sky_c[i]).clamp(0.0, 1.0);
-                            let tau = 0.28 + 0.22 * luma + 0.20 * enclosed;
+                            let tau = 0.09 + 0.05 * luma + 0.04 * enclosed;
                             1.0 - (-dt_clamped / tau).exp()
                         } else {
                             alpha_decay_air
@@ -2358,10 +2443,7 @@ impl VoxelGiGrid {
             }
         }
 
-        let num_threads = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .clamp(1, 8);
+        let num_threads = gi_worker_threads();
 
         std::thread_local! {
             static MIP_SCRATCH: std::cell::RefCell<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>)> =
@@ -2389,53 +2471,45 @@ impl VoxelGiGrid {
             let shg_ref = &self.sh_l1_g;
             let shb_ref = &self.sh_l1_b;
 
+            // Single unified Z-slab thread pool (<=4 threads) packs both Mip 0 and the
+            // 3-band L1 SH atlas together without oversubscribing CPU cores.
+            let slice_elems = VOXEL_DIM_Y * VOXEL_DIM_X;
+            let atlas_slice_elems = VOXEL_SH_ATLAS_HEIGHT * VOXEL_DIM_X;
+            let z_chunk = (VOXEL_DIM_Z + num_threads - 1) / num_threads;
             std::thread::scope(|s| {
-                // Mip 0 parallel packing
-                let mip_chunk = (VOXEL_COUNT + num_threads - 1) / num_threads;
-                let mut prev_it = prev.chunks_mut(mip_chunk);
-                let mut dst0_it = mip0.rgba16f.chunks_mut(mip_chunk);
-                let mut base = 0usize;
-                while let (Some(pc), Some(dc)) = (prev_it.next(), dst0_it.next()) {
-                    let len = pc.len();
-                    let rad_c = &rad_ref[base..base + len];
-                    let op_c = &op_ref[base..base + len];
-                    base += len;
-                    s.spawn(move || {
-                        for i in 0..len {
-                            let r = rad_c[i];
-                            let a = op_c[i].clamp(0.0, 1.0);
-                            let c = [r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a];
-                            pc[i] = c;
-                            dc[i] = [
-                                f32_to_f16(c[0]),
-                                f32_to_f16(c[1]),
-                                f32_to_f16(c[2]),
-                                f32_to_f16(c[3]),
-                            ];
-                        }
-                    });
-                }
-
-                // SH 3-band atlas parallel packing (chunked by Z-slice)
-                let atlas_slice_elems = VOXEL_SH_ATLAS_HEIGHT * VOXEL_DIM_X;
-                let z_chunk = (VOXEL_DIM_Z + num_threads - 1) / num_threads;
-                for (t_idx, atlas_chunk) in dst
-                    .sh_atlas_rgba16f
-                    .chunks_mut(z_chunk * atlas_slice_elems)
-                    .enumerate()
+                let mut prev_it = prev.chunks_mut(z_chunk * slice_elems);
+                let mut dst0_it = mip0.rgba16f.chunks_mut(z_chunk * slice_elems);
+                let mut atlas_it = dst.sh_atlas_rgba16f.chunks_mut(z_chunk * atlas_slice_elems);
+                let mut t_idx = 0usize;
+                while let (Some(pc), Some(dc), Some(atlas_chunk)) =
+                    (prev_it.next(), dst0_it.next(), atlas_it.next())
                 {
                     let z_start = t_idx * z_chunk;
                     let z_end = (z_start + z_chunk).min(VOXEL_DIM_Z);
+                    t_idx += 1;
                     s.spawn(move || {
                         for z in z_start..z_end {
-                            let local_z_base = (z - z_start) * atlas_slice_elems;
+                            let local_z = z - z_start;
+                            let local_mip_base = local_z * slice_elems;
+                            let local_atlas_base = local_z * atlas_slice_elems;
                             for y in 0..VOXEL_DIM_Y {
                                 let src_row = (z * VOXEL_DIM_Y + y) * VOXEL_DIM_X;
-                                let row_r = local_z_base + y * VOXEL_DIM_X;
-                                let row_g = local_z_base + (y + VOXEL_DIM_Y) * VOXEL_DIM_X;
-                                let row_b = local_z_base + (y + VOXEL_DIM_Y * 2) * VOXEL_DIM_X;
+                                let mip_row = local_mip_base + y * VOXEL_DIM_X;
+                                let row_r = local_atlas_base + y * VOXEL_DIM_X;
+                                let row_g = local_atlas_base + (y + VOXEL_DIM_Y) * VOXEL_DIM_X;
+                                let row_b = local_atlas_base + (y + VOXEL_DIM_Y * 2) * VOXEL_DIM_X;
                                 for x in 0..VOXEL_DIM_X {
                                     let i = src_row + x;
+                                    let r = rad_ref[i];
+                                    let a = op_ref[i].clamp(0.0, 1.0);
+                                    let c = [r.x.max(0.0) * a, r.y.max(0.0) * a, r.z.max(0.0) * a, a];
+                                    pc[mip_row + x] = c;
+                                    dc[mip_row + x] = [
+                                        f32_to_f16(c[0]),
+                                        f32_to_f16(c[1]),
+                                        f32_to_f16(c[2]),
+                                        f32_to_f16(c[3]),
+                                    ];
                                     let sr = shr_ref[i];
                                     let sg = shg_ref[i];
                                     let sb = shb_ref[i];
